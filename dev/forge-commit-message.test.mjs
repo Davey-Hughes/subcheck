@@ -142,6 +142,29 @@ describe('title', () => {
     assert.match(r.stderr, /wrapper download failed: HTTP 500/)
   })
 
+  test('tries the default forge when FORGE_URL is empty', {
+    skip: !process.allowedNodeEnvironmentFlags.has('--use-env-proxy') && 'requires --use-env-proxy to avoid contacting the live forge',
+  }, async (t) => {
+    const seen = []
+    // Record the destination without opening a connection to the forge.
+    const proxy = createServer((_req, res) => res.writeHead(502).end()).on('connect', (req, socket) => {
+      seen.push(req.url)
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    })
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+    t.after(() => proxy.close())
+    const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+
+    const r = await title('Short', '5', {
+      FORGE_URL: '',
+      NODE_USE_ENV_PROXY: '1',
+      HTTPS_PROXY: proxyUrl,
+      HTTP_PROXY: proxyUrl,
+    })
+    assert.equal(r.code, 2)
+    assert.deepEqual(seen, ['forge.daveynet.xyz:443'])
+  })
+
   test('needs no token or checkout', async () => {
     const r = await run(['title'], { env: { PR_TITLE: 'Short', PR_NUMBER: '5', FORGEJO_TOKEN: '' }, cwd: tmpdir() })
     assert.equal(r.code, 0)
@@ -245,6 +268,16 @@ describe('commits', () => {
     const r = await run(['commits', base, head], { cwd: dir, env: { FORGEJO_REPOSITORY: undefined } })
     assert.equal(r.code, 0, r.stderr)
     assert.deepEqual(requests.filter((u) => u.startsWith('/api/')), ['/api/v1/repos/davey/subcheck/pulls/7'])
+  })
+
+  test('asks about davey/subcheck when FORGEJO_REPOSITORY is empty', async () => {
+    pulls = { 7: { title: 'Add a thing', body: '' } }
+    const dir = await repo()
+    const base = await git(dir, 'rev-parse', 'HEAD')
+    const head = await commit(dir, 'Add a thing (#7)')
+    const r = await run(['commits', base, head], { cwd: dir, env: { FORGEJO_REPOSITORY: '' } })
+    assert.deepEqual(requests.filter((u) => u.startsWith('/api/')), ['/api/v1/repos/davey/subcheck/pulls/7'])
+    assert.equal(r.code, 0, r.stderr)
   })
 
   test('reads the number from the end of the subject only', async () => {

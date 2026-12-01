@@ -20,9 +20,9 @@ import { pathToFileURL } from 'node:url'
 
 // The public address, not the runner's FORGEJO_SERVER_URL: the wrapper is the one the merge box
 // serves to a browser. FORGE_URL exists so the tests can stand a forge up on localhost.
-const FORGE = process.env.FORGE_URL ?? 'https://forge.daveynet.xyz'
+const FORGE = process.env.FORGE_URL || 'https://forge.daveynet.xyz'
 // The runner sets FORGEJO_REPOSITORY; the fallback keeps local runs working.
-const REPO = process.env.FORGEJO_REPOSITORY ?? 'davey/subcheck'
+const REPO = process.env.FORGEJO_REPOSITORY || 'davey/subcheck'
 const ZEROS = /^0+$/
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-commit-message-'))
