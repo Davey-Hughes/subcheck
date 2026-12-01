@@ -151,11 +151,15 @@ describe('title', () => {
 describe('commits', () => {
   let n = 0
 
+  // Run from a git hook, the environment carries GIT_DIR and GIT_INDEX_FILE, which would point these
+  // calls at the repository being committed to rather than the scratch one in `cwd`.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')))
+
   function git(repo, ...args) {
     return new Promise((resolve, reject) => {
       const config = ['user.name=t', 'user.email=t@localhost', 'commit.gpgsign=false']
       const flags = config.flatMap((c) => ['-c', c])
-      execFile('git', [...flags, ...args], { cwd: repo }, (err, stdout) => (err === null ? resolve(stdout.trim()) : reject(err)))
+      execFile('git', [...flags, ...args], { cwd: repo, env }, (err, stdout) => (err === null ? resolve(stdout.trim()) : reject(err)))
     })
   }
 
