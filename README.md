@@ -73,7 +73,7 @@ is missing. The tests read small MKVs committed under `core/tests/fixtures/`, wi
 mkvextract's output for each as the oracle; `dev/make-fixtures.sh` rebuilds them, needed only to
 add or change one.
 
-`dev/check-gui.sh` does the same for the Qt app under `gui/qt/`, whose CI job does not gate yet:
+`dev/check-gui.sh` does the same for the Qt app under `gui/qt/`, whose CI job gates as well:
 clang-format, then a CMake build that generates the C++ bindings to `ffi/`, qmllint over the QML,
 the app's tests, the share of its C++ lines they reach, against CI's floor, and last a Release build
 of every target. Besides Rust from rustup, which the build asks for the toolchain
@@ -254,6 +254,29 @@ with nothing changed here, so no merge waits on it. To run it locally, install
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and run
 `cargo deny --locked check advisories`, which reads `deny.toml`. How to accept a finding is in the
 workflow's header, the one place that describes it.
+
+A pull request is merged as one squash commit, whose subject is the PR's title and ` (#N)`, and
+whose body is its description, wrapped at 72 columns by the forge's `wrap-commit.js`. The subject
+is never wrapped or shortened, so:
+
+- **A PR title is at most 65 characters** (64 from PR #1000): the subject must fit in 72 columns,
+  and ` (#NNN)` takes the other 7. A longer title cannot be fixed at merge time.
+- **A PR description is ordinary Markdown, one line per paragraph, never wrapped by hand.**
+  Forgejo shows a single newline in a description as a line break, so a description wrapped by
+  hand reads badly on the PR page; the wrapper wraps it when the commit is written.
+
+`forge-merge <N>` shows the commit message it will write and asks before merging; `--dry-run` stops
+after showing it and `--yes` skips the question. The web squash merge form has a **Wrap to 72**
+button, which wraps the message in place and must be pressed before merging.
+
+Two workflows of their own guard the message, both running `dev/forge-commit-message.mjs`, whose
+tests CI's `scripts` job runs and `dev/check-all.sh` runs when node is installed:
+
+- `.forgejo/workflows/pr-title.yml` runs when a PR is opened, edited, reopened or pushed to, and
+  fails when the title and ` (#N)` come to more than 72 columns.
+- `.forgejo/workflows/merge-message.yml` runs after every push to main, rebuilds each new commit's
+  message from its PR with the wrapper, and fails on a difference or on a commit without `(#N)`. It
+  cannot block a merge, so a red mark on main is the signal; it skips forced pushes.
 
 This repository's history before 2026-11-02 was in
 [daveyutils](https://github.com/Davey-Hughes/daveyutils): a `(daveyutils#N)` in a commit message is

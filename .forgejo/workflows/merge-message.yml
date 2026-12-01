@@ -1,0 +1,59 @@
+name: merge-message
+
+# Checks that each commit a push brought onto main is the message its pull request's title and
+# description build: the number comes from the subject's `(#N)` suffix, and the message from the
+# wrapper the forge serves, the same file the merge box and `forge-merge` use. A commit that differs
+# fails the run, and the diff is printed. The script is dev/forge-commit-message.mjs.
+#
+# It cannot block a merge, and is not meant to: it runs once the commit is on main, so a red mark on
+# main is the signal that a merge went around the wrapper, and the fix goes forward. A commit with no
+# `(#N)` fails too: direct pushes to main are off, so such a commit means something went around the
+# merge. A `(daveyutils#N)` subject counts as none, but only commits new to main are read, and those
+# all come from this repository's pull requests.
+#
+# A forced push is skipped, not judged: when the commit pushed from is not an ancestor of the new
+# tip, or this clone cannot find it, the range is a rewrite and not a set of new merges. The same
+# holds for a re-run of an old run after main has been rewritten since.
+#
+# A workflow of its own, not a job in ci.yml, because ci.yml also runs on every pull request, where
+# no commit has landed on main. No `paths:` filter: the check is on the message, not on the files
+# the commit touches, so every push to main is checked whatever it changes.
+
+on:
+  push:
+    branches: [main]
+
+# Keyed by the pushed commit: a re-queued run for the same push waits for the first rather than
+# running beside it, while two different merges never share a group.
+concurrency:
+  group: merge-message-${{ github.sha }}
+
+jobs:
+  check:
+    runs-on: docker
+    timeout-minutes: 10
+    # An image with node and git, and no action, for the reason ci.yml gives at its top. The tag is
+    # exact for the reason ci.yml gives its Rust image's; it moves together with pr-title.yml's and
+    # ci.yml's scripts job's.
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      # Full history, not `--depth 1` as elsewhere: the push's `before` has to be in the clone for
+      # `before..after` to list the new commits.
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+
+      - name: Commit messages match their pull requests
+        env:
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: node dev/forge-commit-message.mjs commits "$BEFORE" "$AFTER"

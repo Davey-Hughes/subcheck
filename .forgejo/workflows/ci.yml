@@ -26,11 +26,13 @@ env:
 #
 # A macOS failure found only after the merge means main is broken: fix forward.
 #
-# Both jobs clone with git rather than with actions/checkout, and the reason is
+# Every job clones with git rather than with actions/checkout, and the reason is
 # worth stating because the failure it avoids is silent. checkout is a
 # JavaScript action, and a JS action needs a node inside the job's container to
-# execute. Neither job's image carries one, and this runner does not inject one,
-# so a job combining `container:` with any JS action dies before its first step.
+# execute. The subcheck and gui jobs' images carry none, and this runner does
+# not inject one, so a job combining `container:` with any JS action dies before
+# its first step. The scripts job's image has node, and clones the same way all
+# the same, so that no job leans on an action.
 #
 # The clone is authenticated because the instance requires sign-in for all
 # content, so an anonymous fetch is refused even for a public repository. The
@@ -157,16 +159,17 @@ jobs:
   # The Qt app (gui/qt/): its C++ bindings to ffi/, generated at build time, its window and its
   # video, and its tests, with a floor under the share of the window's C++ lines they reach; two of
   # them run real mpv, each on a display of its own: the pane's, and the app's end to end. Last, a
-  # Release build of every target, its tests not run. Not a merge gate: branch protection requires
-  # `CI / subcheck (pull_request)` alone, by that exact name. It runs on Arch, the desktop the app
+  # Release build of every target, its tests not run. A merge gate, as `subcheck` is: branch
+  # protection requires `CI / subcheck (pull_request)` and `CI / gui (pull_request)`, by those exact
+  # names, so renaming either job holds up every pull request. It runs on Arch, the desktop the app
   # is built for first, with packages as new as that desktop's. Two things can break it with no
-  # change in the repository: an Arch upgrade, and the image, which this runner keeps as it first
-  # pulled it, so that every run upgrades an older copy (hence the keyring first, below). If either
-  # gets noisy, pin the image to a dated Arch Linux Archive snapshot. Nothing is cached, as this
-  # runner runs no JS actions, so the bindgen compiles every time. No path filter either: a change
-  # to core can break ffi/ or the app. It waits for `subcheck`, so that the gating job's result
-  # comes first, and the two of one run never build side by side on the one machine this runner
-  # shares. dev/check-gui.sh runs these same steps locally: change it with this job.
+  # change in the repository, and so block merges: an Arch upgrade, and the image, which this runner
+  # keeps as it first pulled it, so that every run upgrades an older copy (hence the keyring first,
+  # below). If either gets noisy, pin the image to a dated Arch Linux Archive snapshot. Nothing is
+  # cached, as this runner runs no JS actions, so the bindgen compiles every time. No path filter
+  # either: a change to core can break ffi/ or the app. It waits for `subcheck`, so that the faster
+  # job's result comes first, and the two of one run never build side by side on the one machine
+  # this runner shares. dev/check-gui.sh runs these same steps locally: change it with this job.
   gui:
     name: gui
     needs: subcheck
@@ -266,3 +269,34 @@ jobs:
       # warnings that the Debug build above never runs.
       - run: cmake -S gui/qt -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build-release
+
+  # The tests of dev/forge-commit-message.mjs, the script pr-title.yml and merge-message.yml run.
+  # Neither of those runs a test, so without this job the script's tests would run nowhere. A job of
+  # its own because the subcheck and gui jobs' images carry no node. Node and git alone: the tests
+  # stand a forge up on localhost and reach no network. It waits for no other job, as it shares no
+  # build with them and takes seconds. dev/check-all.sh runs the same step: change it with this job.
+  scripts:
+    name: scripts
+    runs-on: docker
+    timeout-minutes: 10
+    # The tag is exact for the reason the header gives the Rust image's. It moves together with
+    # pr-title.yml's and merge-message.yml's.
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+
+      # So the log says which node this was.
+      - run: node --version
+
+      - name: Test the commit-message script
+        run: node --test dev/forge-commit-message.test.mjs

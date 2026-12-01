@@ -1,0 +1,53 @@
+name: pr-title
+
+# Fails a pull request whose squash subject, the title and ` (#N)`, is over 72 columns, once
+# Forgejo's draft prefix (`WIP:`, `[WIP]`) is taken off. The merge never wraps or shortens the
+# subject, so the title is the only place to fix it. The width is measured by the wrapper the forge
+# serves, the same file the merge box and `forge-merge` use; the script is
+# dev/forge-commit-message.mjs.
+#
+# A workflow of its own, not a job in ci.yml. `ci.yml` lists no `types:` under `pull_request`, so
+# it runs when a pull request is opened, reopened or pushed to, and never when it is edited. This
+# check has to run on `edited`, since a title edit is the one thing that changes its answer, and
+# adding `edited` to ci.yml would start every job there on each edit of a description. Here it costs
+# a clone and one download.
+#
+# Its status, `pr-title / check (pull_request)`, is meant to be a required check on main, added to
+# branch protection by hand. It can be one because it reports on every pull request: there is no
+# `paths:` filter, which is what keeps advisories.yml from being one.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+# Two quick edits must not leave the older run's status standing on a required check.
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: docker
+    timeout-minutes: 10
+    # An image with node and git, and no action, for the reason ci.yml gives at its top. The tag is
+    # exact for the reason ci.yml gives its Rust image's; it moves together with merge-message.yml's
+    # and ci.yml's scripts job's.
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+
+      - name: Subject fits in 72 columns
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node dev/forge-commit-message.mjs title

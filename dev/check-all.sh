@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The local mirror of CI's subcheck job (.forgejo/workflows/ci.yml, and its macOS counterpart in
-# .github/workflows/ci.yml); dev/check-gui.sh is the gui jobs'. Run it before you push a branch and
-# open a PR: CI runs these same steps there, and this is them several minutes earlier.
+# The local mirror of CI's subcheck and scripts jobs (.forgejo/workflows/ci.yml, and the subcheck
+# job's macOS counterpart in .github/workflows/ci.yml); dev/check-gui.sh is the gui jobs'. Run it
+# before you push a branch and open a PR: CI runs these same steps there, and this is them several
+# minutes earlier.
 #
 #   dev/check-all.sh
 #
@@ -74,6 +75,16 @@ run "${tests[@]}" --fail-under-lines "$floor" || {
   exit 1
 }
 run cargo test --doc
+
+# CI's scripts job: the tests of the script that checks squash commit messages. Node and git
+# alone, against a stand-in forge on localhost, so nothing above is needed for it and it reaches no
+# network. Without node it is skipped, not failed: it is a Node script in a Rust repository, and
+# the scripts job runs it on every pull request.
+if command -v node >/dev/null 2>&1; then
+  run node --test dev/forge-commit-message.test.mjs
+else
+  echo; echo "note: node not on PATH, skipping the commit-message script's tests" >&2
+fi
 
 echo
 echo "all green"
