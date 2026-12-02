@@ -1,12 +1,12 @@
 // One side of a change, as the details panel and the Settings window's sample draw it: a bar and a
-// label in the side's tone, then the line with its change marked, on the style's alternate
-// background. The label is written in capitals by its font, not in its text, so that a screen
-// reader reads it as words. Its text sizes are the block's font's, which it takes from where it
-// is put. The line can keep room for more lines than it has, so that what is below the block keeps
-// its place from one line to the next. While the block edits, the line gives way to a field for
-// the wording, in the line's font, over Save and Accept and Cancel, which take no keys from it.
-// A click anywhere on a block that can be reworded asks for its edit, at the line's character
-// nearest the click.
+// label in the side's tone, then the line with its change marked, on the window's colour a faint
+// step off, further from its text's where there is room for it. The label is written in capitals
+// by its font, not in its text, so that a screen reader reads it as words. Its text sizes are the
+// block's font's, which it takes from where it is put. The line can keep room for more lines than
+// it has, so that what is below the block keeps its place from one line to the next. While the
+// block edits, the line gives way to a field for the wording, in the line's font, over Save and
+// Accept and Cancel, which take no keys from it. A click anywhere on a block that can be reworded
+// asks for its edit, at the line's character nearest the click.
 // The line is rich text, and a Text cannot tell which character is under a point, so an unseen
 // TextEdit lays the same text out as the line does and tells it. The drawn line's characters are
 // the wording's one for one, as core collapses a line's spaces, but for a wording typed with a run
@@ -34,6 +34,15 @@ Control {
     // Whether a click on the block asks for its edit, as rewordAsked says, while it is not editing;
     // a screen reader is told of the line as a button then.
     property bool rewordable: false
+    // The block's width at the narrowest the window makes it, and how far below the block's top the
+    // first line of its line ends at that width: its top padding, its label as it wraps there, the
+    // room under the label and a line of the line's own font. From the label's words and the fonts
+    // alone, never the line shown, so that it is the same for every line and for none, whether the
+    // block shows or not: the window keeps room for it under the video.
+    property real leastWidth: width
+    readonly property real leastFirstLineFoot: topPadding + leastLabel.implicitHeight
+                                               + column.spacing + blockLine.topPadding
+                                               + Math.ceil(lineMetrics.lineSpacing)
 
     signal saved(string wording)
     signal cancelled
@@ -63,7 +72,32 @@ Control {
     }
 
     background: Rectangle {
-        color: block.palette.alternateBase
+        // The window's colour a faint step further from its text's, so that the block stands
+        // apart from what is around it, and what is drawn on it, which reads against the window
+        // as the window's text does, loses none of its contrast there. Where the clamp at the end
+        // of the scale leaves less than half of that step, as near white under dark text or near
+        // black under light, and none on a pure white window under black text or a pure black one
+        // under white, the step goes as far toward the text instead, so that the block always
+        // stands apart; what is drawn on it then loses no more contrast than the step is faint.
+        // Not the style's alternate base, which a platform can give far from the window's colour:
+        // macOS's dark palette gives a mid-grey, on which the tones and the marks lose theirs. As
+        // faint a step as Qt's own palettes put between the window and the alternate base.
+        color: {
+            const window = block.palette.window;
+            const text = block.palette.windowText;
+            // The window's colour moved `by` of its distance from the text's in each channel, away
+            // from the text for a positive `by`.
+            const moved = by => {
+                const channel = (from, to) => Math.max(0, Math.min(1, from + (from - to) * by));
+                return Qt.rgba(channel(window.r, text.r), channel(window.g, text.g),
+                               channel(window.b, text.b), window.a);
+            };
+            const distance = shade => Math.abs(shade.r - window.r) + Math.abs(shade.g - window.g)
+                                      + Math.abs(shade.b - window.b);
+            const away = moved(0.035);
+            const toward = moved(-0.035);
+            return 2 * distance(away) < distance(toward) ? toward : away;
+        }
         topRightRadius: 4
         bottomRightRadius: 4
 
@@ -76,6 +110,8 @@ Control {
     }
 
     contentItem: ColumnLayout {
+        id: column
+
         // The block's baseline is its label's, so that a label beside the block can sit level with
         // it.
         baselineOffset: blockLabel.y + blockLabel.baselineOffset
@@ -199,6 +235,19 @@ Control {
                 onClicked: block.cancelled()
             }
         }
+    }
+
+    // The label laid out again, unseen, at the width it has were the block `leastWidth` wide.
+    Label {
+        id: leastLabel
+
+        width: Math.max(0, block.leastWidth - block.leftPadding - block.rightPadding)
+        text: blockLabel.text
+        textFormat: blockLabel.textFormat
+        font: blockLabel.font
+        wrapMode: blockLabel.wrapMode
+        visible: false
+        Accessible.ignored: true
     }
 
     // Over the whole block, its bar, its label and the padding around its line as well as the

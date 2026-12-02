@@ -110,7 +110,8 @@ qt_add_qml_module(subcheck_window
     QML_FILES qml/Main.qml qml/Sidebar.qml qml/FindingRow.qml qml/DetailsPanel.qml
             qml/PlayIndicator.qml qml/ChangeBlock.qml qml/SettingsWindow.qml qml/LoadingArc.qml
             qml/ListScrollBar.qml qml/CompactRow.qml qml/Disclosure.qml qml/KeyField.qml
-            qml/FindBox.qml qml/WholeMenu.qml
+            qml/FindBox.qml qml/WholeMenu.qml qml/VideoPane.qml qml/ControlBar.qml
+            qml/PlayGlyph.qml
     SOURCES src/findings_model.h src/findings_model.cpp src/session_bridge.h
             src/session_bridge.cpp src/status_words.h src/status_words.cpp src/player_port.h
             src/player_port.cpp src/mpv_item.h src/mpv_item.cpp src/overloaded.h src/spliced.h
@@ -385,8 +386,9 @@ set_tests_properties(app_starts_with_nothing_to_open PROPERTIES
 
 # The tests on real mpv, each on an X display of its own: the pane as the player's mpv
 # (tests/pane_test.cpp), on timing.mkv and ties.mkv, two fixtures with video; and the app end to
-# end (tests/end_to_end_test.cpp), over a run of timing.mkv. Linux only, as Xvfb and xdotool are
-# X11's: the gui job runs them, and gui-macos does not.
+# end (tests/end_to_end_test.cpp), over runs of timing.mkv and apply.mkv, fixtures with video, the
+# second with a typo to edit. Linux only, as Xvfb and xdotool are X11's: the gui job runs them,
+# and gui-macos does not.
 if(NOT APPLE)
     find_program(XVFB Xvfb REQUIRED)
     find_program(XDOTOOL xdotool REQUIRED)

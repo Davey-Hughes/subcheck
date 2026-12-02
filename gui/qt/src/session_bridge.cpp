@@ -68,6 +68,11 @@ SessionBridge::SessionBridge(std::vector<std::string> selector, PlayerPort &play
     connect(&port, &PlayerPort::reported, this, &SessionBridge::report);
     // The end's release ends any Open, and with it the animation.
     connect(&port, &PlayerPort::openingChanged, this, [this] { loading.set(waitingForVideo()); });
+    connect(&port, &PlayerPort::shows, this, [this](const std::string &file) {
+        if (!videoClosed) {
+            nameVideo(QString::fromStdString(files.labelOf(file).value_or(std::string())));
+        }
+    });
     connect(&loading, &LoadingFlag::shownChanged, this, &SessionBridge::videoLoadingChanged);
     // Queued: each event the pump reads is applied on this object's thread, in the pump's order.
     connect(this, &SessionBridge::eventArrived, this, &SessionBridge::apply, Qt::QueuedConnection);
@@ -252,6 +257,8 @@ bool SessionBridge::showingEpisode() const { return showsQuietEpisode(); }
 QString SessionBridge::fatal() const { return fatalText; }
 
 bool SessionBridge::videoLoading() const { return loading.shown(); }
+
+QString SessionBridge::videoLabel() const { return videoName; }
 
 void SessionBridge::select(int row) {
     // The core owns the selection: the list's moves wait for the summary that follows.
@@ -610,12 +617,26 @@ void SessionBridge::leaveQuietEpisode() {
 
 void SessionBridge::handOver(const PlayerCommand &command) {
     // An Open is what the change's open_follows told of, so the port's own count of it takes over
-    // from here; no other command is.
+    // from here; no other command is. The Open's file is named once the port says it shows, as
+    // mpv shows the file before it until then; a Close ends the name at once, and for good until
+    // the next Open: an Open the port still runs ahead of the Close, or a load of one that was
+    // late, can show its file after the hand-over, until the Close's stop ends it.
     if (std::holds_alternative<PlayerCommand::kOpen>(command.get_variant())) {
         openFollows = false;
+        videoClosed = false;
+    } else if (std::holds_alternative<PlayerCommand::kClose>(command.get_variant())) {
+        videoClosed = true;
+        nameVideo(QString());
     }
     port.run(command);
     loading.set(waitingForVideo());
+}
+
+void SessionBridge::nameVideo(const QString &name) {
+    if (name != videoName) {
+        videoName = name;
+        emit videoLabelChanged();
+    }
 }
 
 bool SessionBridge::waitingForVideo() const {

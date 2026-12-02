@@ -1,21 +1,17 @@
-// The details panel: the video, 16:9 at the panel's width, black until a finding is shown in it;
-// under it a row of its own with Undo at the left and Reject and Accept at the right, which stays
-// between the video and what scrolls; then the selected finding as the window words it: its line as
-// it is now above its line with the fix, each a block of its own that keeps its place from one
-// finding to the next for a line of one or two lines at the block's own font (one of three or
-// more, or one drawn partly in a taller fallback font, moves what is below it down); a click on
-// the block with the fix opens its edit at the nearest character, while it can be reworded, and
-// while an edit is open the line gives way to a field for its wording; below them its banners,
-// its mark and why it was found; its file's particulars under a disclosure; and what the check
-// said of the episode selected while that is the finding's: below the finding, set off by a line,
-// or alone with none selected. For a click on an episode the check found nothing in, its log shows
-// alone, in the finding's place, while review keeps the finding selected: below the finding, the
-// two would read as one, and the log is not the finding's. Over the video, whether it plays or is
-// paused, and a busy animation while Show in Video waits for it, in the highlight colour
-// (LoadingArc) on a backing in the window's colour: a highlight can be as dark as the pane is
-// until mpv draws there, and every palette sets its highlight apart from its window colour. While
-// the window's columns are dragged, the video's frame is stretched across its changing size, and
-// drawn again at its size once the drag ends.
+// The details panel: the video's place, 16:9 at the panel's width with the video's control bar
+// under it, which the window fills with the video (Main.qml), while the video is not out in a
+// window of its own; under it a row of its own with Undo at the left and Reject and Accept at the
+// right, which stays between the video and what scrolls; then the selected finding as the window
+// words it: its line as it is now above its line with the fix, each a block of its own that keeps
+// its place from one finding to the next for a line of one or two lines at the block's own font
+// (one of three or more, or one drawn partly in a taller fallback font, moves what is below it
+// down); a click on the block with the fix opens its edit at the nearest character, while it can be
+// reworded, and while an edit is open the line gives way to a field for its wording; below them its
+// banners, its mark and why it was found; its file's particulars under a disclosure; and what the
+// check said of the episode selected while that is the finding's: below the finding, set off by a
+// line, or alone with none selected. For a click on an episode the check found nothing in, its log
+// shows alone, in the finding's place, while review keeps the finding selected: below the finding,
+// the two would read as one, and the log is not the finding's.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -30,8 +26,17 @@ Control {
 
     required property SessionBridge bridge
     readonly property DetailView detail: bridge.detail
-    // Whether the window's columns are being dragged, which the video stretches its frame for.
-    property bool columnsResizing: false
+    // The video's place, which nothing here fills: the window puts the video there, in a window of
+    // its own or in its own scene, so that the video can leave the panel.
+    property alias videoSlot: slot
+    // The video's control bar's height, which the place holds under the video, and the least width
+    // that keeps each of its groups whole, which the panel keeps: the window gives both, from the
+    // video's pane.
+    property real videoBarHeight
+    property real videoLeastWidth
+    // Whether the video is out, a window of its own: its place goes, and the decisions' row is the
+    // panel's first.
+    property bool videoOut
     // The window's line between parts, drawn here between the finding and its episode's log.
     required property color separator
     // Whether Reject and Accept have a finding to act on, which the window decides, as its menu and
@@ -40,9 +45,25 @@ Control {
     // The window's own font, which the decision row takes rather than this panel's: its buttons
     // follow the window's size of text, as the menus and the toolbar do.
     required property font windowFont
-    // The least width that shows the decision row's three buttons whole, which follows the window's
-    // size of text and the style's buttons; the window never makes the panel narrower.
-    readonly property real leastWidth: decisions.implicitWidth
+    // The least width that shows the decision row's three buttons whole and each group of the
+    // video's control bar whole, which follow the window's size of text and the style's buttons;
+    // the window never makes the panel narrower. The bar counts while the video is out too, on
+    // purpose: the window then does not grow wider at once as the video comes back in.
+    readonly property real leastWidth: Math.max(decisions.implicitWidth, videoLeastWidth)
+    // The width the window gives the panel at its narrowest: its least width, or more.
+    property real narrowestWidth: leastWidth
+    // The least height the panel keeps under the video's place: the decisions' row whole, and
+    // under it the finding as it is laid out at the panel's narrowest, where the window counts its
+    // least height, down to the first line of what is in the subtitles now, so that what Accept and
+    // Reject act on can be read: the kind's row, whose badge is a line of the panel's text tall
+    // whatever the kind says, and whose state can be taller (stateGlyphs), then that block's label
+    // and its line's first line, at the block's own font. The window counts it in its least height.
+    readonly property real leastHeightUnderVideo: decisions.implicitHeight + scroll.topPadding
+                                                  + scroll.bottomPadding + row.Layout.topMargin
+                                                  + Math.max(badge.implicitHeight,
+                                                             stateGlyphs.implicitHeight)
+                                                  + finding.spacing + nowBlock.Layout.topMargin
+                                                  + nowBlock.leastFirstLineFoot
     // Whether a greyed episode's log shows alone, in the finding's place. Its end can move no
     // selection, as a click on the finding's own row does not, so the finding comes back at its
     // top here, as another finding opens at its own, rather than as far down as the log was. An
@@ -159,52 +180,33 @@ Control {
         }
     }
 
+    // The state's glyphs laid out unseen on one line, in the font of the state's label: a glyph
+    // the font lacks is drawn from a fallback, whose line can be taller than the badge, and the
+    // kind row is then as tall as that. All of them, whatever the finding's decision, so that the
+    // least height is the same for every finding and for none.
+    Label {
+        id: stateGlyphs
+
+        text: panel.detail.glyphs.join(" ")
+        textFormat: Text.PlainText
+        visible: false
+        Accessible.ignored: true
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        // Black behind the video, so that its place shows before mpv first draws there.
+        // Black, so that the video's place shows before the video first draws there. The video,
+        // 16:9, and its control bar under it.
         Rectangle {
+            id: slot
+
+            objectName: "videoSlot"
             color: "black"
+            visible: !panel.videoOut
             Layout.fillWidth: true
-            Layout.preferredHeight: width * 9 / 16
-
-            MpvItem {
-                id: video
-
-                objectName: "video"
-                anchors.fill: parent
-                player: panel.bridge.player
-                stretching: panel.columnsResizing
-            }
-            PlayIndicator {
-                objectName: "playIndicator"
-                anchors.top: parent.top
-                anchors.right: parent.right
-                anchors.margins: 8
-                paused: video.paused
-                visible: video.showing
-            }
-            // Only while the animation runs. The alpha is its colour's alone, as an opacity would
-            // fade the animation with it; it takes no click, as the animation takes none.
-            Rectangle {
-                objectName: "videoLoadingBacking"
-                anchors.centerIn: video
-                width: loading.width + 16
-                height: loading.height + 16
-                radius: 6
-                color: Qt.alpha(panel.palette.window, 0.85)
-                visible: loading.running
-
-                LoadingArc {
-                    id: loading
-
-                    objectName: "videoLoading"
-                    anchors.centerIn: parent
-                    running: panel.bridge.videoLoading
-                    Accessible.name: qsTr("Loading video")
-                }
-            }
+            Layout.preferredHeight: width * 9 / 16 + panel.videoBarHeight
         }
 
         // Fixed between the video and what scrolls, so that it never scrolls away nor moves with
@@ -263,12 +265,25 @@ Control {
             // its longest line unwrapped, and scrolls sideways.
             contentWidth: availableWidth
 
+            // The room at the view's sides that a frame drawn around it takes, whatever the view
+            // holds, in a style that pads the view by its background's padding while that
+            // background shows, as KDE's desktop style does where it frames the view and Imagine
+            // does, whose background always shows. A style that pads the view some other way, by
+            // padding of its own as KDE's Union and Breeze styles do, is not counted: there the
+            // label of what is in the subtitles now is counted wider than it is laid out, and can
+            // take more lines than the least height keeps room for. A style's background can be
+            // any item, so its padding is read by name, none where it has none.
+            readonly property real framePadding: {
+                const side = (frame, name) => frame?.visible ? (frame[name] ?? 0) : 0;
+                return side(background, "leftPadding") + side(background, "rightPadding");
+            }
+
             // The finding, then what the check said of the episode selected, which shows with no
             // finding selected too.
             ColumnLayout {
                 id: content
 
-                width: scroll.availableWidth - 16
+                width: scroll.availableWidth - 2 * x
                 x: 8
                 spacing: 2
 
@@ -283,10 +298,15 @@ Control {
                     }
 
                     RowLayout {
+                        id: row
+
                         Layout.topMargin: 8
+                        Layout.fillWidth: true
                         spacing: 6
 
                         Rectangle {
+                            id: badge
+
                             color: panel.detail.kindTone
                             radius: 3
                             implicitWidth: kind.implicitWidth + 10
@@ -308,11 +328,19 @@ Control {
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
+                        // No wider than the room the badge leaves it, so that the row never passes
+                        // the column: the place, which fills what is left, gives way first, and the
+                        // state, which each decision changes, is cut short only once the place has
+                        // no room left.
                         Label {
                             objectName: "state"
                             text: panel.detail.glyph + " " + panel.detail.stateWord
                             textFormat: Text.PlainText
                             color: panel.detail.stateTone
+                            elide: Text.ElideRight
+                            Layout.preferredWidth: Math.min(implicitWidth,
+                                                            Math.max(0, row.width - badge.width
+                                                                        - 2 * row.spacing))
                         }
                     }
 
@@ -320,11 +348,20 @@ Control {
                     // two lines, so that a line of one or two lines moves neither block: the
                     // banners and the mark, which come and go, are below them.
                     ChangeBlock {
+                        id: nowBlock
+
                         objectName: "nowBlock"
                         label: qsTr("− In the subtitles now")
                         line: panel.detail.now
                         tone: panel.detail.oldTone
                         minLines: 2
+                        // At the panel's narrowest, inside the view's frame, with room for a
+                        // scroll bar beside the block whether one shows or not: a style that draws
+                        // its bar beside the view's content pads the view by it only while the
+                        // finding overflows, and counted from that padding, the window's least
+                        // height would change from one finding to the next.
+                        leastWidth: panel.narrowestWidth - scroll.framePadding
+                                    - scroll.ScrollBar.vertical.width - 2 * content.x
                         Layout.topMargin: 8
                         Layout.fillWidth: true
                     }
@@ -446,6 +483,9 @@ Control {
                     Layout.fillWidth: true
                     Layout.topMargin: 10
                 }
+                // Wrapped at the column's width: unwrapped, the heading is as wide as its words at
+                // the least, the column lays out all it holds at least that wide, and the view cuts
+                // every block of the finding at its right edge.
                 Heading {
                     id: logHeading
 
@@ -453,6 +493,8 @@ Control {
                     text: qsTr("What the check said of %1").arg(panel.bridge.episodeName)
                     textFormat: Text.PlainText
                     visible: panel.bridge.episodeName !== ""
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
                 }
                 Lines {
                     objectName: "episodeLog"

@@ -1,13 +1,14 @@
 // The window: its menus, and a row's right-click menu; a toolbar with the view's name and counts,
 // and at its right the Find box, which Edit ▸ Find… gives the keys; three columns, the sidebar, the
-// findings and the details panel, with Undo, Reject and Accept under its video; the status bar; the
-// Settings window; and the fatal end's dialog. Layout, bindings and one-line handlers only: what
-// each asks of review is the bridge's (session_bridge.cpp), and what the window remembers the
-// settings' (window_settings.cpp). Its keys are the window's whatever has focus, but for a text
-// field's, which takes the keys it types and those it moves through and ends by (KeyField.qml), an
-// open menu's, which takes them all (menu_keys.h), and the Settings window's, which holds all of
-// review's back. A press anywhere in the window but on the Find box, while no menu has the keys,
-// takes the keys back from the box (press_away.h).
+// findings and the details panel, with Undo, Reject and Accept under its video; the video, in a
+// window of its own that the details panel holds, or that View ▸ Pop Out Video takes out beside
+// this one; the status bar; the Settings window; and the fatal end's dialog. Layout, bindings and
+// one-line handlers only: what each asks of review is the bridge's (session_bridge.cpp), and what
+// the window remembers the settings' (window_settings.cpp). Its keys are the window's whatever has
+// focus, but for a text field's, which takes the keys it types and those it moves through and ends
+// by (KeyField.qml), an open menu's, which takes them all (menu_keys.h), and the Settings window's,
+// which holds all of review's back. A press anywhere in the window or the video's but on the Find
+// box, while no menu has the keys, takes the keys back from the box (press_away.h).
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -30,8 +31,8 @@ ApplicationWindow {
     // sidebar, whose widest leaves the other two their least.
     readonly property int sidebarLeast: 160
     readonly property int listLeast: 260
-    // Never narrower than the details panel's three buttons, whose width follows the window's size
-    // of text and the style.
+    // Never narrower than the details panel's least: its three buttons and each group of the
+    // video's control bar whole, whose widths follow the window's size of text and the style.
     readonly property int detailsLeast: Math.max(340, Math.ceil(details.leastWidth))
     readonly property int handles: 2 * handleWidth
 
@@ -53,18 +54,78 @@ ApplicationWindow {
     readonly property bool canDecide: keysToReview && !bridge.showingEpisode && bridge.detail.shown
                                       && !bridge.editing
 
+    // Whether the video's pane draws in a window of its own, which the details panel holds at the
+    // video's place, rather than in this window's scene at that place. Pop Out needs it: only a
+    // window of its own can be taken out of this one.
+    property bool videoWindowed: true
+    // Whether the video's window is out, a window beside this one, rather than held by the details
+    // panel.
+    property bool videoOut: false
+
     // The window's own size of text, which its menus and dialogs take too; the list and the details
     // panel each have their own below.
     font.pointSize: settings.windowTextSize
 
     minimumWidth: sidebarLeast + listLeast + detailsLeast + handles
-    minimumHeight: 480
+    // Never so short that the details panel cuts off its row of decisions: room for the menu bar
+    // where the window draws it, the toolbar and the status line; for the video's place, 16:9 with
+    // its bar under it, at the details panel's least width; and for the row and the finding's first
+    // lines under it. At the panel's least width, not the width it has: at that, a drag that
+    // widened the details column would make the window taller under the pointer. While the video
+    // is out, it has no place there.
+    minimumHeight: Math.max(480, Math.ceil((bar.visible ? bar.height : 0) + header.height
+                                           + footer.height
+                                           + (videoOut ? 0 : detailsLeast * 9 / 16
+                                                             + videoPane.barHeightAt(detailsLeast))
+                                           + details.leastHeightUnderVideo))
     title: bridge.title
 
     // Review decides when the window ends: closing it is quitting.
     onClosing: close => {
         close.accepted = false;
         bridge.quit();
+    }
+
+    // Pop Out on Wayland needs the video's window made before the container first holds it. Where
+    // the video has no window of its own, the container never holds it and nothing pops out.
+    Component.onCompleted: {
+        if (window.videoWindowed) {
+            window.settings.prepareVideo(videoWindow);
+        }
+    }
+
+    // Takes the video's window out of the details panel, a window of its own beside this one. Its
+    // transient parent is set again, to this window, so that this window's shortcuts and menu
+    // items hear the keys typed in it: a window a container has held has lost its transient
+    // parent, though it can still read this one, and setting the value it reads changes nothing;
+    // hence null first. It is sized, placed and shown in this same handler, where it was left or
+    // else at its first size in the middle of this window's screen (WindowSettings::showVideo): let
+    // go, the window stays where the container held it, at the pane's size, and would show there
+    // first. Out, it takes the keys, but not while an edit is open: this window keeps them then,
+    // and takes them back should the window manager give them to the pop-out as it shows it
+    // (videoWindow).
+    function popOut() {
+        if (!window.videoWindowed || window.videoOut) {
+            return;
+        }
+        window.videoOut = true;
+        videoWindow.transientParent = null;
+        videoWindow.transientParent = window;
+        window.settings.showVideo(videoWindow, window);
+        if (!window.bridge.editing) {
+            videoWindow.requestActivate();
+        }
+    }
+
+    // Puts the video's window back in the details panel, and gives this window the keys, which
+    // the pop-out had. What the pop-out last said of its size and place is kept first, before the
+    // container gives it the pane's, so that the next Pop Out opens where this one was left; that
+    // alone: what this window last said can be halfway through a maximize, and is kept once it
+    // settles.
+    function popIn() {
+        window.settings.keepVideo();
+        window.videoOut = false;
+        window.requestActivate();
     }
 
     // An open menu has the keys, each of which is otherwise one of the window's shortcuts: a menu
@@ -85,6 +146,21 @@ ApplicationWindow {
         keeper: findBox
         menus: menuKeys
         onPressedAway: findBox.release()
+    }
+    // The same for a press in the video's window, held or out: no part of it keeps the box's keys.
+    // Out, while an edit is open, the press gives this window back the keys too, so that the next
+    // letter goes on into the edit's field: a person who clicks the video while typing means to go
+    // on typing, and the pop-out's keys are this window's shortcuts, a letter among them, which
+    // would end the edit or quit. Held, the video's window takes no keys from the field.
+    PressAway {
+        target: videoWindow
+        menus: menuKeys
+        onPressedAway: {
+            findBox.release();
+            if (window.videoOut && window.bridge.editing) {
+                window.requestActivate();
+            }
+        }
     }
 
     // One filter is always the one shown, so that choosing it again keeps its check.
@@ -116,8 +192,13 @@ ApplicationWindow {
     menuBar: MenuBar {
         id: bar
 
+        // Each menu of the bar opens in a window of its own, the View menu's two too: drawn in the
+        // window's scene, a menu draws under the video's window wherever the two meet. Each is
+        // given the window's font, which a menu of the bar in a window of its own does not take.
         WholeMenu {
             title: qsTr("&File")
+            popupType: Popup.Window
+            font: window.font
 
             // Not StandardKey.Preferences, which some platforms leave with no key. Enabled while
             // Settings is open, so that where a menu bar still offers it, it brings Settings to
@@ -134,12 +215,22 @@ ApplicationWindow {
             MenuSeparator {}
             // Not StandardKey.Close, which on Linux has a second key, Ctrl+F4, that KDE's styles
             // warn of as they draw the item. Qt reads Ctrl as Command on macOS, here and below.
+            // Typed in the popped-out video, it puts the video back rather than quit: a person
+            // closes the window the key is typed in, whose keys are this window's. Which window
+            // has the keys tells, not whether the pop-out is active: transient for this window, it
+            // reads active whenever this window does.
             Action {
                 objectName: "close"
                 enabled: window.keysToReview
                 text: qsTr("&Close")
                 shortcut: "Ctrl+W"
-                onTriggered: window.bridge.quit()
+                onTriggered: {
+                    if (window.videoOut && videoWindow.activeFocusItem !== null) {
+                        window.popIn();
+                    } else {
+                        window.bridge.quit();
+                    }
+                }
             }
             // Not StandardKey.Quit, which some platforms leave with no key, Qt's offscreen one
             // among them.
@@ -153,6 +244,8 @@ ApplicationWindow {
         }
         WholeMenu {
             title: qsTr("&Edit")
+            popupType: Popup.Window
+            font: window.font
 
             // Not StandardKey.Undo, which has further keys on some platforms, that KDE's styles
             // warn of as they draw the item. It waits while an edit is open, as its U and the
@@ -184,22 +277,34 @@ ApplicationWindow {
             // Gives the Find box the keys, its words selected. It waits while an edit is open: from
             // the box, Return selects another row, which ends the edit and drops its typed wording.
             // It does not wait while a greyed episode's view shows: what it does is select a row,
-            // which ends that view, as a click on a row does.
+            // which ends that view, as a click on a row does. Typed in the popped-out video, it
+            // gives this window the keys too, as the box is this window's: left with the pop-out,
+            // whose keys are this window's shortcuts, the next letter would run one, not go into
+            // the box.
             Action {
                 objectName: "find"
                 enabled: window.keysToReview && !window.bridge.editing
                 text: qsTr("&Find…")
                 shortcut: "Ctrl+F"
-                onTriggered: findBox.take()
+                onTriggered: {
+                    findBox.take();
+                    if (window.videoOut) {
+                        window.requestActivate();
+                    }
+                }
             }
         }
         WholeMenu {
             title: qsTr("&View")
+            popupType: Popup.Window
+            font: window.font
 
             WholeMenu {
                 id: showMenu
 
                 title: qsTr("&Show")
+                popupType: Popup.Window
+                font: window.font
 
                 Instantiator {
                     model: window.bridge.filters
@@ -224,6 +329,8 @@ ApplicationWindow {
             // heading opens these three under its Rows button too.
             WholeMenu {
                 title: qsTr("&Rows")
+                popupType: Popup.Window
+                font: window.font
 
                 Action {
                     id: rowsCompactAction
@@ -270,9 +377,29 @@ ApplicationWindow {
                 shortcut: "V"
                 onTriggered: window.bridge.switchView()
             }
+            // Takes the video out into a window of its own, or puts it back, as its check now
+            // says; that window's close, and Ctrl+W typed in it, put it back too. Greyed where the
+            // video has no window of its own, and once review has ended in an error, while the
+            // video's window stays hidden.
+            Action {
+                objectName: "popOutVideo"
+                enabled: window.keysToReview && window.videoWindowed && window.bridge.fatal === ""
+                text: qsTr("&Pop Out Video")
+                checkable: true
+                checked: window.videoOut
+                onTriggered: {
+                    if (checked) {
+                        window.popOut();
+                    } else {
+                        window.popIn();
+                    }
+                }
+            }
         }
         WholeMenu {
             title: qsTr("F&inding")
+            popupType: Popup.Window
+            font: window.font
 
             // These six, and the keypad's Enter, wait while a greyed episode's view shows: review
             // still has the finding selected, but the panel shows the episode's log in its place,
@@ -363,6 +490,8 @@ ApplicationWindow {
         }
         WholeMenu {
             title: qsTr("Vi&deo")
+            popupType: Popup.Window
+            font: window.font
 
             Action {
                 objectName: "pause"
@@ -634,11 +763,14 @@ ApplicationWindow {
                     onClicked: rowsMenu.open()
 
                     // Its right edge at the button's, so that it opens over the list it styles
-                    // rather than the details beside it.
+                    // rather than the details beside it. In the window's scene, unlike the bar's
+                    // menus: it opens over the list, away from the video, and in the scene it
+                    // keeps its place under its button.
                     WholeMenu {
                         id: rowsMenu
 
                         objectName: "rowsMenu"
+                        popupType: Popup.Item
                         x: rowStyleButton.width - width
                         y: rowStyleButton.height
 
@@ -752,12 +884,128 @@ ApplicationWindow {
             separator: window.separator
             canDecide: window.canDecide
             windowFont: window.font
-            columnsResizing: columns.resizing
+            videoBarHeight: videoPane.barHeight
+            videoLeastWidth: videoPane.leastWidth
+            videoOut: window.videoOut
+            narrowestWidth: window.detailsLeast
             font.pointSize: window.settings.detailsTextSize
             SplitView.preferredWidth: window.settings.detailsWidth
             SplitView.minimumWidth: window.detailsLeast
             onMenuAsked: at => rowMenu.openFor(window.bridge.selected, details, at)
         }
+    }
+
+    // The video's own window, which the container holds in the details panel, or which Pop Out
+    // takes out. Held, it takes no focus: a clicked window takes the keys on X11, and the next
+    // letter would then be one of this window's keys, not the field's that had them, an open
+    // edit's among them. Out, it takes the keys, which are this window's (popOut). Its close puts
+    // it back rather than close it.
+    Window {
+        id: videoWindow
+
+        objectName: "videoWindow"
+        color: "black"
+        // The episode of the file the video shows, not the selected finding's: the video stays on
+        // the moment it opened, whatever is selected after, until O opens another.
+        title: videoPane.showing && window.bridge.videoLabel !== ""
+               ? qsTr("%1 · subcheck").arg(window.bridge.videoLabel) : qsTr("subcheck")
+        flags: Qt.Window | (window.videoOut ? 0 : Qt.WindowDoesNotAcceptFocus)
+        // Out, room for each group of the control bar whole and a video above it at 16:9, at the
+        // least width, the bar as tall as it is there: at the width it has, a drag that narrowed
+        // the window would make it taller under the pointer, as the bar wraps onto more lines.
+        // Held, none: the container sizes it, and for a layout pass after the size of text rises,
+        // the place can be narrower than the bar's least.
+        minimumWidth: window.videoOut ? Math.ceil(videoPane.leastWidth) : 0
+        minimumHeight: window.videoOut
+                       ? Math.ceil(videoPane.leastWidth * 9 / 16
+                                   + videoPane.barHeightAt(videoPane.leastWidth)) : 0
+        // Given the keys while an edit is open, however it came by them, it gives them back to the
+        // main window, so that the next letter goes on into the edit's field: its keys are the main
+        // window's shortcuts, a letter among them, which would end the edit or quit. A window
+        // manager gives the keys to a window it maps, or one clicked, after anything asked before.
+        // Which window has the keys tells, not whether it is active: transient for the main
+        // window, it reads active whenever that one does. Nothing here asks the keys for it while an
+        // edit is open, so that the two windows never ask for them in turn.
+        onActiveFocusItemChanged: {
+            if (videoWindow.activeFocusItem !== null && window.bridge.editing) {
+                window.requestActivate();
+            }
+        }
+        onClosing: close => {
+            close.accepted = false;
+            window.popIn();
+        }
+    }
+
+    // Holds the video's window at its place in the details panel while the video is in. One
+    // container for the window's whole life, which never goes while it holds the window: a
+    // container destroyed holding a window destroys that window, and mpv's video with it. So no
+    // Loader holds it, nor a layout that drops what it does not show: to move the video, the
+    // container moves.
+    WindowContainer {
+        id: videoContainer
+
+        objectName: "videoContainer"
+        parent: details.videoSlot
+        anchors.fill: parent
+        // Tab passes it by, as it passes the video by: given the focus, the container would hand
+        // it to the window it holds, which takes none while held.
+        activeFocusOnTab: false
+    }
+    // The window the container holds, bound from outside it: inside, `window` names the
+    // container's own property, not this window. None once review has ended in an error, while the
+    // error's dialog shows.
+    Binding {
+        target: videoContainer
+        property: "window"
+        value: window.videoWindowed && !window.videoOut && window.bridge.fatal === ""
+               ? videoWindow : null
+    }
+    // Once review has ended in an error, the video's window hides, held or out: let go by the
+    // container, a window stays shown, on its own at the place it was held. This and the binding
+    // above both follow the error's one change, before the window's next frame, so that whichever
+    // runs first, no frame shows the video's window let go.
+    Connections {
+        target: window.bridge
+
+        function onFatalChanged() {
+            if (window.bridge.fatal !== "") {
+                videoWindow.visible = false;
+                // Out, this window takes the keys the pop-out had, so that Esc reaches the error's
+                // dialog: not every window manager gives a hidden window's keys to the window it
+                // is transient for.
+                if (window.videoOut) {
+                    window.requestActivate();
+                }
+            }
+        }
+        // An edit opened while the video is out, by E typed in the pop-out say, gives this window
+        // the keys, so that the edit's field has them: left with the pop-out, whose keys are this
+        // window's shortcuts, the next letter would run one, which would end the edit or quit.
+        function onEditOpened() {
+            if (window.videoOut) {
+                window.requestActivate();
+            }
+        }
+    }
+
+    // In the video's window, or where the video has none, in this window's scene at the video's
+    // place. Given this window's font, which a window of its own does not take from this one, and
+    // its palette, which a window of its own takes but, while this one holds it, does not follow:
+    // Qt sends a change of the platform's palette only to the windows that no other window holds.
+    VideoPane {
+        id: videoPane
+
+        parent: window.videoWindowed ? videoWindow.contentItem : details.videoSlot
+        anchors.fill: parent
+        bridge: window.bridge
+        font: window.font
+        palette: window.palette
+        stretching: columns.resizing && !window.videoOut
+        out: window.videoOut
+        canPopOut: window.videoWindowed && window.bridge.fatal === ""
+        keysToReview: window.keysToReview
+        onPopAsked: window.videoOut ? window.popIn() : window.popOut()
     }
 
     footer: Label {
@@ -880,6 +1128,10 @@ ApplicationWindow {
         separator: window.separator
     }
 
+    // What ended review in an error; closing it ends the program. Drawn in the window's scene,
+    // which draws under the video's window wherever the two meet: so the video's window hides while
+    // it shows, held or out (the handler beside the video's container), as the error has ended
+    // review and the video has nothing more to show.
     Dialog {
         objectName: "fatal"
         anchors.centerIn: parent
