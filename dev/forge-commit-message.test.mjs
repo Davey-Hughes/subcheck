@@ -356,6 +356,31 @@ describe('commits', () => {
     assert.match(r.stdout, /skipped/)
   })
 
+  // A depth-limited clone can lack `before` after an ordinary push. Read as a forced push, that
+  // run would pass without reading a commit.
+  test('is an error, not a skip, in a shallow clone', async () => {
+    const dir = await repo()
+    const base = await git(dir, 'rev-parse', 'HEAD')
+    const head = await commit(dir, 'No number')
+    const shallow = join(scratch, `shallow-${n++}`)
+    await git(scratch, 'clone', '-q', '--depth', '1', `file://${dir}`, shallow)
+    const r = await check(shallow, base, head)
+    assert.equal(r.code, 2)
+    assert.match(r.stderr, /shallow/)
+    assert.doesNotMatch(r.stdout, /skipped/)
+  })
+
+  test('is an error, not a skip, outside a git repository', async () => {
+    const empty = mkdtempSync(join(scratch, 'empty-'))
+    const r = await run(['commits', 'a'.repeat(40), 'b'.repeat(40)], {
+      cwd: empty,
+      env: { GIT_CEILING_DIRECTORIES: scratch },
+    })
+    assert.equal(r.code, 2)
+    assert.match(r.stderr, /not a git repository/)
+    assert.doesNotMatch(r.stdout, /skipped/)
+  })
+
   test('is an error when the pull request cannot be read', async () => {
     const dir = await repo()
     const base = await git(dir, 'rev-parse', 'HEAD')

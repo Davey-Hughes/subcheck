@@ -13,7 +13,9 @@ name: merge-message
 #
 # A forced push is skipped, not judged: when the commit pushed from is not an ancestor of the new
 # tip, or this clone cannot find it, the range is a rewrite and not a set of new merges. The same
-# holds for a re-run of an old run after main has been rewritten since.
+# holds for a re-run of an old run after main has been rewritten since. A shallow clone can lack it
+# after an ordinary push, so a shallow clone, like a directory with no repository, is an error
+# (exit 2) rather than a skip; otherwise such a run would pass without reading a commit.
 #
 # A workflow of its own, not a job in ci.yml, because ci.yml also runs on every pull request, where
 # no commit has landed on main. No `paths:` filter: the check is on the message, not on the files
@@ -39,7 +41,7 @@ jobs:
       image: node:26.14.0-trixie
     steps:
       # Full history, not `--depth 1` as elsewhere: the push's `before` has to be in the clone for
-      # `before..after` to list the new commits.
+      # `before..after` to list the new commits, and the script fails a shallow clone outright.
       - name: Checkout
         env:
           TOKEN: ${{ secrets.FORGEJO_TOKEN }}

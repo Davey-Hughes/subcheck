@@ -276,7 +276,8 @@ tests CI's `scripts` job runs and `dev/check-all.sh` runs when node is installed
   fails when the title and ` (#N)` come to more than 72 columns.
 - `.forgejo/workflows/merge-message.yml` runs after every push to main, rebuilds each new commit's
   message from its PR with the wrapper, and fails on a difference or on a commit without `(#N)`. It
-  cannot block a merge, so a red mark on main is the signal; it skips forced pushes.
+  cannot block a merge, so a red mark on main is the signal; it skips forced pushes, and fails as
+  a check that could not run in a shallow clone, where an ordinary push can look forced.
 
 This repository's history before 2026-11-02 was in
 [daveyutils](https://github.com/Davey-Hughes/daveyutils): a `(daveyutils#N)` in a commit message is

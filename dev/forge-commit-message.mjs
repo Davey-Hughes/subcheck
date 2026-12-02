@@ -88,6 +88,16 @@ async function checkTitle() {
 
 async function checkCommits(before, after) {
   if (!before || !after) throw new Error('usage: commits <before> <after>')
+  // Below, a `before` this clone cannot find reads as a forced push and passes unread. A shallow
+  // clone can lack it after an ordinary push, and outside a repository nothing is found at all, so
+  // either could turn a run green without checking a commit.
+  const shallow = spawnSync('git', ['rev-parse', '--is-shallow-repository'], { encoding: 'utf8' })
+  if (shallow.status !== 0) {
+    throw new Error(shallow.stderr?.trim() || shallow.error?.message || 'git rev-parse failed')
+  }
+  if (shallow.stdout.trim() === 'true') {
+    throw new Error('shallow clone: before..after needs the full history')
+  }
   const isAncestor =
     spawnSync('git', ['merge-base', '--is-ancestor', before, after]).status === 0
   if (ZEROS.test(before) || !isAncestor) {
