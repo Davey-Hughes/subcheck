@@ -1,17 +1,19 @@
 // The details panel: the video's place, 16:9 at the panel's width with the video's control bar
 // under it, which the window fills with the video (Main.qml), while the video is not out in a
 // window of its own; under it a row of its own with Undo at the left and Reject and Accept at the
-// right, which stays between the video and what scrolls; then the selected finding as the window
-// words it: its line as it is now above its line with the fix, each a block of its own that keeps
-// its place from one finding to the next for a line of one or two lines at the block's own font
-// (one of three or more, or one drawn partly in a taller fallback font, moves what is below it
-// down); a click on the block with the fix opens its edit at the nearest character, while it can be
-// reworded, and while an edit is open the line gives way to a field for its wording; below them its
-// banners, its mark and why it was found; its file's particulars under a disclosure; and what the
-// check said of the episode selected while that is the finding's: below the finding, set off by a
-// line, or alone with none selected. For a click on an episode the check found nothing in, its log
-// shows alone, in the finding's place, while review keeps the finding selected: below the finding,
-// the two would read as one, and the log is not the finding's.
+// right, or Cancel and Save and Accept in their places while an edit is open, which stays between
+// the video and what scrolls; then the selected finding as the window words it: its line as it is
+// now above its line with the fix, each a block of its own that keeps its place from one finding to
+// the next for a line of one or two lines at the block's own font (one of three or more, or one
+// drawn partly in a taller fallback font, moves what is below it down); a click on the block with
+// the fix opens its edit at the nearest character, while it can be reworded, and while an edit is
+// open a field for its wording takes the line's place, in the room the line keeps, so that nothing
+// below the block moves as the edit opens or ends; below them its banners, its mark and why it was
+// found; its file's particulars under a disclosure; and what the check said of the episode selected
+// while that is the finding's: below the finding, set off by a line, or alone with none selected.
+// For a click on an episode the check found nothing in, its log shows alone, in the finding's
+// place, while review keeps the finding selected: below the finding, the two would read as one, and
+// the log is not the finding's.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -47,9 +49,21 @@ Control {
     required property font windowFont
     // The least width that shows the decision row's three buttons whole and each group of the
     // video's control bar whole, which follow the window's size of text and the style's buttons;
-    // the window never makes the panel narrower. The bar counts while the video is out too, on
-    // purpose: the window then does not grow wider at once as the video comes back in.
-    readonly property real leastWidth: Math.max(decisions.implicitWidth, videoLeastWidth)
+    // the window never makes the panel narrower. The row counts with the wider of the pairs at its
+    // right, whichever shows, so that the window's least width is the same as an edit opens and
+    // ends: a window at its least would otherwise widen for an edit, and stay wider once it ended.
+    // Read from each button, as the row's own width counts only those it shows, and rounded up to a
+    // whole pixel, as the row lays each out: three spacings, the spacer between Undo and the pair
+    // being one of the row's items. The bar counts while the video is out too, on purpose: the
+    // window then does not grow wider at once as the video comes back in.
+    readonly property real leastWidth: {
+        const wide = button => Math.ceil(button.implicitWidth);
+        return Math.max(decisions.leftPadding + decisions.rightPadding + wide(undoButton)
+                        + 3 * decisionRow.spacing
+                        + Math.max(wide(rejectButton) + wide(acceptButton),
+                                   wide(cancelButton) + wide(saveButton)),
+                        videoLeastWidth);
+    }
     // The width the window gives the panel at its narrowest: its least width, or more.
     property real narrowestWidth: leastWidth
     // The least height the panel keeps under the video's place: the decisions' row whole, and
@@ -210,8 +224,10 @@ Control {
         }
 
         // Fixed between the video and what scrolls, so that it never scrolls away nor moves with
-        // the finding's length. Greyed with nothing to act on, never hidden, so that it keeps its
-        // place.
+        // the finding's length. Reject and Accept are greyed with nothing to act on, never hidden,
+        // so that each keeps its place; while an edit is open, Cancel and Save and Accept stand in
+        // their places, Save and Accept's right edge at Accept's, a short trip from the field and
+        // nowhere a second click on the block can land.
         Control {
             id: decisions
 
@@ -223,33 +239,110 @@ Control {
             bottomPadding: 6
             Layout.fillWidth: true
 
+            property bool made: false
+
+            function layOutTheRow() {
+                if (made && visible) {
+                    decisionRow.ensurePolished();
+                }
+            }
+
+            Component.onCompleted: made = true
+
+            // Every button here handles doubleClicked, so that Qt, which tells a double-click by
+            // its presses' times, counts its second press as no click. On Reject, Accept, Cancel
+            // and Save and Accept that press lands on whichever button now stands there, the swap
+            // or the move to the next finding having put it there, and a decision there would be
+            // one the person never saw; or, before review has answered the first, on the same
+            // button, which would ask again. On Undo a double-click would take back a second
+            // decision, and the person loses it without being told; U and the menu still undo
+            // one per press. The docs do not promise that a handler stops that click, so
+            // aDoubleClickOnTheDecisionsActsOnce and aDoubleClickOnTheDecisionsActsOnce_undo are
+            // what fail if a Qt version stops doing it.
             contentItem: RowLayout {
+                id: decisionRow
+
                 spacing: 6
 
+                // Reject, Accept, Cancel and Save and Accept are laid out the moment one shows or
+                // hides, not at the next frame: until then a button just shown stands at the
+                // row's start, under Undo, and a press before the frame would reach it there, a
+                // Save and Accept that saves the wording being the worst. A change of visible,
+                // not of editing, as the buttons' own bindings have run by then; and only once
+                // the row is made and shown, as a button's visible also changes with an
+                // ancestor's and while the row is made, when there is nothing to lay out.
                 Button {
+                    id: undoButton
+
                     objectName: "undoButton"
                     text: qsTr("Undo")
                     enabled: !panel.bridge.editing
                     focusPolicy: Qt.NoFocus
                     onClicked: panel.bridge.undo()
+                    onDoubleClicked: {}
                 }
                 Item {
                     Layout.fillWidth: true
                 }
+                // Hidden while the "+" block edits, rather than while an edit is open: under a
+                // greyed episode's log, the field hidden with the finding, they show greyed, as a
+                // Save and Accept there would save words no one can see. Hidden, each is kept from
+                // a screen reader too, which is still told of a hidden item.
                 Button {
+                    id: rejectButton
+
                     objectName: "rejectButton"
                     text: qsTr("Reject")
                     enabled: panel.canDecide
+                    visible: !fixedBlock.editing
                     focusPolicy: Qt.NoFocus
+                    Accessible.ignored: !visible
                     onClicked: panel.bridge.reject()
+                    onDoubleClicked: {}
+                    onVisibleChanged: decisions.layOutTheRow()
                 }
                 Button {
+                    id: acceptButton
+
                     objectName: "acceptButton"
                     text: qsTr("Accept")
                     enabled: panel.canDecide
+                    visible: !fixedBlock.editing
                     focusPolicy: Qt.NoFocus
                     highlighted: true
+                    Accessible.ignored: !visible
                     onClicked: panel.bridge.accept()
+                    onDoubleClicked: {}
+                    onVisibleChanged: decisions.layOutTheRow()
+                }
+                // After Reject and Accept, so that Save and Accept ends the row as Accept does.
+                // They take no focus, so that the field keeps the keys through a click on one, as
+                // it must when review refuses an empty wording and the edit goes on; hidden, they
+                // are kept from a screen reader, as Reject and Accept are.
+                Button {
+                    id: cancelButton
+
+                    objectName: "cancelButton"
+                    text: qsTr("Cancel")
+                    visible: fixedBlock.editing
+                    focusPolicy: Qt.NoFocus
+                    Accessible.ignored: !visible
+                    onClicked: panel.bridge.cancelEdit()
+                    onDoubleClicked: {}
+                    onVisibleChanged: decisions.layOutTheRow()
+                }
+                Button {
+                    id: saveButton
+
+                    objectName: "saveButton"
+                    text: qsTr("Save and Accept")
+                    visible: fixedBlock.editing
+                    focusPolicy: Qt.NoFocus
+                    highlighted: true
+                    Accessible.ignored: !visible
+                    onClicked: panel.bridge.reword(fixedBlock.field.text)
+                    onDoubleClicked: {}
+                    onVisibleChanged: decisions.layOutTheRow()
                 }
             }
         }

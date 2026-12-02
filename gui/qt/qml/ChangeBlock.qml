@@ -4,9 +4,9 @@
 // by its font, not in its text, so that a screen reader reads it as words. Its text sizes are the
 // block's font's, which it takes from where it is put. The line can keep room for more lines than
 // it has, so that what is below the block keeps its place from one line to the next. While the
-// block edits, the line gives way to a field for the wording, in the line's font, over Save and
-// Accept and Cancel, which take no keys from it. A click anywhere on a block that can be reworded
-// asks for its edit, at the line's character nearest the click.
+// block edits, a field for the wording, in the line's font, takes the line's place, in the room the
+// line keeps, and the block shows no buttons, so that it is no taller. A click anywhere on a block
+// that can be reworded asks for its edit, at the line's character nearest the click.
 // The line is rich text, and a Text cannot tell which character is under a point, so an unseen
 // TextEdit lays the same text out as the line does and tells it. The drawn line's characters are
 // the wording's one for one, as core collapses a line's spaces, but for a wording typed with a run
@@ -26,9 +26,11 @@ Control {
     // How many lines' room the line keeps at the least, at its own font, so that what is below the
     // block stays put for any line no longer than that.
     property int minLines: 1
-    // Whether the field shows in the line's place. What shows the block sets the field's text; the
-    // block says only what the person chose: the wording saved, by Save and Accept, Return or
-    // Enter, or the edit cancelled, by Cancel or Esc.
+    // Whether the field shows in the line's place. The block has no buttons to save or cancel the
+    // edit, which would make it taller and move what is below it: what shows the block gives the
+    // edit its buttons elsewhere. What shows the block sets the field's text; the block says only
+    // what the person chose with the field's keys: the wording saved, by Return or Enter, or the
+    // edit cancelled, by Esc.
     property bool editing: false
     readonly property alias field: editField
     // Whether a click on the block asks for its edit, as rewordAsked says, while it is not editing;
@@ -209,30 +211,6 @@ Control {
                 enabled: block.editing
                 onEntered: block.saved(editField.text)
                 onEscaped: block.cancelled()
-            }
-        }
-        // Save and Accept and Cancel keep the block's bottom padding above them too, below the
-        // slot: they then start below every point of the block as it was before the edit opened,
-        // the padding under the line included, so that the second click of a double-click on the
-        // block, which comes once the edit has opened, lands on the field or empty room, never on
-        // a button.
-        RowLayout {
-            visible: block.editing
-            spacing: 6
-            Layout.topMargin: block.bottomPadding
-
-            Button {
-                objectName: "saveButton"
-                text: qsTr("Save and Accept")
-                highlighted: true
-                focusPolicy: Qt.NoFocus
-                onClicked: block.saved(editField.text)
-            }
-            Button {
-                objectName: "cancelButton"
-                text: qsTr("Cancel")
-                focusPolicy: Qt.NoFocus
-                onClicked: block.cancelled()
             }
         }
     }

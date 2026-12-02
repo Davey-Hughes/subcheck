@@ -611,8 +611,9 @@ bool inList(QQuickItem *list, QQuickItem *entry) {
     return top >= -0.5 && top + entry->height() <= list->height() + 0.5;
 }
 
-// The part called `name` of the details panel's block with the fix, where its edit opens: the field
-// and its buttons, which the block above it has too, never shown.
+// The part called `name` of the details panel's block with the fix, where its edit opens: its line
+// and the field that takes the line's place, no buttons. The block above it has the same parts and
+// comes first in the window, its field never shown.
 QQuickItem *inEdit(const Shown &w, const char *name) {
     QQuickItem *fixed = w.item("fixedBlock");
     return fixed ? Shown::item(fixed, name) : nullptr;
@@ -741,9 +742,15 @@ void layOut(QQuickItem *item) {
 
 // The least width the window keeps: the sidebar's and the list's least, the handles between the
 // columns, and the details panel's least, 340 px or, where either is wider, its row of decisions or
-// the widest group of the video's control bar, whole pixels up.
+// the widest group of the video's control bar, whole pixels up. The row counts as wide as it is
+// with the wider of the pairs at its right, Reject and Accept or Cancel and Save and Accept,
+// whichever shows, each button rounded up to a whole pixel, as the row lays each out.
 int leastWindowWidth(const Shown &w) {
-    const qreal decisions = w.item("decisions")->implicitWidth();
+    const auto wide = [&w](const char *name) { return std::ceil(w.item(name)->implicitWidth()); };
+    const qreal decide = wide("rejectButton") + wide("acceptButton");
+    const qreal edit = wide("cancelButton") + wide("saveButton");
+    const qreal shown = w.item("acceptButton")->isVisible() ? decide : edit;
+    const qreal decisions = w.item("decisions")->implicitWidth() - shown + std::max(decide, edit);
     const qreal bar = w.videoItem("controlBar")->property("leastWidth").toReal();
     return 160 + 260 + 2 + std::max(340, int(std::ceil(std::max(decisions, bar))));
 }
@@ -2314,7 +2321,7 @@ Window {
              {"Edit"},
              [&w] {
                  QTRY_VERIFY(w.bridge.editing());
-                 QQuickItem *cancel = inEdit(w, "cancelButton");
+                 QQuickItem *cancel = w.item("cancelButton");
                  QTRY_VERIFY(cancel && cancel->isVisible());
                  const qsizetype from = w.bridge.sent.size();
                  w.click(cancel);
@@ -4035,7 +4042,7 @@ Window {
         w.click(undo);
         QTRY_COMPARE(w.decision(0), "To review");
         QCOMPARE(w.bridge.sent, (QStringList{"Accept", "Undo", "Reject", "Undo"}));
-        QQuickItem *cancel = inEdit(w, "cancelButton");
+        QQuickItem *cancel = w.item("cancelButton");
         QQuickItem *line = inEdit(w, "blockLine");
         QVERIFY(cancel && line);
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
@@ -4705,8 +4712,8 @@ Window {
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *field = inEdit(w, "editField");
-        QQuickItem *save = inEdit(w, "saveButton");
-        QQuickItem *cancel = inEdit(w, "cancelButton");
+        QQuickItem *save = w.item("saveButton");
+        QQuickItem *cancel = w.item("cancelButton");
         QVERIFY(field && save && cancel);
         QCOMPARE(save->property("text").toString(), "Save and Accept");
         QVERIFY(save->property("highlighted").toBool());
@@ -4744,6 +4751,615 @@ Window {
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!field->isVisible());
         QCOMPARE(w.decision(0), "To review");
+    }
+
+    // While an edit is open, Cancel and Save and Accept stand in Reject's and Accept's places in
+    // the row of decisions, Save and Accept's right edge at Accept's and Cancel left of it, and
+    // Reject and Accept are back once it ends: at each size of text the window takes, in the
+    // window at its least width, and with the video in or out, where the row is the panel's first.
+    // The two take the window's size of text and no focus, and lie whole inside the panel after
+    // Undo, none over another; the row's height, the panel's least width and the window's are as
+    // they were.
+    void anEditSwapsRejectAndAcceptForCancelAndSaveAndAccept_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::addColumn<bool>("out");
+        const std::vector<std::pair<const char *, qreal>> sizes = {
+            {"the platform's size", 0}, {"14 pt", 14}, {"18 pt", 18}, {"24 pt", 24}};
+        for (const auto &[size, points] : sizes) {
+            QTest::addRow("%s, the video in", size) << points << false;
+            QTest::addRow("%s, the video out", size) << points << true;
+        }
+    }
+    void anEditSwapsRejectAndAcceptForCancelAndSaveAndAccept() {
+        QFETCH(qreal, points);
+        QFETCH(bool, out);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+        }
+        QQuickItem *panel = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *fixed = w.item("fixedBlock");
+        QQuickItem *scroll = w.item("detailsScroll");
+        QQuickItem *undo = w.item("undoButton");
+        QQuickItem *reject = w.item("rejectButton");
+        QQuickItem *accept = w.item("acceptButton");
+        QQuickItem *cancel = w.item("cancelButton");
+        QQuickItem *save = w.item("saveButton");
+        QObject *popOut = w.find("popOutVideo");
+        QVERIFY(panel && decisions && fixed && scroll && undo && reject && accept && cancel &&
+                save && popOut);
+        if (out) {
+            QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+            QTRY_VERIFY(w.window->property("videoOut").toBool());
+            QTRY_VERIFY(!w.item("videoSlot")->isVisible());
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        }
+        toTheLeastWidth(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTRY_COMPARE(panel->width(), qreal(leastWindowWidth(w) - 160 - 260 - 2));
+        const auto rightEdge = [panel](QQuickItem *of) {
+            return of->mapToItem(panel, QPointF(of->width(), 0)).x();
+        };
+        layOut(panel);
+        const qreal acceptEdge = rightEdge(accept);
+        const qreal rowTall = decisions->height();
+        const qreal least = panel->property("leastWidth").toReal();
+        const int leastWindow = w.window->minimumWidth();
+        // What keeps the row from showing Undo then `shown`, each whole, inside the panel and
+        // clear of the one before it, the last ending where Accept did, from hiding `hidden`, and
+        // from being as tall as it was, which would move the details' view under it, said; nothing
+        // once it does.
+        const auto offRow = [&](const QList<QQuickItem *> &shown,
+                                const QList<QQuickItem *> &hidden) {
+            layOut(panel);
+            QStringList said;
+            for (QQuickItem *button : hidden) {
+                if (button->isVisible()) {
+                    said << QStringLiteral("%1 shows").arg(button->objectName());
+                }
+            }
+            QQuickItem *before = nullptr;
+            for (QQuickItem *button : QList<QQuickItem *>{undo} + shown) {
+                const QString name = button->objectName();
+                const qreal left = button->mapToItem(panel, QPointF()).x();
+                if (!button->isVisible()) {
+                    said << QStringLiteral("%1 is hidden").arg(name);
+                }
+                if (button->width() < button->implicitWidth() - 0.5) {
+                    said << QStringLiteral("%1 is %2 wide, its words %3")
+                                .arg(name)
+                                .arg(button->width())
+                                .arg(button->implicitWidth());
+                }
+                if (left < -0.5 || rightEdge(button) > panel->width() + 0.5) {
+                    said << QStringLiteral("%1 spans %2 to %3 in a panel %4 wide")
+                                .arg(name)
+                                .arg(left)
+                                .arg(rightEdge(button))
+                                .arg(panel->width());
+                }
+                if (before && left < rightEdge(before) - 0.5) {
+                    said << QStringLiteral("%1 starts at %2, before %3 ends at %4")
+                                .arg(name)
+                                .arg(left)
+                                .arg(before->objectName())
+                                .arg(rightEdge(before));
+                }
+                before = button;
+            }
+            if (qAbs(rightEdge(before) - acceptEdge) > 0.5) {
+                said << QStringLiteral("%1 ends at %2, Accept at %3")
+                            .arg(before->objectName())
+                            .arg(rightEdge(before))
+                            .arg(acceptEdge);
+            }
+            if (qAbs(decisions->height() - rowTall) > 0.5) {
+                said << QStringLiteral("the row is %1 tall, was %2")
+                            .arg(decisions->height())
+                            .arg(rowTall);
+            }
+            return said.join(QStringLiteral("; "));
+        };
+        QVERIFY2(offRow({reject, accept}, {cancel, save}).isEmpty(),
+                 qPrintable(offRow({reject, accept}, {cancel, save})));
+
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(inEdit(w, "editField")->hasActiveFocus());
+        QTRY_VERIFY2(offRow({cancel, save}, {reject, accept}).isEmpty(),
+                     qPrintable(offRow({cancel, save}, {reject, accept})));
+        for (QQuickItem *button : {cancel, save}) {
+            const QByteArray name = button->objectName().toUtf8();
+            QVERIFY2(panel->isAncestorOf(button), name);
+            QVERIFY2(decisions->isAncestorOf(button), name);
+            QVERIFY2(!fixed->isAncestorOf(button), name);
+            QVERIFY2(!scroll->isAncestorOf(button), name);
+            QCOMPARE(button->property("focusPolicy").value<Qt::FocusPolicy>(), Qt::NoFocus);
+            QCOMPARE(button->property("font").value<QFont>().pointSizeF(),
+                     w.settings.windowTextSize());
+        }
+        QCOMPARE(cancel->property("text").toString(), "Cancel");
+        QCOMPARE(save->property("text").toString(), "Save and Accept");
+        QVERIFY(save->property("highlighted").toBool());
+        QCOMPARE(panel->property("leastWidth").toReal(), least);
+        QCOMPARE(w.window->minimumWidth(), leastWindow);
+        if (out) {
+            // The row is the panel's first, at its top, as it is with no edit open.
+            QCOMPARE(decisions->mapToItem(panel, QPointF()).y(),
+                     panel->property("topPadding").toReal());
+        }
+
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+        QTRY_VERIFY2(offRow({reject, accept}, {cancel, save}).isEmpty(),
+                     qPrintable(offRow({reject, accept}, {cancel, save})));
+        QCOMPARE(panel->property("leastWidth").toReal(), least);
+        QCOMPARE(w.window->minimumWidth(), leastWindow);
+    }
+
+    // An edit, opened by E, a click on the line or Finding ▸ Edit Wording…, and ended, moves
+    // nothing below the fix, at each size of text the details panel takes: the field takes the
+    // line's place, in the room the line keeps, and the block grows no row of buttons. Its height,
+    // and where its banners, its mark, Why and the disclosure of its particulars start in the
+    // details' column, are the same while the edit is open and once it has ended as before.
+    void anEditMovesNothingBelowTheFix_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::addColumn<QString>("how");
+        // Only for its least size, the smallest the Settings window lets a person set, where the
+        // field's own padding is the most of its height against the line's room.
+        QTemporaryDir dir;
+        WindowSettings least(
+            std::make_unique<QSettings>(dir.path() + "/subcheck-qt.conf", QSettings::IniFormat),
+            QGuiApplication::platformName());
+        const std::vector<std::pair<const char *, qreal>> sizes = {
+            {"the least size", least.leastHalfPoints() / 2.0},
+            {"the platform's size", 0},
+            {"14 pt", 14},
+            {"18 pt", 18},
+            {"24 pt", 24}};
+        const std::vector<std::pair<const char *, const char *>> hows = {
+            {"E", "E"}, {"a click on the line", "click"}, {"Finding ▸ Edit Wording…", "edit"}};
+        for (const auto &[size, points] : sizes) {
+            for (const auto &[name, how] : hows) {
+                QTest::addRow("%s, by %s", size, name) << points << QString::fromLatin1(how);
+            }
+        }
+    }
+    void anEditMovesNothingBelowTheFix() {
+        QFETCH(qreal, points);
+        QFETCH(QString, how);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setDetailsTextSize(points);
+        }
+        QQuickItem *panel = w.item("details");
+        QQuickItem *fixed = w.item("fixedBlock");
+        QQuickItem *line = inEdit(w, "blockLine");
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *area = inEdit(w, "rewordArea");
+        QVERIFY(panel && fixed && line && field && area);
+        QTRY_VERIFY(w.bridge.detail()->shown());
+        // In view, for the click on the line.
+        roomForTheFix(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        auto *column = detailsView(w)->property("contentItem").value<QQuickItem *>();
+        QVERIFY(column);
+        // The block's height, and where each part below it that shows starts in the details'
+        // column, as laid out next, by name.
+        const auto measured = [panel, fixed, column] {
+            layOut(panel);
+            QList<std::pair<QString, qreal>> each{{QStringLiteral("fixedBlock"), fixed->height()}};
+            for (const char *name : {"banners", "mark", "reason", "technical"}) {
+                QQuickItem *part = Shown::item(panel, name);
+                if (part && part->isVisible()) {
+                    each.append(
+                        {QString::fromLatin1(name), part->mapToItem(column, QPointF()).y()});
+                }
+            }
+            return each;
+        };
+        const QList<std::pair<QString, qreal>> before = measured();
+        QStringList shown;
+        for (const auto &part : before) {
+            shown << part.first;
+        }
+        QVERIFY2(shown.contains("reason") && shown.contains("technical"),
+                 qPrintable(shown.join(QStringLiteral(", "))));
+        // What differs from `before`, said; nothing when all is as it was.
+        const auto moved = [&measured, &before] {
+            const QList<std::pair<QString, qreal>> now = measured();
+            QStringList said;
+            if (now.size() != before.size()) {
+                said << QStringLiteral("%1 parts measured, of %2")
+                            .arg(now.size())
+                            .arg(before.size());
+            }
+            for (qsizetype i = 0; i < std::min(now.size(), before.size()); ++i) {
+                if (now[i].first != before[i].first ||
+                    qAbs(now[i].second - before[i].second) > 0.5) {
+                    said << QStringLiteral("%1 %2, was %3 %4")
+                                .arg(now[i].first)
+                                .arg(now[i].second)
+                                .arg(before[i].first)
+                                .arg(before[i].second);
+                }
+            }
+            return said.join(QStringLiteral("; "));
+        };
+
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        const qsizetype from = w.bridge.sent.size();
+        if (how == "E") {
+            QTest::keyClick(w.window, Qt::Key_E);
+        } else if (how == "click") {
+            QTRY_VERIFY(area->isVisible());
+            QVERIFY(inDetailsView(w, line));
+            w.click(line);
+        } else {
+            QVERIFY(QMetaObject::invokeMethod(w.find("edit"), "trigger"));
+        }
+        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(field->hasActiveFocus());
+        QVERIFY2(moved().isEmpty(), qPrintable(moved()));
+        QVERIFY2(field->height() <= line->height() + 0.5,
+                 qPrintable(QStringLiteral("the field is %1 tall, the line's room %2")
+                                .arg(field->height())
+                                .arg(line->height())));
+
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
+        QTRY_VERIFY(!w.bridge.editing());
+        QTRY_VERIFY(line->isVisible());
+        QVERIFY2(moved().isEmpty(), qPrintable(moved()));
+    }
+
+    // Save and Accept under the video saves the words typed in the field, not review's wording,
+    // and accepts the finding; Cancel there ends the edit and decides nothing. The decision is
+    // undone, so that the run is left as found.
+    void saveAndAcceptUnderTheVideoSavesTheWordsTyped() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *save = w.item("saveButton");
+        QQuickItem *cancel = w.item("cancelButton");
+        QVERIFY(field && save && cancel);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        const QString wording = w.bridge.editWording();
+        QTest::keyClick(w.window, Qt::Key_X);
+        QCOMPARE(field->property("text").toString(), wording + "x");
+        QTRY_VERIFY(save->isVisible());
+        w.click(save);
+        QCOMPARE(w.since(from), (QStringList{"Edit", "Reword " + wording + "x"}));
+        QTRY_COMPARE(w.decision(0), "Accepted");
+        QTRY_VERIFY(!w.bridge.editing());
+
+        // The accept moved on, to the next finding.
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTRY_VERIFY(cancel->isVisible());
+        w.click(cancel);
+        QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
+        QTRY_VERIFY(!w.bridge.editing());
+        QCOMPARE(w.decision(1), "To review");
+
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(0), "To review");
+    }
+
+    // A double-click on Reject, Accept, Cancel or Save and Accept under the video acts once (Undo's
+    // is aDoubleClickOnTheDecisionsActsOnce_undo): the first click acts, and the second, within the
+    // double-click interval as the clicks' times say, does nothing, whether it lands on the same
+    // button or on Reject or Accept, which take the edit's pair's places as the edit ends and stand
+    // for the next finding once review moves on; and whether review answers the first click before
+    // the second comes or after, however long the window takes between the two. Save and Accept at
+    // the window's least width at 24 pt, where it is widest against Reject and Accept and lies over
+    // both their places; Cancel at the least width at the platform's size, where Reject and Accept
+    // are no wider than Fusion's least for a button and Cancel's right part lies over Reject's
+    // place. Every decision sent is undone, so that the run is left as found.
+    void aDoubleClickOnTheDecisionsActsOnce_data() {
+        QTest::addColumn<QString>("on");
+        QTest::addColumn<QString>("over");
+        QTest::addColumn<qreal>("points");
+        QTest::addColumn<QString>("how");
+        // The button double-clicked, the one whose place the second click is to lie in once
+        // review has answered the first, and the window's size of text, the platform's at 0.
+        const struct {
+            const char *name;
+            const char *on;
+            const char *over;
+            qreal points;
+        } buttons[] = {
+            {"Save and Accept over Reject's place", "saveButton", "rejectButton", 24},
+            {"Save and Accept over Accept's place", "saveButton", "acceptButton", 24},
+            {"Cancel over Reject's place", "cancelButton", "rejectButton", 0},
+            {"Accept", "acceptButton", "acceptButton", 0},
+            {"Reject", "rejectButton", "rejectButton", 0},
+        };
+        for (const auto &button : buttons) {
+            for (const char *how :
+                 {"a double-click", "review answering between",
+                  "review answering between, the window held past the interval"}) {
+                QTest::addRow("%s, %s", button.name, how)
+                    << button.on << button.over << button.points << how;
+            }
+        }
+    }
+    void aDoubleClickOnTheDecisionsActsOnce() {
+        QFETCH(QString, on);
+        QFETCH(QString, over);
+        QFETCH(qreal, points);
+        QFETCH(QString, how);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+        }
+        QQuickItem *panel = w.item("details");
+        QQuickItem *button = w.item(qPrintable(on));
+        QQuickItem *under = w.item(qPrintable(over));
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(panel && button && under && field);
+        toTheLeastWidth(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTRY_COMPARE(panel->width(), qreal(leastWindowWidth(w) - 160 - 260 - 2));
+        const bool edits = on == "saveButton" || on == "cancelButton";
+        // What the first click asks for, how it leaves the finding, and the finding selected once
+        // review has answered it: a decision moves on to the next.
+        const QString decided = on == "cancelButton"   ? QStringLiteral("To review")
+                                : on == "rejectButton" ? QStringLiteral("Rejected")
+                                                       : QStringLiteral("Accepted");
+        const int then = on == "cancelButton" ? 0 : 1;
+        const auto sceneRect = [](QQuickItem *item) {
+            return item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+        };
+        // Where the button the second click is to land on lies, as the row lays it out with no
+        // edit open, and again once review has answered the first.
+        layOut(panel);
+        const QRectF place = sceneRect(under);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        const qsizetype from = w.bridge.sent.size();
+        QStringList acted;
+        if (edits) {
+            QTest::keyClick(w.window, Qt::Key_E);
+            QTRY_VERIFY(field->hasActiveFocus());
+            acted << "Edit"
+                  << (on == "saveButton" ? "Reword " + w.bridge.editWording()
+                                         : QStringLiteral("CancelEdit"));
+        } else {
+            acted << (on == "rejectButton" ? QStringLiteral("Reject") : QStringLiteral("Accept"));
+        }
+        layOut(panel);
+        const QRectF drawn = sceneRect(button);
+        // In the middle of where the button and that place meet; with none, the row would prove
+        // nothing.
+        const QPoint at = drawn.intersected(place).center().toPoint();
+        const auto where = [&at](const QString &name, const QRectF &rect) {
+            return QStringLiteral("%1,%2 not on %3 at %4,%5 %6x%7")
+                .arg(at.x())
+                .arg(at.y())
+                .arg(name)
+                .arg(rect.x())
+                .arg(rect.y())
+                .arg(rect.width())
+                .arg(rect.height());
+        };
+        QVERIFY2(drawn.contains(at), qPrintable(where(on, drawn)));
+        QVERIFY2(place.contains(at), qPrintable(where(over, place)));
+        bool answered = true;
+        bool lands = true;
+        QString lastPlace;
+        if (how == "a double-click") {
+            QTest::mouseDClick(w.window, Qt::LeftButton, {}, at);
+        } else {
+            // Two clicks within the double-click interval, as their times say, with the events
+            // between them run, so that review answers the first: the edit ends and the row swaps
+            // back, or the next finding is selected.
+            QTest::mousePress(w.window, Qt::LeftButton, {}, at, 10);
+            QTest::mouseRelease(w.window, Qt::LeftButton, {}, at, 10);
+            // Waited for without failing, so that whatever the clicks decide is undone below.
+            answered = QTest::qWaitFor([&] {
+                return !w.bridge.editing() && under->isVisible() && w.bridge.selected() == then;
+            });
+            if (how != "review answering between") {
+                // Longer than the interval in real time, as a stalled machine can take, while
+                // the clicks' times stay within it.
+                QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 200);
+            }
+            layOut(panel);
+            lands = sceneRect(under).contains(at);
+            lastPlace = where(over, sceneRect(under));
+            if (lands) {
+                QTest::mousePress(w.window, Qt::LeftButton, {}, at, 10);
+                QTest::mouseRelease(w.window, Qt::LeftButton, {}, at, 10);
+            }
+        }
+        const bool ended = QTest::qWaitFor([&] { return !w.bridge.editing(); });
+        const bool settled = QTest::qWaitFor([&] { return w.decision(0) == decided; });
+        QTest::qWait(100);
+        const QStringList sent = w.since(from);
+        const QString first = w.decision(0);
+        const QString next = w.decision(1);
+        // An edit still open ends first, as the field would take the keys of the undoing.
+        if (w.bridge.editing()) {
+            QTest::keyClick(w.window, Qt::Key_Escape);
+            (void)QTest::qWaitFor([&] { return !w.bridge.editing(); });
+        }
+        // Every decision sent undone before anything is checked, so that the run is left as found
+        // whatever the clicks decided.
+        for (const QString &each : sent) {
+            if (each == "Accept" || each == "Reject" || each.startsWith("Reword ")) {
+                QTest::keyClick(w.window, Qt::Key_U);
+            }
+        }
+        QVERIFY2(answered, "review did not answer the first click before the second");
+        QVERIFY2(lands, qPrintable(lastPlace));
+        QVERIFY2(ended, "the edit did not end");
+        QTRY_COMPARE(w.decision(0), "To review");
+        QTRY_COMPARE(w.decision(1), "To review");
+        QVERIFY2(sent == acted, qPrintable(sent.join(QStringLiteral(" | "))));
+        QVERIFY2(settled,
+                 qPrintable(QStringLiteral("the finding is %1, not %2").arg(first, decided)));
+        QCOMPARE(next, "To review");
+    }
+
+    // A double-click on Undo takes back one decision, the later, as the other buttons under the
+    // video act once on one; in a double-click, with review answering between the clicks, and
+    // with the window held past the interval between them.
+    void aDoubleClickOnTheDecisionsActsOnce_undo_data() {
+        QTest::addColumn<QString>("how");
+        for (const char *how : {"a double-click", "review answering between",
+                                "review answering between, the window held past the interval"}) {
+            QTest::addRow("%s", how) << QString::fromLatin1(how);
+        }
+    }
+    void aDoubleClickOnTheDecisionsActsOnce_undo() {
+        QFETCH(QString, how);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *undo = w.item("undoButton");
+        QVERIFY(undo);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_A);
+        // Waited for without failing from here, so that whatever stays decided is undone below.
+        const bool first0 = QTest::qWaitFor(
+            [&] { return w.decision(0) == "Accepted" && w.bridge.selected() == 1; });
+        QTest::keyClick(w.window, Qt::Key_A);
+        const bool first1 = QTest::qWaitFor(
+            [&] { return w.decision(1) == "Accepted" && undo->property("enabled").toBool(); });
+        const qsizetype from = w.bridge.sent.size();
+        const QRectF drawn = undo->mapRectToScene(QRectF(0, 0, undo->width(), undo->height()));
+        const QPoint at = drawn.center().toPoint();
+        bool answered = true;
+        if (how == "a double-click") {
+            QTest::mouseDClick(w.window, Qt::LeftButton, {}, at);
+        } else {
+            QTest::mousePress(w.window, Qt::LeftButton, {}, at, 10);
+            QTest::mouseRelease(w.window, Qt::LeftButton, {}, at, 10);
+            answered = QTest::qWaitFor([&] { return w.decision(1) == "To review"; });
+            if (how != "review answering between") {
+                // Longer than the interval in real time, as a stalled machine can take, while
+                // the clicks' times stay within it.
+                QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 200);
+            }
+            QTest::mousePress(w.window, Qt::LeftButton, {}, at, 10);
+            QTest::mouseRelease(w.window, Qt::LeftButton, {}, at, 10);
+        }
+        QTest::qWait(300);
+        const QStringList sent = w.since(from);
+        const QString first = w.decision(0);
+        const QString next = w.decision(1);
+        // Whatever stays decided is undone, so that the run is left as found.
+        for (int i = 0; i < 2; ++i) {
+            QTest::keyClick(w.window, Qt::Key_U);
+        }
+        QVERIFY2(first0, "the first Accept did not land");
+        QVERIFY2(first1, "the second Accept did not land");
+        QVERIFY2(answered, "review did not answer the first Undo before the second click");
+        QTRY_COMPARE(w.decision(0), "To review");
+        QTRY_COMPARE(w.decision(1), "To review");
+        QVERIFY2(sent == QStringList{"Undo"}, qPrintable(sent.join(QStringLiteral(" | "))));
+        QCOMPARE(first, "Accepted");
+        QCOMPARE(next, "To review");
+    }
+
+    // A screen reader is told of the pair at the right of the row under the video that shows,
+    // Reject and Accept or, while an edit is open, Cancel and Save and Accept, never of the pair
+    // hidden.
+    void aScreenReaderIsToldOfThePairThatShows() {
+        QAccessible::setActive(true);
+        const auto inactive = qScopeGuard([] { QAccessible::setActive(false); });
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(field);
+        // How many of the window's parts a screen reader is told of by each pair's words.
+        const auto told = [&w] {
+            const QStringList names =
+                accessibleNames(QAccessible::queryAccessibleInterface(w.window));
+            QList<qsizetype> each;
+            for (const char *words : {"Reject", "Accept", "Cancel", "Save and Accept"}) {
+                each << names.count(QString::fromLatin1(words));
+            }
+            return each;
+        };
+        QTRY_COMPARE(told(), (QList<qsizetype>{1, 1, 0, 0}));
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTRY_COMPARE(told(), (QList<qsizetype>{0, 0, 1, 1}));
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+        QTRY_COMPARE(told(), (QList<qsizetype>{1, 1, 0, 0}));
+    }
+
+    // While a greyed episode's log shows over an open edit, its field hidden with the finding, the
+    // row under the video shows Reject and Accept, greyed, rather than a Save and Accept of words
+    // no one can see; with the finding back, Cancel and Save and Accept are too, and the field
+    // has the keys.
+    void aGreyedEpisodesLogOverAnOpenEditShowsRejectAndAcceptGreyed() {
+        Shown w({clean(), media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0") && w.delegate(0));
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(field);
+        const std::vector<const char *> names = {"rejectButton", "acceptButton", "cancelButton",
+                                                 "saveButton"};
+        for (const char *name : names) {
+            QVERIFY2(w.item(name), name);
+        }
+        // The row's buttons that show, by name, each greyed one said to be.
+        const auto shown = [&w, &names] {
+            QStringList each;
+            for (const char *name : names) {
+                QQuickItem *button = w.item(name);
+                if (button->isVisible()) {
+                    each << (button->property("enabled").toBool()
+                                 ? QString::fromLatin1(name)
+                                 : QStringLiteral("%1 greyed").arg(name));
+                }
+            }
+            return each;
+        };
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTRY_COMPARE(shown(), (QStringList{"cancelButton", "saveButton"}));
+
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+        QTRY_COMPARE(shown(), (QStringList{"rejectButton greyed", "acceptButton greyed"}));
+        QVERIFY(w.bridge.editing());
+
+        w.click(w.delegate(w.bridge.selected()));
+        QTRY_VERIFY(!w.bridge.showingEpisode());
+        QTRY_COMPARE(shown(), (QStringList{"cancelButton", "saveButton"}));
+        QTRY_VERIFY(field->isVisible() && field->hasActiveFocus());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QCOMPARE(w.last(), "CancelEdit");
+        QTRY_VERIFY(!w.bridge.editing());
     }
 
     // While the field has the keys, those it types, moves through or has no use for in one line are
@@ -5059,16 +5675,24 @@ Window {
         QTRY_VERIFY(!w.bridge.editing());
     }
 
-    // While an edit is open, the decisions and Undo wait, by menu, key and button alike: a click
-    // beside the field would decide the plain fix, or undo another, and drop the typed wording.
-    // Save and Accept and Cancel decide the edit. Once it ends they are back.
+    // While an edit is open, the decisions and Undo wait, by menu, key and button alike: a
+    // decision would decide the plain fix, and Undo would undo another, either dropping the typed
+    // wording. Reject and Accept are hidden, Cancel and Save and Accept in their places, which
+    // decide the edit, and Undo is greyed. Once it ends Reject, Accept and Undo are back, and
+    // Cancel and Save and Accept hidden.
     void theDecisionsWaitWhileAnEditIsOpen() {
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *field = inEdit(w, "editField");
-        QQuickItem *cancel = inEdit(w, "cancelButton");
-        QVERIFY(field && cancel);
+        QQuickItem *cancel = w.item("cancelButton");
+        QQuickItem *save = w.item("saveButton");
+        QVERIFY(field && cancel && save);
+        // Whether Cancel and Save and Accept each show, and each is enabled.
+        const auto editsOwn = [cancel, save] {
+            return QList<bool>{cancel->isVisible(), cancel->property("enabled").toBool(),
+                               save->isVisible(), save->property("enabled").toBool()};
+        };
         const QStringList actions{"accept", "reject", "clear", "edit", "undo"};
         const QStringList buttons{"rejectButton", "acceptButton", "undoButton"};
         // Which of them are enabled, by name.
@@ -5091,18 +5715,108 @@ Window {
             return on;
         };
         QTRY_COMPARE(enabled(), actions + buttons);
+        QCOMPARE(editsOwn(), (QList<bool>{false, true, false, true}));
         QTest::keyClick(w.window, Qt::Key_E);
         QTRY_VERIFY(field->hasActiveFocus());
-        QCOMPARE(enabled(), QStringList());
+        QCOMPARE(enabled(), (QStringList{"rejectButton hidden", "acceptButton hidden"}));
+        QCOMPARE(editsOwn(), (QList<bool>{true, true, true, true}));
         const qsizetype from = w.bridge.sent.size();
+        // Only those that show: a hidden button takes no click, and its place is now Cancel's or
+        // Save and Accept's.
         for (const QString &name : buttons) {
-            w.click(w.item(qPrintable(name)));
+            QQuickItem *button = w.item(qPrintable(name));
+            if (button->isVisible()) {
+                w.click(button);
+            }
         }
-        QCOMPARE(w.since(from), QStringList());
+        QVERIFY2(w.since(from).isEmpty(), qPrintable(w.since(from).join(QStringLiteral(" | "))));
         QVERIFY(field->hasActiveFocus());
         w.click(cancel);
         QCOMPARE(w.since(from), QStringList{"CancelEdit"});
         QTRY_COMPARE(enabled(), actions + buttons);
+        QCOMPARE(editsOwn(), (QList<bool>{false, true, false, true}));
+    }
+
+    // The row's buttons that the swap of an edit shows or hides stand where they are drawn the
+    // moment they change, not at the next frame: a press between the two on Undo's place would
+    // reach Save and Accept, which saves the wording. Cancel and Save and Accept as they show lie
+    // clear of Undo, and the pair the swap leaves, as its last change is made, lies where the
+    // frame after puts it.
+    void theRowLaysOutTheMomentAnEditSwapsIt() {
+        // Before the window, so that they outlive the event loops its teardown runs.
+        QRectF undoAt;
+        QStringList overUndo;
+        QMap<QString, QRectF> atTheLastChange;
+        QList<QMetaObject::Connection> connections;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *undo = w.item("undoButton");
+        QQuickItem *save = w.item("saveButton");
+        QVERIFY(field && undo && save);
+        const auto disconnect = qScopeGuard([&] {
+            for (const QMetaObject::Connection &each : connections) {
+                QObject::disconnect(each);
+            }
+        });
+        const QStringList names{"rejectButton", "acceptButton", "cancelButton", "saveButton"};
+        const auto sceneRect = [](QQuickItem *item) {
+            return item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+        };
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        undoAt = sceneRect(undo);
+        for (const char *name : {"cancelButton", "saveButton"}) {
+            QQuickItem *button = w.item(name);
+            connections << QObject::connect(
+                button, &QQuickItem::visibleChanged, button, [&, button, name] {
+                    if (button->isVisible() && sceneRect(button).intersects(undoAt)) {
+                        overUndo << name;
+                    }
+                });
+        }
+        // The row as each of the four changes, the last of them, whichever it is, leaving the row
+        // whole.
+        const auto snapshot = [&] {
+            atTheLastChange.clear();
+            for (const QString &name : names) {
+                QQuickItem *button = w.item(qPrintable(name));
+                if (button->isVisible()) {
+                    atTheLastChange[name] = sceneRect(button);
+                }
+            }
+        };
+        for (const QString &name : names) {
+            QQuickItem *button = w.item(qPrintable(name));
+            connections << QObject::connect(button, &QQuickItem::visibleChanged, button, snapshot);
+        }
+        // What the frame after the change puts where.
+        const auto settledAgainstTheLastChange = [&](const QStringList &which) {
+            QTest::qWait(200);
+            QStringList moved;
+            for (const QString &name : which) {
+                const QRectF now = sceneRect(w.item(qPrintable(name)));
+                if (atTheLastChange.value(name) != now) {
+                    moved << QStringLiteral("%1 was at %2,%3, is at %4,%5")
+                                 .arg(name)
+                                 .arg(atTheLastChange.value(name).x())
+                                 .arg(atTheLastChange.value(name).y())
+                                 .arg(now.x())
+                                 .arg(now.y());
+                }
+            }
+            return moved;
+        };
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        const QStringList opened = settledAgainstTheLastChange({"cancelButton", "saveButton"});
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+        const QStringList closed = settledAgainstTheLastChange({"rejectButton", "acceptButton"});
+        QVERIFY2(overUndo.isEmpty(),
+                 qPrintable(overUndo.join(QStringLiteral(", ")) + " lay over Undo as shown"));
+        QVERIFY2(opened.isEmpty(), qPrintable(opened.join(QStringLiteral(" | "))));
+        QVERIFY2(closed.isEmpty(), qPrintable(closed.join(QStringLiteral(" | "))));
     }
 
     // A timing fix is accepted or rejected, never reworded: with one selected, Edit Wording… is
@@ -5474,11 +6188,12 @@ Window {
 
     // A double-click on the fix, as on words to select them, opens one edit and asks nothing else,
     // whether review answers the first click before the second comes or after it. Once the edit
-    // is open, Save and Accept and Cancel lie below every point a click on the block could be at,
-    // so that a second click that comes after the edit has opened lands on the field or empty
-    // room: at the foot of a line of one, which keeps room for two, on the lower half of a wrapped
-    // line's second, at the largest size in the narrowest window, at the block's foot, under a
-    // line of one and under a wrapped one, and on the label.
+    // is open, the block holds no button and is as tall as it was, Save and Accept and Cancel
+    // under the video, clear of every point a click on the block could be at, so that a second
+    // click that comes after the edit has opened lands on the field or the block's empty room: at
+    // the foot of a line of one, which keeps room for two, on the lower half of a wrapped line's
+    // second, at the largest size in the narrowest window, at the block's foot, under a line of one
+    // and under a wrapped one, and on the label.
     void aDoubleClickOnTheFixOpensOneEdit_data() {
         QTest::addColumn<QString>("where");
         QTest::addColumn<bool>("answered");
@@ -5500,8 +6215,8 @@ Window {
         QQuickItem *label = inEdit(w, "blockLabel");
         QQuickItem *line = inEdit(w, "blockLine");
         QQuickItem *field = inEdit(w, "editField");
-        QQuickItem *save = inEdit(w, "saveButton");
-        QQuickItem *cancel = inEdit(w, "cancelButton");
+        QQuickItem *save = w.item("saveButton");
+        QQuickItem *cancel = w.item("cancelButton");
         QVERIFY(fixed && area && label && line && field && save && cancel);
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
         const qreal left = line->property("leftPadding").toReal();
@@ -5542,15 +6257,17 @@ Window {
         } else if (where == "the label") {
             at = w.middle(label);
         } else {
-            // Above Save and Accept's left end, which the press would reach were the buttons not
-            // kept below the block's foot.
+            // In the block's padding under the line's room: the second click lands on the field or
+            // the block's empty foot.
             at = fixed
                      ->mapToScene(
                          QPointF(fixed->property("leftPadding").toReal() + 1, fixed->height() - 1))
                      .toPoint();
         }
-        // Where a click asks for the edit, before it opens.
+        // Where a click asks for the edit, and the block's height, before it opens.
         const QRectF covered = area->mapRectToScene(QRectF(0, 0, area->width(), area->height()));
+        layOut(w.item("details"));
+        const qreal tall = fixed->height();
         QVERIFY(covered.contains(at));
         const qsizetype from = w.bridge.sent.size();
         if (answered) {
@@ -5570,10 +6287,14 @@ Window {
         QVERIFY2(w.since(from) == QStringList{"Edit"}, qPrintable(w.since(from).join(" | ")));
         QVERIFY(field->hasActiveFocus());
         // The edit's parts laid out, as the next frame draws them.
-        w.item("fixedBlock")->property("contentItem").value<QQuickItem *>()->ensurePolished();
-        save->parentItem()->ensurePolished();
+        layOut(w.item("details"));
+        QVERIFY2(qAbs(fixed->height() - tall) <= 0.5,
+                 qPrintable(QStringLiteral("the block is %1 tall, %2 before the edit")
+                                .arg(fixed->height())
+                                .arg(tall)));
         for (QQuickItem *button : {save, cancel}) {
             QVERIFY(button->isVisible());
+            QVERIFY(!fixed->isAncestorOf(button));
             const QRectF drawn =
                 button->mapRectToScene(QRectF(0, 0, button->width(), button->height()));
             QVERIFY2(!drawn.intersects(covered),
@@ -8802,7 +9523,8 @@ Window {
         };
         QQuickItem *panel = w.item("details");
         const QList<QObject *> windowParts = {w.item("title"),        w.item("rejectButton"),
-                                              w.item("acceptButton"), w.item("undoButton"),
+                                              w.item("acceptButton"), w.item("cancelButton"),
+                                              w.item("saveButton"),   w.item("undoButton"),
                                               w.find("statusLine"),   w.item("episode0"),
                                               w.menu("&File"),        w.settingsWindow()};
         const QList<QObject *> listParts = {w.item("heading"),
@@ -8955,8 +9677,9 @@ Window {
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
-        for (const char *name : {"findPrevious", "findNext", "rejectButton", "acceptButton",
-                                 "undoButton", "findingsScrollBar", "technical"}) {
+        for (const char *name :
+             {"findPrevious", "findNext", "rejectButton", "acceptButton", "cancelButton",
+              "saveButton", "undoButton", "findingsScrollBar", "technical"}) {
             QQuickItem *item = w.item(name);
             QVERIFY2(item, name);
             QVERIFY2(item->property("hoverEnabled").toBool(), name);

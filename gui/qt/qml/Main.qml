@@ -49,8 +49,9 @@ ApplicationWindow {
 
     // Whether Accept, Reject, Edit Wording… and Back to Undecided have a finding to act on, by
     // menu, key or the buttons under the video alike: one shown, and not a greyed episode's log in
-    // its place. Not while an edit is open, which its own Save and Accept and Cancel decide: a
-    // click beside the field would decide the plain fix and drop the typed wording.
+    // its place. Not while an edit is open, which its own Save and Accept and Cancel decide, in
+    // Reject's and Accept's places under the video: a decision would decide the plain fix and drop
+    // the typed wording.
     readonly property bool canDecide: keysToReview && !bridge.showingEpisode && bridge.detail.shown
                                       && !bridge.editing
 
