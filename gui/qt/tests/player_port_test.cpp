@@ -139,6 +139,124 @@ private slots:
         QCOMPARE(r.mpv.requests.size(), 3u);
     }
 
+    // The person's video is on from an Open's hand-over, waiting for the pane or under way, and
+    // off from a Close's hand-over, though the Close waits behind an Open under way: what that
+    // Open opens, the Close then stops. An Open handed over after the Close is on again. An Open
+    // that waits for a pane that never shows video leaves it off.
+    void theVideoIsOnFromAnOpenUntilAClose() {
+        Rig r(std::chrono::seconds(10), std::chrono::seconds(10), std::chrono::milliseconds(100));
+        QVERIFY(!r.player.hasVideo());
+        r.player.run(open(moment("/m/a.mkv", 0, std::nullopt)));
+        QVERIFY(r.player.hasVideo());
+        r.player.run(close());
+        QVERIFY(!r.player.hasVideo());
+        r.player.run(open(moment("/m/a.mkv", 0, std::nullopt)));
+        QVERIFY(r.player.hasVideo());
+        QTRY_COMPARE_WITH_TIMEOUT(r.reports, (QStringList{"closed", "open failed: no video"}),
+                                  2000);
+        QVERIFY(!r.player.hasVideo());
+
+        r.reports.clear();
+        r.player.ready();
+        r.player.run(open(moment("/m/a.mkv", 0, std::nullopt)));
+        r.player.run(close());
+        QVERIFY(r.player.opening());
+        QVERIFY(!r.player.hasVideo());
+        r.player.run(open(moment("/m/b.mkv", 0, std::nullopt)));
+        QVERIFY(r.player.hasVideo());
+        r.player.run(close());
+        QVERIFY(!r.player.hasVideo());
+        r.openWith();
+        r.mpv.answer(r.player);
+        r.player.restarted();
+        QCOMPARE(r.reports, QStringList{"opened paused"});
+        QVERIFY(!r.player.hasVideo());
+    }
+
+    // An Open that fails leaves the video as it was before it: off after a first open whose load
+    // mpv could not open, refused or did not answer, or whose late load failed after its report;
+    // on through each of those, and a failure before the load, once a file has shown, so that the
+    // next move opens again. Another mpv in this one's place has loaded nothing.
+    void anOpenThatFailsLeavesTheVideoAsItWas() {
+        Rig r(std::chrono::milliseconds(100), std::chrono::milliseconds(100));
+        r.player.ready();
+        // An Open's requests answered up to its load, with `path` open in mpv (none when empty),
+        // and what came of the load: "lands", "fails", "refused", "unanswered" or "late"; what the
+        // Open then reported. Unanswered, it fails at the answer's limit; late, it reports opened
+        // at the settle time's end, and then its load fails.
+        const auto opens = [&r](const std::string &file, const QString &path, const QString &load) {
+            r.reports.clear();
+            r.player.run(open(moment(file, 0, std::nullopt)));
+            r.openWith(path);
+            if (load == "refused") {
+                r.mpv.answer(r.player, {}, refused);
+            } else if (load != "unanswered") {
+                r.mpv.answer(r.player);
+            }
+            if (load == "lands") {
+                r.player.restarted();
+            } else if (load == "fails") {
+                r.player.ended(End::Failed);
+            }
+            static_cast<void>(QTest::qWaitFor([&r] { return !r.reports.isEmpty(); }, 2000));
+            if (load == "late") {
+                r.player.ended(End::Failed);
+            }
+            return r.reports.join(QStringLiteral(" | "));
+        };
+        QCOMPARE(opens("/m/a.mkv", {}, "fails"), "open failed: could not open /m/a.mkv");
+        QVERIFY(!r.player.hasVideo());
+        QCOMPARE(opens("/m/a.mkv", {}, "refused"), "open failed: mpv: " + refused);
+        QVERIFY(!r.player.hasVideo());
+        QCOMPARE(opens("/m/a.mkv", {}, "unanswered"), "open failed: no answer");
+        QVERIFY(!r.player.hasVideo());
+        QCOMPARE(opens("/m/a.mkv", {}, "late"), "opened paused | failed: could not open /m/a.mkv");
+        QVERIFY(!r.player.hasVideo());
+
+        QCOMPARE(opens("/m/a.mkv", {}, "lands"), "opened paused");
+        QVERIFY(r.player.hasVideo());
+        r.player.run(open(moment("/m/a.mkv", 0, std::nullopt), How::kSeek));
+        r.mpv.answer(r.player, QStringLiteral("/m/a.mkv"));
+        r.mpv.answer(r.player, true);
+        r.mpv.answer(r.player, {}, QStringLiteral("unknown error"));
+        QCOMPARE(r.reports.last(), "open failed: mpv: unknown error");
+        QVERIFY(r.player.hasVideo());
+        const QString shown = QStringLiteral("/m/a.mkv");
+        QCOMPARE(opens("/m/b.mkv", shown, "fails"), "open failed: could not open /m/b.mkv");
+        QVERIFY(r.player.hasVideo());
+        QCOMPARE(opens("/m/b.mkv", shown, "refused"), "open failed: mpv: " + refused);
+        QVERIFY(r.player.hasVideo());
+        QCOMPARE(opens("/m/b.mkv", shown, "unanswered"), "open failed: no answer");
+        QVERIFY(r.player.hasVideo());
+        QCOMPARE(opens("/m/b.mkv", shown, "late"),
+                 "opened paused | failed: could not open /m/b.mkv");
+        QVERIFY(r.player.hasVideo());
+
+        FakeMpv other;
+        r.player.attach(&other);
+        QVERIFY(!r.player.hasVideo());
+        r.player.attach(&r.mpv);
+    }
+
+    // A Close handed over turns the video off at once, a late load's with it, though mpv never
+    // answers the Close's read of where it is.
+    void aCloseTurnsALateLoadOffThoughMpvDoesNotAnswer() {
+        Rig r(std::chrono::milliseconds(100), std::chrono::milliseconds(100));
+        r.player.ready();
+        r.player.run(open(moment("/m/a.mkv", 0, std::nullopt)));
+        r.openWith();
+        r.mpv.answer(r.player);
+        QTRY_COMPARE_WITH_TIMEOUT(r.reports, QStringList{"opened paused"}, 2000);
+        QVERIFY(r.player.opening());
+        QVERIFY(r.player.hasVideo());
+        r.player.run(close());
+        QCOMPARE(r.mpv.last(), "get path");
+        QVERIFY(!r.player.hasVideo());
+        QTRY_COMPARE_WITH_TIMEOUT(r.reports, (QStringList{"opened paused", "closed: no answer"}),
+                                  2000);
+        QVERIFY(!r.player.hasVideo());
+    }
+
     // Nothing can be open before mpv can show video: a Playback says so, a Space among them
     // with no Open waiting, or a seek with one that the file is still opening; and a Close drops
     // the Open that waits, or with none says nothing is open.

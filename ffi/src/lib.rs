@@ -1048,6 +1048,12 @@ pub enum Action {
     },
     /// Open the selected entry's moment in the player.
     Play,
+    /// The window's own open of the selected entry's moment as the selection moves, which a UI
+    /// sends only while its video is on: as `Play`, but not the person's press, so a message on
+    /// the status line stays through the open's own words, and a finding with nothing to open says
+    /// nothing. It does nothing while an edit is open, and nothing under a question, which it
+    /// leaves open.
+    Follow,
     ClosePlayer,
     Playback {
         playback: Playback,
@@ -2182,6 +2188,7 @@ impl From<Action> for update::Action {
             Action::OpenFolder { folder } => update::Action::OpenFolder(folder),
             Action::Apply { dry_run } => update::Action::Apply { dry_run },
             Action::Play => update::Action::Play,
+            Action::Follow => update::Action::Follow,
             Action::ClosePlayer => update::Action::ClosePlayer,
             Action::Playback { playback } => update::Action::Playback(playback.into()),
             Action::Answer { yes } => update::Action::Answer(yes),
@@ -2221,6 +2228,7 @@ impl From<update::Action> for Action {
             update::Action::OpenFolder(folder) => Action::OpenFolder { folder },
             update::Action::Apply { dry_run } => Action::Apply { dry_run },
             update::Action::Play => Action::Play,
+            update::Action::Follow => Action::Follow,
             update::Action::ClosePlayer => Action::ClosePlayer,
             update::Action::Playback(playback) => Action::Playback {
                 playback: playback.into(),
@@ -3427,6 +3435,7 @@ mod tests {
                 update::Action::Apply { dry_run: true },
             ),
             (Action::Play, update::Action::Play),
+            (Action::Follow, update::Action::Follow),
             (Action::ClosePlayer, update::Action::ClosePlayer),
             (
                 Action::Playback {
@@ -3450,7 +3459,7 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 28, "core's actions");
+        assert_eq!(cases.len(), 29, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);

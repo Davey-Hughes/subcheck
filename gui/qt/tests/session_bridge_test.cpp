@@ -109,6 +109,16 @@ protected:
     }
 };
 
+// Waits until review has gone quiet, with no event of its for a while: every change it had to send
+// for what it was asked has come, and every action the bridge sends on a change of its with it.
+void untilQuiet(SessionBridge &bridge) {
+    QSignalSpy arrived(&bridge, &SessionBridge::eventArrived);
+    for (qsizetype before = -1; before != arrived.count();) {
+        before = arrived.count();
+        QTest::qWait(300);
+    }
+}
+
 // A bridge on the run with no findings and the seeded one, whose review a test stands in for once
 // it has gone quiet: each change stood in for is review's last with the count, the file and the
 // selection the test gives it.
@@ -144,11 +154,7 @@ struct StandIn {
     // Holds review from now on, once it has gone quiet, with no event of its for a while, so that
     // none lands among the changes stood in for.
     void holdOnceQuiet() {
-        QSignalSpy arrived(&bridge, &SessionBridge::eventArrived);
-        for (qsizetype before = -1; before != arrived.count();) {
-            before = arrived.count();
-            QTest::qWait(300);
-        }
+        untilQuiet(bridge);
         bridge.holding = true;
     }
 
@@ -188,6 +194,16 @@ struct StandIn {
         emit bridge.eventArrived(Event(Event::kPlayer{PlayerCommand(
             PlayerCommand::kOpen{Moment{"/m/a.mkv", 0, std::nullopt}, How::kLoad, {}, false})}));
     }
+
+    // Review's Close, which the player runs at once with no mpv ready, or after what it has under
+    // way.
+    void closed() {
+        emit bridge.eventArrived(Event(Event::kPlayer{PlayerCommand(PlayerCommand::kClose{})}));
+    }
+
+    // Keeps the player's reports from review, which is held: each would have review send a change
+    // of its own among those stood in for.
+    void keepReports() { QObject::disconnect(&player, &PlayerPort::reported, &bridge, nullptr); }
 };
 
 } // namespace
@@ -937,6 +953,547 @@ private slots:
         QCOMPARE(mpv.last(), "stop");
         emit o.player.reported(PlayerReport(PlayerReport::kClosed{std::nullopt}));
         QCOMPARE(o.err.str(), "");
+    }
+
+    // While the window follows, as it does in One by One, from Show in Video until Close Video,
+    // each change of review's that selects another entry opens that entry's moment, with review's
+    // Follow, sent once review has moved there: a move sent straight after Show in Video too,
+    // which review takes after its Play. Not before the video is opened, nor at a move that stays
+    // where it is, nor once the video is closed, nor once the window no longer follows.
+    void theVideoFollowsTheSelectionOnceOpenedWhileFollowing() {
+        Opened o({media()});
+        QSignalSpy following(&o.bridge, &SessionBridge::followingChanged);
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        QVERIFY(!o.bridge.following());
+        qsizetype from = o.bridge.sent.size();
+        o.bridge.setFollowing(true);
+        QVERIFY(o.bridge.following());
+        QCOMPARE(o.bridge.sent.mid(from), QStringList());
+        o.bridge.move(1);
+        QTRY_COMPARE(o.bridge.selected(), 1);
+        QTest::qWait(300);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Move 1"});
+
+        from = o.bridge.sent.size();
+        o.bridge.play();
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Play"});
+        from = o.bridge.sent.size();
+        o.bridge.move(-1);
+        QTRY_COMPARE(o.bridge.sent.mid(from), (QStringList{"Move -1", "Follow"}));
+        QCOMPARE(o.bridge.selected(), 0);
+        // At the first row the move stays where it is.
+        from = o.bridge.sent.size();
+        o.bridge.move(-1);
+        untilQuiet(o.bridge);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Move -1"});
+
+        from = o.bridge.sent.size();
+        o.bridge.closePlayer();
+        o.bridge.move(1);
+        QTRY_COMPARE(o.bridge.selected(), 1);
+        untilQuiet(o.bridge);
+        QCOMPARE(o.bridge.sent.mid(from), (QStringList{"ClosePlayer", "Move 1"}));
+
+        o.bridge.play();
+        o.bridge.setFollowing(false);
+        QVERIFY(!o.bridge.following());
+        from = o.bridge.sent.size();
+        o.bridge.move(-1);
+        QTRY_COMPARE(o.bridge.selected(), 0);
+        untilQuiet(o.bridge);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Move -1"});
+        QCOMPARE(following.count(), 2);
+    }
+
+    // Following turned on while the video is open opens the selected entry's moment at once, as
+    // the switch to One by One does; turned on again, or off, it opens nothing, and only a change
+    // is said. The video is open once review has answered Show in Video's Play, as the Open it
+    // then hands the player says.
+    void followingTurnedOnWithTheVideoOpenOpensTheSelectedMoment() {
+        Opened o({media()});
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        o.bridge.play();
+        QTRY_VERIFY(o.player.opening());
+        QSignalSpy following(&o.bridge, &SessionBridge::followingChanged);
+        const qsizetype from = o.bridge.sent.size();
+        o.bridge.setFollowing(true);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Follow"});
+        QCOMPARE(following.count(), 1);
+        o.bridge.setFollowing(true);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Follow"});
+        QCOMPARE(following.count(), 1);
+        o.bridge.setFollowing(false);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Follow"});
+        QCOMPARE(following.count(), 2);
+    }
+
+    // Moves sent faster than review answers them each open the moment of where review's change
+    // for it says the selection is, as it comes: review takes each Follow after the last move, so
+    // that the last moment opened is the one the last move landed on. Closed, the moves go on
+    // alone.
+    void quickMovesEachFollowAndTheLastFollowComesLast() {
+        Opened o({media()});
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        o.bridge.setFollowing(true);
+        o.bridge.play();
+        qsizetype from = o.bridge.sent.size();
+        o.bridge.move(1);
+        o.bridge.move(-1);
+        o.bridge.move(1);
+        untilQuiet(o.bridge);
+        QCOMPARE(o.bridge.selected(), 1);
+        QCOMPARE(o.bridge.sent.mid(from),
+                 (QStringList{"Move 1", "Move -1", "Move 1", "Follow", "Follow", "Follow"}));
+        QCOMPARE(o.bridge.sent.last(), "Follow");
+        QVERIFY(o.bridge.sent.lastIndexOf("Move 1") < o.bridge.sent.lastIndexOf("Follow"));
+        o.bridge.closePlayer();
+        from = o.bridge.sent.size();
+        o.bridge.move(-1);
+        untilQuiet(o.bridge);
+        QCOMPARE(o.bridge.selected(), 0);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Move -1"});
+        QCOMPARE(o.bridge.sent.last(), "Move -1");
+    }
+
+    // Under a question review opens nothing for a Follow, so the video does not follow then; nor to
+    // nothing selected, which has no moment to open. Review is held back, and its changes stood in
+    // for, once it has gone quiet: its answer to Show in Video waits on the check of the file.
+    void underAQuestionOrWithNothingSelectedTheVideoDoesNotFollow() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.play();
+        s.last->summary.stamping = true;
+        s.answer(count + 1, 0, 0);
+        // Applied before following is turned on: a change stood in for comes on the bridge's
+        // queue, as review's own do.
+        QCoreApplication::sendPostedEvents();
+        s.bridge.setFollowing(true);
+        QCOMPARE(s.bridge.sent.mid(qsizetype(count)), (QStringList{"Play", "Follow"}));
+
+        // Another entry selected, in a change that asks.
+        s.last->summary.question = Question(Question::kRecheck{"Other", "claude"});
+        s.answer(count + 2, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(s.bridge.sent.mid(qsizetype(count)), (QStringList{"Play", "Follow"}));
+        // The question gone, and the first entry selected again.
+        s.last->summary.question.reset();
+        s.answer(count + 2, 0, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        QCOMPARE(s.bridge.sent.mid(qsizetype(count)), (QStringList{"Play", "Follow", "Follow"}));
+        // Nothing selected.
+        Summary none = s.last->summary;
+        none.answered = count + 3;
+        none.file_selected = 0;
+        none.selected.reset();
+        emit s.bridge.eventArrived(Event(Event::kChanged{
+            std::nullopt, none, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        QTRY_COMPARE(s.bridge.selected(), -1);
+        QCOMPARE(s.bridge.sent.mid(qsizetype(count)), (QStringList{"Play", "Follow", "Follow"}));
+    }
+
+    // The video follows while the person's video is on, and not otherwise: from Show in Video,
+    // while review waits on its file's check, through the Open the player is handed, until Close
+    // Video, which turns it off from its press, before review has taken it. A move while it is off
+    // is a move alone; following turned on while it is on opens the selected entry's moment at
+    // once. Review is held back, and its changes and the player's commands stood in for, once it
+    // has gone quiet; the player has no mpv, so the Open waits for one throughout.
+    void theVideoFollowsOnlyWhileItIsOn() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.keepReports();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.move(1);
+        s.answer(count + 1, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), QStringList{"Move 1"});
+
+        s.bridge.play();
+        s.last->summary.stamping = true;
+        s.answer(count + 2, 0, 1);
+        s.bridge.move(-1);
+        s.answer(count + 3, 0, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        QCOMPARE(since(), (QStringList{"Move 1", "Play", "Move -1", "Follow"}));
+        s.last->summary.stamping = false;
+        s.answer(count + 4, 0, 0);
+        s.open();
+        QTRY_VERIFY(s.player.opening());
+        s.bridge.move(1);
+        s.answer(count + 5, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        s.bridge.setFollowing(false);
+        s.bridge.setFollowing(true);
+        QCOMPARE(since().mid(4), (QStringList{"Move 1", "Follow", "Follow"}));
+
+        s.bridge.closePlayer();
+        s.bridge.setFollowing(false);
+        s.bridge.setFollowing(true);
+        QCOMPARE(since().mid(7), QStringList{"ClosePlayer"});
+        s.answer(count + 8, 0, 1);
+        s.closed();
+        s.bridge.move(-1);
+        s.answer(count + 9, 0, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        s.bridge.setFollowing(false);
+        s.bridge.setFollowing(true);
+        QCOMPARE(since().mid(7), (QStringList{"ClosePlayer", "Move -1"}));
+    }
+
+    // A Close Video the player is handed while an Open is still under way, so that the Close waits
+    // behind it, turns the video off at once: what the Open opens, the Close then stops. An Open
+    // handed over after the Close turns it on again. Review is held back, and its changes and the
+    // player's commands stood in for, once it has gone quiet.
+    void aCloseBehindAnOpenUnderWayTurnsTheVideoOffAtOnce() {
+        // Before the stand-in, whose bridge stops it as it goes.
+        FakeMpv mpv;
+        StandIn s;
+        s.player.attach(&mpv);
+        s.player.ready();
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.keepReports();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        s.bridge.play();
+        s.answer(count + 1, 0, 0);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        s.bridge.closePlayer();
+        s.answer(count + 2, 0, 0);
+        s.closed();
+        QVERIFY(s.player.opening());
+        s.bridge.move(1);
+        s.answer(count + 3, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), (QStringList{"Play", "ClosePlayer", "Move 1"}));
+
+        s.bridge.play();
+        s.answer(count + 4, 0, 1);
+        s.open();
+        s.bridge.move(-1);
+        s.answer(count + 5, 0, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        QCOMPARE(since().mid(3), (QStringList{"Play", "Move -1", "Follow"}));
+    }
+
+    // Once Show in Video's file has shown, a move onto a file mpv cannot open leaves the video on,
+    // and so does Show in Video onto one: the next move opens again. Review is held back, and its
+    // changes and the player's commands stood in for, once it has gone quiet.
+    void aMoveOntoAFileThatCannotOpenLeavesTheVideoOn() {
+        // Before the stand-in, whose bridge stops it as it goes.
+        FakeMpv mpv;
+        StandIn s;
+        s.player.attach(&mpv);
+        s.player.ready();
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.keepReports();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        // Review's answer to the action counted `at`, with no check of a file waiting.
+        const auto answer = [&s, count](uint64_t at, uint64_t selected) {
+            s.last->summary.stamping = false;
+            s.answer(count + at, 0, selected);
+        };
+        // The Open's requests answered as mpv with `held` open would (none when empty), its load
+        // then landed or failed.
+        const auto loads = [&s, &mpv](const QString &held, bool lands) {
+            if (held.isEmpty()) {
+                mpv.answer(s.player, {}, "property unavailable");
+            } else {
+                mpv.answer(s.player, held);
+                mpv.answer(s.player, true);
+            }
+            mpv.answer(s.player);
+            mpv.answer(s.player);
+            if (lands) {
+                s.player.restarted();
+            } else {
+                s.player.ended(PlayerPort::End::Failed);
+            }
+        };
+        const QString shown = QStringLiteral("/m/a.mkv");
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.play();
+        answer(1, 0);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        loads({}, true);
+        QTRY_VERIFY(!s.player.opening());
+        s.bridge.move(1);
+        answer(2, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), (QStringList{"Play", "Move 1", "Follow"}));
+
+        answer(3, 1);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        loads(shown, false);
+        QTRY_VERIFY(!s.player.opening());
+        s.bridge.move(-1);
+        answer(4, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        QCOMPARE(since().mid(3), (QStringList{"Move -1", "Follow"}));
+
+        s.bridge.play();
+        answer(6, 0);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        loads(shown, false);
+        QTRY_VERIFY(!s.player.opening());
+        s.bridge.move(1);
+        answer(7, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since().mid(5), (QStringList{"Play", "Move 1", "Follow"}));
+    }
+
+    // A then O, the O sent before review has written the A's decision: review takes the Play,
+    // whose file's check it then waits on, and moves on as the write lands, in a change that
+    // answers no newer action than the Play. That move is followed. Review is held back, and its
+    // changes stood in for, once it has gone quiet.
+    void aMoveReviewMakesAfterShowInVideosPlayIsFollowed() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.accept();
+        s.bridge.play();
+        s.answer(count + 1, 0, 0);
+        s.last->summary.stamping = true;
+        s.answer(count + 2, 0, 0);
+        QCOMPARE(since(), (QStringList{"Accept", "Play"}));
+        s.answer(count + 2, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), (QStringList{"Accept", "Play", "Follow"}));
+    }
+
+    // O, J and E, with the Open of O's Play handed over late, during the edit, and the edit let go:
+    // review's answer to the J has it waiting on O's check, so the J's Follow goes out with that
+    // answer, before the E, and the video ends on J's finding. Nothing more is sent at the Open,
+    // nor as the edit ends, which moves nothing. Review is held back, and its changes and the Open
+    // stood in for, once it has gone quiet.
+    void aMoveAfterShowInVideoIsFollowedAtOnceThoughItsOpenComesLate() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.play();
+        s.bridge.move(1);
+        s.last->summary.stamping = true;
+        s.answer(count + 1, 0, 0);
+        s.answer(count + 2, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), (QStringList{"Play", "Move 1", "Follow"}));
+        s.bridge.edit();
+        s.last->summary.edit = Editing{s.bridge.findings()->at(1)->key, "wording"};
+        s.answer(count + 4, 0, 1);
+        QTRY_VERIFY(s.bridge.editing());
+        s.last->summary.stamping = false;
+        s.answer(count + 4, 0, 1);
+        s.open();
+        QTRY_VERIFY(s.player.opening());
+        s.bridge.cancelEdit();
+        s.last->summary.edit.reset();
+        s.answer(count + 5, 0, 1);
+        QTRY_VERIFY(!s.bridge.editing());
+        QCOMPARE(since(), (QStringList{"Play", "Move 1", "Follow", "Edit", "CancelEdit"}));
+    }
+
+    // O, then Shift+O before review has answered the check of O's file, then O again, which review
+    // refuses: the Open review sent before it took the Close, handed over before the Close, ends
+    // with it, and the refused O opens nothing, so a move after is a move alone. Review is held
+    // back, and its changes and the player's commands stood in for, once it has gone quiet.
+    void aStaleOpenAndARefusedShowInVideoLeaveTheVideoClosed() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.keepReports();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.play();
+        s.bridge.closePlayer();
+        s.bridge.play();
+        s.last->summary.stamping = true;
+        s.answer(count + 1, 0, 0);
+        s.last->summary.stamping = false;
+        s.answer(count + 1, 0, 0);
+        s.open();
+        s.answer(count + 2, 0, 0);
+        s.closed();
+        s.last->summary.status = Status(Status::kRefused{Refusal(Refusal::kNothingToOpen{})});
+        s.answer(count + 3, 0, 0);
+        s.last->summary.status.reset();
+        s.bridge.move(1);
+        s.answer(count + 4, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), (QStringList{"Play", "ClosePlayer", "Play", "Move 1"}));
+    }
+
+    // A press that ends the wait for the check of Show in Video's file and opens nothing turns the
+    // video off, as nothing waits and nothing was opened: O, then O again with nothing to open;
+    // and O, then moves whose Follows end each other's wait, the last onto a finding with nothing
+    // to open. A move after is a move alone. Review is held back, and its changes stood in for,
+    // once it has gone quiet.
+    void aPressThatEndsTheWaitAndOpensNothingLeavesTheVideoOff() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.play();
+        s.last->summary.stamping = true;
+        s.answer(count + 1, 0, 0);
+        s.bridge.play();
+        s.last->summary.stamping = false;
+        s.answer(count + 2, 0, 0);
+        s.bridge.move(1);
+        s.answer(count + 3, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), (QStringList{"Play", "Play", "Move 1"}));
+
+        s.bridge.play();
+        s.last->summary.stamping = true;
+        s.answer(count + 4, 0, 1);
+        s.bridge.move(-1);
+        s.answer(count + 5, 0, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        s.answer(count + 6, 0, 0);
+        s.bridge.move(1);
+        s.answer(count + 7, 0, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        s.last->summary.stamping = false;
+        s.answer(count + 8, 0, 1);
+        s.bridge.move(-1);
+        s.answer(count + 9, 0, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        QCOMPARE(since().mid(3),
+                 (QStringList{"Play", "Move -1", "Follow", "Move 1", "Follow", "Move -1"}));
+    }
+
+    // Show in Video's Open is under way at the player while two more presses come, the first of
+    // which waits on its file's check and the second of which, opening nothing, ends that wait.
+    // Should the Open's load then fail, nothing shows and nothing waits: a move is a move alone.
+    // Should it land, its file shows: a move is followed. And an Open's failure while a newer Show
+    // in Video waits leaves the video on, as does the newer Open's file once it shows. Review is
+    // held back, and its changes and the player's commands stood in for, once it has gone quiet.
+    void theVideoEndsWithWhatThePlayerOpens() {
+        // Before the stand-in, whose bridge stops it as it goes.
+        FakeMpv mpv;
+        StandIn s;
+        s.player.attach(&mpv);
+        s.player.ready();
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.keepReports();
+        s.bridge.setFollowing(true);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const auto since = [&s, count] { return s.bridge.sent.mid(qsizetype(count)); };
+        // Review's answer to the action counted `at`, its check of a file waiting or not.
+        const auto answer = [&s, count](uint64_t at, bool waits, uint64_t selected) {
+            s.last->summary.stamping = waits;
+            s.answer(count + at, 0, selected);
+        };
+        // The Open's requests answered as mpv with no file would, its load then failed or landed.
+        const auto loads = [&s, &mpv](bool lands) {
+            mpv.answer(s.player, {}, "property unavailable");
+            mpv.answer(s.player);
+            mpv.answer(s.player);
+            if (lands) {
+                s.player.restarted();
+            } else {
+                s.player.ended(PlayerPort::End::Failed);
+            }
+        };
+        QCOMPARE(s.bridge.selected(), 0);
+        s.bridge.play();
+        answer(1, false, 0);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        s.bridge.play();
+        answer(2, true, 0);
+        s.bridge.play();
+        answer(3, false, 0);
+        loads(false);
+        QTRY_VERIFY(!s.player.opening());
+        s.bridge.move(1);
+        answer(4, false, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        QCOMPARE(since(), (QStringList{"Play", "Play", "Play", "Move 1"}));
+
+        s.bridge.play();
+        answer(5, false, 1);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        s.bridge.play();
+        answer(6, true, 1);
+        s.bridge.play();
+        answer(7, false, 1);
+        loads(true);
+        QTRY_VERIFY(!s.player.opening());
+        s.bridge.move(-1);
+        answer(8, false, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        QCOMPARE(since().mid(4), (QStringList{"Play", "Play", "Play", "Move -1", "Follow"}));
+
+        s.bridge.closePlayer();
+        answer(10, false, 0);
+        s.closed();
+        QTRY_COMPARE(mpv.last(), "get path");
+        mpv.answer(s.player, {}, "property unavailable");
+        QCOMPARE(mpv.last(), "stop");
+        mpv.answer(s.player);
+        s.bridge.play();
+        answer(11, false, 0);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        s.bridge.play();
+        answer(12, true, 0);
+        loads(false);
+        QTRY_VERIFY(!s.player.opening());
+        s.bridge.move(1);
+        answer(13, true, 1);
+        QTRY_COMPARE(s.bridge.selected(), 1);
+        answer(14, false, 1);
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        loads(true);
+        QTRY_VERIFY(!s.player.opening());
+        s.bridge.move(-1);
+        answer(15, false, 0);
+        QTRY_COMPARE(s.bridge.selected(), 0);
+        QCOMPARE(since().mid(9), (QStringList{"ClosePlayer", "Play", "Play", "Move 1", "Follow",
+                                              "Move -1", "Follow"}));
     }
 
     // While review waits for Show in Video's check of its file, before the player has heard of an

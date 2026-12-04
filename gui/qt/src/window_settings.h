@@ -1,10 +1,11 @@
 // What the window remembers between runs: its size, the place of its frame where the platform lets
-// a window place itself, and the widths of its sidebar and details panel, the list taking what is
-// left; the popped-out video's size and place, kept apart from the window's; what the Settings
-// window chooses, the palette and the size of each part's text; the style the list draws its rows
-// in; and whether the View menu lists the episodes without findings last. The frame's place is
-// what is kept and what is restored, so that a window comes back to one place however many times
-// it starts.
+// a window place itself; the view it shows, List or One by One; List's widths of its sidebar and
+// details panel, the list taking what is left, and One by One's width of its slim list, the details
+// panel taking what is left; the popped-out video's size and place, kept apart from the window's;
+// what the Settings window chooses, the palette and the size of each part's text; the style the
+// list draws its rows in; and whether the View menu lists the episodes without findings last. The
+// frame's place is what is kept and what is restored, so that a window comes back to one place
+// however many times it starts.
 #pragma once
 
 #include <QFont>
@@ -33,9 +34,11 @@ class WindowSettings : public QObject {
     QML_ELEMENT
     QML_UNCREATABLE("main.cpp makes the one settings")
     Q_MOC_INCLUDE(<QQuickWindow>)
-    // The columns' widths, as last left: the window starts with them.
+    // The columns' widths, as last left: the window starts with them. List's sidebar and details
+    // panel, and One by One's slim list, each view's own, so that a drag in one leaves the other's.
     Q_PROPERTY(int sidebarWidth READ sidebarWidth NOTIFY columnsChanged)
     Q_PROPERTY(int detailsWidth READ detailsWidth NOTIFY columnsChanged)
+    Q_PROPERTY(int listWidth READ listWidth NOTIFY columnsChanged)
     // The palette, by its kept name (words.h): a name no palette has reads as the default's. Each
     // palette's name and words, in the Settings window's order, as {key, label}.
     Q_PROPERTY(QString colours READ colours WRITE setColours NOTIFY coloursChanged)
@@ -59,6 +62,10 @@ class WindowSettings : public QObject {
     // The style the findings list draws its rows in, by its kept name: "compact", "twoLines" or
     // "rich". Two Lines until another is chosen: unset, or a name no style has, reads as it.
     Q_PROPERTY(QString rowStyle READ rowStyle WRITE setRowStyle NOTIFY rowStyleChanged)
+    // The view the window shows, by its kept name: "list", three columns, or "oneByOne", the slim
+    // list beside the details panel. List until another is chosen: unset, or a name no view has,
+    // reads as it.
+    Q_PROPERTY(QString layout READ layout WRITE setLayout NOTIFY layoutChanged)
 
 public:
     // `store` is where they stick: the app's own settings (appStore), or a test's file. `platform`
@@ -138,8 +145,11 @@ public:
 
     int sidebarWidth() const;
     int detailsWidth() const;
-    // The columns' widths as the person left them.
+    int listWidth() const;
+    // List's columns' widths as the person left them.
     Q_INVOKABLE void keepColumns(int sidebar, int details);
+    // One by One's slim list's width as the person left it.
+    Q_INVOKABLE void keepListWidth(int width);
 
     QString colours() const;
     // Kept, and drawn with at once; a name no palette has keeps the default.
@@ -176,12 +186,17 @@ public:
     // Kept at once; a name no style has keeps Two Lines.
     void setRowStyle(const QString &name);
 
+    QString layout() const;
+    // Kept at once; a name no view has keeps List.
+    void setLayout(const QString &name);
+
 signals:
     void columnsChanged();
     void coloursChanged();
     void textSizesChanged();
     void noFindingsLastChanged();
     void rowStyleChanged();
+    void layoutChanged();
 
 private:
     // The window as it last said it was, read whole at each thing it says: a platform can report a

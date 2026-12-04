@@ -260,6 +260,17 @@ bool SessionBridge::videoLoading() const { return loading.shown(); }
 
 QString SessionBridge::videoLabel() const { return videoName; }
 
+bool SessionBridge::following() const { return follows; }
+
+void SessionBridge::setFollowing(bool on) {
+    if (on == follows) {
+        return;
+    }
+    follows = on;
+    emit followingChanged();
+    follow();
+}
+
 void SessionBridge::select(int row) {
     // The core owns the selection: the list's moves wait for the summary that follows.
     if (std::optional<EntryKey> key = list.keyAt(row)) {
@@ -347,7 +358,24 @@ int SessionBridge::findFrom() const {
 
 void SessionBridge::play() { send(Action(Action::kPlay{})); }
 
-void SessionBridge::closePlayer() { send(Action(Action::kClosePlayer{})); }
+void SessionBridge::closePlayer() {
+    send(Action(Action::kClosePlayer{}));
+    closeAt = asked;
+}
+
+void SessionBridge::follow() {
+    if (follows && videoOn() && summary.selected && !summary.question && !summary.edit &&
+        !showsQuietEpisode() && !quitting) {
+        send(Action(Action::kFollow{}));
+    }
+}
+
+bool SessionBridge::videoOn() const {
+    if (summary.answered < closeAt || (summary.answered == closeAt && closedAt < closeAt)) {
+        return false;
+    }
+    return (session && (summary.stamping || openFollows)) || port.hasVideo();
+}
 
 void SessionBridge::pause() { playback(Playback(Playback::kPause{})); }
 
@@ -504,6 +532,11 @@ void SessionBridge::changed(const Event::kChanged &change) {
     if (shown) {
         emit episodeShown();
     }
+    // Last, once the change has settled a greyed episode's view, so that a move that ends the
+    // view's log opens the finding it lands on, and once the window has heard all of the change.
+    if (moved) {
+        follow();
+    }
 }
 
 void SessionBridge::answered(uint64_t count) {
@@ -626,6 +659,8 @@ void SessionBridge::handOver(const PlayerCommand &command) {
         videoClosed = false;
     } else if (std::holds_alternative<PlayerCommand::kClose>(command.get_variant())) {
         videoClosed = true;
+        // Review hands a command over straight after its answer to the action it came of.
+        closedAt = summary.answered;
         nameVideo(QString());
     }
     port.run(command);

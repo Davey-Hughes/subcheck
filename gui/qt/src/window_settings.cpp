@@ -27,11 +27,14 @@ const QString placeKey = QStringLiteral("window/place");
 const QString maximizedKey = QStringLiteral("window/maximized");
 const QString sidebarKey = QStringLiteral("columns/sidebar");
 const QString detailsKey = QStringLiteral("columns/details");
+const QString listKey = QStringLiteral("columns/list");
 const QString paletteKey = QStringLiteral("look/colours");
 const QString windowTextKey = QStringLiteral("text/window");
 const QString listTextKey = QStringLiteral("text/list");
 const QString detailsTextKey = QStringLiteral("text/details");
 const QString noFindingsLastKey = QStringLiteral("view/noFindingsLast");
+const QString layoutKey = QStringLiteral("view/layout");
+const QString defaultLayout = QStringLiteral("list");
 const QString videoSizeKey = QStringLiteral("video/size");
 const QString videoPlaceKey = QStringLiteral("video/place");
 const QString rowStyleKey = QStringLiteral("rows/style");
@@ -41,6 +44,9 @@ const QSize defaultSize(1280, 800);
 const QSize defaultVideoSize(960, 540);
 const int defaultSidebar = 220;
 const int defaultDetails = 480;
+// One by One's slim list, until it has a width of its own: the list's least (Main.qml's listLeast),
+// so that the details panel, One by One's main area, has the most room.
+const int defaultList = 260;
 
 // The sizes the Settings window offers, in points. A size kept outside them was not set there, and
 // reads as the platform's, so that a file edited by hand cannot make the window's text unreadable.
@@ -59,6 +65,17 @@ QString rowStyleNamed(const QString &name) {
         }
     }
     return defaultRowStyle;
+}
+
+// The view `name` names, or List for a name no view has, so that a name edited into the file by
+// hand still shows a view the window has.
+QString layoutNamed(const QString &name) {
+    for (const QLatin1String layout : {QLatin1String("list"), QLatin1String("oneByOne")}) {
+        if (name == layout) {
+            return name;
+        }
+    }
+    return defaultLayout;
 }
 
 // The platform's size of text, as the application's font resolves it: in points, though the
@@ -284,9 +301,16 @@ int WindowSettings::detailsWidth() const {
     return store->value(detailsKey, defaultDetails).toInt();
 }
 
+int WindowSettings::listWidth() const { return store->value(listKey, defaultList).toInt(); }
+
 void WindowSettings::keepColumns(int sidebar, int details) {
     store->setValue(sidebarKey, sidebar);
     store->setValue(detailsKey, details);
+    emit columnsChanged();
+}
+
+void WindowSettings::keepListWidth(int width) {
+    store->setValue(listKey, width);
     emit columnsChanged();
 }
 
@@ -413,4 +437,15 @@ void WindowSettings::setRowStyle(const QString &name) {
     }
     store->setValue(rowStyleKey, style);
     emit rowStyleChanged();
+}
+
+QString WindowSettings::layout() const { return layoutNamed(store->value(layoutKey).toString()); }
+
+void WindowSettings::setLayout(const QString &name) {
+    const QString chosen = layoutNamed(name);
+    if (chosen == layout()) {
+        return;
+    }
+    store->setValue(layoutKey, chosen);
+    emit layoutChanged();
 }

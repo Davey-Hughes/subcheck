@@ -78,6 +78,7 @@ inline QString told(const subcheck_ffi::Action &action) {
                 return a.dry_run ? QStringLiteral("Apply dry") : QStringLiteral("Apply");
             },
             [](const Action::kPlay &) { return QStringLiteral("Play"); },
+            [](const Action::kFollow &) { return QStringLiteral("Follow"); },
             [](const Action::kClosePlayer &) { return QStringLiteral("ClosePlayer"); },
             [](const Action::kPlayback &a) {
                 return std::visit(

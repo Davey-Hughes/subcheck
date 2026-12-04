@@ -45,6 +45,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QWheelEvent>
 #include <QtMath>
 #include <QtQml/QQmlExtensionPlugin>
 
@@ -300,10 +301,11 @@ struct Shown {
     }
 
     // What keeps the video's place from holding the video and its control bar as laid out at the
-    // place's width, said; nothing once it does. The bar is laid out in the video's own window,
-    // which can draw after this one has placed it, and the bar's height moves all that is under
-    // the place, so a test that clicks there waits for it. Out, the bar is laid out at the
-    // pop-out's width; hidden, the video's window lays nothing out.
+    // place's width, at the height the details panel gives the place, said; nothing once it does.
+    // The bar is laid out in the video's own window, which can draw after this one has placed it,
+    // and the bar's height moves all that is under the place, so a test that clicks there waits
+    // for it. Out, the bar is laid out at the pop-out's width; hidden, the video's window lays
+    // nothing out.
     QString videoNotLaidOut() const {
         QQuickItem *slot = item("videoSlot");
         QQuickItem *bar = videoItem("controlBar");
@@ -348,11 +350,15 @@ struct Shown {
                        .arg(bar->width())
                        .arg(slot->width());
         }
-        if (qAbs(slot->height() - (slot->width() * 9 / 16 + bar->height())) > 1) {
-            off << QStringLiteral("the place is %1x%2, the bar %3 tall")
+        const QVariant place = item("details")->property("videoPlaceHeight");
+        if (!place.isValid()) {
+            off << QStringLiteral("the details panel has no videoPlaceHeight");
+        } else if (qAbs(slot->height() - place.toReal()) > 1) {
+            off << QStringLiteral("the place is %1x%2, the bar %3 tall, where the panel gives %4")
                        .arg(slot->width())
                        .arg(slot->height())
-                       .arg(bar->height());
+                       .arg(bar->height())
+                       .arg(place.toReal());
         }
         return off.join(QStringLiteral("; "));
     }
@@ -510,6 +516,20 @@ qreal topInDetails(const Shown &w, QQuickItem *item) {
 bool inDetailsView(const Shown &w, QQuickItem *item) {
     const qreal top = topInDetails(w, item);
     return top >= -0.5 && top + item->height() <= detailsView(w)->height() + 0.5;
+}
+
+// The details' view's scroll bar that scrolls `which` way: the sideways one along the view's foot,
+// the upright one along its right edge. None where the style gives the view none.
+QQuickItem *detailsBar(const Shown &w, Qt::Orientation which) {
+    QQuickItem *scroll = w.item("detailsScroll");
+    const QList<QQuickItem *> parts = scroll ? scroll->childItems() : QList<QQuickItem *>();
+    for (QQuickItem *part : parts) {
+        if (part->inherits("QQuickScrollBar") &&
+            part->property("orientation").value<Qt::Orientation>() == which) {
+            return part;
+        }
+    }
+    return nullptr;
 }
 
 // The window grown by the video's control bar's height, so that the details' view keeps the room
@@ -741,10 +761,13 @@ void layOut(QQuickItem *item) {
 }
 
 // The least width the window keeps: the sidebar's and the list's least, the handles between the
-// columns, and the details panel's least, 340 px or, where either is wider, its row of decisions or
-// the widest group of the video's control bar, whole pixels up. The row counts as wide as it is
-// with the wider of the pairs at its right, Reject and Accept or Cancel and Save and Accept,
-// whichever shows, each button rounded up to a whole pixel, as the row lays each out.
+// columns, and the details panel's least, 340 px or, where any is wider, its row of decisions, the
+// widest group of the video's control bar, or One by One's row under the line, which the panel
+// keeps room for in List too, with the column's margins, 8 px each side, the view's upright scroll
+// bar and the view's frame beside it; whole pixels up. The row of decisions counts as wide as it
+// is with the wider of the pairs at its right, Reject and Accept or Cancel and Save and Accept,
+// whichever shows, each button rounded up to a whole pixel, as the row lays each out. -1, which no
+// window is, without the row under the line or the upright bar.
 int leastWindowWidth(const Shown &w) {
     const auto wide = [&w](const char *name) { return std::ceil(w.item(name)->implicitWidth()); };
     const qreal decide = wide("rejectButton") + wide("acceptButton");
@@ -752,14 +775,22 @@ int leastWindowWidth(const Shown &w) {
     const qreal shown = w.item("acceptButton")->isVisible() ? decide : edit;
     const qreal decisions = w.item("decisions")->implicitWidth() - shown + std::max(decide, edit);
     const qreal bar = w.videoItem("controlBar")->property("leastWidth").toReal();
-    return 160 + 260 + 2 + std::max(340, int(std::ceil(std::max(decisions, bar))));
+    QQuickItem *steps = w.item("steps");
+    QQuickItem *upright = detailsBar(w, Qt::Vertical);
+    if (!steps || !upright) {
+        return -1;
+    }
+    const qreal under = steps->property("leastWidth").toReal() + 16 + upright->width() +
+                        w.item("detailsScroll")->property("framePadding").toReal();
+    return 160 + 260 + 2 + std::max(340, int(std::ceil(std::max({decisions, bar, under}))));
 }
 
 // The window at its least width. Read each time: the decisions' and the bar's widths follow their
 // font's, and settle after a size of text does; and a window is never shrunk to a lowered minimum,
 // so it is asked for the least each time the least has moved.
 void toTheLeastWidth(Shown &w) {
-    QVERIFY2(w.item("decisions") && w.videoItem("controlBar"), "no decisions or controlBar");
+    QVERIFY2(w.item("decisions") && w.videoItem("controlBar") && w.item("steps"),
+             "no decisions, controlBar or steps");
     QTRY_VERIFY2(
         [&w] {
             w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
@@ -779,16 +810,8 @@ void toTheLeastWidth(Shown &w) {
 // for the reason roomForTheBar gives.
 void roomForTheFix(Shown &w) {
     QQuickItem *fixed = w.item("fixedBlock");
-    QQuickItem *scroll = w.item("detailsScroll");
-    QVERIFY2(fixed && scroll, "no fixedBlock or detailsScroll");
-    QQuickItem *sideways = nullptr;
-    const QList<QQuickItem *> parts = scroll->childItems();
-    for (QQuickItem *part : parts) {
-        if (part->inherits("QQuickScrollBar") &&
-            part->property("orientation").value<Qt::Orientation>() == Qt::Horizontal) {
-            sideways = part;
-        }
-    }
+    QVERIFY2(fixed, "no fixedBlock");
+    QQuickItem *sideways = detailsBar(w, Qt::Horizontal);
     QVERIFY2(sideways, "no sideways scroll bar");
     // How far the block's foot lies below the bar's top.
     const auto below = [fixed, sideways] {
@@ -803,6 +826,97 @@ void roomForTheFix(Shown &w) {
         below() <= 0 && inDetailsView(w, fixed),
         qPrintable(
             QStringLiteral("the block's foot is %1 below the scroll bar's top").arg(below())));
+}
+
+// What keeps the window from being laid out in One by One at its width, said; nothing once it is:
+// the slim list at the window's left, the details panel from past the handle after it to the
+// window's right, and the video's place laid out in the panel. A switch of view lays the columns
+// out only at the next frame, and the video's place, sized from the panel's width, follows them.
+QString notInOneByOne(const Shown &w) {
+    QQuickItem *listColumn = w.item("listColumn");
+    QQuickItem *details = w.item("details");
+    if (!listColumn || !details) {
+        return QStringLiteral("no listColumn or details");
+    }
+    const qreal handle = w.window->property("handleWidth").toReal();
+    const auto left = [](QQuickItem *of) { return of->mapToScene(QPointF(0, 0)).x(); };
+    QStringList off;
+    if (qAbs(left(listColumn)) >= 0.5 ||
+        qAbs(left(details) - (left(listColumn) + listColumn->width() + handle)) >= 0.5 ||
+        qAbs(left(details) + details->width() - w.window->width()) >= 0.5) {
+        off << QStringLiteral("the list is at %1, %2 wide; the details at %3, %4 wide, in a window "
+                              "%5 wide")
+                   .arg(left(listColumn))
+                   .arg(listColumn->width())
+                   .arg(left(details))
+                   .arg(details->width())
+                   .arg(w.window->width());
+    }
+    if (const QString video = w.videoNotLaidOut(); !video.isEmpty()) {
+        off << video;
+    }
+    return off.join(QStringLiteral("; "));
+}
+
+// In One by One, the details panel at its least width: at the window's least width the panel is
+// the window less the slim list and a handle, wider than its least, so the slim list's edge is
+// dragged right by the difference, once the columns are laid out at the window's width.
+void detailsToTheirLeast(Shown &w) {
+    QQuickItem *listColumn = w.item("listColumn");
+    QQuickItem *details = w.item("details");
+    QVERIFY2(listColumn && details, "no listColumn or details");
+    QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+    const int least = w.window->property("detailsLeast").toInt();
+    w.drag(listColumn, details, qRound(details->width()) - least);
+    QTRY_VERIFY2(qAbs(details->width() - least) < 0.5,
+                 qPrintable(QStringLiteral("the details are %1 wide, their least %2")
+                                .arg(details->width())
+                                .arg(least)));
+}
+
+// What keeps the window, asked for its least size, from showing the row under the video wholly
+// inside the details panel and, in the details' view under it scrolled to its top, the finding as
+// it is laid out down to the foot of the first line of what is in the subtitles now: the kind's
+// row, then that block's label and the line's first line, at the line's own size, which the
+// unseen layout of the line under it tells; said, nothing once it does. Asked each time, as the
+// least moves while a size of text settles.
+QString offAtTheLeast(Shown &w) {
+    QQuickItem *panel = w.item("details");
+    QQuickItem *decisions = w.item("decisions");
+    QQuickItem *now = w.item("nowBlock");
+    QQuickItem *nowLine = now ? Shown::item(now, "lineLayout") : nullptr;
+    if (!panel || !decisions || !nowLine) {
+        return QStringLiteral("no details, decisions or nowBlock's lineLayout");
+    }
+    QQuickItem *view = detailsView(w);
+    w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
+    view->setProperty("contentY", 0);
+    QStringList off;
+    if (w.window->height() != w.window->minimumHeight()) {
+        off << QStringLiteral("the window is %1 tall, its least %2")
+                   .arg(w.window->height())
+                   .arg(w.window->minimumHeight());
+    }
+    if (const QString video = w.videoNotLaidOut(); !video.isEmpty()) {
+        off << video;
+    }
+    const qreal foot = decisions->mapToItem(panel, QPointF(0, decisions->height())).y();
+    if (foot > panel->height() + 0.5) {
+        off << QStringLiteral("the row's foot is at %1 in a panel %2 tall, the window %3 tall")
+                   .arg(foot)
+                   .arg(panel->height())
+                   .arg(w.window->height());
+    }
+    QRectF first;
+    QMetaObject::invokeMethod(nowLine, "positionToRectangle", Q_RETURN_ARG(QRectF, first),
+                              Q_ARG(int, 0));
+    const qreal lineFoot = nowLine->mapToItem(view, QPointF(0, first.bottom())).y();
+    if (first.isEmpty() || lineFoot > view->height() + 0.5) {
+        off << QStringLiteral("the subtitle's first line ends at %1 in a view %2 tall")
+                   .arg(lineFoot)
+                   .arg(view->height());
+    }
+    return off.join(QStringLiteral("; "));
 }
 
 // The outline of the findings list's highlight, which marks the selected row.
@@ -917,10 +1031,23 @@ QStringList menuWords(QObject *menu) {
     return words;
 }
 
+// The radio WholeMenu draws in `item`'s check box's place, where the item is one choice of
+// several, or null: drawn in the item, though not its child.
+QQuickItem *radioOf(QQuickItem *item) {
+    const QList<QQuickItem *> drawn = item->childItems();
+    for (QQuickItem *each : drawn) {
+        if (each->objectName() == QLatin1String("radioIndicator")) {
+            return each;
+        }
+    }
+    return nullptr;
+}
+
 // What keeps a person from reading `item` of a menu whole, said of each of its words: a text cut
 // short, one running past the item's left or right edge, two running into each other, a text over
-// the item's check box, and a shortcut of its action's that it does not show, as Fusion hides one
-// it has no room for, where the platform shows shortcuts in menus. Empty for an item drawn whole.
+// the item's check box or the radio in its place, and a shortcut of its action's that it does not
+// show, as Fusion hides one it has no room for, where the platform shows shortcuts in menus. Empty
+// for an item drawn whole.
 QStringList notWhole(QQuickItem *item) {
     QList<QQuickItem *> texts;
     const std::function<void(QQuickItem *)> collect = [&texts, &collect](QQuickItem *in) {
@@ -944,6 +1071,9 @@ QStringList notWhole(QQuickItem *item) {
     };
     QStringList wrong;
     auto *box = item->property("indicator").value<QQuickItem *>();
+    if (QQuickItem *radio = radioOf(item); radio && radio->isVisible()) {
+        box = radio;
+    }
     for (qsizetype i = 0; i < texts.size(); ++i) {
         const QString words = texts[i]->property("text").toString();
         const QRectF drawn = across(texts[i]);
@@ -994,6 +1124,68 @@ QStringList itemsNotWhole(QObject *menu) {
             for (const QString &what : found) {
                 wrong << QStringLiteral("%1 ▸ %2: %3").arg(name, words, what);
             }
+        }
+    }
+    return wrong;
+}
+
+// What is wrong with how the items of `menu` mark their check, each said with its action's name: an
+// item whose action is among `choices` with no check box to place a radio in, with no radio, with
+// the style's check box beside its radio, with its radio outside the box's place or narrower or
+// wider than the box's narrower side, or with the radio's dot on while the action is not checked or
+// off while it is; any other item with a radio, or a checkable one with no check box, which Fusion,
+// which the tests draw in, draws on every checkable item. Adds the name of each action it looks at
+// to `met`.
+QStringList checksWrong(QObject *menu, const QStringList &choices, QStringList &met) {
+    QStringList wrong;
+    const int count = menu->property("count").toInt();
+    for (int i = 0; i < count; ++i) {
+        QQuickItem *each = nullptr;
+        QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, each), Q_ARG(int, i));
+        auto *action = each ? each->property("action").value<QObject *>() : nullptr;
+        // A separator, or the item that opens a submenu.
+        if (!action) {
+            continue;
+        }
+        const QString name = action->objectName();
+        if (!met.contains(name)) {
+            met << name;
+        }
+        QQuickItem *radio = radioOf(each);
+        auto *box = each->property("indicator").value<QQuickItem *>();
+        const bool drawsRadio = radio && radio->isVisible();
+        const bool drawsBox = box && box->isVisible();
+        if (!choices.contains(name)) {
+            if (drawsRadio) {
+                wrong << QStringLiteral("%1: a radio").arg(name);
+            }
+            if (action->property("checkable").toBool() && !drawsBox) {
+                wrong << QStringLiteral("%1: no check box").arg(name);
+            }
+            continue;
+        }
+        if (!box) {
+            wrong << QStringLiteral("%1: no check box to place its radio in").arg(name);
+            continue;
+        }
+        if (!drawsRadio) {
+            wrong << QStringLiteral("%1: no radio").arg(name);
+            continue;
+        }
+        if (drawsBox) {
+            wrong << QStringLiteral("%1: the check box beside its radio").arg(name);
+        }
+        const QRectF place = box->mapRectToItem(each, box->boundingRect());
+        const QRectF drawn = radio->mapRectToItem(each, radio->boundingRect());
+        if (!place.adjusted(-0.5, -0.5, 0.5, 0.5).contains(drawn) ||
+            qAbs(drawn.width() - qMin(place.width(), place.height())) > 0.5) {
+            wrong << QStringLiteral("%1: its radio is not in the check box's place").arg(name);
+        }
+        auto *dot = radio->findChild<QQuickItem *>(QStringLiteral("radioDot"));
+        const bool checked = action->property("checked").toBool();
+        if (!dot || dot->isVisible() != checked) {
+            wrong << QStringLiteral("%1: checked %2, its radio's dot %3")
+                         .arg(name, checked ? "yes" : "no", dot && dot->isVisible() ? "on" : "off");
         }
     }
     return wrong;
@@ -1072,6 +1264,29 @@ QString selecting(Shown &w, int row) {
     const subcheck_ffi::EntryView *entry = w.bridge.findings()->at(row);
     return entry ? told(subcheck_ffi::Action(subcheck_ffi::Action::kSelect{entry->key}))
                  : QStringLiteral("(no row %1)").arg(row);
+}
+
+// Runs the events until review has gone quiet, with no event of its for a while: by then it has
+// answered the actions sent, and the window has heard each answer.
+void untilReviewQuiet(Shown &w) {
+    QSignalSpy arrived(&w.bridge, &SessionBridge::eventArrived);
+    for (qsizetype before = -1; before != arrived.count();) {
+        before = arrived.count();
+        QTest::qWait(300);
+    }
+}
+
+// What keeps the window from having sent `actions` since `from`, in order, and nothing more a
+// moment later, said; nothing once it has. The Follow after a move comes with review's answer to
+// the move, after the window has sent the move itself.
+QString notSentAlone(const Shown &w, qsizetype from, const QStringList &actions) {
+    static_cast<void>(QTest::qWaitFor([&w, from, &actions] { return w.since(from) == actions; }));
+    QTest::qWait(300);
+    const QStringList sent = w.since(from);
+    return sent == actions
+               ? QString()
+               : QStringLiteral("sent %1, not %2")
+                     .arg(sent.join(QStringLiteral(" | ")), actions.join(QStringLiteral(" | ")));
 }
 
 // The item called `name` of the right-click menu, open or not.
@@ -1311,13 +1526,26 @@ private slots:
         QVERIFY2(pages[1] < pages[0], qPrintable(QString("%1 %2").arg(pages[0]).arg(pages[1])));
     }
 
-    // Every key the window has sends its action; review takes them in order, so only a key whose
-    // action the window works out from what review last said waits for that, and the run is left
-    // as found. The keys that quit are the next test's.
+    // Every key the window has sends its action, the same in List and in One by One, where Return
+    // still opens and closes a row of several and the video follows no key before it is opened;
+    // review takes them in order, so only a key whose action the window works out from what
+    // review last said waits for that, and the run is left as found. The keys that quit are the
+    // next test's.
+    void everyKeySendsItsAction_data() {
+        QTest::addColumn<bool>("oneByOne");
+        QTest::newRow("List") << false;
+        QTest::newRow("One by One") << true;
+    }
     void everyKeySendsItsAction() {
+        QFETCH(bool, oneByOne);
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
+        // The slim list's page is read once its column is laid out.
+        if (oneByOne) {
+            QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+            QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        }
         QObject *heading = w.find("heading");
         QVERIFY(heading);
         // Ctrl+C copies the selected row's line, and asks review nothing.
@@ -1360,11 +1588,20 @@ private slots:
             {Qt::Key_O, Qt::ShiftModifier, "ClosePlayer"},
         };
         for (const auto &[key, modifiers, action] : keys) {
+            // In One by One the video follows a move once O has opened it, and a key's press runs
+            // the events, among them review's answers to the keys before: those, each of which can
+            // move, are all in before O, so that none is followed.
+            if (oneByOne && key == Qt::Key_O && modifiers == Qt::NoModifier) {
+                untilReviewQuiet(w);
+            }
             const qsizetype from = w.bridge.sent.size();
             QTest::keyClick(w.window, Qt::Key(key), modifiers);
-            QCOMPARE(w.since(from), QStringList{action});
+            QVERIFY2(w.since(from) == QStringList{action},
+                     qPrintable(QKeySequence(key | modifiers).toString() + ": " +
+                                w.since(from).join(" | ")));
         }
         QTRY_COMPARE(w.decision(0), "To review");
+        QTRY_COMPARE(w.decision(1), "To review");
         // Each switch opens another view, from the one shown when review takes it.
         for (const char *now : {"Show Folders", "Show Newest Check"}) {
             QTest::keyClick(w.window, Qt::Key_V);
@@ -1512,6 +1749,17 @@ private slots:
             QCOMPARE(w.window->property("videoOut").toBool(), out);
         }
 
+        // List and One by One ask review nothing: each lays the window out in its view.
+        for (const auto &[name, layout] :
+             {std::pair{"layoutOneByOne", "oneByOne"}, std::pair{"layoutList", "list"}}) {
+            QObject *item = w.find(name);
+            QVERIFY2(item, name);
+            const qsizetype from = w.bridge.sent.size();
+            QVERIFY(QMetaObject::invokeMethod(item, "trigger"));
+            QCOMPARE(w.since(from), QStringList());
+            QCOMPARE(w.settings.layout(), layout);
+        }
+
         // Find asks review nothing: it gives the Find box's field the keys.
         QObject *find = w.find("find");
         QVERIFY(find);
@@ -1523,7 +1771,7 @@ private slots:
 
         // What each menu holds: the items above, and only those.
         const std::vector<std::pair<const char *, int>> counts = {
-            {"&File", 4}, {"&Edit", 4},     {"&View", 5}, {"&Show", 4},
+            {"&File", 4}, {"&Edit", 4},     {"&View", 8}, {"&Show", 4},
             {"&Rows", 3}, {"F&inding", 10}, {"Vi&deo", 9}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
@@ -2110,6 +2358,235 @@ Window {
             w.window->requestActivate();
             QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
         }
+    }
+
+    // An item that is one choice of several, its action one of an exclusive ActionGroup's, draws a
+    // radio in its check box's place, where Basic and Fusion would draw the box they draw on every
+    // checkable item, the radio's dot on while its action is checked: View ▸ List and One by One,
+    // each filter of View ▸ Show, and the three row styles of View ▸ Rows and of the list heading's
+    // Rows menu, which holds the same three. An item that is on or off on its own, as Episodes
+    // Without Findings Last and Pop Out Video are, keeps the style's check box and draws no radio.
+    // Each menu is looked at again once another row style and another filter are chosen, so that
+    // the dots are seen to follow a change of choice.
+    void exclusiveChoicesInTheMenusDrawARadio() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        FiltersModel *filters = w.bridge.filters();
+        QTRY_COMPARE(filters->rowCount(), 4);
+        QObject *view = w.menu("&View");
+        QObject *rowsMenu = w.find("rowsMenu");
+        QQuickItem *rowStyleButton = w.item("rowStyleButton");
+        QVERIFY(view && rowsMenu && rowStyleButton);
+        // Each menu, what opens it, false where the menu it opens from did not open or holds no
+        // item for it, and the menu it opens from, which closes after it.
+        std::vector<std::tuple<QObject *, std::function<bool()>, QObject *>> menus = {
+            {view,
+             [&w] {
+                 w.click(w.barEntry(2));
+                 return true;
+             },
+             nullptr},
+            {rowsMenu,
+             [&w, rowStyleButton] {
+                 w.click(rowStyleButton);
+                 return true;
+             },
+             nullptr},
+        };
+        for (const char *title : {"&Show", "&Rows"}) {
+            QObject *sub = w.menu(title);
+            QVERIFY(sub);
+            menus.emplace_back(
+                sub,
+                [&w, view, sub] {
+                    w.click(w.barEntry(2));
+                    if (!QTest::qWaitFor([view] { return view->property("opened").toBool(); })) {
+                        return false;
+                    }
+                    QQuickItem *item = subMenuItem(view, sub);
+                    if (!item) {
+                        return false;
+                    }
+                    w.click(item);
+                    return true;
+                },
+                view);
+        }
+        const QStringList choices = {"layoutList",  "layoutOneByOne", "show0",
+                                     "show1",       "show2",          "show3",
+                                     "rowsCompact", "rowsTwoLines",   "rowsRich"};
+        QStringList met;
+        for (const bool chosenAgain : {false, true}) {
+            if (chosenAgain) {
+                QVERIFY(QMetaObject::invokeMethod(w.find("rowsRich"), "trigger"));
+                QCOMPARE(checkedRowStyles(w), QStringList{"rowsRich"});
+                QVERIFY(QMetaObject::invokeMethod(w.find("show1"), "trigger"));
+                // Read once review has answered: until then the check is only the click's.
+                QTRY_VERIFY(filters->data(filters->index(1), FiltersModel::CurrentRole).toBool());
+            }
+            for (const auto &[menu, open, from] : menus) {
+                const QString name = menu->property("title").toString() + menu->objectName();
+                QTRY_COMPARE(popupWindowsOpen(), QString());
+                QVERIFY2(open(), qPrintable(name +
+                                            ": the menu it opens from did not open or holds "
+                                            "no item for it, " +
+                                            menusMet(w)));
+                QTRY_VERIFY2(menu->property("opened").toBool(),
+                             qPrintable(name + ": " + menusMet(w)));
+                QStringList wrong;
+                QTRY_VERIFY2((wrong = checksWrong(menu, choices, met)).isEmpty(),
+                             qPrintable(name + ": " + wrong.join(" | ")));
+                QTest::keyClick(w.window, Qt::Key_Escape);
+                QTRY_VERIFY2(!menu->property("visible").toBool(), qPrintable(name));
+                if (from) {
+                    QTest::keyClick(w.window, Qt::Key_Escape);
+                    QTRY_VERIFY2(!from->property("visible").toBool(), qPrintable(name));
+                }
+                // The window manager gives the keys back to the window a menu drawn in a window of
+                // its own was over, which offscreen has none to do.
+                w.window->requestActivate();
+                QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+            }
+        }
+        for (const QString &name : choices + QStringList{"noFindingsLast", "popOutVideo"}) {
+            QVERIFY2(met.contains(name), qPrintable(name + " is in none of the menus"));
+        }
+    }
+
+    // A menu whose items change after the window has started still draws a radio, and no check box
+    // beside it, on each choice: View ▸ Rows with Rich's item taken out and put back in its place.
+    void aMenusChoicesKeepTheirRadioAloneAsItsItemsChange() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QObject *view = w.menu("&View");
+        QObject *rows = w.menu("&Rows");
+        QObject *rich = w.find("rowsRich");
+        QVERIFY(view && rows && rich);
+        QCOMPARE(menuWords(rows), (QStringList{"&Compact", "&Two Lines", "&Rich"}));
+        QQuickItem *taken = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(rows, "takeItem", Q_RETURN_ARG(QQuickItem *, taken),
+                                          Q_ARG(int, 2)));
+        QVERIFY(taken);
+        QCOMPARE(taken->property("action").value<QObject *>(), rich);
+        QCOMPARE(menuWords(rows), (QStringList{"&Compact", "&Two Lines"}));
+        QVERIFY(QMetaObject::invokeMethod(rows, "insertItem", Q_ARG(int, 2),
+                                          Q_ARG(QQuickItem *, taken)));
+        QCOMPARE(menuWords(rows), (QStringList{"&Compact", "&Two Lines", "&Rich"}));
+        // What the changes left to be deleted later, deleted now: the checks below could otherwise
+        // pass before it is, and pass on what it does as it goes.
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        w.click(w.barEntry(2));
+        QTRY_VERIFY(view->property("opened").toBool());
+        QQuickItem *opens = subMenuItem(view, rows);
+        QVERIFY(opens);
+        w.click(opens);
+        QTRY_VERIFY2(rows->property("opened").toBool(), qPrintable(menusMet(w)));
+        const QStringList choices = {"rowsCompact", "rowsTwoLines", "rowsRich"};
+        QStringList met;
+        QStringList wrong;
+        QTRY_VERIFY2((wrong = checksWrong(rows, choices, met)).isEmpty(),
+                     qPrintable(wrong.join(" | ")));
+        QCOMPARE(met, choices);
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rows->property("visible").toBool());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!view->property("visible").toBool());
+    }
+
+    // WholeMenu draws its radio only where the style draws a check box: a style whose box says by
+    // elementType that it draws a radio, as KDE's style's does on a choice of several, keeps its
+    // own. And the radio turns light while its item is pressed, as Basic's check box and radio
+    // button do, and back to the base once it is not.
+    void aWholeMenuLeavesAStylesOwnRadioAndShadesItsOwnWhilePressed() {
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral(R"(
+import QtQuick
+import QtQuick.Controls
+import Subcheck
+
+Window {
+    width: 300
+    height: 300
+
+    ActionGroup {
+        id: choices
+    }
+    WholeMenu {
+        objectName: "menu"
+        popupType: Popup.Item
+
+        MenuItem {
+            action: Action {
+                text: "Own"
+                checkable: true
+                ActionGroup.group: choices
+            }
+            // A box that says it draws a radio, as KDE's style's says.
+            indicator: Rectangle {
+                property string elementType: "radiobutton"
+
+                implicitWidth: 14
+                implicitHeight: 14
+            }
+        }
+        MenuItem {
+            // Two colours told apart, which a style's light and base need not be.
+            palette.light: "#c0c0c0"
+            palette.base: "#ffffff"
+            action: Action {
+                text: "Pressed"
+                checkable: true
+                checked: true
+                ActionGroup.group: choices
+            }
+        }
+    }
+}
+)"),
+                          QUrl(QStringLiteral("radios.qml")));
+        const std::unique_ptr<QObject> made(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(made.get());
+        QVERIFY2(window, qPrintable(component.errorString()));
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *menu = window->findChild<QObject *>("menu");
+        QVERIFY(menu);
+        QVERIFY(QMetaObject::invokeMethod(menu, "open"));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QQuickItem *own = nullptr;
+        QQuickItem *pressed = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, own),
+                                          Q_ARG(int, 0)));
+        QVERIFY(QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, pressed),
+                                          Q_ARG(int, 1)));
+        QVERIFY(own && pressed);
+
+        auto *ownBox = own->property("indicator").value<QQuickItem *>();
+        QVERIFY(ownBox);
+        QTRY_VERIFY(pressed->isVisible());
+        QVERIFY(ownBox->isVisible());
+        QQuickItem *notOurs = radioOf(own);
+        QVERIFY(!notOurs || !notOurs->isVisible());
+
+        QQuickItem *radio = radioOf(pressed);
+        QVERIFY(radio && radio->isVisible());
+        auto *colours = pressed->property("palette").value<QObject *>();
+        QVERIFY(colours);
+        const auto light = colours->property("light").value<QColor>();
+        const auto base = colours->property("base").value<QColor>();
+        QVERIFY(light != base);
+        QCOMPARE(radio->property("color").value<QColor>(), base);
+        const QPoint at =
+            pressed->mapToScene(QPointF(pressed->width() / 2, pressed->height() / 2)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, at);
+        QTRY_VERIFY(pressed->property("down").toBool());
+        QCOMPARE(radio->property("color").value<QColor>(), light);
+        QTest::mouseRelease(window, Qt::LeftButton, {}, at);
+        QTRY_VERIFY(!pressed->property("down").toBool());
+        QCOMPARE(radio->property("color").value<QColor>(), base);
     }
 
     // Return is named by its symbol, ⏎, wherever Qt names it for a person, Shift+Return as
@@ -4380,45 +4857,10 @@ Window {
         QVERIFY(top + decisions->height() <= scroll->mapToItem(panel, QPointF()).y() + 0.5);
 
         // At the window's least height too, the row lies wholly inside the panel, and the details'
-        // view under it, scrolled to its top, shows the finding as it is laid out down to the foot
-        // of the first line of what is in the subtitles now: the kind's row, then that block's
-        // label and the line's first line, at the block's own font, which the unseen layout of the
-        // line under it tells.
+        // view under it, scrolled to its top, shows the finding down to the foot of the first line
+        // of what is in the subtitles now.
         QQuickItem *view = detailsView(w);
-        QQuickItem *nowLine = Shown::item(w.item("nowBlock"), "lineLayout");
-        QVERIFY(nowLine);
-        const auto offAtTheLeast = [&w, panel, decisions, view, nowLine] {
-            w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
-            view->setProperty("contentY", 0);
-            QStringList off;
-            if (w.window->height() != w.window->minimumHeight()) {
-                off << QStringLiteral("the window is %1 tall, its least %2")
-                           .arg(w.window->height())
-                           .arg(w.window->minimumHeight());
-            }
-            if (const QString video = w.videoNotLaidOut(); !video.isEmpty()) {
-                off << video;
-            }
-            const qreal foot = decisions->mapToItem(panel, QPointF(0, decisions->height())).y();
-            if (foot > panel->height() + 0.5) {
-                off << QStringLiteral("the row's foot is at %1 in a panel %2 tall, the window %3 "
-                                      "tall")
-                           .arg(foot)
-                           .arg(panel->height())
-                           .arg(w.window->height());
-            }
-            QRectF first;
-            QMetaObject::invokeMethod(nowLine, "positionToRectangle", Q_RETURN_ARG(QRectF, first),
-                                      Q_ARG(int, 0));
-            const qreal lineFoot = nowLine->mapToItem(view, QPointF(0, first.bottom())).y();
-            if (first.isEmpty() || lineFoot > view->height() + 0.5) {
-                off << QStringLiteral("the subtitle's first line ends at %1 in a view %2 tall")
-                           .arg(lineFoot)
-                           .arg(view->height());
-            }
-            return off.join(QStringLiteral("; "));
-        };
-        QTRY_VERIFY2(offAtTheLeast().isEmpty(), qPrintable(offAtTheLeast()));
+        QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
         const int leastHeight = w.window->minimumHeight();
         // The height the window counts for the bar at the least width is the one it is laid out at.
         qreal counted = 0;
@@ -4451,9 +4893,8 @@ Window {
             QTest::keyClick(w.window, key);
             QTRY_COMPARE(w.bridge.detail()->stateWord(), word);
             // Taken back before the check, so that a failed check still leaves the run as found.
-            static_cast<void>(
-                Shown::runUntil([&offAtTheLeast] { return offAtTheLeast().isEmpty(); }));
-            const QString off = offAtTheLeast();
+            static_cast<void>(Shown::runUntil([&w] { return offAtTheLeast(w).isEmpty(); }));
+            const QString off = offAtTheLeast(w);
             QTest::keyClick(w.window, Qt::Key_U);
             QTRY_COMPARE(w.bridge.detail()->stateWord(), "To review");
             QVERIFY2(off.isEmpty(), qPrintable(QStringLiteral("%1: %2").arg(word, off)));
@@ -4485,7 +4926,7 @@ Window {
             scroll->metaObject()->property(scroll->metaObject()->indexOfProperty("rightPadding"));
         const qreal padding = rightPadding.read(scroll).toReal();
         rightPadding.write(scroll, padding + scrollBar->width());
-        QTRY_VERIFY2(offAtTheLeast().isEmpty(), qPrintable(offAtTheLeast()));
+        QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
         QCOMPARE(w.window->minimumHeight(), leastHeight);
         const int labelLines = nowLabel->property("lineCount").toInt();
         const qreal moreLines = nowLabel->implicitWidth() / (labelLines + 2);
@@ -4493,16 +4934,20 @@ Window {
         QTRY_VERIFY(w.videoNotLaidOut().isEmpty());
         QCOMPARE(w.window->minimumHeight(), leastHeight);
         QVERIFY(rightPadding.reset(scroll));
-        QTRY_VERIFY2(offAtTheLeast().isEmpty(), qPrintable(offAtTheLeast()));
+        QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
 
         // A frame drawn around the view, which a style pads the view by on each side whatever the
         // finding, as KDE's does by its background's padding where it frames the view, narrows
-        // the width the label of what is in the subtitles now is counted at by as much, so that
-        // the label never takes more lines than the least height counts; one not drawn narrows
-        // nothing. The subtitle's first line is still whole at the least height either way.
+        // the width the label of what is in the subtitles now is counted at by as much, less what
+        // the panel's least width grows by, as the room it keeps for One by One's row under the
+        // line counts the frame too, so that the label never takes more lines than the least
+        // height counts; one not drawn narrows nothing. The subtitle's first line is still whole
+        // at the least height either way.
         QQuickItem *nowBlock = w.item("nowBlock");
         const auto least = [nowBlock] { return nowBlock->property("leastWidth").toReal(); };
         const qreal unframed = least();
+        const auto detailsLeast = [&w] { return w.window->property("detailsLeast").toInt(); };
+        const int unframedLeast = detailsLeast();
         QQmlComponent frameKind(&w.engine);
         frameKind.setData("import QtQuick\nItem { property real leftPadding: 3; property real "
                           "rightPadding: 5 }",
@@ -4532,14 +4977,20 @@ Window {
             QVERIFY(scroll->setProperty("background", QVariant::fromValue(frame)));
             leftPadding.write(scroll, leftPadding.read(scroll).toReal() + 3);
             rightPadding.write(scroll, padding + 5);
-            QTRY_COMPARE(least(), unframed - 8);
-            QTRY_VERIFY2(offAtTheLeast().isEmpty(), qPrintable(offAtTheLeast()));
+            QTRY_VERIFY2(qAbs(least() - (unframed - 8 + (detailsLeast() - unframedLeast))) < 0.5,
+                         qPrintable(QStringLiteral("counted at %1, %2 unframed; the panel's least "
+                                                   "%3, %4 unframed")
+                                        .arg(least())
+                                        .arg(unframed)
+                                        .arg(detailsLeast())
+                                        .arg(unframedLeast)));
+            QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
             QVERIFY(w.window->minimumHeight() >= leastHeight);
             frame->setVisible(false);
             QTRY_COMPARE(least(), unframed);
         }
         QTRY_COMPARE(least(), unframed);
-        QTRY_VERIFY2(offAtTheLeast().isEmpty(), qPrintable(offAtTheLeast()));
+        QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
         QCOMPARE(w.window->minimumHeight(), leastHeight);
 
         // Out, the least height no longer counts the video's place, and back in it does again.
@@ -4903,13 +5354,15 @@ Window {
     }
 
     // An edit, opened by E, a click on the line or Finding ▸ Edit Wording…, and ended, moves
-    // nothing below the fix, at each size of text the details panel takes: the field takes the
-    // line's place, in the room the line keeps, and the block grows no row of buttons. Its height,
-    // and where its banners, its mark, Why and the disclosure of its particulars start in the
-    // details' column, are the same while the edit is open and once it has ended as before.
+    // nothing below the fix, at each size of text the details panel takes, and in One by One, at
+    // its larger line: the field takes the line's place, in the room the line keeps, and the block
+    // grows no row of buttons. Its height, and where One by One's row under the line, its banners,
+    // its mark, Why and the disclosure of its particulars start in the details' column, are the
+    // same while the edit is open and once it has ended as before.
     void anEditMovesNothingBelowTheFix_data() {
         QTest::addColumn<qreal>("points");
         QTest::addColumn<QString>("how");
+        QTest::addColumn<QString>("layout");
         // Only for its least size, the smallest the Settings window lets a person set, where the
         // field's own padding is the most of its height against the line's room.
         QTemporaryDir dir;
@@ -4926,14 +5379,21 @@ Window {
             {"E", "E"}, {"a click on the line", "click"}, {"Finding ▸ Edit Wording…", "edit"}};
         for (const auto &[size, points] : sizes) {
             for (const auto &[name, how] : hows) {
-                QTest::addRow("%s, by %s", size, name) << points << QString::fromLatin1(how);
+                QTest::addRow("%s, by %s", size, name)
+                    << points << QString::fromLatin1(how) << QStringLiteral("list");
             }
         }
+        QTest::newRow("One by One, the platform's size, E")
+            << qreal(0) << QStringLiteral("E") << QStringLiteral("oneByOne");
+        QTest::newRow("One by One, 24 pt, E")
+            << qreal(24) << QStringLiteral("E") << QStringLiteral("oneByOne");
     }
     void anEditMovesNothingBelowTheFix() {
         QFETCH(qreal, points);
         QFETCH(QString, how);
+        QFETCH(QString, layout);
         Shown w({media()});
+        w.settings.setLayout(layout);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         if (points > 0) {
@@ -4958,7 +5418,7 @@ Window {
         const auto measured = [panel, fixed, column] {
             layOut(panel);
             QList<std::pair<QString, qreal>> each{{QStringLiteral("fixedBlock"), fixed->height()}};
-            for (const char *name : {"banners", "mark", "reason", "technical"}) {
+            for (const char *name : {"steps", "banners", "mark", "reason", "technical"}) {
                 QQuickItem *part = Shown::item(panel, name);
                 if (part && part->isVisible()) {
                     each.append(
@@ -4972,7 +5432,8 @@ Window {
         for (const auto &part : before) {
             shown << part.first;
         }
-        QVERIFY2(shown.contains("reason") && shown.contains("technical"),
+        QVERIFY2(shown.contains("reason") && shown.contains("technical") &&
+                     shown.contains("steps") == (layout == "oneByOne"),
                  qPrintable(shown.join(QStringLiteral(", "))));
         // What differs from `before`, said; nothing when all is as it was.
         const auto moved = [&measured, &before] {
@@ -5072,12 +5533,14 @@ Window {
     // the window's least width at 24 pt, where it is widest against Reject and Accept and lies over
     // both their places; Cancel at the least width at the platform's size, where Reject and Accept
     // are no wider than Fusion's least for a button and Cancel's right part lies over Reject's
-    // place. Every decision sent is undone, so that the run is left as found.
+    // place. In One by One too, the details panel at its least width. Every decision sent is
+    // undone, so that the run is left as found.
     void aDoubleClickOnTheDecisionsActsOnce_data() {
         QTest::addColumn<QString>("on");
         QTest::addColumn<QString>("over");
         QTest::addColumn<qreal>("points");
         QTest::addColumn<QString>("how");
+        QTest::addColumn<QString>("layout");
         // The button double-clicked, the one whose place the second click is to lie in once
         // review has answered the first, and the window's size of text, the platform's at 0.
         const struct {
@@ -5097,16 +5560,25 @@ Window {
                  {"a double-click", "review answering between",
                   "review answering between, the window held past the interval"}) {
                 QTest::addRow("%s, %s", button.name, how)
-                    << button.on << button.over << button.points << how;
+                    << button.on << button.over << button.points << how << QStringLiteral("list");
             }
         }
+        // The same row under the video in One by One's main area, at the panel's least width.
+        QTest::newRow("Save and Accept over Accept's place, in One by One, a double-click")
+            << QStringLiteral("saveButton") << QStringLiteral("acceptButton") << qreal(24)
+            << QStringLiteral("a double-click") << QStringLiteral("oneByOne");
+        QTest::newRow("Accept, in One by One, a double-click")
+            << QStringLiteral("acceptButton") << QStringLiteral("acceptButton") << qreal(0)
+            << QStringLiteral("a double-click") << QStringLiteral("oneByOne");
     }
     void aDoubleClickOnTheDecisionsActsOnce() {
         QFETCH(QString, on);
         QFETCH(QString, over);
         QFETCH(qreal, points);
         QFETCH(QString, how);
+        QFETCH(QString, layout);
         Shown w({media()});
+        w.settings.setLayout(layout);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         if (points > 0) {
@@ -5120,6 +5592,12 @@ Window {
         toTheLeastWidth(w);
         if (QTest::currentTestFailed()) {
             return;
+        }
+        if (layout == "oneByOne") {
+            detailsToTheirLeast(w);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
         }
         QTRY_COMPARE(panel->width(), qreal(leastWindowWidth(w) - 160 - 260 - 2));
         const bool edits = on == "saveButton" || on == "cancelButton";
@@ -8666,6 +9144,1627 @@ Window {
         QCOMPARE(seen, QStringList{"compact"});
     }
 
+    // View ▸ List and View ▸ One by One, first in the View menu, and their keys, Ctrl+1 and Ctrl+2,
+    // lay the window out in List's three columns or One by One's two, and ask review nothing. One
+    // by One hides the sidebar and the list's Rows button, and its slim list draws Compact rows
+    // whatever style View ▸ Rows has chosen, which stays chosen for List. The view is kept, so that
+    // the next start shows it from its first frame, and opens no video, nor at a move there.
+    void theViewIsChosenFromTheViewMenuOrCtrl1AndCtrl2AndSticksAcrossARestart() {
+        QTemporaryDir kept;
+        QVERIFY(kept.isValid());
+        {
+            Shown w({media()}, kept.path());
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            QObject *view = w.menu("&View");
+            QVERIFY(view);
+            QCOMPARE(menuWords(view).mid(0, 3), (QStringList{"&List", "&One by One", "-"}));
+            QObject *list = w.find("layoutList");
+            QObject *oneByOne = w.find("layoutOneByOne");
+            QQuickItem *sidebar = w.item("sidebar");
+            QQuickItem *button = w.item("rowStyleButton");
+            QVERIFY(list && oneByOne && sidebar && button);
+            QCOMPARE(list->property("shortcut").toString(), "Ctrl+1");
+            QCOMPARE(oneByOne->property("shortcut").toString(), "Ctrl+2");
+            QVERIFY(list->property("checkable").toBool());
+            QVERIFY(oneByOne->property("checkable").toBool());
+            QVERIFY(list->property("checked").toBool());
+            QVERIFY(!oneByOne->property("checked").toBool());
+            QCOMPARE(w.settings.layout(), "list");
+            // By the keys, there and back; then by the menu's items, there and back and there
+            // again, so that the next start finds One by One kept.
+            const std::vector<std::pair<bool, bool>> switches = {
+                {true, true}, {true, false}, {false, true}, {false, false}, {false, true}};
+            for (const auto &[byKey, toOneByOne] : switches) {
+                const QString layout =
+                    toOneByOne ? QStringLiteral("oneByOne") : QStringLiteral("list");
+                const QString style =
+                    toOneByOne ? QStringLiteral("compact") : QStringLiteral("twoLines");
+                const qsizetype from = w.bridge.sent.size();
+                if (byKey) {
+                    QTest::keyClick(w.window, toOneByOne ? Qt::Key_2 : Qt::Key_1,
+                                    Qt::ControlModifier);
+                } else {
+                    QVERIFY(QMetaObject::invokeMethod(toOneByOne ? oneByOne : list, "trigger"));
+                }
+                QCOMPARE(w.settings.layout(), layout);
+                QCOMPARE(w.window->property("oneByOne").toBool(), toOneByOne);
+                QTRY_COMPARE(sidebar->isVisible(), !toOneByOne);
+                QCOMPARE(button->isVisible(), !toOneByOne);
+                QTRY_COMPARE(drawnStyles(w), (QStringList{style, style}));
+                QCOMPARE(w.settings.rowStyle(), "twoLines");
+                QCOMPARE(checkedRowStyles(w), QStringList{"rowsTwoLines"});
+                QCOMPARE(oneByOne->property("checked").toBool(), toOneByOne);
+                QCOMPARE(list->property("checked").toBool(), !toOneByOne);
+                QCOMPARE(w.since(from), QStringList());
+            }
+        }
+        // Every frame the next window draws, from its first on: watched from before the window
+        // shows, so that the watch outlives every frame.
+        QStringList seen;
+        bool sidebarDrawn = false;
+        Shown w({media()}, kept.path());
+        QQuickItem *sidebar = w.item("sidebar");
+        QVERIFY(sidebar);
+        QObject::connect(w.window, &QQuickWindow::afterAnimating, w.window,
+                         [&seen, &sidebarDrawn, &w, sidebar] {
+                             sidebarDrawn = sidebarDrawn || sidebar->isVisible();
+                             const QStringList now = drawnStyles(w);
+                             for (const QString &style : now) {
+                                 if (!seen.contains(style)) {
+                                     seen << style;
+                                 }
+                             }
+                         });
+        QCOMPARE(w.settings.layout(), "oneByOne");
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(!seen.isEmpty());
+        QCOMPARE(seen, QStringList{"compact"});
+        QVERIFY(!sidebarDrawn);
+        QVERIFY(w.window->property("oneByOne").toBool());
+        QVERIFY(!w.bridge.sent.contains("Play"));
+        QVERIFY(!w.bridge.sent.contains("Follow"));
+        QVERIFY(w.videoItem("quietLine")->isVisible());
+        // Nor does a move: the video follows only once Show in Video has opened it.
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        const QString off = notSentAlone(w, from, {"Move 1"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+    }
+
+    // A change of row style, or of view, keeps the selected row whole in the list: every row takes
+    // another height, and the list, which moves to its row only as the selection moves, would
+    // keep its offset. Two Lines and Rich are one row's two looks, so that a change between them
+    // grows or shrinks the rows in place; the others make new rows. One by One draws Compact rows
+    // whatever the style; there and back is with the style Rich. The last of six lines is
+    // selected, at the list's largest size of text in the window at its least size, where the
+    // rows are tallest and the list shortest.
+    void aChangeOfRowStyleOrViewKeepsTheSelectionInView_data() {
+        QTest::addColumn<QString>("from");
+        QTest::addColumn<QString>("to");
+        QTest::newRow("Two Lines to Rich") << QStringLiteral("twoLines") << QStringLiteral("rich");
+        QTest::newRow("Rich to Two Lines") << QStringLiteral("rich") << QStringLiteral("twoLines");
+        QTest::newRow("Compact to Rich") << QStringLiteral("compact") << QStringLiteral("rich");
+        QTest::newRow("Rich to Compact") << QStringLiteral("rich") << QStringLiteral("compact");
+        QTest::newRow("Rich to One by One") << QStringLiteral("rich") << QStringLiteral("oneByOne");
+        QTest::newRow("One by One to Rich") << QStringLiteral("oneByOne") << QStringLiteral("rich");
+    }
+    void aChangeOfRowStyleOrViewKeepsTheSelectionInView() {
+        QFETCH(QString, from);
+        QFETCH(QString, to);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *list = w.item("findings");
+        QVERIFY(list);
+        w.settings.setListTextSize(24);
+        QTRY_VERIFY(w.find("showEachEpisode")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 6);
+        w.window->resize(w.window->minimumSize());
+        // `look` shown: One by One in the style Rich, or List in the style named.
+        const auto show = [&w](const QString &look) {
+            const bool oneByOne = look == "oneByOne";
+            w.settings.setRowStyle(oneByOne ? QStringLiteral("rich") : look);
+            w.settings.setLayout(oneByOne ? QStringLiteral("oneByOne") : QStringLiteral("list"));
+        };
+        // What keeps the last line's row from lying whole inside the list, drawn as `look` draws
+        // it, said; nothing once it does. In One by One, read once the columns are laid out.
+        const auto notWhole = [&w, list](const QString &look) {
+            if (look == "oneByOne") {
+                if (const QString columns = notInOneByOne(w); !columns.isEmpty()) {
+                    return columns;
+                }
+            }
+            QQuickItem *row = w.delegate(5);
+            if (!row) {
+                return QStringLiteral("no row for the last line");
+            }
+            const QString style = look == "oneByOne" ? QStringLiteral("compact") : look;
+            if (drawnStyle(row) != style) {
+                return QStringLiteral("the row is drawn %1, not %2").arg(drawnStyle(row), style);
+            }
+            const qreal top = row->mapToItem(list, QPointF(0, 0)).y();
+            const qreal foot = top + row->height();
+            if (top < -0.5 || foot > list->height() + 0.5) {
+                return QStringLiteral("the row is at %1 to %2 in a list %3 tall")
+                    .arg(top)
+                    .arg(foot)
+                    .arg(list->height());
+            }
+            return QString();
+        };
+        show(from);
+        QTest::keyClick(w.window, Qt::Key_End);
+        QTRY_COMPARE(w.bridge.selected(), 5);
+        QTRY_VERIFY2(notWhole(from).isEmpty(), qPrintable(notWhole(from)));
+        // Read once the window has laid the rows out for a frame in their new style: until then
+        // each row keeps the height and the place it had.
+        QSignalSpy laidOut(w.window, &QQuickWindow::afterAnimating);
+        show(to);
+        QTRY_VERIFY(!laidOut.isEmpty());
+        QTRY_VERIFY2(notWhole(to).isEmpty(), qPrintable(notWhole(to)));
+        // The second row closed from its member, then the first.
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTest::keyClick(w.window, Qt::Key_Home);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 2);
+        w.settings.setRowStyle(QStringLiteral("twoLines"));
+        w.settings.setLayout(QStringLiteral("list"));
+        w.settings.setListTextSize(w.settings.windowTextSize());
+    }
+
+    // Only a change of row style or of view places the selected row in the list again, and only
+    // once: a change that leaves the selected row at its height, Compact rows in List to One by
+    // One's, leaves nothing waiting to place it later. Scrolled away from the selection by the
+    // wheel, the list stays where it is as every row takes another height from a change of the
+    // list's size of text, the selected row's among them; as a decision redraws the selected row,
+    // whose glyph a font can draw from a taller fallback; and as it is moved, as a drag of its
+    // scroll bar moves it, to its end and back to its top past the selected row, a step at a time.
+    // Rows made up after review's two make the list long enough to leave the selection out of
+    // view.
+    void aScrollAwayFromTheSelectionStaysThroughASizeOfTextADecisionAndAScrollBack() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        std::vector<subcheck_ffi::EntryView> more;
+        for (uint64_t id = 100; id < 160; ++id) {
+            more.push_back(rowOfTwelve(subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{{id}})));
+        }
+        QVERIFY(w.bridge.findings()->apply(subcheck_ffi::Splice{2, 0, more}));
+        QQuickItem *list = w.item("findings");
+        QVERIFY(list);
+        QTRY_VERIFY(list->property("contentHeight").toReal() > 3 * list->height());
+        w.settings.setRowStyle(QStringLiteral("compact"));
+        QTRY_COMPARE(drawnStyles(w).value(0), QStringLiteral("compact"));
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        const auto offset = [list] { return list->property("contentY").toReal(); };
+        // Whether any of the selected row lies inside the list.
+        const auto selectedInView = [&w, list] {
+            QQuickItem *row = w.delegate(1);
+            if (!row) {
+                return false;
+            }
+            const qreal top = row->mapToItem(list, QPointF(0, 0)).y();
+            return top + row->height() > 0 && top < list->height();
+        };
+        // The list let alone for longer than the window takes to lay a change out and place a
+        // row, so that a row placed after it would have moved the list.
+        const auto settled = [] { Shown::runUntil([] { return false; }, 300); };
+
+        // Ten notches of the wheel down over the list's middle, run out.
+        const QPointF middle = list->mapToScene(QPointF(list->width() / 2, list->height() / 2));
+        QWheelEvent wheel(middle, w.window->mapToGlobal(middle), QPoint(), QPoint(0, -1200),
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(w.window, &wheel);
+        QTRY_VERIFY(!list->property("moving").toBool());
+        QVERIFY(!selectedInView());
+        QVERIFY(offset() > 0);
+        qreal kept = offset();
+
+        QSignalSpy laidOut(w.window, &QQuickWindow::afterAnimating);
+        const qreal tall = w.delegate(1)->height();
+        w.settings.setListTextSize(w.settings.mostHalfPoints() / 2.0);
+        QTRY_VERIFY(!laidOut.isEmpty() && w.delegate(1) && w.delegate(1)->height() != tall);
+        settled();
+        QCOMPARE(offset(), kept);
+        QVERIFY(!selectedInView());
+
+        QTRY_VERIFY(w.bridge.detail()->shown());
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(1), "Accepted");
+        QCOMPARE(w.bridge.selected(), 1);
+        settled();
+        QCOMPARE(offset(), kept);
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(1), "To review");
+        settled();
+        QCOMPARE(offset(), kept);
+
+        // To the end and back to the top, half the list's height at a step.
+        const qreal top = list->property("originY").toReal();
+        const qreal end = top + list->property("contentHeight").toReal() - list->height();
+        const qreal step = list->height() / 2;
+        QList<qreal> steps;
+        for (qreal y = kept; y < end; y += step) {
+            steps << y;
+        }
+        for (qreal y = end; y > top; y -= step) {
+            steps << y;
+        }
+        steps << top;
+        for (const qreal y : steps) {
+            list->setProperty("contentY", y);
+            settled();
+            QVERIFY2(
+                qAbs(offset() - y) < 0.5,
+                qPrintable(QStringLiteral("moved to %1, the list at %2").arg(y).arg(offset())));
+        }
+        QVERIFY(selectedInView());
+        QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
+        w.settings.setRowStyle(QStringLiteral("twoLines"));
+        w.settings.setListTextSize(w.settings.windowTextSize());
+    }
+
+    // In One by One the slim list draws Compact rows whatever the style, so a change of row style
+    // there gives no row another height and leaves nothing waiting to place the selected row: the
+    // window need draw no frame for the change, and the next one, which can be the first step of
+    // the person's next scroll, would pull the list back to the selection. Scrolled to its end,
+    // away from the selection, the slim list stays there through the change and a frame drawn
+    // after it. Rows made up after review's two make the list long enough to leave the selection
+    // out of view.
+    void aRowStyleChosenInOneByOneLeavesTheSlimListWhereItIs() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        std::vector<subcheck_ffi::EntryView> more;
+        for (uint64_t id = 100; id < 200; ++id) {
+            more.push_back(rowOfTwelve(subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{{id}})));
+        }
+        QVERIFY(w.bridge.findings()->apply(subcheck_ffi::Splice{2, 0, more}));
+        QQuickItem *list = w.item("findings");
+        QVERIFY(list);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        // The switch's own placing of the selected row done first.
+        QTRY_VERIFY(!list->property("placing").toBool());
+        QTRY_VERIFY(list->property("contentHeight").toReal() > 2 * list->height());
+        QCOMPARE(w.bridge.selected(), 0);
+        const auto offset = [list] { return list->property("contentY").toReal(); };
+        // Whether any of the selected row lies inside the list.
+        const auto selectedInView = [&w, list] {
+            QQuickItem *row = w.delegate(0);
+            if (!row) {
+                return false;
+            }
+            const qreal top = row->mapToItem(list, QPointF(0, 0)).y();
+            return top + row->height() > 0 && top < list->height();
+        };
+        // The list let alone for longer than the window takes to lay a change out and place a
+        // row, so that a row placed after it would have moved the list.
+        const auto settled = [] { Shown::runUntil([] { return false; }, 300); };
+        const qreal end = list->property("originY").toReal() +
+                          list->property("contentHeight").toReal() - list->height();
+        list->setProperty("contentY", end);
+        settled();
+        QCOMPARE(offset(), end);
+        QVERIFY(!selectedInView());
+
+        QSignalSpy styled(&w.settings, &WindowSettings::rowStyleChanged);
+        QSignalSpy laidOut(w.window, &QQuickWindow::afterAnimating);
+        w.settings.setRowStyle(QStringLiteral("rich"));
+        QCOMPARE(styled.count(), 1);
+        // Read before any frame: armed, the list would be placed on the next frame, whenever it
+        // came.
+        QVERIFY(!list->property("placing").toBool());
+        // A frame the change did not ask for, as the person's next scroll would draw.
+        w.window->update();
+        QTRY_VERIFY(!laidOut.isEmpty());
+        settled();
+        QVERIFY2(qAbs(offset() - end) < 0.5,
+                 qPrintable(QStringLiteral("left at %1, the list at %2").arg(end).arg(offset())));
+        QVERIFY(!selectedInView());
+        QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
+        w.settings.setRowStyle(QStringLiteral("twoLines"));
+    }
+
+    // One by One is two columns: the slim list, as wide as the list's least the first time, and
+    // the details panel, which takes the rest of the window and holds the video at its one place,
+    // as in List. A drag of the handle between them sizes the slim list, kept for One by One and
+    // the next start, and leaves List's columns as they were.
+    void oneByOneIsTheSlimListAndTheDetailsPanel() {
+        QTemporaryDir kept;
+        QVERIFY(kept.isValid());
+        {
+            Shown w({media()}, kept.path());
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            QCOMPARE(w.window->size(), QSize(1280, 800));
+            QQuickItem *sidebar = w.item("sidebar");
+            QQuickItem *listColumn = w.item("listColumn");
+            QQuickItem *list = w.item("findings");
+            QQuickItem *details = w.item("details");
+            auto *container = qobject_cast<QQuickItem *>(w.find("videoContainer"));
+            QVERIFY(sidebar && listColumn && list && details && container);
+            const auto left = [](QQuickItem *of) { return of->mapToScene(QPointF(0, 0)).x(); };
+            const auto right = [](QQuickItem *of) {
+                return of->mapToScene(QPointF(of->width(), 0)).x();
+            };
+            const qreal handle = w.window->property("handleWidth").toReal();
+            QCOMPARE(handle, 1.0);
+            QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+            QTRY_VERIFY2(qAbs(listColumn->width() - 260) < 0.5,
+                         qPrintable(QString::number(listColumn->width())));
+            QTRY_VERIFY2(qAbs(left(details) - (right(listColumn) + handle)) < 0.5,
+                         qPrintable(QStringLiteral("the list ends at %1, the details start at %2")
+                                        .arg(right(listColumn))
+                                        .arg(left(details))));
+            QVERIFY2(qAbs(right(details) - w.window->width()) < 0.5,
+                     qPrintable(QString::number(right(details))));
+            QCOMPARE(container->parentItem(), w.item("videoSlot"));
+            QCOMPARE(container->property("window").value<QWindow *>(), w.videoWindow());
+            w.drag(listColumn, details, 40);
+            QTRY_VERIFY2(qAbs(listColumn->width() - 300) < 0.5,
+                         qPrintable(QString::number(listColumn->width())));
+            QCOMPARE(w.settings.listWidth(), 300);
+            QCOMPARE(w.settings.sidebarWidth(), 220);
+            QCOMPARE(w.settings.detailsWidth(), 480);
+            QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
+            QTRY_COMPARE(qRound(sidebar->width()), 220);
+            QTRY_COMPARE(qRound(details->width()), 480);
+            QTRY_COMPARE(qRound(list->width()), 578);
+            // Back in One by One, the slim list is as it was left; and so the next start finds it.
+            QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+            QTRY_VERIFY2(qAbs(listColumn->width() - 300) < 0.5,
+                         qPrintable(QString::number(listColumn->width())));
+        }
+        Shown w({media()}, kept.path());
+        QVERIFY(w.start());
+        QVERIFY(w.window->property("oneByOne").toBool());
+        QQuickItem *listColumn = w.item("listColumn");
+        QVERIFY(listColumn);
+        QTRY_VERIFY2(qAbs(listColumn->width() - 300) < 0.5,
+                     qPrintable(QString::number(listColumn->width())));
+    }
+
+    // A switch between List and One by One, either way, moves neither the video nor the keys, and
+    // asks review nothing, but for the video's own Follow: the video's window and its video are the
+    // same ones, held or out as they were; an open edit keeps its field, its words and the keys;
+    // the Find box keeps its words; the filter and the selection stay; a greyed episode's log stays
+    // in the finding's place; and under the fatal end's dialog the video's window stays let go and
+    // hidden. With the video opened, the switch to One by One opens the selected finding there, and
+    // the switch to List opens nothing; but not while a greyed episode's log shows, until a move
+    // ends it.
+    void aViewSwitchLeavesTheVideoAndTheKeysWhereTheyAre_data() {
+        QTest::addColumn<QString>("before");
+        for (const char *before : {"held", "out", "editing", "find words", "filtered", "greyed log",
+                                   "fatal", "opening", "greyed log, video open"}) {
+            QTest::newRow(before) << QString::fromLatin1(before);
+        }
+    }
+    void aViewSwitchLeavesTheVideoAndTheKeysWhereTheyAre() {
+        QFETCH(QString, before);
+        const bool fatal = before == "fatal";
+        const bool greyed = before.startsWith("greyed log");
+        Shown w(fatal    ? std::vector<std::string>{"no-such-run"}
+                : greyed ? std::vector<std::string>{clean(), media()}
+                         : std::vector<std::string>{media()});
+        QVERIFY(w.start());
+        if (fatal) {
+            QObject *dialog = w.find("fatal");
+            QVERIFY(dialog);
+            QTRY_VERIFY(dialog->property("opened").toBool());
+        } else {
+            QTRY_COMPARE(w.rows(), 2);
+        }
+        const QPointer<QQuickWindow> video = w.videoWindow();
+        const QPointer<QQuickItem> mpv = w.videoItem("video");
+        auto *container = qobject_cast<QQuickItem *>(w.find("videoContainer"));
+        QQuickItem *details = w.item("details");
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *findField = w.item("findField");
+        QVERIFY(video && mpv && container && details && field && findField);
+        // The window the keys are typed in: the pop-out, once it is out, which has them then.
+        QWindow *keys = w.window;
+        if (before == "out") {
+            QVERIFY(QMetaObject::invokeMethod(w.find("popOutVideo"), "trigger"));
+            QVERIFY(w.window->property("videoOut").toBool());
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(video));
+            keys = video;
+        } else if (before == "editing") {
+            QTest::keyClick(w.window, Qt::Key_E);
+            QTRY_VERIFY(field->hasActiveFocus());
+            typeIn(w, "x");
+        } else if (before == "find words") {
+            QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+            QTRY_VERIFY(findField->hasActiveFocus());
+            typeIn(w, "lake");
+            QTest::keyClick(w.window, Qt::Key_Escape);
+            QVERIFY(!findField->hasActiveFocus());
+        } else if (before == "filtered") {
+            QTest::keyClick(w.window, Qt::Key_F);
+            QTRY_COMPARE(w.find("heading")->property("text").toString(), "To Review · 4");
+            QTest::keyClick(w.window, Qt::Key_J);
+            QTRY_COMPARE(w.bridge.selected(), 1);
+        } else if (before == "opening") {
+            // The video is on once review has answered O's Play, as the Open it then hands the
+            // player says, which is still under way at the switch.
+            QSignalSpy opening(&w.player, &PlayerPort::openingChanged);
+            QTest::keyClick(w.window, Qt::Key_O);
+            QCOMPARE(w.last(), "Play");
+            QTRY_VERIFY(!opening.isEmpty());
+        } else if (greyed) {
+            if (before == "greyed log, video open") {
+                QTest::keyClick(w.window, Qt::Key_O);
+                QCOMPARE(w.last(), "Play");
+            }
+            QTRY_VERIFY(w.item("episode0") && w.item("episode1"));
+            QTRY_VERIFY(w.item("nowBlock")->isVisible());
+            w.click(w.item("episode0"));
+            QTRY_VERIFY(w.bridge.showingEpisode());
+        }
+        QString typed = QStringLiteral("x");
+        // What the switches and the keys between them send, which the end checks.
+        QStringList sent;
+        const qsizetype from = w.bridge.sent.size();
+        for (const bool toOneByOne : {true, false}) {
+            const QString layout = toOneByOne ? QStringLiteral("oneByOne") : QStringLiteral("list");
+            // Under the fatal end's dialog, which is modal, by the menu's item, as a menu bar
+            // outside the window could choose it.
+            if (fatal) {
+                QVERIFY(QMetaObject::invokeMethod(
+                    w.find(toOneByOne ? "layoutOneByOne" : "layoutList"), "trigger"));
+            } else {
+                QTest::keyClick(keys, toOneByOne ? Qt::Key_2 : Qt::Key_1, Qt::ControlModifier);
+            }
+            QCOMPARE(w.settings.layout(), layout);
+            QCOMPARE(w.window->property("oneByOne").toBool(), toOneByOne);
+            QVERIFY(video && mpv);
+            QCOMPARE(w.videoWindow(), video.data());
+            QCOMPARE(w.videoItem("video"), mpv.data());
+            if (before == "held") {
+                QCOMPARE(container->property("window").value<QWindow *>(), video.data());
+                QVERIFY(video->flags().testFlag(Qt::WindowDoesNotAcceptFocus));
+            } else if (before == "out") {
+                QCOMPARE(container->property("window").value<QWindow *>(), nullptr);
+                QVERIFY(video->isVisible());
+                QVERIFY(w.window->property("videoOut").toBool());
+                QQuickItem *decisions = w.item("decisions");
+                QVERIFY(decisions);
+                const auto top = [details, decisions] {
+                    return decisions->mapToItem(details, QPointF(0, 0)).y();
+                };
+                QTRY_VERIFY2(qAbs(top()) < 0.5, qPrintable(QString::number(top())));
+            } else if (before == "editing") {
+                QVERIFY(field->hasActiveFocus());
+                QVERIFY2(field->property("text").toString().endsWith(typed),
+                         qPrintable(field->property("text").toString()));
+                QVERIFY(w.bridge.editing());
+                QVERIFY(w.item("cancelButton")->isVisible());
+                QVERIFY(w.item("saveButton")->isVisible());
+                const char *next = toOneByOne ? "y" : "z";
+                typeIn(w, next);
+                typed += QLatin1String(next);
+                QVERIFY2(field->property("text").toString().endsWith(typed),
+                         qPrintable(field->property("text").toString()));
+            } else if (before == "find words") {
+                QCOMPARE(findField->property("text").toString(), "lake");
+                QVERIFY(!findField->hasActiveFocus());
+            } else if (before == "filtered") {
+                QCOMPARE(w.bridge.selected(), 1);
+                QCOMPARE(w.find("heading")->property("text").toString(), "To Review · 4");
+                QVERIFY(w.find("show1")->property("checked").toBool());
+            } else if (before == "greyed log") {
+                QVERIFY(w.bridge.showingEpisode());
+                QQuickItem *log = w.item("episodeLog");
+                QVERIFY(log && log->isVisible() && details->isAncestorOf(log));
+                QVERIFY(!w.item("nowBlock")->isVisible());
+            } else if (fatal) {
+                QCOMPARE(container->property("window").value<QWindow *>(), nullptr);
+                QVERIFY(!video->isVisible());
+            } else if (before == "opening") {
+                if (toOneByOne) {
+                    sent << "Follow";
+                    QCOMPARE(w.since(from), sent);
+                    QCOMPARE(container->property("window").value<QWindow *>(), video.data());
+                    QTRY_VERIFY(w.bridge.videoLoading());
+                } else {
+                    QCOMPARE(w.since(from), sent);
+                }
+            } else if (before == "greyed log, video open" && toOneByOne) {
+                QTest::qWait(300);
+                QCOMPARE(w.since(from), sent);
+                QVERIFY(w.bridge.showingEpisode());
+                QQuickItem *log = w.item("episodeLog");
+                QVERIFY(log && log->isVisible() && details->isAncestorOf(log));
+                // A move ends the log, and the finding it lands on opens.
+                QTest::keyClick(w.window, Qt::Key_J);
+                sent << "Move 1" << "Follow";
+                QTRY_COMPARE(w.since(from), sent);
+                QTRY_VERIFY(!w.bridge.showingEpisode());
+            } else if (before == "greyed log, video open") {
+                QCOMPARE(w.since(from), sent);
+            }
+        }
+        // Ended unsaved, so that the run is left as found; the video closed.
+        if (before == "editing") {
+            QTest::keyClick(w.window, Qt::Key_Escape);
+            sent << "CancelEdit";
+            QTRY_VERIFY(!w.bridge.editing());
+        }
+        if (before == "opening" || before == "greyed log, video open") {
+            QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+            sent << "ClosePlayer";
+        }
+        QVERIFY(video && mpv);
+        QCOMPARE(w.videoWindow(), video.data());
+        QCOMPARE(w.videoItem("video"), mpv.data());
+        QCOMPARE(w.since(from), sent);
+    }
+
+    // One by One's line is larger than List's, to read beside a large video: each block's line is
+    // 6 pt over the details size in One by One and 2 pt in List, and its label 2 pt under it in
+    // both, each line with room for two lines at its own font. An edit's field takes the line's
+    // font in One by One too.
+    void oneByOnesLineIsSixPointsAboveTheDetailsSize_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::newRow("the platform's size") << qreal(0);
+        QTest::newRow("14 pt") << qreal(14);
+        QTest::newRow("18 pt") << qreal(18);
+        QTest::newRow("24 pt") << qreal(24);
+    }
+    void oneByOnesLineIsSixPointsAboveTheDetailsSize() {
+        QFETCH(qreal, points);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setDetailsTextSize(points);
+        }
+        const qreal size = w.settings.detailsTextSize();
+        QQuickItem *now = w.item("nowBlock");
+        QQuickItem *fixed = w.item("fixedBlock");
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(now && fixed && field);
+        const auto font = [](QQuickItem *block, const char *name) {
+            return Shown::item(block, name)->property("font").value<QFont>();
+        };
+        // What keeps each block's line from `step` over the details size, its label from 2 under
+        // it, or its line from room for two lines at its own font, said; nothing once none does.
+        const auto offSizes = [&](qreal step) {
+            QStringList off;
+            for (QQuickItem *block : {now, fixed}) {
+                const QFont line = font(block, "blockLine");
+                const QFont label = font(block, "blockLabel");
+                const qreal room = 2 * std::ceil(QFontMetricsF(line).lineSpacing());
+                const qreal tall = Shown::item(block, "blockLine")->height();
+                if (line.pointSizeF() != size + step || label.pointSizeF() != size - 2 ||
+                    tall < room - 0.5) {
+                    off << QStringLiteral("%1: the line %2 pt, %3 tall for %4, the label %5 pt")
+                               .arg(block->objectName())
+                               .arg(line.pointSizeF())
+                               .arg(tall)
+                               .arg(room)
+                               .arg(label.pointSizeF());
+                }
+            }
+            return off.join(QStringLiteral("; "));
+        };
+        QTRY_VERIFY2(offSizes(2).isEmpty(), qPrintable(offSizes(2)));
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(offSizes(6).isEmpty(), qPrintable(offSizes(6)));
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        const QFont typed = field->property("font").value<QFont>();
+        QVERIFY2(typed == font(fixed, "blockLine"),
+                 qPrintable(QStringLiteral("the field %1 pt, the line %2 pt")
+                                .arg(typed.pointSizeF())
+                                .arg(font(fixed, "blockLine").pointSizeF())));
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+    }
+
+    // In One by One a row under the line says where the line is in the list, "2 of 6", counting the
+    // lines of open rows, between ‹ Previous at its left and Next › at its right, which step
+    // through the list as K and J do, a move to a click, two to a double-click, and are greyed at
+    // its ends. It lies in the details' view, under the block with the fix and above the banners
+    // and Why; its buttons take no focus, and its parts the window's size of text, as the row under
+    // the video does; a screen reader is told of the buttons as "Previous" and "Next". List has no
+    // such row. The rows opened are closed again, so that the run is left as found.
+    void theStepsRowSaysWhereTheLineIsAndStepsThroughTheList() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        // Another size for the details panel, so that the row is seen to take the window's.
+        w.settings.setDetailsTextSize(w.settings.windowTextSize() - 2);
+        QQuickItem *details = w.item("details");
+        QQuickItem *scroll = w.item("detailsScroll");
+        QQuickItem *steps = w.item("steps");
+        QQuickItem *previous = w.item("previousButton");
+        QQuickItem *position = w.item("position");
+        QQuickItem *next = w.item("nextButton");
+        QQuickItem *fixed = w.item("fixedBlock");
+        QQuickItem *banners = w.item("banners");
+        QQuickItem *reason = w.item("reason");
+        QVERIFY(details && scroll && steps && previous && position && next && fixed && banners &&
+                reason);
+        QVERIFY(!steps->isVisible());
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(steps->isVisible());
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        QVERIFY(details->isAncestorOf(steps));
+        QVERIFY(scroll->isAncestorOf(steps));
+        layOut(details);
+        const auto top = [](QQuickItem *of) { return of->mapToScene(QPointF(0, 0)).y(); };
+        QVERIFY2(
+            top(steps) >= top(fixed) + fixed->height() - 0.5,
+            qPrintable(QStringLiteral("the row starts at %1, the block with the fix ends at %2")
+                           .arg(top(steps))
+                           .arg(top(fixed) + fixed->height())));
+        QVERIFY(reason->isVisible());
+        for (QQuickItem *below : {banners, reason}) {
+            if (below->isVisible()) {
+                QVERIFY2(top(steps) + steps->height() <= top(below) + 0.5,
+                         qPrintable(QStringLiteral("the row ends at %1, %2 starts at %3")
+                                        .arg(top(steps) + steps->height())
+                                        .arg(below->objectName())
+                                        .arg(top(below))));
+            }
+        }
+        QCOMPARE(previous->property("text").toString(), "‹ Previous");
+        QCOMPARE(next->property("text").toString(), "Next ›");
+        for (const auto &[button, said] :
+             {std::pair{previous, "Previous"}, std::pair{next, "Next"}}) {
+            QCOMPARE(button->property("focusPolicy").value<Qt::FocusPolicy>(), Qt::NoFocus);
+            QAccessibleInterface *named = QAccessible::queryAccessibleInterface(button);
+            QVERIFY2(named, said);
+            QCOMPARE(named->text(QAccessible::Name), QString::fromLatin1(said));
+        }
+        for (QQuickItem *part : {steps, previous, position, next}) {
+            QVERIFY2(part->property("font").value<QFont>().pointSizeF() ==
+                         w.settings.windowTextSize(),
+                     qPrintable(part->objectName()));
+        }
+        const auto at = [position] { return position->property("text").toString(); };
+        QTRY_COMPARE(at(), "1 of 2");
+        QVERIFY(!previous->isEnabled());
+        QVERIFY(next->isEnabled());
+        QVERIFY(inDetailsView(w, steps));
+        qsizetype from = w.bridge.sent.size();
+        w.click(next);
+        QCOMPARE(w.since(from), QStringList{"Move 1"});
+        QTRY_COMPARE(at(), "2 of 2");
+        QVERIFY(!next->isEnabled());
+        QVERIFY(previous->isEnabled());
+        // The lines of the rows opened count, their members among them.
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTRY_COMPARE(at(), "2 of 4");
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 6);
+        QTRY_COMPARE(at(), "1 of 6");
+        w.click(next);
+        QTRY_COMPARE(at(), "2 of 6");
+        w.click(next);
+        QTRY_COMPARE(at(), "3 of 6");
+        QCOMPARE(QString::fromStdString(w.bridge.findings()->at(2)->label), "E02");
+        // Two clicks are two moves, as two presses of J are.
+        from = w.bridge.sent.size();
+        QTest::mouseDClick(w.window, Qt::LeftButton, {}, w.middle(next));
+        QCOMPARE(w.since(from), (QStringList{"Move 1", "Move 1"}));
+        QTRY_COMPARE(at(), "5 of 6");
+        QTest::keyClick(w.window, Qt::Key_End);
+        QTRY_COMPARE(at(), "6 of 6");
+        QVERIFY(!next->isEnabled());
+        QVERIFY(previous->isEnabled());
+        // The second row closed from its member, then the first.
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTest::keyClick(w.window, Qt::Key_Home);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 2);
+    }
+
+    // ‹ Previous and Next › wait while an edit is open, as a click beside the field would lose the
+    // words typed in it, and while Settings holds review's keys back, as review's keys do: greyed
+    // then, and back once each ends. A line with lines before and after it, the first row opened
+    // and its first member selected, so that both would step; the row is closed again after.
+    void theStepsWaitWhileAnEditOrSettingsIsOpen() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *previous = w.item("previousButton");
+        QQuickItem *next = w.item("nextButton");
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickWindow *sw = w.settingsWindow();
+        QVERIFY(previous && next && field && sw);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTRY_VERIFY(previous->isEnabled() && next->isEnabled());
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QVERIFY(!previous->isEnabled());
+        QVERIFY(!next->isEnabled());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+        QVERIFY(previous->isEnabled() && next->isEnabled());
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(sw->isVisible());
+        QVERIFY(!previous->isEnabled());
+        QVERIFY(!next->isEnabled());
+        QTest::keyClick(sw, Qt::Key_Escape);
+        QTRY_VERIFY(!sw->isVisible());
+        QVERIFY(previous->isEnabled() && next->isEnabled());
+        // The window manager gives the keys back to the window Settings was over, which offscreen
+        // has none to do.
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 2);
+    }
+
+    // In One by One a greyed episode's log shows in the main area, in the finding's place, the line
+    // and the row under it hidden with the finding; a move brings both back.
+    void aGreyedEpisodesLogInOneByOneHidesTheLineAndItsRow() {
+        Shown w({clean(), media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0") && w.item("episode1"));
+        QTRY_VERIFY(w.item("nowBlock")->isVisible());
+        QQuickItem *details = w.item("details");
+        QQuickItem *now = w.item("nowBlock");
+        QQuickItem *steps = w.item("steps");
+        QQuickItem *log = w.item("episodeLog");
+        QVERIFY(details && now && steps && log);
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(w.window->property("oneByOne").toBool());
+        QTRY_VERIFY(log->isVisible());
+        QVERIFY(details->isAncestorOf(log));
+        QVERIFY(!now->isVisible());
+        QVERIFY(!steps->isVisible());
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_VERIFY(now->isVisible());
+        QTRY_VERIFY(steps->isVisible());
+    }
+
+    // In One by One, once Show in Video has opened the video, every move of the selection opens
+    // the finding it lands on: J and K, ‹ Previous, a click on a row, a decision or an undo that
+    // moves review on, and a filter that hides the selected row each send their action, then,
+    // with review's answer, review's Follow. Nothing follows before the video is opened, nor
+    // once it is closed, nor in List, where the video stays where O left it; the switch to One by
+    // One with the video open opens the selected finding. Every decision is taken back, so that
+    // the run is left as found.
+    void inOneByOneTheVideoFollowsEveryMoveOnceOpened() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QObject *heading = w.find("heading");
+        QObject *accept = w.find("accept");
+        QQuickItem *previous = w.item("previousButton");
+        QVERIFY(heading && accept && previous);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+
+        // Before the video is opened, a move is a move alone.
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QString off = notSentAlone(w, from, {"Move 1"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        off = notSentAlone(w, from, {"Move -1"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O);
+        QCOMPARE(w.since(from), QStringList{"Play"});
+
+        // What keeps `step` from sending `actions` alone, the Follow with review's answer among
+        // them, said; nothing once it does.
+        const auto follows = [&w](const std::function<void()> &step, const QStringList &actions) {
+            const qsizetype before = w.bridge.sent.size();
+            step();
+            return notSentAlone(w, before, actions);
+        };
+        const auto key = [&w](Qt::Key pressed) {
+            return [&w, pressed] { QTest::keyClick(w.window, pressed); };
+        };
+        off = follows(key(Qt::Key_J), {"Move 1", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("J: " + off));
+        QCOMPARE(w.bridge.selected(), 1);
+        QTRY_VERIFY(previous->isEnabled());
+        off = follows([&w, previous] { w.click(previous); }, {"Move -1", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("‹ Previous: " + off));
+        QCOMPARE(w.bridge.selected(), 0);
+        QTRY_VERIFY(w.delegate(1));
+        off = follows([&w] { w.click(w.delegate(1)); }, {selecting(w, 1), "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("a click on the second row: " + off));
+        QCOMPARE(w.bridge.selected(), 1);
+        off = follows(key(Qt::Key_K), {"Move -1", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("K: " + off));
+        QCOMPARE(w.bridge.selected(), 0);
+        // Review moves on from the decided row, and an undo goes back to it.
+        QTRY_VERIFY(accept->property("enabled").toBool());
+        off = follows(key(Qt::Key_A), {"Accept", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("A: " + off));
+        QCOMPARE(w.bridge.selected(), 1);
+        off = follows(key(Qt::Key_U), {"Undo", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("U: " + off));
+        QCOMPARE(w.bridge.selected(), 0);
+        QCOMPARE(w.decision(0), "To review");
+        QTRY_VERIFY(accept->property("enabled").toBool());
+        off = follows(key(Qt::Key_A), {"Accept", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("A again: " + off));
+        off = follows(key(Qt::Key_K), {"Move -1", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("K to the accepted row: " + off));
+        QCOMPARE(w.decision(0), "Accepted");
+        // To Review hides the accepted row, and review selects the other.
+        off = follows(key(Qt::Key_F), {"SetFilter Pending", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable("F: " + off));
+        QCOMPARE(w.rows(), 1);
+        // Back to All, and the decision taken back; what follows on the way is not checked.
+        for (const char *after : {"Accepted · 2", "Rejected · 0", "All Findings · 4"}) {
+            QTest::keyClick(w.window, Qt::Key_F);
+            QTRY_COMPARE(heading->property("text").toString(), after);
+        }
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(0), "To review");
+        QTRY_COMPARE(w.bridge.selected(), 0);
+
+        // Closed, a move is a move alone again.
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        QCOMPARE(w.since(from), QStringList{"ClosePlayer"});
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        off = notSentAlone(w, from, {"Move 1"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+
+        // In List the video stays where O left it; the switch back opens the selected finding.
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
+        QCOMPARE(w.since(from), QStringList());
+        QTest::keyClick(w.window, Qt::Key_O);
+        QCOMPARE(w.since(from), QStringList{"Play"});
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        off = notSentAlone(w, from, {"Move -1"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QCOMPARE(w.since(from), QStringList{"Follow"});
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        QCOMPARE(w.since(from), (QStringList{"Follow", "ClosePlayer"}));
+        QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
+        QCOMPARE(w.decision(0), "To review");
+        QCOMPARE(w.decision(1), "To review");
+    }
+
+    // In One by One, a move with the video open onto a finding of another episode loads that
+    // episode's file, and the video shows that it loads, as Show in Video does, until Close Video.
+    // On a fake mpv in the pane's place, which the test answers as mpv would, and made first, as
+    // the window's end stops it; the second file's load is left to land, as on a slow share.
+    void aFollowIntoAnotherEpisodeShowsTheArc() {
+        FakeMpv fake;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QQuickItem *loading = w.videoItem("videoLoading");
+        QVERIFY(mpv && loading);
+        w.player.attach(&fake);
+        w.player.ready();
+        const QString e01 = QString::fromStdString(w.bridge.findings()->at(0)->file);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        // The first row's members: E01's finding, then E02's.
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QCOMPARE(QString::fromStdString(w.bridge.findings()->at(2)->label), "E02");
+        const QString e02 = QString::fromStdString(w.bridge.findings()->at(2)->file);
+        QTest::keyClick(w.window, Qt::Key_O);
+        QTRY_COMPARE(fake.last(), "get path");
+        QCOMPARE(answeredUpToTheLoad(fake, w.player, e01), QString());
+        w.player.restarted();
+        mpv->heard(QStringLiteral("vo-configured"), true);
+        QTRY_VERIFY(!w.bridge.videoLoading());
+
+        QTRY_VERIFY(w.delegate(2));
+        const QString select = selecting(w, 2);
+        const qsizetype from = w.bridge.sent.size();
+        w.click(w.delegate(2));
+        QTRY_COMPARE(w.since(from), (QStringList{select, "Follow"}));
+        QTRY_COMPARE(fake.last(), "get path");
+        QCOMPARE(answeredUpToTheLoad(fake, w.player, e02, e01), QString());
+        QTRY_VERIFY(w.bridge.videoLoading() && loading->property("running").toBool());
+        QVERIFY(w.player.opening());
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        QTRY_COMPARE(fake.last(), "get path");
+        fake.answer(w.player, e02);
+        QCOMPARE(fake.last(), "stop");
+        fake.answer(w.player);
+        QTRY_VERIFY(!w.bridge.videoLoading());
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 2);
+    }
+
+    // The switch to One by One while an edit is open opens nothing, though the video is open: the
+    // field keeps its keys and the words typed in it, and the status line review's message. Once
+    // the edit ends, a move opens the finding it lands on.
+    void theSwitchToOneByOneDuringAnEditOpensNothing() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *save = w.item("saveButton");
+        QVERIFY(field && save);
+        QTest::keyClick(w.window, Qt::Key_O);
+        QCOMPARE(w.last(), "Play");
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        field->setProperty("text", QString());
+        w.click(save);
+        QTRY_COMPARE(w.bridge.statusLine(), "The wording cannot be empty");
+        for (const char key : {'k', 'e', 'p', 't'}) {
+            QTest::keyClick(w.window, key);
+        }
+        QCOMPARE(field->property("text").toString(), "kept");
+
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        QTest::qWait(300);
+        QCOMPARE(w.since(from), QStringList());
+        QVERIFY(w.bridge.editing());
+        QVERIFY(field->isVisible());
+        QVERIFY(field->hasActiveFocus());
+        QCOMPARE(field->property("text").toString(), "kept");
+        QCOMPARE(w.bridge.statusLine(), "The wording cannot be empty");
+
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_J);
+        const QString off = notSentAlone(w, from, {"Move 1", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+        QCOMPARE(w.bridge.selected(), 1);
+    }
+
+    // In One by One, keys pressed faster than review answers them leave the video on the finding
+    // selected, or closed: A then O, where review takes the Play as the A's write is under way and
+    // moves on as it lands, follows that move, or opens where the write has moved it; O, J and E,
+    // the J's Follow sent with review's answer to the J, opens J's finding though the edit opens
+    // after it; and O, then Close Video before the O's Open, then O with nothing in the list,
+    // which opens nothing, leave the video closed, a move a move alone. The decision is taken
+    // back, so that the run is left as found.
+    void quickKeysInOneByOneLeaveTheVideoOnTheSelectedFindingOrClosed() {
+        // Each Open review hands the player, in order; declared before the window, whose bridge
+        // writes it, so that it outlives it.
+        std::vector<subcheck_ffi::Moment> opens;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QObject *accept = w.find("accept");
+        QObject *heading = w.find("heading");
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(accept && heading && field);
+        connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                [&opens](const subcheck_ffi::Event &event) {
+                    const auto *player =
+                        std::get_if<subcheck_ffi::Event::kPlayer>(&event.get_variant());
+                    const auto *open = player ? std::get_if<subcheck_ffi::PlayerCommand::kOpen>(
+                                                    &player->v1.get_variant())
+                                              : nullptr;
+                    if (open) {
+                        opens.push_back(open->moment);
+                    }
+                });
+        // What keeps the last Open handed to the player, once review has gone quiet, from being the
+        // moment O opens on the finding selected, said; nothing once it is. O's own Open is waited
+        // for, and compared.
+        const auto onTheSelected = [&w, &opens] {
+            untilReviewQuiet(w);
+            if (opens.empty()) {
+                return QStringLiteral("no Open was handed over");
+            }
+            const subcheck_ffi::Moment shown = opens.back();
+            const std::size_t before = opens.size();
+            QTest::keyClick(w.window, Qt::Key_O);
+            if (!QTest::qWaitFor([&opens, before] { return opens.size() > before; })) {
+                return QStringLiteral("O opened nothing");
+            }
+            const subcheck_ffi::Moment &own = opens.back();
+            if (shown.file == own.file && shown.start_us == own.start_us) {
+                return QString();
+            }
+            return QStringLiteral("the video is at %1 µs of %2; O opens %3 µs of %4")
+                .arg(shown.start_us)
+                .arg(QString::fromStdString(shown.file))
+                .arg(own.start_us)
+                .arg(QString::fromStdString(own.file));
+        };
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+
+        // Review's Follow goes out once review has moved on, should it take the Play first; or the
+        // Play opens the finding the write has moved to.
+        QTRY_VERIFY(accept->property("enabled").toBool());
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTest::keyClick(w.window, Qt::Key_O);
+        untilReviewQuiet(w);
+        QCOMPARE(w.bridge.selected(), 1);
+        const QStringList quick = w.since(from);
+        QVERIFY2(quick == (QStringList{"Accept", "Play", "Follow"}) ||
+                     quick == (QStringList{"Accept", "Play"}),
+                 qPrintable(quick.join(" | ")));
+        QCOMPARE(onTheSelected(), QString());
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(0), "To review");
+        QTRY_COMPARE(w.bridge.selected(), 0);
+
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        untilReviewQuiet(w);
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O);
+        QTest::keyClick(w.window, Qt::Key_J);
+        QString off = notSentAlone(w, from, {"Play", "Move 1", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+        QCOMPARE(w.bridge.selected(), 1);
+        QCOMPARE(onTheSelected(), QString());
+
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        untilReviewQuiet(w);
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O);
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        for (const char *after : {"To Review · 4", "Accepted · 0", "Rejected · 0"}) {
+            QTest::keyClick(w.window, Qt::Key_F);
+            QTRY_COMPARE(heading->property("text").toString(), after);
+        }
+        QCOMPARE(w.bridge.selected(), -1);
+        QTest::keyClick(w.window, Qt::Key_O);
+        QTest::keyClick(w.window, Qt::Key_F);
+        QTRY_COMPARE(heading->property("text").toString(), "All Findings · 4");
+        QTRY_VERIFY(w.bridge.selected() >= 0);
+        QTest::keyClick(w.window, Qt::Key_J);
+        untilReviewQuiet(w);
+        QCOMPARE(w.since(from),
+                 (QStringList{"Play", "ClosePlayer", "SetFilter Pending", "SetFilter Accepted",
+                              "SetFilter Rejected", "Play", "SetFilter All", "Move 1"}));
+        QCOMPARE(w.decision(0), "To review");
+        QCOMPARE(w.decision(1), "To review");
+    }
+
+    // In One by One, the message of a decision that moves review on, and of an undo, stays on the
+    // status line while the video follows: the follow's open says neither that it opens nor that it
+    // has, though the video moves to the finding review lands on, whose file the player is asked to
+    // load; Show in Video's own open says that it has. On a fake mpv in the pane's place, which the
+    // test answers as mpv would, and made first, as the window's end stops it. The decision is
+    // taken back, so that the run is left as found.
+    void aDecisionsOrAnUndosMessageStaysWhileTheVideoFollows() {
+        FakeMpv fake;
+        int reports = 0;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QObject *accept = w.find("accept");
+        QVERIFY(mpv && accept);
+        connect(&w.player, &PlayerPort::reported, this,
+                [&reports](const subcheck_ffi::PlayerReport &) { ++reports; });
+        w.player.attach(&fake);
+        w.player.ready();
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        // The Open the player has been handed answered as mpv would, up to its load of the selected
+        // finding's file, which then lands and is reported, and review given a moment to take the
+        // report: what went otherwise, said; nothing once it did.
+        const auto lands = [&w, &fake, &reports, mpv] {
+            const int before = reports;
+            if (!QTest::qWaitFor([&fake] { return fake.last() == "get path"; })) {
+                return QStringLiteral("no Open asked of the player: %1").arg(fake.last());
+            }
+            const QString file =
+                QString::fromStdString(w.bridge.findings()->at(w.bridge.selected())->file);
+            if (const QString off = answeredUpToTheLoad(fake, w.player, file); !off.isEmpty()) {
+                return off;
+            }
+            w.player.restarted();
+            mpv->heard(QStringLiteral("vo-configured"), true);
+            if (!QTest::qWaitFor([&reports, before] { return reports > before; })) {
+                return QStringLiteral("the load of %1 was not reported").arg(file);
+            }
+            QTest::qWait(300);
+            return QString();
+        };
+
+        QTest::keyClick(w.window, Qt::Key_O);
+        QCOMPARE(w.last(), "Play");
+        QCOMPARE(lands(), QString());
+        QTRY_COMPARE(w.bridge.statusLine(), "Showing it, paused");
+
+        QTRY_VERIFY(accept->property("enabled").toBool());
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_VERIFY2(w.bridge.statusLine().startsWith("Accepted "),
+                     qPrintable(w.bridge.statusLine()));
+        const QString decided = w.bridge.statusLine();
+        QCOMPARE(lands(), QString());
+        QCOMPARE(w.bridge.statusLine(), decided);
+        QCOMPARE(w.since(from), (QStringList{"Accept", "Follow"}));
+        QCOMPARE(w.bridge.selected(), 1);
+
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_VERIFY2(w.bridge.statusLine().startsWith("Undone: "),
+                     qPrintable(w.bridge.statusLine()));
+        const QString undone = w.bridge.statusLine();
+        QCOMPARE(lands(), QString());
+        QCOMPARE(w.bridge.statusLine(), undone);
+        QCOMPARE(w.since(from), (QStringList{"Undo", "Follow"}));
+        QCOMPARE(w.bridge.selected(), 0);
+        QCOMPARE(w.decision(0), "To review");
+
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        QTRY_COMPARE(fake.last(), "get path");
+        fake.answer(w.player, QString::fromStdString(w.bridge.findings()->at(0)->file));
+        QCOMPARE(fake.last(), "stop");
+        fake.answer(w.player);
+        QTRY_COMPARE(w.bridge.statusLine(), "Video closed");
+    }
+
+    // In One by One under To Review, the last decision empties the list: review selects nothing,
+    // the row under the line hides with the finding, and nothing is opened. Both decisions are
+    // taken back, so that the run is left as found.
+    void theLastDecisionUnderToReviewOpensNothing() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QObject *heading = w.find("heading");
+        QObject *accept = w.find("accept");
+        QQuickItem *steps = w.item("steps");
+        QVERIFY(heading && accept && steps);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(steps->isVisible());
+        QTest::keyClick(w.window, Qt::Key_F);
+        QTRY_COMPARE(heading->property("text").toString(), "To Review · 4");
+        QTest::keyClick(w.window, Qt::Key_O);
+        QCOMPARE(w.last(), "Play");
+        QTRY_VERIFY(accept->property("enabled").toBool());
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_A);
+        const QString off = notSentAlone(w, from, {"Accept", "Follow"});
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+        QCOMPARE(w.rows(), 1);
+        QTRY_VERIFY(accept->property("enabled").toBool());
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.rows(), 0);
+        QTRY_VERIFY(!steps->isVisible());
+        QCOMPARE(w.bridge.selected(), -1);
+        QTest::qWait(300);
+        QCOMPARE(w.since(from), QStringList{"Accept"});
+        QCOMPARE(w.last(), "Accept");
+
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.rows(), 1);
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.rows(), 2);
+        for (const char *after : {"Accepted · 0", "Rejected · 0", "All Findings · 4"}) {
+            QTest::keyClick(w.window, Qt::Key_F);
+            QTRY_COMPARE(heading->property("text").toString(), after);
+        }
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
+        QCOMPARE(w.last(), "ClosePlayer");
+        QTRY_COMPARE(w.decision(0), "To review");
+        QCOMPARE(w.decision(1), "To review");
+    }
+
+    // In One by One the row under the line and the video above it stay put from one finding to the
+    // next and back, at the platform's size of text and the largest, and once a finding is saved
+    // with a wording of its own, whose block's label is the longer: the room under the video is
+    // counted from what each block can hold, not from what it shows. The decision is undone, so
+    // that the run is left as found.
+    void theRowUnderTheLineAndTheVideoStayPutFromFindingToFinding_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::newRow("the platform's size") << qreal(0);
+        QTest::newRow("24 pt") << qreal(24);
+    }
+    void theRowUnderTheLineAndTheVideoStayPutFromFindingToFinding() {
+        QFETCH(qreal, points);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setDetailsTextSize(points);
+        }
+        QQuickItem *details = w.item("details");
+        QQuickItem *steps = w.item("steps");
+        QQuickItem *slot = w.item("videoSlot");
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *save = w.item("saveButton");
+        QVERIFY(details && steps && slot && field && save);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(steps->isVisible());
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        const auto sceneY = [steps] { return steps->mapToScene(QPointF(0, 0)).y(); };
+        layOut(details);
+        const qreal y = sceneY();
+        const qreal tall = slot->height();
+        // What has moved since, said; nothing while all is where it was.
+        const auto moved = [&] {
+            layOut(details);
+            QStringList off;
+            if (qAbs(sceneY() - y) > 0.5) {
+                off << QStringLiteral("the row is at %1, was at %2").arg(sceneY()).arg(y);
+            }
+            if (qAbs(slot->height() - tall) > 0.5) {
+                off << QStringLiteral("the video's place is %1 tall, was %2")
+                           .arg(slot->height())
+                           .arg(tall);
+            }
+            return off.join(QStringLiteral("; "));
+        };
+        const QString first = w.bridge.detail()->place();
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_VERIFY(w.bridge.detail()->place() != first);
+        QVERIFY2(moved().isEmpty(), qPrintable(moved()));
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(w.bridge.detail()->place(), first);
+        QVERIFY2(moved().isEmpty(), qPrintable(moved()));
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        typeIn(w, "x");
+        QTRY_VERIFY(save->isVisible());
+        w.click(save);
+        QTRY_COMPARE(w.decision(0), "Accepted");
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTRY_COMPARE(Shown::text(w.item("fixedBlock"), "blockLabel"), "+ With your wording");
+        // Read before the undo, checked after, so that a failed check still leaves the run as
+        // found.
+        const QString off = moved();
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(0), "To review");
+        QVERIFY2(off.isEmpty(), qPrintable(off));
+    }
+
+    // In One by One the video leaves room under it for the row under the video, the finding's kind,
+    // both blocks with their two lines and the row under the line, which then ends above the
+    // details' sideways scroll bar; never taller than 16:9 at the panel's width with its bar under
+    // it, and never shorter than the window's least size gives it, where the rest scrolls and the
+    // row under the video stays whole in the panel. The room is counted exactly: beyond what is
+    // laid out, it holds only what each block's label leaves of the lines it is counted at and
+    // what the state's glyph shown leaves of the tallest of them.
+    void oneByOnesVideoLeavesRoomForTheLineAndItsRow_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::addColumn<int>("height");
+        for (const auto &[name, points] : {std::pair{"the platform's size", 0.0},
+                                           std::pair{"14 pt", 14.0}, std::pair{"24 pt", 24.0}}) {
+            for (const int height : {800, 1000}) {
+                QTest::addRow("%s, 1280x%d", name, height) << qreal(points) << height;
+            }
+        }
+    }
+    void oneByOnesVideoLeavesRoomForTheLineAndItsRow() {
+        QFETCH(qreal, points);
+        QFETCH(int, height);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+            w.settings.setDetailsTextSize(points);
+        }
+        QQuickItem *details = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *scroll = w.item("detailsScroll");
+        QQuickItem *slot = w.item("videoSlot");
+        QQuickItem *steps = w.item("steps");
+        QQuickItem *now = w.item("nowBlock");
+        QQuickItem *fixed = w.item("fixedBlock");
+        QQuickItem *bar = w.videoItem("controlBar");
+        QQuickItem *sideways = detailsBar(w, Qt::Horizontal);
+        QVERIFY(details && decisions && scroll && slot && steps && now && fixed && bar && sideways);
+        w.window->resize(1280, height);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(steps->isVisible());
+        detailsView(w)->setProperty("contentY", 0);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        layOut(details);
+        const qreal whole = slot->width() * 9 / 16 + bar->height();
+        const qreal least = details->property("videoLeastHeight").toReal();
+        const qreal room = details->property("roomUnderVideo").toReal();
+        const qreal left = details->height() - room;
+        const QString sizes =
+            QStringLiteral("the place %1 tall, 16:9 with the bar %2, the least %3, "
+                           "the panel %4 tall with room %5 under the video")
+                .arg(slot->height())
+                .arg(whole)
+                .arg(least)
+                .arg(details->height())
+                .arg(room);
+        QVERIFY2(qAbs(slot->height() - std::max(least, std::min(whole, left))) <= 1,
+                 qPrintable(sizes));
+        const auto sceneY = [](QQuickItem *of, qreal y) {
+            return of->mapToScene(QPointF(0, y)).y();
+        };
+        const qreal foot = sceneY(steps, steps->height());
+        const qreal barTop = sceneY(sideways, 0);
+        if (left >= least) {
+            QVERIFY2(
+                inDetailsView(w, steps) && foot <= barTop + 0.5,
+                qPrintable(QStringLiteral("the row ends at %1, the sideways bar starts at %2; %3")
+                               .arg(foot)
+                               .arg(barTop)
+                               .arg(sizes)));
+            QVERIFY2(slot->height() <= whole + 0.5, qPrintable(sizes));
+        } else {
+            QVERIFY2(qAbs(slot->height() - least) <= 1, qPrintable(sizes));
+            const qreal top = decisions->mapToItem(details, QPointF(0, 0)).y();
+            QVERIFY2(top >= -0.5 && top + decisions->height() <= details->height() + 0.5,
+                     qPrintable(QStringLiteral("the row under the video at %1, %2 tall; %3")
+                                    .arg(top)
+                                    .arg(decisions->height())
+                                    .arg(sizes)));
+        }
+        // How much more room a block is counted than it takes, and the kind's row, counted as tall
+        // as the tallest of the state's glyphs, which a font can lack and draw from a taller
+        // fallback, and as the badge.
+        const auto spare = [](QQuickItem *block) {
+            return block->property("leastHeight").toReal() - block->height();
+        };
+        const qreal kindSpare = std::max(w.item("detailKind")->parentItem()->implicitHeight(),
+                                         w.item("stateGlyphs")->implicitHeight()) -
+                                w.item("kindRow")->height();
+        const qreal slack = spare(now) + spare(fixed) + kindSpare;
+        const qreal beyond = room - (foot - sceneY(decisions, 0)) -
+                             scroll->property("bottomPadding").toReal() - sideways->height();
+        QVERIFY2(qAbs(beyond - slack) <= 1,
+                 qPrintable(QStringLiteral("the room holds %1 beyond what is laid out; the blocks "
+                                           "are counted %2 and %3 more than they take, the kind's "
+                                           "row %4")
+                                .arg(beyond)
+                                .arg(spare(now))
+                                .arg(spare(fixed))
+                                .arg(kindSpare)));
+        if (points == 0) {
+            QVERIFY2(qAbs(spare(now)) < 0.5 && qAbs(spare(fixed)) < 0.5,
+                     qPrintable(QStringLiteral("the blocks are counted %1 and %2 more than they "
+                                               "take")
+                                    .arg(spare(now))
+                                    .arg(spare(fixed))));
+            QVERIFY2(slot->height() > least, qPrintable(sizes));
+        }
+        if (slot->height() > least + 0.5 && slot->height() < whole - 0.5) {
+            QVERIFY2(qAbs(barTop - foot - slack) <= 1,
+                     qPrintable(QStringLiteral("the row ends at %1, the sideways bar starts at %2, "
+                                               "the room counted %3 more than is laid out; %4")
+                                    .arg(foot)
+                                    .arg(barTop)
+                                    .arg(slack)
+                                    .arg(sizes)));
+        }
+    }
+
+    // At the window's least size One by One shows what List does there: the row under the video
+    // whole and the first line of what is in the subtitles now, at One by One's larger line, under
+    // the video at its least height, at each size of the window's text with the details' at the
+    // largest. Its least width is List's, so that a switch never resizes the window; its least
+    // height no less than List's, as its first line is the larger.
+    void oneByOnesLeastSizeShowsTheDecisionsAndTheFirstLine_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::newRow("the platform's size") << qreal(0);
+        QTest::newRow("14 pt") << qreal(14);
+        QTest::newRow("18 pt") << qreal(18);
+        QTest::newRow("24 pt") << qreal(24);
+    }
+    void oneByOnesLeastSizeShowsTheDecisionsAndTheFirstLine() {
+        QFETCH(qreal, points);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+        }
+        w.settings.setDetailsTextSize(24);
+        QQuickItem *details = w.item("details");
+        QQuickItem *slot = w.item("videoSlot");
+        QQuickItem *steps = w.item("steps");
+        QVERIFY(details && slot && steps);
+        toTheLeastWidth(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
+        const int leastWidth = w.window->minimumWidth();
+        const int leastHeight = w.window->minimumHeight();
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(steps->isVisible());
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
+        QCOMPARE(w.window->minimumWidth(), leastWidth);
+        QVERIFY2(w.window->minimumHeight() >= leastHeight,
+                 qPrintable(QStringLiteral("One by One's least height %1, List's %2")
+                                .arg(w.window->minimumHeight())
+                                .arg(leastHeight)));
+        const qreal least = details->property("videoLeastHeight").toReal();
+        QVERIFY2(qAbs(slot->height() - least) <= 1,
+                 qPrintable(QStringLiteral("the video's place is %1 tall, its least %2")
+                                .arg(slot->height())
+                                .arg(least)));
+    }
+
+    // The details panel's least width keeps One by One's row under the line whole, in List too, so
+    // that a switch never widens the window: ‹ Previous, room for the widest count it keeps and
+    // Next ›, with the column's margins, the view's upright scroll bar and its frame, at each size
+    // of the window's text, which the row takes. At the panel's least, the last of six lines
+    // selected, each part is at least its own width, left to right, none over another or the bar's
+    // place. The rows opened are closed again, so that the run is left as found.
+    void theDetailsLeastWidthKeepsTheRowUnderTheLineWhole_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::newRow("the platform's size") << qreal(0);
+        QTest::newRow("14 pt") << qreal(14);
+        QTest::newRow("18 pt") << qreal(18);
+        QTest::newRow("24 pt") << qreal(24);
+    }
+    void theDetailsLeastWidthKeepsTheRowUnderTheLineWhole() {
+        QFETCH(qreal, points);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+        }
+        QQuickItem *details = w.item("details");
+        QQuickItem *scroll = w.item("detailsScroll");
+        QQuickItem *steps = w.item("steps");
+        QQuickItem *previous = w.item("previousButton");
+        QQuickItem *position = w.item("position");
+        QQuickItem *next = w.item("nextButton");
+        QQuickItem *upright = detailsBar(w, Qt::Vertical);
+        QVERIFY(details && scroll && steps && previous && position && next && upright);
+        const auto room = [steps, scroll, upright] {
+            return steps->property("leastWidth").toReal() + 16 + upright->width() +
+                   scroll->property("framePadding").toReal();
+        };
+        QTRY_VERIFY2(details->property("leastWidth").toReal() >= room() - 0.5,
+                     qPrintable(QStringLiteral("the panel's least is %1, the row needs %2")
+                                    .arg(details->property("leastWidth").toReal())
+                                    .arg(room())));
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        toTheLeastWidth(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        detailsToTheirLeast(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTest::keyClick(w.window, Qt::Key_End);
+        QTRY_COMPARE(w.bridge.selected(), 3);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 6);
+        QTest::keyClick(w.window, Qt::Key_End);
+        QTRY_COMPARE(position->property("text").toString(), "6 of 6");
+        layOut(details);
+        const auto left = [](QQuickItem *of) { return of->mapToScene(QPointF(0, 0)).x(); };
+        const auto right = [&left](QQuickItem *of) { return left(of) + of->width(); };
+        QStringList off;
+        for (QQuickItem *part : {previous, position, next}) {
+            if (part->width() < part->implicitWidth() - 0.5) {
+                off << QStringLiteral("%1 is %2 wide of %3")
+                           .arg(part->objectName())
+                           .arg(part->width())
+                           .arg(part->implicitWidth());
+            }
+        }
+        if (left(previous) < left(details) - 0.5 || right(previous) > left(position) + 0.5 ||
+            right(position) > left(next) + 0.5 ||
+            right(next) > right(details) - upright->width() + 0.5) {
+            off << QStringLiteral("‹ Previous %1 to %2, the count %3 to %4, Next › %5 to %6 in a "
+                                  "panel %7 to %8 with a bar %9 wide")
+                       .arg(left(previous))
+                       .arg(right(previous))
+                       .arg(left(position))
+                       .arg(right(position))
+                       .arg(left(next))
+                       .arg(right(next))
+                       .arg(left(details))
+                       .arg(right(details))
+                       .arg(upright->width());
+        }
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTest::keyClick(w.window, Qt::Key_Home);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 2);
+        QVERIFY2(off.isEmpty(), qPrintable(off.join(QStringLiteral("; "))));
+    }
+
+    // In One by One, Pop Out takes the video out as in List: its place goes and the row under the
+    // video is the panel's first, the row under the line still there; the pop-out's keys are the
+    // window's, J, Ctrl+1 and Ctrl+2 among them, a switch leaving the video out; and Ctrl+W typed
+    // in it puts the same window, with the same video, back in its place.
+    void popOutAndPopInInOneByOne() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        const QPointer<QQuickWindow> video = w.videoWindow();
+        const QPointer<QQuickItem> mpv = w.videoItem("video");
+        auto *container = qobject_cast<QQuickItem *>(w.find("videoContainer"));
+        QQuickItem *slot = w.item("videoSlot");
+        QQuickItem *details = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *steps = w.item("steps");
+        QObject *popOut = w.find("popOutVideo");
+        QVERIFY(video && mpv && container && slot && details && decisions && steps && popOut);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(steps->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+        QCOMPARE(container->property("window").value<QWindow *>(), nullptr);
+        QTRY_VERIFY(!slot->isVisible());
+        const auto top = [details, decisions] {
+            return decisions->mapToItem(details, QPointF(0, 0)).y();
+        };
+        QTRY_VERIFY2(qAbs(top()) < 0.5, qPrintable(QString::number(top())));
+        QVERIFY(steps->isVisible());
+        video->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(video));
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(video, Qt::Key_J);
+        QCOMPARE(w.since(from), QStringList{"Move 1"});
+        QTest::keyClick(video, Qt::Key_1, Qt::ControlModifier);
+        QCOMPARE(w.settings.layout(), "list");
+        QVERIFY(w.window->property("videoOut").toBool());
+        QTest::keyClick(video, Qt::Key_2, Qt::ControlModifier);
+        QCOMPARE(w.settings.layout(), "oneByOne");
+        QVERIFY(w.window->property("videoOut").toBool());
+        QTest::keyClick(video, Qt::Key_W, Qt::ControlModifier);
+        QVERIFY(video && mpv);
+        QCOMPARE(container->property("window").value<QWindow *>(), video.data());
+        QTRY_VERIFY(slot->isVisible());
+        QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+        QCOMPARE(w.videoItem("video"), mpv.data());
+    }
+
     // A drag of one column's edge at a narrow window keeps that column's width and leaves the
     // other's as the person last chose it, though the window squeezes it for now: widened again,
     // each column has its own.
@@ -9522,11 +11621,12 @@ Window {
             return of->property("font").value<QFont>().pointSizeF();
         };
         QQuickItem *panel = w.item("details");
-        const QList<QObject *> windowParts = {w.item("title"),        w.item("rejectButton"),
-                                              w.item("acceptButton"), w.item("cancelButton"),
-                                              w.item("saveButton"),   w.item("undoButton"),
-                                              w.find("statusLine"),   w.item("episode0"),
-                                              w.menu("&File"),        w.settingsWindow()};
+        const QList<QObject *> windowParts = {
+            w.item("title"),          w.item("rejectButton"), w.item("acceptButton"),
+            w.item("cancelButton"),   w.item("saveButton"),   w.item("undoButton"),
+            w.item("previousButton"), w.item("position"),     w.item("nextButton"),
+            w.find("statusLine"),     w.item("episode0"),     w.menu("&File"),
+            w.settingsWindow()};
         const QList<QObject *> listParts = {w.item("heading"),
                                             Shown::item(w.delegate(0), "rowLine"),
                                             Shown::item(w.delegate(0), "rowState")};
@@ -9677,9 +11777,9 @@ Window {
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
-        for (const char *name :
-             {"findPrevious", "findNext", "rejectButton", "acceptButton", "cancelButton",
-              "saveButton", "undoButton", "findingsScrollBar", "technical"}) {
+        for (const char *name : {"findPrevious", "findNext", "rejectButton", "acceptButton",
+                                 "cancelButton", "saveButton", "undoButton", "previousButton",
+                                 "nextButton", "findingsScrollBar", "technical"}) {
             QQuickItem *item = w.item(name);
             QVERIFY2(item, name);
             QVERIFY2(item->property("hoverEnabled").toBool(), name);
@@ -9828,7 +11928,8 @@ Window {
              {QKeySequence("A"), QKeySequence("E"), QKeySequence("Space"), QKeySequence("J"),
               QKeySequence("Q"), QKeySequence("Ctrl+W"), QKeySequence("Ctrl+Q"),
               QKeySequence("Down"), QKeySequence("Ctrl+C"), QKeySequence("Ctrl+F"),
-              QKeySequence("Home"), QKeySequence("Shift+G"), QKeySequence("PgDown")}) {
+              QKeySequence("Home"), QKeySequence("Shift+G"), QKeySequence("PgDown"),
+              QKeySequence("Ctrl+1"), QKeySequence("Ctrl+2")}) {
             QVERIFY2(keys.contains(key), qPrintable(key.toString()));
         }
         // Copy Subtitle Line asks review nothing: what it would copy is held back too.
@@ -9924,6 +12025,7 @@ Window {
         QCOMPARE(w.settings.colours(), "tritan");
         QTest::keyClick(sw, Qt::Key_Escape);
         QTRY_VERIFY(!sw->isVisible());
+        QCOMPARE(w.settings.layout(), "list");
     }
 
     // In Settings each part's size steps by half a point and says so in points; a step sets that

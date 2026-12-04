@@ -1,14 +1,16 @@
 // The window: its menus, and a row's right-click menu; a toolbar with the view's name and counts,
-// and at its right the Find box, which Edit ▸ Find… gives the keys; three columns, the sidebar, the
-// findings and the details panel, with Undo, Reject and Accept under its video; the video, in a
-// window of its own that the details panel holds, or that View ▸ Pop Out Video takes out beside
-// this one; the status bar; the Settings window; and the fatal end's dialog. Layout, bindings and
-// one-line handlers only: what each asks of review is the bridge's (session_bridge.cpp), and what
-// the window remembers the settings' (window_settings.cpp). Its keys are the window's whatever has
-// focus, but for a text field's, which takes the keys it types and those it moves through and ends
-// by (KeyField.qml), an open menu's, which takes them all (menu_keys.h), and the Settings window's,
-// which holds all of review's back. A press anywhere in the window or the video's but on the Find
-// box, while no menu has the keys, takes the keys back from the box (press_away.h).
+// and at its right the Find box, which Edit ▸ Find… gives the keys; the columns, in View ▸ List
+// three, the sidebar, the findings and the details panel, and in View ▸ One by One two, the
+// findings as a slim list and the details panel, which takes the rest; Undo, Reject and Accept
+// under the panel's video; the video, in a window of its own that the details panel holds, or that
+// View ▸ Pop Out Video takes out beside this one; the status bar; the Settings window; and the
+// fatal end's dialog. Layout, bindings and one-line handlers only: what each asks of review is the
+// bridge's (session_bridge.cpp), and what the window remembers the settings' (window_settings.cpp).
+// Its keys are the window's whatever has focus, but for a text field's, which takes the keys it
+// types and those it moves through and ends by (KeyField.qml), an open menu's, which takes them all
+// (menu_keys.h), and the Settings window's, which holds all of review's back. A press anywhere in
+// the window or the video's but on the Find box, while no menu has the keys, takes the keys back
+// from the box (press_away.h).
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -63,21 +65,37 @@ ApplicationWindow {
     // panel.
     property bool videoOut: false
 
+    // Whether ‹ Previous and Next › under One by One's line step: as review's keys, not while
+    // Settings is open; and not while an edit is open, as a move selects another row, which ends
+    // the edit and drops its typed wording, and they lie a click beside the field.
+    readonly property bool canStep: keysToReview && !bridge.editing
+
+    // Whether the window shows One by One, the findings as a slim list beside the details panel,
+    // rather than List's three columns. One by One's main area is the details panel itself, made
+    // the column that fills, not a panel of its own: the video's container keeps its one place in
+    // both views, so that a switch moves neither the container nor the video's window it holds,
+    // and only lays out columns.
+    readonly property bool oneByOne: settings.layout === "oneByOne"
+
     // The window's own size of text, which its menus and dialogs take too; the list and the details
     // panel each have their own below.
     font.pointSize: settings.windowTextSize
 
+    // The video's place's height at the details panel's least width, 16:9 with its bar under it,
+    // as the bar lays out there: what the least height keeps for it, and in One by One the least
+    // the panel gives it.
+    readonly property real videoLeastHeight: detailsLeast * 9 / 16
+                                             + videoPane.barHeightAt(detailsLeast)
+
     minimumWidth: sidebarLeast + listLeast + detailsLeast + handles
     // Never so short that the details panel cuts off its row of decisions: room for the menu bar
-    // where the window draws it, the toolbar and the status line; for the video's place, 16:9 with
-    // its bar under it, at the details panel's least width; and for the row and the finding's first
-    // lines under it. At the panel's least width, not the width it has: at that, a drag that
-    // widened the details column would make the window taller under the pointer. While the video
-    // is out, it has no place there.
+    // where the window draws it, the toolbar and the status line; for the video's place at its
+    // least, videoLeastHeight; and for the row and the finding's first lines under it. At the
+    // panel's least width, not the width it has: at that, a drag that widened the details column
+    // would make the window taller under the pointer. While the video is out, it has no place
+    // there.
     minimumHeight: Math.max(480, Math.ceil((bar.visible ? bar.height : 0) + header.height
-                                           + footer.height
-                                           + (videoOut ? 0 : detailsLeast * 9 / 16
-                                                             + videoPane.barHeightAt(detailsLeast))
+                                           + footer.height + (videoOut ? 0 : videoLeastHeight)
                                            + details.leastHeightUnderVideo))
     title: bridge.title
 
@@ -174,6 +192,11 @@ ApplicationWindow {
         id: rowStyles
     }
 
+    // One view is always the one shown, so that choosing it again keeps its check.
+    ActionGroup {
+        id: layouts
+    }
+
     // A palette chosen in Settings shows at once, everywhere it is drawn.
     Connections {
         target: window.settings
@@ -188,6 +211,14 @@ ApplicationWindow {
         target: window.bridge.episodes
         property: "noFindingsLast"
         value: window.settings.noFindingsLast
+    }
+
+    // The video follows the selection in One by One alone. In List it stays where Show in Video
+    // left it: opening each finding passed there would load file after file, slow over a share.
+    Binding {
+        target: window.bridge
+        property: "following"
+        value: window.oneByOne
     }
 
     menuBar: MenuBar {
@@ -300,6 +331,31 @@ ApplicationWindow {
             popupType: Popup.Window
             font: window.font
 
+            // Each lays the window out in its view at once, and is kept for the next start; the
+            // selection, the filter, an open edit and the video stay as they are. They wait while
+            // Settings is open, as review's keys do: Qt counts this window active then, and the
+            // key typed into Settings would lay out the window behind it.
+            Action {
+                objectName: "layoutList"
+                enabled: window.keysToReview
+                text: qsTr("&List")
+                shortcut: "Ctrl+1"
+                checkable: true
+                checked: !window.oneByOne
+                ActionGroup.group: layouts
+                onTriggered: window.settings.layout = "list"
+            }
+            Action {
+                objectName: "layoutOneByOne"
+                enabled: window.keysToReview
+                text: qsTr("&One by One")
+                shortcut: "Ctrl+2"
+                checkable: true
+                checked: window.oneByOne
+                ActionGroup.group: layouts
+                onTriggered: window.settings.layout = "oneByOne"
+            }
+            MenuSeparator {}
             WholeMenu {
                 id: showMenu
 
@@ -682,8 +738,11 @@ ApplicationWindow {
 
             readonly property bool active: grip.hovered || SplitHandle.pressed
 
-            // The handle at the sidebar's right edge, where its scroll bars end.
-            readonly property bool besideSidebar: Math.abs(x - (sidebar.x + sidebar.width)) < 1
+            // The handle at the sidebar's right edge, where its scroll bars end. Not while the
+            // sidebar hides, in One by One: hidden, it keeps the place it had, which the slim
+            // list's handle can meet.
+            readonly property bool besideSidebar: sidebar.visible
+                                                  && Math.abs(x - (sidebar.x + sidebar.width)) < 1
 
             objectName: "columnHandle"
             implicitWidth: window.handleWidth
@@ -710,11 +769,16 @@ ApplicationWindow {
             }
         }
         // Kept once a drag ends, rather than at each step of it. Each column's own width, not the
-        // one it has now: a narrow window squeezes a column the drag did not touch.
+        // one it has now: a narrow window squeezes a column the drag did not touch. In One by One
+        // the slim list's, the one column a drag sizes there, apart from List's columns.
         onResizingChanged: {
             if (!resizing) {
-                window.settings.keepColumns(sidebar.SplitView.preferredWidth,
-                                            details.SplitView.preferredWidth)
+                if (window.oneByOne) {
+                    window.settings.keepListWidth(listColumn.SplitView.preferredWidth);
+                } else {
+                    window.settings.keepColumns(sidebar.SplitView.preferredWidth,
+                                                details.SplitView.preferredWidth);
+                }
             }
         }
 
@@ -723,17 +787,23 @@ ApplicationWindow {
 
             objectName: "sidebar"
             bridge: window.bridge
+            visible: !window.oneByOne
             SplitView.preferredWidth: window.settings.sidebarWidth
             SplitView.minimumWidth: window.sidebarLeast
             SplitView.maximumWidth: columns.width - window.listLeast - window.detailsLeast
                                     - window.handles
         }
 
-        // The list takes what the other two leave, so that it gives way first. A Control, so that
-        // the labels in it take the list's size of text; its hover stays on, as a Control's is by
-        // default, so that what is in it still follows the pointer.
+        // In List the list takes what the other two leave, so that it gives way first; in One by
+        // One it is the slim list, at a width of its own, and the details panel takes the rest. A
+        // Control, so that the labels in it take the list's size of text; its hover stays on, as a
+        // Control's is by default, so that what is in it still follows the pointer.
         Control {
-            SplitView.fillWidth: true
+            id: listColumn
+
+            objectName: "listColumn"
+            SplitView.fillWidth: !window.oneByOne
+            SplitView.preferredWidth: window.settings.listWidth
             SplitView.minimumWidth: window.listLeast
             font.pointSize: window.settings.listTextSize
 
@@ -759,6 +829,8 @@ ApplicationWindow {
                     id: rowStyleButton
 
                     objectName: "rowStyleButton"
+                    // Not in One by One, whose slim list is Compact whatever the style chosen.
+                    visible: !window.oneByOne
                     text: qsTr("Rows")
                     focusPolicy: Qt.NoFocus
                     onClicked: rowsMenu.open()
@@ -827,11 +899,67 @@ ApplicationWindow {
                     border.color: tone
                     border.width: 1
                 }
-                // Rows of the style chosen. Two Lines and Rich are one row's two looks, so that a
-                // change between them redraws the rows in place; Compact's rows are their own. Two
-                // Components, not a Loader, which would give the rows none of the model's required
-                // properties.
-                delegate: window.settings.rowStyle === "compact" ? compactRow : findingRow
+                // Whether a change of row style in List, or of view, waits for the window's next
+                // layout to place the selected row whole in the list: set by those changes alone,
+                // and let go once the row is placed, so that a row that takes another height for
+                // any other reason, a size of text or a decision's glyph among them, leaves the
+                // list where the person scrolled it.
+                property bool placing: false
+
+                // The selected row placed whole in the list after a change of row style or of
+                // view. A style draws every row at another height, and the list keeps its offset,
+                // moving to its current row only as the selection moves: Two Lines and Rich grow
+                // or shrink the same rows in place, and would leave the selection below the list
+                // or above it. Placed once the window has laid the change out for a frame, the
+                // list and then each row's own lines, so that the row is placed at the height it
+                // is drawn at; the list laid out again first, for a change to it after that frame.
+                function showSelected() {
+                    list.placing = false;
+                    list.ensurePolished();
+                    if (list.currentIndex >= 0) {
+                        list.positionViewAtIndex(list.currentIndex, ListView.Contain);
+                    }
+                }
+
+                Connections {
+                    target: window.settings
+
+                    // Not in One by One, whose slim list keeps Compact rows whatever the style:
+                    // there the change gives no row another height and need draw no frame, and
+                    // the next one, which can be the first step of a scroll, would pull the list
+                    // back to the selection.
+                    function onRowStyleChanged() {
+                        if (!window.oneByOne) {
+                            list.placing = true;
+                        }
+                    }
+                }
+                Connections {
+                    target: window
+
+                    function onOneByOneChanged() {
+                        list.placing = true;
+                    }
+                }
+                // The window lays out every item a change has touched before it says it has
+                // animated a frame.
+                Connections {
+                    target: window
+                    enabled: list.placing
+
+                    function onAfterAnimating() {
+                        Qt.callLater(list.showSelected);
+                    }
+                }
+
+                // Rows of the style chosen, and Compact in One by One whatever the style: there
+                // the details panel beside the list shows the selected finding in full, and the
+                // slim list, a line to each row, keeps the most rows in view. Two Lines and Rich
+                // are one row's two looks, so that a change between them redraws the rows in
+                // place; Compact's rows are their own. Two Components, not a Loader, which would
+                // give the rows none of the model's required properties.
+                delegate: window.oneByOne || window.settings.rowStyle === "compact"
+                          ? compactRow : findingRow
 
                 Component {
                     id: compactRow
@@ -888,8 +1016,13 @@ ApplicationWindow {
             videoBarHeight: videoPane.barHeight
             videoLeastWidth: videoPane.leastWidth
             videoOut: window.videoOut
+            oneByOne: window.oneByOne
+            listLines: list.count
+            canStep: window.canStep
+            videoLeastHeight: window.videoLeastHeight
             narrowestWidth: window.detailsLeast
             font.pointSize: window.settings.detailsTextSize
+            SplitView.fillWidth: window.oneByOne
             SplitView.preferredWidth: window.settings.detailsWidth
             SplitView.minimumWidth: window.detailsLeast
             onMenuAsked: at => rowMenu.openFor(window.bridge.selected, details, at)

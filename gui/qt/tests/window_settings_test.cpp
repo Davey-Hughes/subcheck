@@ -793,6 +793,50 @@ private slots:
         QCOMPARE(unchanged.count(), 0);
     }
 
+    // The view is kept by its name, at once; List until another is chosen, and for a name no view
+    // has, whether kept or given.
+    void theLayoutIsKeptByNameAndListByDefault() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        WindowSettings settings(in(dir), "offscreen");
+        QCOMPARE(settings.layout(), "list");
+        QSignalSpy changed(&settings, &WindowSettings::layoutChanged);
+        for (const QString &layout : {QStringLiteral("oneByOne"), QStringLiteral("list")}) {
+            changed.clear();
+            settings.setLayout(layout);
+            QCOMPARE(changed.count(), 1);
+            QCOMPARE(settings.layout(), layout);
+            QCOMPARE(WindowSettings(in(dir), "offscreen").layout(), layout);
+            QCOMPARE(in(dir)->value("view/layout").toString(), layout);
+        }
+        // The same view again changes nothing, and a name no view has keeps List.
+        settings.setLayout("list");
+        settings.setLayout("board");
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(settings.layout(), "list");
+
+        in(dir)->setValue("view/layout", "board");
+        QCOMPARE(WindowSettings(in(dir), "offscreen").layout(), "list");
+    }
+
+    // One by One's slim list is at the list's least width until the person leaves it at another,
+    // which is kept apart from List's columns: theirs stay as they were.
+    void theSlimListsWidthIsKeptAndItsLeastTheFirstTime() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QCOMPARE(settings.listWidth(), 260);
+            QSignalSpy columns(&settings, &WindowSettings::columnsChanged);
+            settings.keepListWidth(340);
+            QCOMPARE(columns.count(), 1);
+        }
+        WindowSettings again(in(dir), "offscreen");
+        QCOMPARE(again.listWidth(), 340);
+        QCOMPARE(again.sidebarWidth(), 220);
+        QCOMPARE(again.detailsWidth(), 480);
+    }
+
     // The Settings window's radio buttons, one for each palette in its order; the arrows step
     // through them and stop at either end.
     void eachPaletteIsAChoiceInOrderAndTheArrowsStopAtTheEnds() {

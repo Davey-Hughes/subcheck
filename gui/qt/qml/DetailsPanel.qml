@@ -1,19 +1,22 @@
-// The details panel: the video's place, 16:9 at the panel's width with the video's control bar
-// under it, which the window fills with the video (Main.qml), while the video is not out in a
-// window of its own; under it a row of its own with Undo at the left and Reject and Accept at the
-// right, or Cancel and Save and Accept in their places while an edit is open, which stays between
-// the video and what scrolls; then the selected finding as the window words it: its line as it is
-// now above its line with the fix, each a block of its own that keeps its place from one finding to
-// the next for a line of one or two lines at the block's own font (one of three or more, or one
-// drawn partly in a taller fallback font, moves what is below it down); a click on the block with
-// the fix opens its edit at the nearest character, while it can be reworded, and while an edit is
-// open a field for its wording takes the line's place, in the room the line keeps, so that nothing
-// below the block moves as the edit opens or ends; below them its banners, its mark and why it was
-// found; its file's particulars under a disclosure; and what the check said of the episode selected
-// while that is the finding's: below the finding, set off by a line, or alone with none selected.
-// For a click on an episode the check found nothing in, its log shows alone, in the finding's
-// place, while review keeps the finding selected: below the finding, the two would read as one, and
-// the log is not the finding's.
+// The details panel, List's third column and One by One's main area: the video's place, which the
+// window fills with the video (Main.qml) while the video is not out in a window of its own, 16:9 at
+// the panel's width with the video's control bar under it, but in One by One no taller than leaves
+// room under it down to the row under the line, and no shorter than at the window's least size;
+// under it a row of its own with Undo at the left and Reject and Accept at the right, or Cancel and
+// Save and Accept in their places while an edit is open, which stays between the video and what
+// scrolls; then the selected finding as the window words it: its line as it is now above its line
+// with the fix, each a block of its own that keeps its place from one finding to the next for a
+// line of one or two lines at the block's own font (one of three or more, or one drawn partly in a
+// taller fallback font, moves what is below it down), the line larger in One by One; a click on the
+// block with the fix opens its edit at the nearest character, while it can be reworded, and while
+// an edit is open a field for its wording takes the line's place, in the room the line keeps, so
+// that nothing below the block moves as the edit opens or ends; in One by One a row under them
+// with ‹ Previous, where the line is in the list, and Next ›; below them its banners, its mark and
+// why it was found; its file's particulars under a disclosure; and what the check said of the
+// episode selected while that is the finding's: below the finding, set off by a line, or alone
+// with none selected. For a click on an episode the check found nothing in, its log shows alone,
+// in the finding's place, while review keeps the finding selected: below the finding, the two
+// would read as one, and the log is not the finding's.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -39,6 +42,18 @@ Control {
     // Whether the video is out, a window of its own: its place goes, and the decisions' row is the
     // panel's first.
     property bool videoOut
+    // Whether the panel is One by One's main area, the column that fills beside the slim list,
+    // rather than List's third column.
+    property bool oneByOne
+    // The list's lines, open rows' members among them, which a move steps through and the row
+    // under the line counts the selected one among.
+    property int listLines
+    // Whether ‹ Previous and Next › step, which the window decides, as it holds its keys back.
+    property bool canStep
+    // The video's place's height at the window's least size, which the window counts in its least
+    // height: One by One's place is never shorter, so that the window at its least shows there what
+    // it shows in List.
+    property real videoLeastHeight
     // The window's line between parts, drawn here between the finding and its episode's log.
     required property color separator
     // Whether Reject and Accept have a finding to act on, which the window decides, as its menu and
@@ -47,22 +62,27 @@ Control {
     // The window's own font, which the decision row takes rather than this panel's: its buttons
     // follow the window's size of text, as the menus and the toolbar do.
     required property font windowFont
-    // The least width that shows the decision row's three buttons whole and each group of the
-    // video's control bar whole, which follow the window's size of text and the style's buttons;
-    // the window never makes the panel narrower. The row counts with the wider of the pairs at its
-    // right, whichever shows, so that the window's least width is the same as an edit opens and
-    // ends: a window at its least would otherwise widen for an edit, and stay wider once it ended.
-    // Read from each button, as the row's own width counts only those it shows, and rounded up to a
-    // whole pixel, as the row lays each out: three spacings, the spacer between Undo and the pair
-    // being one of the row's items. The bar counts while the video is out too, on purpose: the
-    // window then does not grow wider at once as the video comes back in.
+    // The least width that shows the decision row's three buttons whole, each group of the video's
+    // control bar whole and One by One's row under the line whole, which follow the window's size
+    // of text and the style's buttons; the window never makes the panel narrower. The decision row
+    // counts with the wider of the pairs at its right, whichever shows, so that the window's least
+    // width is the same as an edit opens and ends: a window at its least would otherwise widen for
+    // an edit, and stay wider once it ended. Read from each button, as the row's own width counts
+    // only those it shows, and rounded up to a whole pixel, as the row lays each out: three
+    // spacings, the spacer between Undo and the pair being one of the row's items. The bar counts
+    // while the video is out too, on purpose: the window then does not grow wider at once as the
+    // video comes back in. The row under the line counts in List too, so that a switch of view
+    // never widens the window: in the column's margins, with room for the view's upright scroll bar
+    // beside it whether one shows or not, and for the view's frame.
     readonly property real leastWidth: {
         const wide = button => Math.ceil(button.implicitWidth);
         return Math.max(decisions.leftPadding + decisions.rightPadding + wide(undoButton)
                         + 3 * decisionRow.spacing
                         + Math.max(wide(rejectButton) + wide(acceptButton),
                                    wide(cancelButton) + wide(saveButton)),
-                        videoLeastWidth);
+                        videoLeastWidth,
+                        steps.leastWidth + 2 * content.x + scroll.ScrollBar.vertical.width
+                        + scroll.framePadding);
     }
     // The width the window gives the panel at its narrowest: its least width, or more.
     property real narrowestWidth: leastWidth
@@ -71,13 +91,40 @@ Control {
     // least height, down to the first line of what is in the subtitles now, so that what Accept and
     // Reject act on can be read: the kind's row, whose badge is a line of the panel's text tall
     // whatever the kind says, and whose state can be taller (stateGlyphs), then that block's label
-    // and its line's first line, at the block's own font. The window counts it in its least height.
+    // and its line's first line, at the line's own size, which One by One makes larger, so that the
+    // window's least height follows the view. The window counts it in its least height.
     readonly property real leastHeightUnderVideo: decisions.implicitHeight + scroll.topPadding
                                                   + scroll.bottomPadding + row.Layout.topMargin
                                                   + Math.max(badge.implicitHeight,
                                                              stateGlyphs.implicitHeight)
                                                   + finding.spacing + nowBlock.Layout.topMargin
                                                   + nowBlock.leastFirstLineFoot
+    // The room One by One keeps under the video: the decisions' row, and the finding down to the
+    // foot of the row under the line, the kind's row at its tallest (stateGlyphs) and each block at
+    // the room it keeps at the panel's narrowest, then the view's paddings and the sideways scroll
+    // bar along the view's foot, which takes a click there. From the fonts and the labels' words
+    // alone, never the finding shown, so that the video stays put from one finding to the next and
+    // with none; where a part takes less, as a block whose label wraps onto fewer lines at the
+    // panel's width than at its narrowest, the row under the line ends that much higher.
+    readonly property real roomUnderVideo: decisions.implicitHeight + scroll.topPadding
+                                           + row.Layout.topMargin
+                                           + Math.max(badge.implicitHeight,
+                                                      stateGlyphs.implicitHeight)
+                                           + nowBlock.Layout.topMargin + nowBlock.leastHeight
+                                           + fixedBlock.Layout.topMargin + fixedBlock.leastHeight
+                                           + fixedBlock.Layout.bottomMargin + steps.implicitHeight
+                                           + 3 * finding.spacing + scroll.bottomPadding
+                                           + scroll.ScrollBar.horizontal.height
+    // The video's place's height: 16:9 at the panel's width with the bar under it; in One by One
+    // no taller than leaves roomUnderVideo under it, so that the decisions, both lines and the row
+    // under them show with the video whole, and no shorter than videoLeastHeight, under which the
+    // rest scrolls instead.
+    readonly property real videoPlaceHeight: {
+        const whole = slot.width * 9 / 16 + panel.videoBarHeight;
+        return panel.oneByOne ? Math.max(panel.videoLeastHeight,
+                                         Math.min(whole, panel.height - panel.roomUnderVideo))
+                              : whole;
+    }
     // Whether a greyed episode's log shows alone, in the finding's place. Its end can move no
     // selection, as a click on the finding's own row does not, so the finding comes back at its
     // top here, as another finding opens at its own, rather than as far down as the log was. An
@@ -201,6 +248,7 @@ Control {
     Label {
         id: stateGlyphs
 
+        objectName: "stateGlyphs"
         text: panel.detail.glyphs.join(" ")
         textFormat: Text.PlainText
         visible: false
@@ -211,8 +259,8 @@ Control {
         anchors.fill: parent
         spacing: 0
 
-        // Black, so that the video's place shows before the video first draws there. The video,
-        // 16:9, and its control bar under it.
+        // Black, so that the video's place shows before the video first draws there. The video and
+        // its control bar under it, as tall as videoPlaceHeight.
         Rectangle {
             id: slot
 
@@ -220,7 +268,7 @@ Control {
             color: "black"
             visible: !panel.videoOut
             Layout.fillWidth: true
-            Layout.preferredHeight: width * 9 / 16 + panel.videoBarHeight
+            Layout.preferredHeight: panel.videoPlaceHeight
         }
 
         // Fixed between the video and what scrolls, so that it never scrolls away nor moves with
@@ -393,6 +441,7 @@ Control {
                     RowLayout {
                         id: row
 
+                        objectName: "kindRow"
                         Layout.topMargin: 8
                         Layout.fillWidth: true
                         spacing: 6
@@ -448,6 +497,10 @@ Control {
                         line: panel.detail.now
                         tone: panel.detail.oldTone
                         minLines: 2
+                        // Larger in One by One, to read beside a large video, yet small enough that
+                        // a subtitle of two lines keeps to the block's two lines in One by One's
+                        // main area at the window's least width.
+                        lineStep: panel.oneByOne ? 6 : 2
                         // At the panel's narrowest, inside the view's frame, with room for a
                         // scroll bar beside the block whether one shows or not: a style that draws
                         // its bar beside the view's content pads the view by it only while the
@@ -464,9 +517,14 @@ Control {
                         objectName: "fixedBlock"
                         label: panel.detail.edited ? qsTr("+ With your wording")
                                                    : qsTr("+ With the fix")
+                        // The longer of its two labels, so that the room kept for the block is the
+                        // same before and after a wording of the person's own.
+                        widestLabel: qsTr("+ With your wording")
                         line: panel.detail.fixed
                         tone: panel.detail.newTone
                         minLines: 2
+                        lineStep: nowBlock.lineStep
+                        leastWidth: nowBlock.leastWidth
                         editing: panel.bridge.editing && !panel.showingEpisode
                         rewordable: panel.canDecide && panel.bridge.canEdit
                         Layout.topMargin: 8
@@ -477,6 +535,98 @@ Control {
                         onRewordAsked: at => {
                             panel.cursorAt = at;
                             panel.bridge.edit();
+                        }
+                    }
+                    // In One by One, where the line is in the list, between ‹ Previous and Next ›,
+                    // which step through it as K and J do: neither handles doubleClicked, so that
+                    // a double-click is two moves, as two presses of J are. In the window's size
+                    // of text, as the decisions' row is. Each greyed at its end of the list, and
+                    // both while they cannot step (canStep). Hidden, its parts are kept from a
+                    // screen reader, which is still told of a hidden item.
+                    Control {
+                        id: steps
+
+                        // The least width that shows the row whole: its buttons and the widest
+                        // count it keeps room for, each rounded up to a whole pixel, as the row
+                        // lays each out. From the parts, not the row's own width, which counts only
+                        // what it lays out, nothing while the row hides.
+                        readonly property real leastWidth: Math.ceil(previousButton.implicitWidth)
+                                                           + Math.ceil(nextButton.implicitWidth)
+                                                           + Math.ceil(widestPosition.implicitWidth)
+                                                           + 2 * stepsRow.spacing + leftPadding
+                                                           + rightPadding
+
+                        objectName: "steps"
+                        font: panel.windowFont
+                        visible: panel.oneByOne
+                        leftPadding: 0
+                        rightPadding: 0
+                        topPadding: 4
+                        bottomPadding: 4
+                        Layout.fillWidth: true
+                        // Clear of the view's upright scroll bar where a style draws it over the
+                        // column past its margin, as Fusion does, so that Next › is seen and
+                        // clicked whole whether the bar shows or not; there the room the least
+                        // width keeps for the bar holds it. A style that pads the view by the bar
+                        // takes the bar twice, by that padding and by this margin, and at the
+                        // least width leaves the count this margin less than the room kept for it.
+                        Layout.rightMargin: Math.max(0, scroll.ScrollBar.vertical.width - content.x)
+
+                        contentItem: RowLayout {
+                            id: stepsRow
+
+                            spacing: 6
+
+                            Button {
+                                id: previousButton
+
+                                objectName: "previousButton"
+                                text: qsTr("‹ Previous")
+                                enabled: panel.canStep && panel.bridge.selected > 0
+                                focusPolicy: Qt.NoFocus
+                                Accessible.name: qsTr("Previous")
+                                Accessible.ignored: !visible
+                                onClicked: panel.bridge.move(-1)
+                            }
+                            // Centred between the buttons; a count wider than the room kept for it
+                            // is cut short.
+                            Label {
+                                id: positionLabel
+
+                                objectName: "position"
+                                text: panel.bridge.selected >= 0
+                                      ? qsTr("%1 of %2").arg(panel.bridge.selected + 1)
+                                                       .arg(panel.listLines)
+                                      : ""
+                                textFormat: Text.PlainText
+                                horizontalAlignment: Text.AlignHCenter
+                                elide: Text.ElideRight
+                                Accessible.ignored: !visible
+                                Layout.fillWidth: true
+                            }
+                            Button {
+                                id: nextButton
+
+                                objectName: "nextButton"
+                                text: qsTr("Next ›")
+                                enabled: panel.canStep && panel.bridge.selected >= 0
+                                         && panel.bridge.selected < panel.listLines - 1
+                                focusPolicy: Qt.NoFocus
+                                Accessible.name: qsTr("Next")
+                                Accessible.ignored: !visible
+                                onClicked: panel.bridge.move(1)
+                            }
+                        }
+
+                        // The widest count the row keeps room for, four digits each, laid out
+                        // unseen in the row's font.
+                        Label {
+                            id: widestPosition
+
+                            text: qsTr("%1 of %2").arg(8888).arg(8888)
+                            textFormat: Text.PlainText
+                            visible: false
+                            Accessible.ignored: true
                         }
                     }
                     Lines {

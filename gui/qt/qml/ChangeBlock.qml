@@ -1,12 +1,13 @@
 // One side of a change, as the details panel and the Settings window's sample draw it: a bar and a
 // label in the side's tone, then the line with its change marked, on the window's colour a faint
 // step off, further from its text's where there is room for it. The label is written in capitals
-// by its font, not in its text, so that a screen reader reads it as words. Its text sizes are the
-// block's font's, which it takes from where it is put. The line can keep room for more lines than
-// it has, so that what is below the block keeps its place from one line to the next. While the
-// block edits, a field for the wording, in the line's font, takes the line's place, in the room the
-// line keeps, and the block shows no buttons, so that it is no taller. A click anywhere on a block
-// that can be reworded asks for its edit, at the line's character nearest the click.
+// by its font, not in its text, so that a screen reader reads it as words. Its text sizes follow
+// the block's font, which it takes from where it is put: the label 2 points under it, the line
+// lineStep points over it. The line can keep room for more lines than it has, so that what is
+// below the block keeps its place from one line to the next. While the block edits, a field for
+// the wording, in the line's font, takes the line's place, in the room the line keeps, and the
+// block shows no buttons, so that it is no taller. A click anywhere on a block that can be
+// reworded asks for its edit, at the line's character nearest the click.
 // The line is rich text, and a Text cannot tell which character is under a point, so an unseen
 // TextEdit lays the same text out as the line does and tells it. The drawn line's characters are
 // the wording's one for one, as core collapses a line's spaces, but for a wording typed with a run
@@ -26,6 +27,12 @@ Control {
     // How many lines' room the line keeps at the least, at its own font, so that what is below the
     // block stays put for any line no longer than that.
     property int minLines: 1
+    // How many points the line's text is over the block's own, which what shows the block sets.
+    property real lineStep: 2
+    // The label the block's least sizes count, the widest of those it takes, which what shows the
+    // block names where it takes more than one: counted from the label it shows, the room the
+    // block keeps would change as its label does, and what is sized from it with it.
+    property string widestLabel: label
     // Whether the field shows in the line's place. The block has no buttons to save or cancel the
     // edit, which would make it taller and move what is below it: what shows the block gives the
     // edit its buttons elsewhere. What shows the block sets the field's text; the block says only
@@ -37,14 +44,23 @@ Control {
     // a screen reader is told of the line as a button then.
     property bool rewordable: false
     // The block's width at the narrowest the window makes it, and how far below the block's top the
-    // first line of its line ends at that width: its top padding, its label as it wraps there, the
-    // room under the label and a line of the line's own font. From the label's words and the fonts
-    // alone, never the line shown, so that it is the same for every line and for none, whether the
-    // block shows or not: the window keeps room for it under the video.
+    // first line of its line ends at that width: its top padding, the widest label as it wraps
+    // there, the room under the label and a line of the line's own font. From the label's words and
+    // the fonts alone, never the line shown, so that it is the same for every line and for none,
+    // whether the block shows or not: the window keeps room for it under the video.
     property real leastWidth: width
     readonly property real leastFirstLineFoot: topPadding + leastLabel.implicitHeight
                                                + column.spacing + blockLine.topPadding
                                                + Math.ceil(lineMetrics.lineSpacing)
+    // The block's height at that width with minLines lines' room: its paddings, the widest label
+    // as it wraps there, the room under the label and the room the line keeps. Like
+    // leastFirstLineFoot, the same for every line no longer than minLines, for each label and for
+    // none, so that what is sized from it stays put from one finding to the next; the block is as
+    // tall wherever its label takes as many lines as the widest does there.
+    readonly property real leastHeight: topPadding + bottomPadding + leastLabel.implicitHeight
+                                        + column.spacing + blockLine.topPadding
+                                        + blockLine.bottomPadding
+                                        + minLines * Math.ceil(lineMetrics.lineSpacing)
 
     signal saved(string wording)
     signal cancelled
@@ -155,7 +171,7 @@ Control {
                                  + topPadding + bottomPadding)
                 text: block.line
                 textFormat: Text.RichText
-                font.pointSize: block.font.pointSize + 2
+                font.pointSize: block.font.pointSize + block.lineStep
                 wrapMode: Text.Wrap
                 visible: !block.editing
 
@@ -215,12 +231,13 @@ Control {
         }
     }
 
-    // The label laid out again, unseen, at the width it has were the block `leastWidth` wide.
+    // The widest label laid out, unseen, at the width the label has were the block `leastWidth`
+    // wide.
     Label {
         id: leastLabel
 
         width: Math.max(0, block.leastWidth - block.leftPadding - block.rightPadding)
-        text: blockLabel.text
+        text: block.widestLabel
         textFormat: blockLabel.textFormat
         font: blockLabel.font
         wrapMode: blockLabel.wrapMode

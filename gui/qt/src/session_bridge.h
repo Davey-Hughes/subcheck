@@ -91,6 +91,18 @@ class SessionBridge : public QObject {
     // until an Open handed over after it shows, and should the list not name the file, as it names
     // every file an Open can come from, a finding of the view.
     Q_PROPERTY(QString videoLabel READ videoLabel NOTIFY videoLabelChanged)
+    // Whether the video follows the selection, as the window has it while One by One shows: while
+    // the person's video is on (videoOn), each change of review's that selects another entry opens
+    // that entry's moment, once review has moved there; and turned on, it opens the selected
+    // entry's. Each is review's Follow, which opens as Show in Video does but, as the person did
+    // not ask for it, leaves review's message on the status line. Not while review asks a
+    // question, under which a Follow opens nothing; not while an edit is open, which a switch to
+    // One by One leaves as it is, its field with the keys and the words typed in it; not while a
+    // greyed episode's log shows in the finding's place, as Show in Video waits there, since it
+    // would open a finding not in view, though a move that ends the log opens the finding it lands
+    // on; not with nothing selected, which has no moment to open; and not once the window is
+    // quitting, when there is nothing left to show it in. Turned off, it opens nothing.
+    Q_PROPERTY(bool following READ following WRITE setFollowing NOTIFY followingChanged)
 
 public:
     // `selector` is `subcheck review`'s: a run, or paths. `player` runs review's player commands,
@@ -136,6 +148,8 @@ public:
     QString fatal() const;
     bool videoLoading() const;
     QString videoLabel() const;
+    bool following() const;
+    void setFollowing(bool on);
 
     // What the window's menus, keys, buttons and clicks ask of review, each one action but where
     // it says otherwise. The entry at `row`, as a click selects it.
@@ -170,7 +184,8 @@ public:
     // when no row holds them. The selected one, or the last find's until review answers it, as
     // findFrom says.
     Q_INVOKABLE bool findNext(const QString &words, bool back);
-    // The selected entry's moment in the video pane; closing it; and the video's own.
+    // The selected entry's moment in the video pane, after which the video follows the selection as
+    // following says, until it is closed; closing it; and the video's own.
     Q_INVOKABLE void play();
     Q_INVOKABLE void closePlayer();
     Q_INVOKABLE void pause();
@@ -234,6 +249,7 @@ signals:
     void fatalChanged();
     void videoLoadingChanged();
     void videoLabelChanged();
+    void followingChanged();
     // The window is done, and the process exits with `status`.
     void finished(int status);
 
@@ -351,6 +367,22 @@ private:
     void handOver(const subcheck_ffi::PlayerCommand &command);
     // The video's name, as videoLabel says, said if it changes.
     void nameVideo(const QString &name);
+    // Review's Follow of the selected entry, while the video follows it, as following says.
+    void follow();
+    // Whether the person's video is on: from Show in Video until Close Video, or until a first open
+    // shows nothing. The player holds it (PlayerPort::hasVideo: an Open handed over since the last
+    // Close, or the file one opened, which an Open that fails leaves as it was), or review waits
+    // on the check of a file for an open, or its last change says an Open follows. Review hands its
+    // player commands over in order with its changes, each before its next change, so at a change
+    // the player has the command of every action review has taken: a move after Show in Video's
+    // Play is followed however late the Play's Open comes, and one after a Close, or after a first
+    // open that showed nothing, is not. A Follow already sent opens all the same should the Open
+    // before it fail, as review takes every Follow outside a question or an edit: the video is on
+    // again while that Follow's Open runs, and after it as the Open leaves it. A Close Video counts
+    // from its press until the player has its Close, or review has answered an action after it
+    // (under a question it closes nothing), so that a Follow sent meanwhile, which review would
+    // take after it, cannot open the video again.
+    bool videoOn() const;
     void ended(const subcheck_ffi::Event::kEnded &end);
     template <typename Call> void guarded(Call call);
     void report(subcheck_ffi::PlayerReport report);
@@ -405,6 +437,11 @@ private:
     // been handed over since the last Open, which leaves the video nameless whatever shows.
     QString videoName;
     bool videoClosed = false;
+    // Whether the video follows the selection (following); the count of the last Close Video sent;
+    // and the count of the action whose Close the player was last handed (videoOn).
+    bool follows = false;
+    uint64_t closeAt = 0;
+    uint64_t closedAt = 0;
     bool opened = false;
     bool quitting = false;
     bool done = false;

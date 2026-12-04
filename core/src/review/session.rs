@@ -3209,6 +3209,7 @@ mod tests {
             Action::Toggle,
             Action::SwitchView,
             Action::Play,
+            Action::Follow,
             Action::ClosePlayer,
             Action::ShowPane(Pane::Files),
             Action::SelectFile(tests_support::path(3)),

@@ -88,26 +88,42 @@ mpv needs to draw the subtitle the pane's test looks for; those displays are the
 nothing they play makes a sound.
 
 The app is `subcheck-qt [run | paths…]`, which takes the run or paths `subcheck review` takes, and
-with none opens the newest check's folders, as bare `subcheck review` does. Its window has three
-columns: a sidebar with the reviews (one per show folder the store holds, which a click opens), what
-the list shows (each filter with its count) and the view's episodes (a click selects one and its
-first finding, when it has one); the findings, in the style View ▸ Rows chooses (below), Two Lines
-until chosen; and the details panel, the video at its top, a mark in the video's corner saying
-whether it plays or is paused, under the video its control bar (below), then the selected finding,
-its line as the subtitles have it now in a block above the line with the fix. The toolbar at the top
-of the window, under the menus where the window draws them, shows the view's name and its counts,
-and at its right the Find box (below). Under the video and its bar a row of its own holds Undo at
-the left and Reject and Accept at the right, in the window's size of text, and stays put as the
-details scroll. An episode the check found nothing in is greyed in the sidebar and says
-`No findings`. A click on one shows what its check said, alone under the video; the finding you were
-on stays greyed in the list, as the episode has none to go to, and Accept, Reject, Back to
-Undecided, Edit Wording…, Show in Video, Copy Subtitle Line and Show Each Episode wait until you
-move to a finding again, by a move, a click or Undo. Reject and Accept under the video, and Accept,
-Reject, Edit Wording… and Back to Undecided in the Finding menu and by A, R, E and X, wait too while
-no finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last lists those
-episodes after the rest, while N and P still go to the next and previous episode in review's order.
-File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the window's
-colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
+with none opens the newest check's folders, as bare `subcheck review` does. Its window has two
+views, which View ▸ List and View ▸ One by One choose (Ctrl+1 and Ctrl+2, ⌘1 and ⌘2 on macOS), List
+until chosen. List has three columns: a sidebar with the reviews (one per show folder the store
+holds, which a click opens), what the list shows (each filter with its count) and the view's
+episodes (a click selects one and its first finding, when it has one); the findings, in the style
+View ▸ Rows chooses (below), Two Lines until chosen; and the details panel, the video at its top, a
+mark in the video's corner saying whether it plays or is paused, under the video its control bar
+(below), then the selected finding, its line as the subtitles have it now in a block above the line
+with the fix. The toolbar at the top of the window, under the menus where the window draws them,
+shows the view's name and its counts, and at its right the Find box (below). Under the video and its
+bar a row of its own holds Undo at the left and Reject and Accept at the right, in the window's size
+of text, and stays put as the details scroll. One by One has two columns: the sidebar hides, the
+findings list is narrow and in Compact rows whatever View ▸ Rows chooses, which still chooses List's
+style, and the list's Rows button hides; and the details panel takes the rest. There the video at
+its top is no taller than leaves room under it for Undo, Reject and Accept, the finding's two lines
+and the row under them, and never smaller than at the window's least size; the two lines are 6 pt
+larger than the details panel's size of text; and the row under them holds ‹ Previous, where the
+line is in the list (`2 of 6`, an open row's episodes counted) and Next ›, ‹ Previous greyed on the
+list's first line and Next › on its last, and both while an edit is open; a double-click on Next ›
+moves twice. The rest of the details is below that row. Once the video has been opened (by O, Show
+in Video or a double-click on a row), each move of the selection in One by One opens the new
+finding's moment, and so does the switch to One by One unless an edit is open; Close Video (Shift+O)
+stops that until the video is opened again. In List the video stays where it was opened. While the
+video follows, the status line keeps the message of the decision or undo that moved it. A move onto
+a timing finding that has no moment to open opens nothing, and the status line says nothing of it.
+Return opens and closes a row of several in both views. The switch keeps the selection, the filter,
+the Find box's words and the decisions. An episode the check found nothing in is greyed in the
+sidebar and says `No findings`. A click on one shows what its check said, alone under the video; the
+finding you were on stays greyed in the list, as the episode has none to go to, and Accept, Reject,
+Back to Undecided, Edit Wording…, Show in Video, Copy Subtitle Line and Show Each Episode wait until
+you move to a finding again, by a move, a click or Undo. Reject and Accept under the video, and
+Accept, Reject, Edit Wording… and Back to Undecided in the Finding menu and by A, R, E and X, wait
+too while no finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last
+lists those episodes after the rest, while N and P still go to the next and previous episode in
+review's order. File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the
+window's colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
 tritanomaly/tritanopia, or little or no colour vision, with a sample, and the size of the text of
 the window, the findings list and the details panel, each the platform's until set; each choice
 applies at once, Esc or Ctrl+W (⌘W on macOS) closes Settings, and while Settings is open no key of
@@ -119,13 +135,13 @@ episode, V switches between a check and its folders, O (Show in Video) opens the
 the video pane as the terminal's `o` does in mpv, playing on if the pane plays and paused if not,
 and Shift+O (Close Video) closes the video, leaving the pane black and review open; Space plays and
 pauses, Left and Right (← and → on macOS) seek 5 s, `,` and `.` 1 s, and `[` and `]` step a frame;
-Ctrl+Z undoes, and Ctrl+W and Ctrl+Q quit (⌘Z, ⌘W and ⌘Q on macOS), but Ctrl+W typed in the
-popped-out video (below) puts the video back. No menu shows the others: J and K (or Down and Up)
-move, Home or G goes to the first finding, End or Shift+G to the last, PgUp and PgDn move by the
-rows the list shows at once (the terminal's page is 10), F steps through the filters, U undoes and Q
-quits; none of these acts while a text field has the keys. No key in the window does what the
-terminal's `c`, `A`, `D`, Tab or `?` does. A view shows its rows at once: the details panel's word
-on an episode's file (`This episode's file is missing`, or
+Ctrl+Z undoes, Ctrl+1 and Ctrl+2 choose List and One by One, and Ctrl+W and Ctrl+Q quit (⌘Z, ⌘1, ⌘2,
+⌘W and ⌘Q on macOS), but Ctrl+W typed in the popped-out video (below) puts the video back. No menu
+shows the others: J and K (or Down and Up) move, Home or G goes to the first finding, End or Shift+G
+to the last, PgUp and PgDn move by the rows the list shows at once (the terminal's page is 10), F
+steps through the filters, U undoes and Q quits; none of these acts while a text field has the keys.
+No key in the window does what the terminal's `c`, `A`, `D`, Tab or `?` does. A view shows its rows
+at once: the details panel's word on an episode's file (`This episode's file is missing`, or
 `This episode changed since it was checked`) comes once that file's check answers, so a share that
 is slow or does not answer holds up no row. Another view, by V or a review in the sidebar, takes the
 place of the one shown once it has been read (`Opening the view…`), and until then the view shown
@@ -142,38 +158,39 @@ a second Space undoes the first; pressed while the check waits and no video is o
 `, will play` to the status line (`Opening E05 at 0:02:45.060, will play`). While a video plays, a
 drag of a column or of the window's edge stays smooth. A column drag stretches the video's frame
 until the drag ends, when mpv draws it again at its new size. The window keeps its size and the
-popped-out video's, their places on X11 and macOS (Wayland lets no window place itself), its
-columns' widths, the episodes' order and its settings for the next run, in
-`$XDG_CONFIG_HOME/subcheck/subcheck-qt.conf` on Linux and macOS when `XDG_CONFIG_HOME` is an
-absolute path; otherwise in `~/.config/subcheck/subcheck-qt.conf` on Linux and in the app's
-preferences on macOS. `Subcheck.app` opened from the Finder takes `XDG_CONFIG_HOME` from the login
-shell, as [The macOS app](#the-macos-app) says. At the end it prints the counts as the terminal
-does, but names a view of paths as its window's title does: by the first path's last part, and `+N`
-for the others. It exits with 1 after an error, or when review has not ended 10 s after quitting,
-and with 0 otherwise. The 10 s gives one decision's write time to wait out another process's lock on
-the store, which the store waits up to 5 s for. It is not enough for several writes queued behind a
-lock held longer, or for an open that waits on the lock more than once: the window then closes
-review, which can lose a decision not yet written. Quitting waits on no file's check: the window
-closes and prints the counts at once, even while a check, or mpv's open of a file, waits on a share
-that does not answer. While mpv's open waits on such a share, the process ends about 2 s after the
-quit without waiting for mpv, with the window's settings kept as any quit keeps them. On a FUSE
-share (sshfs, rclone) the process ends only once the share answers, whatever waits on it, as no
-program can end a request a FUSE share has taken; the window is gone all the same.
+popped-out video's, their places on X11 and macOS (Wayland lets no window place itself), its view,
+its columns' widths in List and the list's in One by One, the episodes' order and its settings for
+the next run, in `$XDG_CONFIG_HOME/subcheck/subcheck-qt.conf` on Linux and macOS when
+`XDG_CONFIG_HOME` is an absolute path; otherwise in `~/.config/subcheck/subcheck-qt.conf` on Linux
+and in the app's preferences on macOS. `Subcheck.app` opened from the Finder takes `XDG_CONFIG_HOME`
+from the login shell, as [The macOS app](#the-macos-app) says. At the end it prints the counts as
+the terminal does, but names a view of paths as its window's title does: by the first path's last
+part, and `+N` for the others. It exits with 1 after an error, or when review has not ended 10 s
+after quitting, and with 0 otherwise. The 10 s gives one decision's write time to wait out another
+process's lock on the store, which the store waits up to 5 s for. It is not enough for several
+writes queued behind a lock held longer, or for an open that waits on the lock more than once: the
+window then closes review, which can lose a decision not yet written. Quitting waits on no file's
+check: the window closes and prints the counts at once, even while a check, or mpv's open of a file,
+waits on a share that does not answer. While mpv's open waits on such a share, the process ends
+about 2 s after the quit without waiting for mpv, with the window's settings kept as any quit keeps
+them. On a FUSE share (sshfs, rclone) the process ends only once the share answers, whatever waits
+on it, as no program can end a request a FUSE share has taken; the window is gone all the same.
 
 Each row of the findings is drawn in one of three styles, which View ▸ Rows (Compact, Two Lines,
-Rich) or the Rows button in the list's heading chooses, and which the window keeps for the next
-run. Compact is one line: the state's glyph, where the finding is, in short, and its change. Two
-Lines is the badge naming what found it, where it is and its decision on the first line, and on the
-second its line with the change marked, or for a timing row whose members the filter shows differ in
-their fixes, those fixes, counted. Rich adds a third line, why it was found, and at the row's left a
-dark tile with the line drawn on it as the video would show it. A line too long for its row is cut
-short with an ellipsis. A row of several opens into its members, and closes again, by the triangle
-at its left (▸ closed, ▾ open), by Enter, or by Finding ▸ Show Each Episode, which is checked while
-the row is open; a double-click on a row opens it in the video. A right-click on a row, or on the
-finding in the details panel, selects it first and then offers Accept, Reject, Edit Wording…, Back
-to Undecided, Show in Video, Show Each Episode, Copy Subtitle Line and Show File in Folder; the
-last asks the file manager to select the file, which it does in Finder and in a Linux file
-manager that answers on the session bus (Plasma's does), and otherwise opens the file's folder.
+Rich) or the Rows button in the list's heading chooses, and which the window keeps for the next run.
+Compact is one line: the state's glyph, where the finding is, in short, and its change. Two Lines is
+the badge naming what found it, where it is and its decision on the first line, and on the second
+its line with the change marked, or for a timing row whose members the filter shows differ in their
+fixes, those fixes, counted. Rich adds a third line, why it was found, and at the row's left a dark
+tile with the line drawn on it as the video would show it. A line too long for its row is cut short
+with an ellipsis. A change of style, or of view, keeps the selected row in view. A row of several
+opens into its members, and closes again, by the triangle at its left (▸ closed, ▾ open), by Enter,
+or by Finding ▸ Show Each Episode, which is checked while the row is open; a double-click on a row
+opens it in the video. A right-click on a row, or on the finding in the details panel, selects it
+first and then offers Accept, Reject, Edit Wording…, Back to Undecided, Show in Video, Show Each
+Episode, Copy Subtitle Line and Show File in Folder; the last asks the file manager to select the
+file, which it does in Finder and in a Linux file manager that answers on the session bus (Plasma's
+does), and otherwise opens the file's folder.
 
 Edit Wording… (E, the Finding menu or the right-click menu), or a click on the `+ With the fix`
 block, which shows a text cursor under the pointer while it can be reworded, turns its line into a
@@ -206,10 +223,11 @@ Left and Right do; ‹ Frame and Frame ›, which step a frame as `[` and `]` do
 is in the window's size of text. Where it has too little room for one line, it wraps between its
 groups, Play/Pause and the time, the four seeks, and Pop Out, never inside one; the details panel is
 never narrower than the widest group, nor than the row under it, Undo and the wider pair of Reject
-and Accept or Cancel and Save and Accept, so at a large size of the window's text the window's least
-width grows. Its least height grows with the text too: under the video and its bar, at the details
-panel's least width, the window keeps room for the row with Undo, Reject and Accept and for the
-finding down to the first line of its subtitle as it is now, and while the video is out, for those
+and Accept or Cancel and Save and Accept, nor than One by One's row under the line, so at a large
+size of the window's text the window's least width grows; it is the same in both views. Its least
+height grows with the text too: under the video and its bar, at the details panel's least width, the
+window keeps room for the row with Undo, Reject and Accept and for the finding down to the first
+line of its subtitle as it is now, larger in One by One, and while the video is out, for those
 alone. While the video is black and the busy animation is not showing, a line at its foot says
 `Show in Video, or press O`. View ▸ Pop Out Video, or the bar's Pop Out, takes the video and its bar
 out of the details panel into a window of their own, above the main window and tied to it, where the

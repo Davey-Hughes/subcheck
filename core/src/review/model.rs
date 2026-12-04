@@ -362,6 +362,12 @@ pub struct Review {
     /// clears it, as the player answers closes in order: an older press's answer that comes after
     /// a newer press ended a wait is kept off too.
     pub close_ended_wait: bool,
+    /// The message on the line as the newest `Follow` came, which that follow's open leaves in
+    /// place: `open` writes no `Opening` over it, and the player's word that a file opened leaves
+    /// the line while it still shows this message. None when the line held nothing, or only the
+    /// video's own words, and from the person's next action on: the line then says what their
+    /// action, and the opens after it, say.
+    pub follow_keeps: Option<Status>,
     /// Which view review shows: 0 as it opens, one more at each view switch (`switch`). A view's
     /// file notes come after its rows ([`Input::Noted`]), and a switch can come in between: notes
     /// asked for another view than this one are of another view's files.
@@ -446,6 +452,7 @@ impl Review {
             stamping: None,
             held: false,
             close_ended_wait: false,
+            follow_keeps: None,
             view_number: 0,
             switching: None,
             switches: 0,
