@@ -1,22 +1,23 @@
 // The details panel, List's third column and One by One's main area: the video's place, which the
 // window fills with the video (Main.qml) while the video is not out in a window of its own, 16:9 at
-// the panel's width with the video's control bar under it, but in One by One no taller than leaves
-// room under it down to the row under the line, and no shorter than at the window's least size;
-// under it a row of its own with Undo at the left and Reject and Accept at the right, or Cancel and
-// Save and Accept in their places while an edit is open, which stays between the video and what
-// scrolls; then the selected finding as the window words it: its line as it is now above its line
-// with the fix, each a block of its own that keeps its place from one finding to the next for a
-// line of one or two lines at the block's own font (one of three or more, or one drawn partly in a
-// taller fallback font, moves what is below it down), the line larger in One by One; a click on the
-// block with the fix opens its edit at the nearest character, while it can be reworded, and while
-// an edit is open a field for its wording takes the line's place, in the room the line keeps, so
-// that nothing below the block moves as the edit opens or ends; in One by One a row under them
-// with ‹ Previous, where the line is in the list, and Next ›; below them its banners, its mark and
-// why it was found; its file's particulars under a disclosure; and what the check said of the
-// episode selected while that is the finding's: below the finding, set off by a line, or alone
-// with none selected. For a click on an episode the check found nothing in, its log shows alone,
-// in the finding's place, while review keeps the finding selected: below the finding, the two
-// would read as one, and the log is not the finding's.
+// the panel's width, but in One by One no taller than leaves room under it down to the row under
+// the line, and no shorter than at the window's least size; under it a row of its own, which stays
+// between the video and what scrolls: the video's control bar (ControlBar) while the video is in,
+// and at the row's right Reject, Accept and Undo, or Cancel and the edit's Accept in Reject's and
+// Accept's places while an edit is open, on one line where the panel is wide enough, else the bar
+// above the decisions; then the selected finding as the window words it: its line
+// as it is now above its line with the fix, each a block of its own that keeps its place from one
+// finding to the next for a line of one or two lines at the block's own font (one of three or more,
+// or one drawn partly in a taller fallback font, moves what is below it down), the line larger in
+// One by One; a click on the block with the fix opens its edit at the nearest character, while it
+// can be reworded, and while an edit is open a field for its wording takes the line's place, in the
+// room the line keeps, so that nothing below the block moves as the edit opens or ends; in One by
+// One a row under them with ‹ Previous, where the line is in the list, and Next ›; below them its
+// banners, its mark and why it was found; its file's particulars under a disclosure; and what the
+// check said of the episode selected while that is the finding's: below the finding, set off by a
+// line, or alone with none selected. For a click on an episode the check found nothing in, its log
+// shows alone, in the finding's place, while review keeps the finding selected: below the finding,
+// the two would read as one, and the log is not the finding's.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -34,13 +35,16 @@ Control {
     // The video's place, which nothing here fills: the window puts the video there, in a window of
     // its own or in its own scene, so that the video can leave the panel.
     property alias videoSlot: slot
-    // The video's control bar's height, which the place holds under the video, and the least width
-    // that keeps each of its groups whole, which the panel keeps: the window gives both, from the
-    // video's pane.
-    property real videoBarHeight
-    property real videoLeastWidth
-    // Whether the video is out, a window of its own: its place goes, and the decisions' row is the
-    // panel's first.
+    // For the row's control bar, from the window. As mpv says, by way of the video's pane: whether
+    // a file shows, whether it is paused, and where the video is. And as the window decides:
+    // whether the video can go out and come back, and whether the window's keys reach review.
+    property bool videoShowing
+    property bool videoPaused
+    property string videoClock
+    property bool canPopOut
+    property bool keysToReview
+    // Whether the video is out, a window of its own: its place goes, the row's control bar hides,
+    // as the bar under the video in that window shows, and the decisions' row is the panel's first.
     property bool videoOut
     // Whether the panel is One by One's main area, the column that fills beside the slim list,
     // rather than List's third column.
@@ -62,50 +66,45 @@ Control {
     // The window's own font, which the decision row takes rather than this panel's: its buttons
     // follow the window's size of text, as the menus and the toolbar do.
     required property font windowFont
-    // The least width that shows the decision row's three buttons whole, each group of the video's
-    // control bar whole and One by One's row under the line whole, which follow the window's size
-    // of text and the style's buttons; the window never makes the panel narrower. The decision row
-    // counts with the wider of the pairs at its right, whichever shows, so that the window's least
-    // width is the same as an edit opens and ends: a window at its least would otherwise widen for
-    // an edit, and stay wider once it ended. Read from each button, as the row's own width counts
-    // only those it shows, and rounded up to a whole pixel, as the row lays each out: three
-    // spacings, the spacer between Undo and the pair being one of the row's items. The bar counts
-    // while the video is out too, on purpose: the window then does not grow wider at once as the
-    // video comes back in. The row under the line counts in List too, so that a switch of view
-    // never widens the window: in the column's margins, with room for the view's upright scroll bar
-    // beside it whether one shows or not, and for the view's frame.
-    readonly property real leastWidth: {
-        const wide = button => Math.ceil(button.implicitWidth);
-        return Math.max(decisions.leftPadding + decisions.rightPadding + wide(undoButton)
-                        + 3 * decisionRow.spacing
-                        + Math.max(wide(rejectButton) + wide(acceptButton),
-                                   wide(cancelButton) + wide(saveButton)),
-                        videoLeastWidth,
-                        steps.leastWidth + 2 * content.x + scroll.ScrollBar.vertical.width
-                        + scroll.framePadding);
-    }
+    // The least width that shows the decisions whole, each group of the row's control bar whole and
+    // One by One's row under the line whole, which follow the window's size of text and the style's
+    // buttons; the window never makes the panel narrower. The decisions count at their widest,
+    // whichever pair shows (decisions.groupWidth), and they and the bar inside the row's paddings.
+    // The bar counts while the video is out too, though the row does not show it then, so that a
+    // Pop In never widens the window. The row under the line counts in List too, so that a switch
+    // of view never widens the window: in the column's margins, with room for the view's upright
+    // scroll bar beside it whether one shows or not, and for the view's frame.
+    readonly property real leastWidth: Math.max(decisions.leftPadding + decisions.rightPadding
+                                                + Math.max(decisions.groupWidth, rowBar.leastWidth),
+                                                steps.leastWidth + 2 * content.x
+                                                + scroll.ScrollBar.vertical.width
+                                                + scroll.framePadding)
     // The width the window gives the panel at its narrowest: its least width, or more.
     property real narrowestWidth: leastWidth
-    // The least height the panel keeps under the video's place: the decisions' row whole, and
-    // under it the finding as it is laid out at the panel's narrowest, where the window counts its
-    // least height, down to the first line of what is in the subtitles now, so that what Accept and
-    // Reject act on can be read: the kind's row, whose badge is a line of the panel's text tall
-    // whatever the kind says, and whose state can be taller (stateGlyphs), then that block's label
-    // and its line's first line, at the line's own size, which One by One makes larger, so that the
-    // window's least height follows the view. The window counts it in its least height.
-    readonly property real leastHeightUnderVideo: decisions.implicitHeight + scroll.topPadding
+    // The least height the panel keeps under the video's place: the decisions' row whole, as it is
+    // laid out at the panel's narrowest, where the window counts its least height, the control bar
+    // in it wrapped as it wraps there while the video is in; and under it the finding as it is laid
+    // out at that width, down to the first line of what is in the subtitles now, so that what
+    // Accept and Reject act on can be read: the kind's row, whose badge is a line of the panel's
+    // text tall whatever the kind says, and whose state can be taller (stateGlyphs), then that
+    // block's label and its line's first line, at the line's own size, which One by One makes
+    // larger, so that the window's least height follows the view. The window counts it in its least
+    // height.
+    readonly property real leastHeightUnderVideo: decisions.heightAt(panel.narrowestWidth)
+                                                  + scroll.topPadding
                                                   + scroll.bottomPadding + row.Layout.topMargin
                                                   + Math.max(badge.implicitHeight,
                                                              stateGlyphs.implicitHeight)
                                                   + finding.spacing + nowBlock.Layout.topMargin
                                                   + nowBlock.leastFirstLineFoot
-    // The room One by One keeps under the video: the decisions' row, and the finding down to the
-    // foot of the row under the line, the kind's row at its tallest (stateGlyphs) and each block at
-    // the room it keeps at the panel's narrowest, then the view's paddings and the sideways scroll
-    // bar along the view's foot, which takes a click there. From the fonts and the labels' words
-    // alone, never the finding shown, so that the video stays put from one finding to the next and
-    // with none; where a part takes less, as a block whose label wraps onto fewer lines at the
-    // panel's width than at its narrowest, the row under the line ends that much higher.
+    // The room One by One keeps under the video: the decisions' row as it is laid out now, at the
+    // panel's width, the control bar in it while the video is in; and the finding down to the foot
+    // of the row under the line, the kind's row at its tallest (stateGlyphs) and each block at the
+    // room it keeps at the panel's narrowest, then the view's paddings and the sideways scroll bar
+    // along the view's foot, which takes a click there. From the fonts and the labels' words alone,
+    // never the finding shown, so that the video stays put from one finding to the next and with
+    // none; where a part takes less, as a block whose label wraps onto fewer lines at the panel's
+    // width than at its narrowest, the row under the line ends that much higher.
     readonly property real roomUnderVideo: decisions.implicitHeight + scroll.topPadding
                                            + row.Layout.topMargin
                                            + Math.max(badge.implicitHeight,
@@ -115,12 +114,12 @@ Control {
                                            + fixedBlock.Layout.bottomMargin + steps.implicitHeight
                                            + 3 * finding.spacing + scroll.bottomPadding
                                            + scroll.ScrollBar.horizontal.height
-    // The video's place's height: 16:9 at the panel's width with the bar under it; in One by One
-    // no taller than leaves roomUnderVideo under it, so that the decisions, both lines and the row
-    // under them show with the video whole, and no shorter than videoLeastHeight, under which the
-    // rest scrolls instead.
+    // The video's place's height: 16:9 at the panel's width, the video alone, as its control bar is
+    // in the row under it; in One by One no taller than leaves roomUnderVideo under it, so that the
+    // decisions, both lines and the row under them show with the video whole, and no shorter than
+    // videoLeastHeight, under which the rest scrolls instead.
     readonly property real videoPlaceHeight: {
-        const whole = slot.width * 9 / 16 + panel.videoBarHeight;
+        const whole = slot.width * 9 / 16;
         return panel.oneByOne ? Math.max(panel.videoLeastHeight,
                                          Math.min(whole, panel.height - panel.roomUnderVideo))
                               : whole;
@@ -144,6 +143,8 @@ Control {
     // greyed episode's log, in the finding's place, has none: the finding it would act on is not in
     // view.
     signal menuAsked(point at)
+    // Pop Out on the row's control bar was clicked: the window takes the video out.
+    signal popAsked()
 
     onShowingEpisodeChanged: {
         if (!panel.showingEpisode) {
@@ -158,6 +159,16 @@ Control {
         topPadding: 6
         font.bold: true
         opacity: 0.7
+    }
+
+    // A decision in the row under the video, as wide as its words and its paddings, not the style's
+    // least width for a button: counted for each decision whose words are narrower than that least,
+    // it would keep the bar and the decisions off one line in a panel that holds both at their
+    // words' widths.
+    component Decision: Button {
+        readonly property real wordsWidth: implicitContentWidth + leftPadding + rightPadding
+
+        implicitWidth: wordsWidth
     }
 
     component Lines: ColumnLayout {
@@ -259,8 +270,8 @@ Control {
         anchors.fill: parent
         spacing: 0
 
-        // Black, so that the video's place shows before the video first draws there. The video and
-        // its control bar under it, as tall as videoPlaceHeight.
+        // Black, so that the video's place shows before the video first draws there. It holds the
+        // video alone, as tall as videoPlaceHeight.
         Rectangle {
             id: slot
 
@@ -272,10 +283,13 @@ Control {
         }
 
         // Fixed between the video and what scrolls, so that it never scrolls away nor moves with
-        // the finding's length. Reject and Accept are greyed with nothing to act on, never hidden,
-        // so that each keeps its place; while an edit is open, Cancel and Save and Accept stand in
-        // their places, Save and Accept's right edge at Accept's, a short trip from the field and
-        // nowhere a second click on the block can land.
+        // the finding's length. The video's control bar leads the row while the video is in, and
+        // the decisions stand at the row's right, beside the bar where the row holds both on one
+        // line and under it where it does not: Reject, Accept and Undo, Undo last and never
+        // moving, the pair against it. Reject and Accept are greyed with nothing to act on, never
+        // hidden, so that each keeps its place; while an edit is open, Cancel and the edit's Accept
+        // stand in the pair's place, the edit's Accept where Accept was, a short trip from the
+        // field and nowhere a second click on the block can land.
         Control {
             id: decisions
 
@@ -288,7 +302,62 @@ Control {
             Layout.fillWidth: true
 
             property bool made: false
+            // Whether the row shows the video's control bar: while the video is in. Out, the bar
+            // under the video in its own window is the one that shows.
+            readonly property bool barShown: !panel.videoOut
+            // The gap between the bar and the decisions under it: the bar's own spacing between its
+            // lines, so that the decisions stand under it as one of its lines stands under another.
+            readonly property real lineGap: rowBar.groupSpacing
+            // The least gap between the bar and the decisions beside it, wide enough that the
+            // decisions read as a group apart, not as one more of the bar's.
+            readonly property real gap: 24
+            // The decisions at their widest: Undo, the wider of the pairs beside it, whichever
+            // shows, and the row's two spacings between the three buttons, so that the row's room
+            // and the window's least width stay as they are as an edit opens and ends. Read from
+            // each button, as the row's own width counts only those it shows, and rounded up to a
+            // whole pixel, as the row lays each out.
+            readonly property real groupWidth: {
+                const wide = button => Math.ceil(button.implicitWidth);
+                return wide(undoButton) + 2 * decisionRow.spacing
+                       + Math.max(wide(rejectButton) + wide(acceptButton),
+                                  wide(cancelButton) + wide(saveButton));
+            }
 
+            // The least width that holds the bar and the decisions on one line: the bar's three
+            // groups end to end, the gap, and the decisions at their widest, in the row's paddings.
+            readonly property real oneLineWidth: leftPadding + rightPadding + rowBar.oneLineWidth
+                                                 + gap + groupWidth
+            // Whether the bar and the decisions share a line: wherever both fit, the edit's pair
+            // counted whether an edit is open or not, so that an edit never changes the row's
+            // lines and nothing below the row moves as one opens or ends. Read from the row's
+            // width, which the panel's column gives it, and from the parts' own widths, never from
+            // the layout it picks, so that it cannot feed itself. The decisions are anchored to
+            // the row's right on one line and on two, Undo last, so that a resize across the
+            // switch never moves them sideways.
+            readonly property bool oneLine: width >= oneLineWidth
+
+            // The row's height were it `width` wide, by the same rule at the width asked: one line
+            // where that width holds both, the bar in what the decisions and the gap leave it,
+            // else the bar wrapped as it wraps there above the decisions. The row at a width it is
+            // not laid out at, for the window's least height.
+            function heightAt(width: real): real {
+                const room = width - leftPadding - rightPadding;
+                let content = decisionRow.implicitHeight;
+                if (barShown && width >= oneLineWidth) {
+                    content = Math.max(rowBar.heightAt(room - groupWidth - gap), content);
+                } else if (barShown) {
+                    content += rowBar.heightAt(room) + lineGap;
+                }
+                return topPadding + bottomPadding + content;
+            }
+
+            // Reject, Accept, Cancel and the edit's Accept are laid out the moment one shows or
+            // hides, not at the next frame: until then a button just shown stands at the row's
+            // start, over another button's place, and a press before the frame would reach it
+            // there, the edit's Accept, which saves the wording, being the worst. A change of
+            // visible, not of editing, as the buttons' own bindings have run by then; and only once
+            // the row is made and shown, as a button's visible also changes with an ancestor's and
+            // while the row is made, when there is nothing to lay out.
             function layOutTheRow() {
                 if (made && visible) {
                     decisionRow.ensurePolished();
@@ -297,100 +366,166 @@ Control {
 
             Component.onCompleted: made = true
 
-            // Every button here handles doubleClicked, so that Qt, which tells a double-click by
-            // its presses' times, counts its second press as no click. On Reject, Accept, Cancel
-            // and Save and Accept that press lands on whichever button now stands there, the swap
-            // or the move to the next finding having put it there, and a decision there would be
-            // one the person never saw; or, before review has answered the first, on the same
-            // button, which would ask again. On Undo a double-click would take back a second
-            // decision, and the person loses it without being told; U and the menu still undo
-            // one per press. The docs do not promise that a handler stops that click, so
-            // aDoubleClickOnTheDecisionsActsOnce and aDoubleClickOnTheDecisionsActsOnce_undo are
-            // what fail if a Qt version stops doing it.
-            contentItem: RowLayout {
-                id: decisionRow
+            contentItem: Item {
+                id: rowContent
 
-                spacing: 6
+                // The decisions alone while the video is out; on one line the taller of the bar
+                // and the decisions; on two the bar, as tall as it wraps at the row's width, above
+                // the decisions.
+                implicitHeight: !decisions.barShown
+                                ? decisionRow.implicitHeight
+                                : decisions.oneLine
+                                  ? Math.max(rowBar.implicitHeight, decisionRow.implicitHeight)
+                                  : rowBar.implicitHeight + decisions.lineGap
+                                    + decisionRow.implicitHeight
 
-                // Reject, Accept, Cancel and Save and Accept are laid out the moment one shows or
-                // hides, not at the next frame: until then a button just shown stands at the
-                // row's start, under Undo, and a press before the frame would reach it there, a
-                // Save and Accept that saves the wording being the worst. A change of visible,
-                // not of editing, as the buttons' own bindings have run by then; and only once
-                // the row is made and shown, as a button's visible also changes with an
-                // ancestor's and while the row is made, when there is nothing to lay out.
-                Button {
-                    id: undoButton
+                // The row's own bar; the video's pane keeps one of its own, which shows while the
+                // video is out. Inside the row's paddings, so with none of its own. On one line it
+                // has the row's width less the gap and the decisions at their widest, not as they
+                // are now: the room the row's one-line need counts for it, which an edit's swap of
+                // the pair leaves as it is; and it is centred on the line, on a whole pixel, as on
+                // a half one its text and its borders would be drawn across two rows of pixels. On
+                // two it spans the row.
+                ControlBar {
+                    id: rowBar
 
-                    objectName: "undoButton"
-                    text: qsTr("Undo")
-                    enabled: !panel.bridge.editing
-                    focusPolicy: Qt.NoFocus
-                    onClicked: panel.bridge.undo()
-                    onDoubleClicked: {}
+                    objectName: "rowBar"
+                    width: decisions.oneLine
+                           ? rowContent.width - decisions.groupWidth - decisions.gap
+                           : rowContent.width
+                    y: decisions.oneLine ? Math.round((rowContent.height - height) / 2) : 0
+                    leftPadding: 0
+                    rightPadding: 0
+                    topPadding: 0
+                    bottomPadding: 0
+                    visible: decisions.barShown
+                    bridge: panel.bridge
+                    // Nothing plays while nothing shows.
+                    paused: !panel.videoShowing || panel.videoPaused
+                    clock: panel.videoClock
+                    // Never whether the video is out: the bar shows only while the video is in, and
+                    // hidden, a Pop Out that read Pop In would change the bar's widths, which the
+                    // panel's least width counts, and its name.
+                    out: false
+                    canPopOut: panel.canPopOut
+                    keysToReview: panel.keysToReview
+                    onPopAsked: panel.popAsked()
                 }
-                Item {
-                    Layout.fillWidth: true
-                }
-                // Hidden while the "+" block edits, rather than while an edit is open: under a
-                // greyed episode's log, the field hidden with the finding, they show greyed, as a
-                // Save and Accept there would save words no one can see. Hidden, each is kept from
-                // a screen reader too, which is still told of a hidden item.
-                Button {
-                    id: rejectButton
+                // At the row's right, as wide as its buttons, centred on the bar's line where the
+                // two share one and under the bar where they do not: the decisions keep their
+                // right edge on one line and on two, and whether the video is in or out. Every
+                // decision button handles doubleClicked, so that Qt, which tells a double-click by
+                // its presses' times, counts its second press as no click. On Reject, Accept,
+                // Cancel and the edit's Accept that press lands on whichever button now stands
+                // there, the swap or the move to the next finding having put it there, and a
+                // decision there would be one the person never saw; or, before review has answered
+                // the first, on the same button, which would ask again. On Undo a double-click
+                // would take back a second decision, and the person loses it without being told; U
+                // and the menu still undo one per press. The docs do not promise that a handler
+                // stops that click, so aDoubleClickOnTheDecisionsActsOnce and
+                // aDoubleClickOnTheDecisionsActsOnce_undo are what fail if a Qt version stops doing
+                // it. The bar's buttons, in the same row, handle none: a seek or a frame step
+                // clicked twice is two.
+                RowLayout {
+                    id: decisionRow
 
-                    objectName: "rejectButton"
-                    text: qsTr("Reject")
-                    enabled: panel.canDecide
-                    visible: !fixedBlock.editing
-                    focusPolicy: Qt.NoFocus
-                    Accessible.ignored: !visible
-                    onClicked: panel.bridge.reject()
-                    onDoubleClicked: {}
-                    onVisibleChanged: decisions.layOutTheRow()
-                }
-                Button {
-                    id: acceptButton
+                    objectName: "decisionRow"
+                    anchors.right: parent.right
+                    // On one line on a whole pixel, as the bar is.
+                    y: !decisions.barShown ? 0
+                       : decisions.oneLine ? Math.round((rowContent.height - height) / 2)
+                                           : rowBar.height + decisions.lineGap
+                    spacing: 6
 
-                    objectName: "acceptButton"
-                    text: qsTr("Accept")
-                    enabled: panel.canDecide
-                    visible: !fixedBlock.editing
-                    focusPolicy: Qt.NoFocus
-                    highlighted: true
-                    Accessible.ignored: !visible
-                    onClicked: panel.bridge.accept()
-                    onDoubleClicked: {}
-                    onVisibleChanged: decisions.layOutTheRow()
-                }
-                // After Reject and Accept, so that Save and Accept ends the row as Accept does.
-                // They take no focus, so that the field keeps the keys through a click on one, as
-                // it must when review refuses an empty wording and the edit goes on; hidden, they
-                // are kept from a screen reader, as Reject and Accept are.
-                Button {
-                    id: cancelButton
+                    // The width of Reject, Accept, Cancel and the edit's Accept: the widest of
+                    // their four words, so that each pair reads as a pair and an edit's swap of one
+                    // pair for the other moves no edge.
+                    readonly property real pairWidth: Math.max(rejectButton.wordsWidth,
+                                                               acceptButton.wordsWidth,
+                                                               cancelButton.wordsWidth,
+                                                               saveButton.wordsWidth)
 
-                    objectName: "cancelButton"
-                    text: qsTr("Cancel")
-                    visible: fixedBlock.editing
-                    focusPolicy: Qt.NoFocus
-                    Accessible.ignored: !visible
-                    onClicked: panel.bridge.cancelEdit()
-                    onDoubleClicked: {}
-                    onVisibleChanged: decisions.layOutTheRow()
-                }
-                Button {
-                    id: saveButton
+                    // Hidden while the "+" block edits, rather than while an edit is open: under
+                    // a greyed episode's log, the field hidden with the finding, they show greyed,
+                    // as the edit's Accept there would save words no one can see. Hidden, each is
+                    // kept from a screen reader too, which is still told of a hidden item.
+                    Decision {
+                        id: rejectButton
 
-                    objectName: "saveButton"
-                    text: qsTr("Save and Accept")
-                    visible: fixedBlock.editing
-                    focusPolicy: Qt.NoFocus
-                    highlighted: true
-                    Accessible.ignored: !visible
-                    onClicked: panel.bridge.reword(fixedBlock.field.text)
-                    onDoubleClicked: {}
-                    onVisibleChanged: decisions.layOutTheRow()
+                        objectName: "rejectButton"
+                        implicitWidth: decisionRow.pairWidth
+                        text: qsTr("Reject")
+                        enabled: panel.canDecide
+                        visible: !fixedBlock.editing
+                        focusPolicy: Qt.NoFocus
+                        Accessible.ignored: !visible
+                        onClicked: panel.bridge.reject()
+                        onDoubleClicked: {}
+                        onVisibleChanged: decisions.layOutTheRow()
+                    }
+                    Decision {
+                        id: acceptButton
+
+                        objectName: "acceptButton"
+                        implicitWidth: decisionRow.pairWidth
+                        text: qsTr("Accept")
+                        enabled: panel.canDecide
+                        visible: !fixedBlock.editing
+                        focusPolicy: Qt.NoFocus
+                        highlighted: true
+                        Accessible.ignored: !visible
+                        onClicked: panel.bridge.accept()
+                        onDoubleClicked: {}
+                        onVisibleChanged: decisions.layOutTheRow()
+                    }
+                    // After Reject and Accept and before Undo, so that the edit's Accept stands
+                    // where Accept does, against Undo. They take no focus, so that the field keeps
+                    // the keys through a click on one, as it must when review refuses an empty
+                    // wording and the edit goes on; hidden, they are kept from a screen reader, as
+                    // Reject and Accept are.
+                    Decision {
+                        id: cancelButton
+
+                        objectName: "cancelButton"
+                        implicitWidth: decisionRow.pairWidth
+                        text: qsTr("Cancel")
+                        visible: fixedBlock.editing
+                        focusPolicy: Qt.NoFocus
+                        Accessible.ignored: !visible
+                        onClicked: panel.bridge.cancelEdit()
+                        onDoubleClicked: {}
+                        onVisibleChanged: decisions.layOutTheRow()
+                    }
+                    Decision {
+                        id: saveButton
+
+                        objectName: "saveButton"
+                        implicitWidth: decisionRow.pairWidth
+                        text: qsTr("Accept",
+                                   "the edit's button: saves the edited wording, then accepts")
+                        visible: fixedBlock.editing
+                        focusPolicy: Qt.NoFocus
+                        highlighted: true
+                        // Its words are Accept's alone, so a screen reader is told the save too.
+                        Accessible.description:
+                            qsTr("Saves the wording typed and accepts the finding")
+                        Accessible.ignored: !visible
+                        onClicked: panel.bridge.reword(fixedBlock.field.text)
+                        onDoubleClicked: {}
+                        onVisibleChanged: decisions.layOutTheRow()
+                    }
+                    // Last, so that its right edge is the row's and the pair that shows stands
+                    // against it.
+                    Decision {
+                        id: undoButton
+
+                        objectName: "undoButton"
+                        text: qsTr("Undo")
+                        enabled: !panel.bridge.editing
+                        focusPolicy: Qt.NoFocus
+                        onClicked: panel.bridge.undo()
+                        onDoubleClicked: {}
+                    }
                 }
             }
         }

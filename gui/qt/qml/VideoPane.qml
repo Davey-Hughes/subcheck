@@ -1,13 +1,14 @@
-// The video's pane: mpv's video above its control bar (ControlBar), black until a finding is shown
-// in it; over the video, whether it plays or is paused, a busy animation while Show in Video waits
-// for it, in the highlight colour (LoadingArc) on a backing in the window colour: a highlight can
-// be as dark as the pane is until mpv draws there, and every palette sets its highlight apart from
-// its window colour; and while it is black, a quiet line saying how to show a finding in it. The
-// marks over the video and the bar are the pane's own, drawn in the video's window with it: what
-// the main window draws over the place of a window it holds draws under that window, and with the
-// video they go where it goes when it pops out. While the window's columns are dragged, the
-// video's frame is stretched across its changing size, and drawn again at its size once the drag
-// ends.
+// The video's pane: mpv's video, black until a finding is shown in it, above its control bar
+// (ControlBar) only while the video is out, a window of its own, and filling the pane while the
+// details panel holds it, when the bar that shows is the one in the panel's row under the video;
+// over the video, whether it plays or is paused, a busy animation while Show in Video waits for it,
+// in the highlight colour (LoadingArc) on a backing in the window colour: a highlight can be as
+// dark as the pane is until mpv draws there, and every palette sets its highlight apart from its
+// window colour; and while it is black, a quiet line saying how to show a finding in it. The marks
+// over the video and the bar are the pane's own, drawn in the video's window with it: what the main
+// window draws over the place of a window it holds draws under that window, and with the video they
+// go where it goes when it pops out. While the window's columns are dragged, the video's frame is
+// stretched across its changing size, and drawn again at its size once the drag ends.
 import QtQuick
 import QtQuick.Controls
 import Subcheck
@@ -25,18 +26,21 @@ Control {
     property bool out
     property bool canPopOut
     property bool keysToReview
-    // As mpv says: whether a file shows, and whether it is paused.
+    // As mpv says: whether a file shows, whether it is paused, and where the video is. The window
+    // hands all three to the details panel's row, whose control bar shows them while the video is
+    // in.
     readonly property bool showing: video.showing
     readonly property bool paused: video.paused
-    // The control bar's height, at the pane's width, and the least width that keeps each of its
-    // groups whole: the room the video's place leaves for it.
-    readonly property real barHeight: bar.implicitHeight
+    readonly property string clock: video.clock
+    // The least width that keeps each of the control bar's groups whole, which sizes the pop-out:
+    // its least width.
     readonly property real leastWidth: bar.leastWidth
 
     // The bar's Pop Out, or Pop In, was clicked.
     signal popAsked()
 
-    // The control bar's height were the pane `width` wide.
+    // The control bar's height were the pane `width` wide, which sizes the pop-out: its least
+    // height counts the bar as it wraps at the least width.
     function barHeightAt(width: real): real {
         return bar.heightAt(width);
     }
@@ -50,7 +54,7 @@ Control {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.bottom: bar.top
+        anchors.bottom: bar.visible ? bar.top : parent.bottom
         player: pane.bridge.player
         stretching: pane.stretching
     }
@@ -99,12 +103,15 @@ Control {
         wrapMode: Text.Wrap
         visible: !video.showing && !loading.running
     }
+    // Only while the video is out: held in the details panel, the bar that shows is the one in the
+    // panel's row, in the main window, and the video has the whole pane.
     ControlBar {
         id: bar
 
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
+        visible: pane.out
         bridge: pane.bridge
         // Nothing plays while nothing shows.
         paused: !video.showing || video.paused

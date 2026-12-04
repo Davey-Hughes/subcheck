@@ -1,11 +1,14 @@
-// The video's control bar, under the video in its window, in three groups: Play/Pause, with a mark
-// and a word for whether the video plays, beside the time mpv last said; the seeks, back and
-// forward 5 s and a frame each way; and Pop Out, Pop In while the video is out. Each button sends
-// what the Video menu's item of its name sends. The bar wraps between its groups and never inside
-// one, as a group split across lines reads as two controls; so its least width, which the details
-// panel keeps, is its widest group's. Its buttons are ToolButtons, as Fusion's Button has a floor
-// of 80 px that would make the bar wider than the panel at every size of text. None takes the
-// keys, so that a click leaves them where they were.
+// The video's control bar, in three groups: Play/Pause, with a mark and a word for what a click
+// does (the mark in the video's corner keeps the state), beside the time mpv last said; the seeks,
+// back and forward 5 s and a frame each way; and Pop Out, Pop In while the video is out. It has two
+// places, each with a bar of its own: the details panel's row under the video while the video is
+// in, and under the video in the video's own window while it is out; one shows at a time, and the
+// hidden one's parts are kept from a screen reader. Each button sends what the Video menu's item of
+// its name sends. The bar wraps between its groups and never inside one, as a group split across
+// lines reads as two controls; so its least width, which the details panel keeps, is its widest
+// group's. Its buttons are ToolButtons, as Fusion's Button has a floor of 80 px that would make the
+// bar wider than the panel at every size of text. None takes the keys, so that a click leaves them
+// where they were.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -31,6 +34,14 @@ Control {
                                                           seekGroup.implicitWidth,
                                                           popGroup.implicitWidth))
                                        + leftPadding + rightPadding
+    // The least width that holds the three groups on one line, as the Flow lays them: end to end,
+    // its spacing between them.
+    readonly property real oneLineWidth: Math.ceil(playGroup.implicitWidth
+                                                   + seekGroup.implicitWidth
+                                                   + popGroup.implicitWidth + 2 * groups.spacing)
+                                         + leftPadding + rightPadding
+    // The room between its groups, beside each other on a line and between its lines.
+    readonly property real groupSpacing: groups.spacing
 
     // Pop Out, or Pop In, was clicked: the window takes the video out or puts it back.
     signal popAsked()
@@ -72,18 +83,19 @@ Control {
 
         font: playWord.font
     }
-    // Room for the wider word, so that a toggle moves neither the button nor the clock.
+    // Room for the wider word, so that a toggle moves neither the button nor the clock, and the
+    // bar needs as much room for a line playing as paused.
     TextMetrics {
-        id: pausedWord
+        id: playRoom
 
         font: playWord.font
-        text: qsTr("Paused")
+        text: qsTr("Play")
     }
     TextMetrics {
-        id: playingWord
+        id: pauseRoom
 
         font: playWord.font
-        text: qsTr("Playing")
+        text: qsTr("Pause")
     }
     // Room for any time under ten hours, so that the bar does not move as the time does.
     TextMetrics {
@@ -93,6 +105,9 @@ Control {
         text: "0:00:00.000"
     }
 
+    // Each part is kept from a screen reader while hidden: a hidden item is still told, and of the
+    // two bars, the row's and the video's pane's, one is always hidden, so that each part would be
+    // told twice.
     contentItem: Flow {
         id: groups
 
@@ -107,18 +122,20 @@ Control {
                 id: playButton
 
                 objectName: "playButton"
-                text: bar.paused ? qsTr("Paused") : qsTr("Playing")
+                text: bar.paused ? qsTr("Play") : qsTr("Pause")
                 focusPolicy: Qt.NoFocus
                 Accessible.name: qsTr("Play/Pause")
+                Accessible.ignored: !visible
                 onClicked: bar.bridge.pause()
 
-                // The mark says the state, as the one in the video's corner does, and the word
-                // makes plain that a click changes it.
+                // The mark and the word say what a click does, as a player's button does: the
+                // triangle and Play while the video is paused, the two bars and Pause while it
+                // plays. The mark in the video's corner shows the state.
                 contentItem: RowLayout {
                     spacing: playButton.spacing
 
                     PlayGlyph {
-                        paused: bar.paused
+                        bars: !bar.paused
                         colour: playButton.palette.buttonText
                         size: wordFont.ascent
                     }
@@ -130,8 +147,8 @@ Control {
                         textFormat: Text.PlainText
                         font: playButton.font
                         color: playButton.palette.buttonText
-                        Layout.preferredWidth: Math.ceil(Math.max(pausedWord.advanceWidth,
-                                                                  playingWord.advanceWidth))
+                        Layout.preferredWidth: Math.ceil(Math.max(playRoom.advanceWidth,
+                                                                  pauseRoom.advanceWidth))
                     }
                 }
             }
@@ -147,6 +164,7 @@ Control {
                 font.features: {
                     "tnum": 1
                 }
+                Accessible.ignored: !visible
                 Layout.preferredWidth: Math.ceil(clockRoom.advanceWidth)
             }
         }
@@ -160,6 +178,7 @@ Control {
                 text: qsTr("−5 s")
                 focusPolicy: Qt.NoFocus
                 Accessible.name: qsTr("Back 5 s")
+                Accessible.ignored: !visible
                 onClicked: bar.bridge.seek(-5)
             }
             ToolButton {
@@ -167,6 +186,7 @@ Control {
                 text: qsTr("‹ Frame")
                 focusPolicy: Qt.NoFocus
                 Accessible.name: qsTr("Previous Frame")
+                Accessible.ignored: !visible
                 onClicked: bar.bridge.previousFrame()
             }
             ToolButton {
@@ -174,6 +194,7 @@ Control {
                 text: qsTr("Frame ›")
                 focusPolicy: Qt.NoFocus
                 Accessible.name: qsTr("Next Frame")
+                Accessible.ignored: !visible
                 onClicked: bar.bridge.nextFrame()
             }
             ToolButton {
@@ -181,6 +202,7 @@ Control {
                 text: qsTr("+5 s")
                 focusPolicy: Qt.NoFocus
                 Accessible.name: qsTr("Forward 5 s")
+                Accessible.ignored: !visible
                 onClicked: bar.bridge.seek(5)
             }
         }
@@ -195,6 +217,7 @@ Control {
                 enabled: bar.canPopOut
                 focusPolicy: Qt.NoFocus
                 Accessible.name: bar.out ? qsTr("Pop In") : qsTr("Pop Out")
+                Accessible.ignored: !visible
                 onClicked: bar.popAsked()
             }
         }

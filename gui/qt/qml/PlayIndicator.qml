@@ -16,8 +16,10 @@ Rectangle {
     Accessible.role: Accessible.Indicator
     Accessible.name: said
 
+    // The bars while paused and the triangle while it plays: the state, where the control bar's
+    // Play/Pause shows what a click does.
     PlayGlyph {
         anchors.centerIn: parent
-        paused: indicator.paused
+        bars: indicator.paused
     }
 }

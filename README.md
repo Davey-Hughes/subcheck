@@ -94,36 +94,38 @@ until chosen. List has three columns: a sidebar with the reviews (one per show f
 holds, which a click opens), what the list shows (each filter with its count) and the view's
 episodes (a click selects one and its first finding, when it has one); the findings, in the style
 View ▸ Rows chooses (below), Two Lines until chosen; and the details panel, the video at its top, a
-mark in the video's corner saying whether it plays or is paused, under the video its control bar
-(below), then the selected finding, its line as the subtitles have it now in a block above the line
-with the fix. The toolbar at the top of the window, under the menus where the window draws them,
-shows the view's name and its counts, and at its right the Find box (below). Under the video and its
-bar a row of its own holds Undo at the left and Reject and Accept at the right, in the window's size
-of text, and stays put as the details scroll. One by One has two columns: the sidebar hides, the
-findings list is narrow and in Compact rows whatever View ▸ Rows chooses, which still chooses List's
-style, and the list's Rows button hides; and the details panel takes the rest. There the video at
-its top is no taller than leaves room under it for Undo, Reject and Accept, the finding's two lines
-and the row under them, and never smaller than at the window's least size; the two lines are 6 pt
-larger than the details panel's size of text; and the row under them holds ‹ Previous, where the
-line is in the list (`2 of 6`, an open row's episodes counted) and Next ›, ‹ Previous greyed on the
-list's first line and Next › on its last, and both while an edit is open; a double-click on Next ›
-moves twice. The rest of the details is below that row. Once the video has been opened (by O, Show
-in Video or a double-click on a row), each move of the selection in One by One opens the new
-finding's moment, and so does the switch to One by One unless an edit is open; Close Video (Shift+O)
-stops that until the video is opened again. In List the video stays where it was opened. While the
-video follows, the status line keeps the message of the decision or undo that moved it. A move onto
-a timing finding that has no moment to open opens nothing, and the status line says nothing of it.
-Return opens and closes a row of several in both views. The switch keeps the selection, the filter,
-the Find box's words and the decisions. An episode the check found nothing in is greyed in the
-sidebar and says `No findings`. A click on one shows what its check said, alone under the video; the
-finding you were on stays greyed in the list, as the episode has none to go to, and Accept, Reject,
-Back to Undecided, Edit Wording…, Show in Video, Copy Subtitle Line and Show Each Episode wait until
-you move to a finding again, by a move, a click or Undo. Reject and Accept under the video, and
-Accept, Reject, Edit Wording… and Back to Undecided in the Finding menu and by A, R, E and X, wait
-too while no finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last
-lists those episodes after the rest, while N and P still go to the next and previous episode in
-review's order. File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the
-window's colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
+mark in the video's corner saying whether it plays or is paused, under the video a row with its
+control bar (below) and Reject, Accept and Undo, then the selected finding, its line as the
+subtitles have it now in a block above the line with the fix. The toolbar at the top of the window,
+under the menus where the window draws them, shows the view's name and its counts, and at its right
+the Find box (below). The row under the video holds the bar at its left and Reject, Accept and Undo
+at its right, Undo last, on one line where the details panel is wide enough for both, else the bar
+above them; it is in the window's size of text, and stays put as the details scroll. One by One has
+two columns: the sidebar hides, the findings list is narrow and in Compact rows whatever View ▸ Rows
+chooses, which still chooses List's style, and the list's Rows button hides; and the details panel
+takes the rest. There the video at its top is no taller than leaves room under it for the row with
+its control bar and Reject, Accept and Undo, the finding's two lines and the row under them, and
+never smaller than at the window's least size; the two lines are 6 pt larger than the details
+panel's size of text; and the row under them holds ‹ Previous, where the line is in the list
+(`2 of 6`, an open row's episodes counted) and Next ›, ‹ Previous greyed on the list's first line
+and Next › on its last, and both while an edit is open; a double-click on Next › moves twice. The
+rest of the details is below that row. Once the video has been opened (by O, Show in Video or a
+double-click on a row), each move of the selection in One by One opens the new finding's moment, and
+so does the switch to One by One unless an edit is open; Close Video (Shift+O) stops that until the
+video is opened again. In List the video stays where it was opened. While the video follows, the
+status line keeps the message of the decision or undo that moved it. A move onto a timing finding
+that has no moment to open opens nothing, and the status line says nothing of it. Return opens and
+closes a row of several in both views. The switch keeps the selection, the filter, the Find box's
+words and the decisions. An episode the check found nothing in is greyed in the sidebar and says
+`No findings`. A click on one shows what its check said, alone under the video; the finding you were
+on stays greyed in the list, as the episode has none to go to, and Accept, Reject, Back to
+Undecided, Edit Wording…, Show in Video, Copy Subtitle Line and Show Each Episode wait until you
+move to a finding again, by a move, a click or Undo. Reject and Accept under the video, and Accept,
+Reject, Edit Wording… and Back to Undecided in the Finding menu and by A, R, E and X, wait too while
+no finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last lists those
+episodes after the rest, while N and P still go to the next and previous episode in review's order.
+File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the window's
+colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
 tritanomaly/tritanopia, or little or no colour vision, with a sample, and the size of the text of
 the window, the findings list and the details panel, each the platform's until set; each choice
 applies at once, Esc or Ctrl+W (⌘W on macOS) closes Settings, and while Settings is open no key of
@@ -195,48 +197,54 @@ does), and otherwise opens the file's folder.
 Edit Wording… (E, the Finding menu or the right-click menu), or a click on the `+ With the fix`
 block, which shows a text cursor under the pointer while it can be reworded, turns its line into a
 field holding the wording, its cursor at the character nearest the click (at the end otherwise); a
-click does nothing on a timing fix. While the edit is open, Cancel and Save and Accept stand in
-Reject's and Accept's places under the video, and nothing below the line moves; a double-click on
-Undo, Reject, Accept, Cancel or Save and Accept counts as one click. Return or Save and Accept saves
-the wording and accepts the finding; Esc or Cancel ends the edit and decides nothing; an empty
-wording is refused. While the field has the keys it takes the letters, Space, Return, Enter, Up,
-Down, PgUp, PgDn, Home, End, Esc and Ctrl+Z, which undoes the typing, never a decision. A click on
-the video or its control bar, in the window or popped out, leaves the keys with the field, and so
-does View ▸ Pop Out Video. Moving to another finding ends the edit, deciding nothing and dropping
-the wording typed. While an edit is open Accept, Reject, Back to Undecided, Edit Wording… and Undo
-wait; Save and Accept and Cancel end it. Edit ▸ Copy Subtitle Line (Ctrl+C, ⌘C on macOS) copies the
-selected finding's line as the subtitles have it now, and waits for a timing row, which has no line
-of its own. The Find box at the toolbar's right finds a row: Return in it selects the next row,
-among the rows the list shows, whose line, wording, episode, as the row names it, or reason holds
-the words typed, Shift+Return the previous one, going round past the last row to the first; with
-none, the box says `No match`. Its ‹ and › buttons do the same. Edit ▸ Find… (Ctrl+F, ⌘F on macOS)
-gives the box the keys with its words selected; Esc gives them back to the window, keeping the
-words, and so does a press of the pointer anywhere in the window outside the box while no menu is
-open; a press that closes an open menu leaves the keys where that menu gives them back. The box is
-greyed while an edit is open. In the sidebar, the reviews' list scrolls to the open review and the
-episodes' list keeps the marked episode in view, when the mark moves and when a new list comes in.
+click does nothing on a timing fix. While the edit is open, the row under the video holds Cancel and
+Accept in Reject's and Accept's places, against Undo, which does not move, and nothing below the
+line moves; a double-click on Reject, Accept, Undo, Cancel or the edit's Accept counts as one click.
+Return or the edit's Accept saves the wording typed and accepts the finding; Esc or Cancel ends the
+edit and decides nothing; an empty wording is refused. While the field has the keys it takes the
+letters, Space, Return, Enter, Up, Down, PgUp, PgDn, Home, End, Esc and Ctrl+Z, which undoes the
+typing, never a decision. A click on the video or its control bar, in the window or popped out,
+leaves the keys with the field, and so does View ▸ Pop Out Video. Moving to another finding ends the
+edit, deciding nothing and dropping the wording typed. While an edit is open Accept, Reject, Back to
+Undecided, Edit Wording… and Undo wait; the edit's Accept and Cancel end it. Edit ▸ Copy Subtitle
+Line (Ctrl+C, ⌘C on macOS) copies the selected finding's line as the subtitles have it now, and
+waits for a timing row, which has no line of its own. The Find box at the toolbar's right finds a
+row: Return in it selects the next row, among the rows the list shows, whose line, wording, episode,
+as the row names it, or reason holds the words typed, Shift+Return the previous one, going round
+past the last row to the first; with none, the box says `No match`. Its ‹ and › buttons do the same.
+Edit ▸ Find… (Ctrl+F, ⌘F on macOS) gives the box the keys with its words selected; Esc gives them
+back to the window, keeping the words, and so does a press of the pointer anywhere in the window
+outside the box while no menu is open; a press that closes an open menu leaves the keys where that
+menu gives them back. The box is greyed while an edit is open. In the sidebar, the reviews' list
+scrolls to the open review and the episodes' list keeps the marked episode in view, when the mark
+moves and when a new list comes in.
 
-Under the video, its control bar holds Play/Pause, which says whether the video plays, with the mark
-the video's corner shows and the word Paused or Playing, and plays or pauses it at a click, as Space
-does; the time the video is at, to the millisecond (`0:02:45.060`); −5 s and +5 s, which seek 5 s as
-Left and Right do; ‹ Frame and Frame ›, which step a frame as `[` and `]` do; and Pop Out. The bar
-is in the window's size of text. Where it has too little room for one line, it wraps between its
-groups, Play/Pause and the time, the four seeks, and Pop Out, never inside one; the details panel is
-never narrower than the widest group, nor than the row under it, Undo and the wider pair of Reject
-and Accept or Cancel and Save and Accept, nor than One by One's row under the line, so at a large
-size of the window's text the window's least width grows; it is the same in both views. Its least
-height grows with the text too: under the video and its bar, at the details panel's least width, the
-window keeps room for the row with Undo, Reject and Accept and for the finding down to the first
-line of its subtitle as it is now, larger in One by One, and while the video is out, for those
-alone. While the video is black and the busy animation is not showing, a line at its foot says
-`Show in Video, or press O`. View ▸ Pop Out Video, or the bar's Pop Out, takes the video and its bar
-out of the details panel into a window of their own, above the main window and tied to it, where the
-main window's keys work too. The video plays on as it goes out and comes back, and a video still
-opening opens where it has gone. Pop In, which the bar shows in Pop Out's place, that window's close
-button, or Ctrl+W (⌘W on macOS) typed in it puts the video back, and so does View ▸ Pop Out Video,
-which is checked while the video is out. The popped-out video's title names its episode
-(`E03 · subcheck`), or is `subcheck` while it shows none, and while it is out the row with Undo,
-Reject and Accept is at the top of the details panel. It opens at 960×540 the first time, in the
+The video's control bar holds Play/Pause, which shows what a click does (the triangle and the word
+Play while the video is paused, two bars and the word Pause while it plays) and plays or pauses the
+video at a click, as Space does; the time the video is at, to the millisecond (`0:02:45.060`); −5 s
+and +5 s, which seek 5 s as Left and Right do; ‹ Frame and Frame ›, which step a frame as `[` and
+`]` do; and Pop Out. While the video is in the window, the bar is in the row under it: on one line
+with Reject, Accept and Undo, set apart from them by a gap, wherever the details panel is wide
+enough for that line with the wider of the two pairs, Reject and Accept or the edit's Cancel and
+Accept, in it, so that an edit never changes the row's lines, and above them elsewhere. The bar is
+in the window's size of text. Where it has too little room for one line of its own, above Reject,
+Accept and Undo or in the popped-out video's window, it wraps between its groups, Play/Pause and the
+time, the four seeks, and Pop Out, never inside one; the details panel is never narrower than the
+widest group, nor than Undo and the wider pair, nor than One by One's row under the line, so at a
+large size of the window's text the window's least width grows; it is the same in both views. Its
+least height grows with the text too: under the video, at the details panel's least width, the
+window keeps room for the row with the bar and Reject, Accept and Undo and for the finding down to
+the first line of its subtitle as it is now, larger in One by One, and while the video is out, for
+the row without the bar and that much of the finding alone. While the video is black and the busy
+animation is not showing, a line at its foot says `Show in Video, or press O`. View ▸ Pop Out Video,
+or the bar's Pop Out, takes the video out of the details panel into a window of its own, above the
+main window and tied to it, where the main window's keys work too. While the video is out, the bar
+is under it in that window, and the main window's row holds Reject, Accept and Undo alone, at the
+top of the details panel. The video plays on as it goes out and comes back, and a video still
+opening opens where it has gone. Pop In, which the bar shows there in Pop Out's place, that window's
+close button, or Ctrl+W (⌘W on macOS) typed in it puts the video back, and so does View ▸ Pop Out
+Video, which is checked while the video is out. The popped-out video's title names its episode (`E03
+· subcheck`), or is `subcheck` while it shows none. It opens at 960×540 the first time, in the
 middle of the main window's screen, and after that at the size it was left, and where it was left;
 on Wayland, which lets no window place itself, the compositor places it each time.
 

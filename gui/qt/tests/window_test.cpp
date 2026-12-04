@@ -198,11 +198,10 @@ struct Shown {
     QQuickWindow *window = nullptr;
 
     // Taken down once its video's place is laid out, or after a second all the same: the video's
-    // window lays its bar out a frame or more after this one changes size, and this one answers
-    // with a layout of its own; taken down between the two, Qt warns that its animation driver is
-    // not running. Then what is still posted runs while the windows stand: Qt's animation timer
-    // stops itself by a queued call, which, left to run once the windows have gone, finds the
-    // driver stopped and warns in the next test.
+    // window lays its pane out a frame or more after this one changes size; taken down before it
+    // has, Qt warns that its animation driver is not running. Then what is still posted runs while
+    // the windows stand: Qt's animation timer stops itself by a queued call, which, left to run
+    // once the windows have gone, finds the driver stopped and warns in the next test.
     ~Shown() {
         if (engine.rootObjects().contains(window)) {
             static_cast<void>(runUntil([this] { return videoNotLaidOut().isEmpty(); }, 1000));
@@ -299,23 +298,34 @@ struct Shown {
         auto *pane = qobject_cast<QQuickItem *>(find("videoPane"));
         return pane ? item(pane, name) : nullptr;
     }
+    // The control bar that shows: the pane's while the video is out, the details panel's row's
+    // while it is in. The row's by its own name, as the main window's scene holds the pane's too
+    // where the video has no window of its own.
+    QQuickItem *shownBar() const {
+        return window->property("videoOut").toBool() ? videoItem("controlBar") : item("rowBar");
+    }
 
-    // What keeps the video's place from holding the video and its control bar as laid out at the
-    // place's width, at the height the details panel gives the place, said; nothing once it does.
-    // The bar is laid out in the video's own window, which can draw after this one has placed it,
-    // and the bar's height moves all that is under the place, so a test that clicks there waits
-    // for it. Out, the bar is laid out at the pop-out's width; hidden, the video's window lays
-    // nothing out.
+    // What keeps the control bar that shows from being laid out at its width, and the video's
+    // place from holding the video's pane, the video filling it, at the height the details panel
+    // gives the place, said; nothing once they are. The bar's height moves all that is under it,
+    // and the pane is laid out in the video's own window, which can draw after this one has placed
+    // it, so a test that clicks there waits for both. Out, the bar is laid out at the pop-out's
+    // width, and that alone is checked; a bar whose window is hidden lays nothing out.
     QString videoNotLaidOut() const {
         QQuickItem *slot = item("videoSlot");
-        QQuickItem *bar = videoItem("controlBar");
-        if (!slot || !bar) {
-            return QStringLiteral("no videoSlot or controlBar");
+        QQuickItem *pane = videoItem("videoPane");
+        QQuickItem *video = videoItem("video");
+        QQuickItem *bar = shownBar();
+        if (!slot || !pane || !video || !bar) {
+            return QStringLiteral("no videoSlot, videoPane, video or the bar shown");
         }
         if (!bar->window()->isVisible()) {
             return {};
         }
         auto *flow = bar->property("contentItem").value<QQuickItem *>();
+        if (!flow) {
+            return QStringLiteral("the bar shown has no contentItem");
+        }
         QStringList off;
         // The lines the bar's groups take at its width, as its Flow fills them, against the lines
         // they are drawn on.
@@ -345,19 +355,34 @@ struct Shown {
         if (window->property("videoOut").toBool()) {
             return off.join(QStringLiteral("; "));
         }
-        if (qAbs(bar->width() - slot->width()) >= 0.5) {
-            off << QStringLiteral("the bar is %1 wide in a place %2 wide")
-                       .arg(bar->width())
-                       .arg(slot->width());
+        // The pane at the place's size while its window shows, which lays out a frame after this
+        // one. The window the container holds takes the place's size in whole pixels, so a 16:9
+        // height that ends in a half is never the pane's; where the video has no window of its own
+        // the pane fills the place itself.
+        if (pane->window()->isVisible()) {
+            const QSizeF held =
+                pane->window() == window ? slot->size() : QSizeF(slot->size().toSize());
+            if (qAbs(pane->width() - held.width()) >= 0.5 ||
+                qAbs(pane->height() - held.height()) >= 0.5) {
+                off << QStringLiteral("the pane is %1x%2 in a place %3x%4")
+                           .arg(pane->width())
+                           .arg(pane->height())
+                           .arg(held.width())
+                           .arg(held.height());
+            }
+            if (qAbs(video->height() - pane->height()) >= 0.5) {
+                off << QStringLiteral("the video is %1 tall in a pane %2 tall")
+                           .arg(video->height())
+                           .arg(pane->height());
+            }
         }
         const QVariant place = item("details")->property("videoPlaceHeight");
         if (!place.isValid()) {
             off << QStringLiteral("the details panel has no videoPlaceHeight");
         } else if (qAbs(slot->height() - place.toReal()) > 1) {
-            off << QStringLiteral("the place is %1x%2, the bar %3 tall, where the panel gives %4")
+            off << QStringLiteral("the place is %1x%2, where the panel gives %3")
                        .arg(slot->width())
                        .arg(slot->height())
-                       .arg(bar->height())
                        .arg(place.toReal());
         }
         return off.join(QStringLiteral("; "));
@@ -504,18 +529,26 @@ private:
 // review selects as that view opens.
 QString noFindingsFile() { return QString::fromStdString(clean()) + "/typos.mkv"; }
 
-// The details panel's view of what it scrolls.
+// The details panel's view of what it scrolls; none without the panel's scroll view.
 QQuickItem *detailsView(const Shown &w) {
-    return w.item("detailsScroll")->property("contentItem").value<QQuickItem *>();
+    QQuickItem *scroll = w.item("detailsScroll");
+    return scroll ? scroll->property("contentItem").value<QQuickItem *>() : nullptr;
 }
 
-// Where `item` starts in the details panel's view, and whether it lies wholly inside it.
+// Where `item` starts in the details panel's view, and whether it lies wholly inside it. Without
+// the view, NaN, which no place is, and false: mapped to no item, a place is the scene's, which a
+// caller would take for the view's.
 qreal topInDetails(const Shown &w, QQuickItem *item) {
-    return item->mapToItem(detailsView(w), QPointF(0, 0)).y();
+    QQuickItem *view = detailsView(w);
+    return view ? item->mapToItem(view, QPointF(0, 0)).y() : qQNaN();
 }
 bool inDetailsView(const Shown &w, QQuickItem *item) {
+    QQuickItem *view = detailsView(w);
+    if (!view) {
+        return false;
+    }
     const qreal top = topInDetails(w, item);
-    return top >= -0.5 && top + item->height() <= detailsView(w)->height() + 0.5;
+    return top >= -0.5 && top + item->height() <= view->height() + 0.5;
 }
 
 // The details' view's scroll bar that scrolls `which` way: the sideways one along the view's foot,
@@ -532,17 +565,35 @@ QQuickItem *detailsBar(const Shown &w, Qt::Orientation which) {
     return nullptr;
 }
 
-// The window grown by the video's control bar's height, so that the details' view keeps the room
-// it had before the bar: at the window's first size, a part low in the finding lies below the view
-// under the bar. Grown, not scrolled to, as a scroll shows the view's scroll bar, which fades for a
+// The room the video's control bar takes in the row under the video while the video is in: the
+// row's height past its decisions and its top and bottom paddings, which is the bar's height and
+// the gap under it while the bar has lines of its own, and what the bar stands past the buttons
+// where it shares their line; 0 while the video is out, when the row holds the decisions alone.
+// NaN, which no room is, without the row or its decisions.
+qreal rowBarsPart(const Shown &w) {
+    QQuickItem *decisions = w.item("decisions");
+    QQuickItem *row = decisions ? Shown::item(decisions, "decisionRow") : nullptr;
+    if (!row) {
+        return qQNaN();
+    }
+    return decisions->height() - row->height() - decisions->property("topPadding").toReal() -
+           decisions->property("bottomPadding").toReal();
+}
+
+// The window grown by the room the video's control bar takes in the row under the video, so that
+// the details' view has the room it has without the bar: at the window's first size, a part low in
+// the finding lies below the view, the bar taking that much of the panel's height above the
+// finding. Grown, not scrolled to, as a scroll shows the view's scroll bar, which fades for a
 // while after, and the window would be taken down while it fades.
 void roomForTheBar(Shown &w) {
-    QQuickItem *bar = w.videoItem("controlBar");
-    QVERIFY2(bar, "no controlBar");
+    QVERIFY2(w.item("decisions") && w.item("rowBar"), "no decisions or rowBar");
     QQuickItem *view = detailsView(w);
+    QVERIFY2(view, "no detailsScroll");
     const qreal before = view->height();
-    w.window->resize(w.window->width(), w.window->height() + qCeil(bar->height()));
-    QTRY_VERIFY(view->height() >= before + bar->height() - 0.5);
+    const qreal bar = rowBarsPart(w);
+    QVERIFY2(!qIsNaN(bar), "no decisionRow");
+    w.window->resize(w.window->width(), w.window->height() + qCeil(bar));
+    QTRY_VERIFY(view->height() >= before + bar - 0.5);
 }
 
 // What keeps the details panel's block with the fix from being laid out as the window draws it
@@ -579,13 +630,16 @@ QString fixNotLaidOut(const Shown &w, qreal width) {
     return off.join(QStringLiteral("; "));
 }
 
+void layOut(QQuickItem *item);
+
 // The fix's line drawn on one line: the details panel is given one fixed width at once, the
 // window with it (`roomForOneLine`, which callers pass to fixNotLaidOut), an allowance that the
 // wait below checks and that Row 0's fix fits in any font this suite meets, so that what a test
 // says of a line of one never counts on a font. The window's height grows with the video above the
-// line, which is as tall as the panel is wide times 9/16, and by the video's control bar under it,
-// so that the details' view keeps the room it had before the bar. Fails the test, saying what it
-// could not get, when the panel does not take the width or the line is not drawn on one line at it.
+// line, which is as tall as the panel is wide times 9/16, and then by the room the video's control
+// bar takes in the row under it at that width, measured once the row is laid out there, so that the
+// details' view has the room it has without the bar. Fails the test, saying what it could not get,
+// when the panel does not take the width or the line is not drawn on one line at it.
 constexpr int roomForOneLine = 900;
 
 void askRoomForOneLine(Shown &w, QQuickItem *line) {
@@ -594,21 +648,22 @@ void askRoomForOneLine(Shown &w, QQuickItem *line) {
     const auto drawnLines = [line, font] {
         return qRound(line->property("contentHeight").toReal() / QFontMetricsF(font).lineSpacing());
     };
-    const int videoGrowth = qMax(0, qCeil((asked - w.item("details")->width()) * 9.0 / 16.0));
-    QQuickItem *bar = w.videoItem("controlBar");
-    QVERIFY2(bar, "no controlBar");
-    const int barHeight = qCeil(bar->height());
+    QQuickItem *details = w.item("details");
+    QVERIFY2(details, "no details");
+    const int videoGrowth = qMax(0, qCeil((asked - details->width()) * 9.0 / 16.0));
     w.window->resize(w.settings.sidebarWidth() + asked + w.window->property("listLeast").toInt() +
                          w.window->property("handles").toInt(),
-                     w.window->height() + videoGrowth + barHeight);
+                     w.window->height() + videoGrowth);
     w.settings.keepColumns(w.settings.sidebarWidth(), asked);
     QTRY_VERIFY2(fixNotLaidOut(w, asked).isEmpty() && drawnLines() == 1,
                  qPrintable(QStringLiteral("asked for a panel %1 wide; it is %2 wide and draws the "
                                            "line in %3 lines; %4")
                                 .arg(asked)
-                                .arg(w.item("details")->width())
+                                .arg(details->width())
                                 .arg(drawnLines())
                                 .arg(fixNotLaidOut(w, asked))));
+    layOut(details);
+    roomForTheBar(w);
 }
 
 // The entry `list` draws for its row `row`; none while it draws none.
@@ -744,53 +799,77 @@ QString notAFaintStep(const QColor &window, const QColor &text, const QColor &ba
     return off.join(QStringLiteral("; "));
 }
 
-// The play mark drawn in `holder`: the glyph whose bars it draws while paused.
+// The play mark drawn in `holder`: the glyph its two bars are part of.
 QQuickItem *glyphIn(QQuickItem *holder) {
-    QQuickItem *bars = Shown::item(holder, "pausedBars");
+    QQuickItem *bars = Shown::item(holder, "barsMark");
     return bars ? bars->parentItem() : nullptr;
 }
 
-// `item`'s layouts laid out now, the innermost first, as the window lays them out before its next
-// frame: an outer layout sizes its items from the implicit sizes the inner ones have then.
-void layOut(QQuickItem *item) {
+// One pass over `item`'s layouts, the innermost first: an outer layout sizes its items from the
+// implicit sizes the inner ones have then.
+void layOutOnce(QQuickItem *item) {
     const QList<QQuickItem *> children = item->childItems();
     for (QQuickItem *child : children) {
-        layOut(child);
+        layOutOnce(child);
     }
     item->ensurePolished();
 }
 
+// `item`'s layouts laid out now, as the window lays them out before its next frame. Two passes, as
+// the window goes on until nothing asks again: an outer layout gives its items their width only
+// as it is laid out, after them, and what wraps at its width, as the control bar in the row under
+// the video does, is as tall as it is at that width only on the pass after, which the outer layout
+// then counts.
+void layOut(QQuickItem *item) {
+    layOutOnce(item);
+    layOutOnce(item);
+}
+
 // The least width the window keeps: the sidebar's and the list's least, the handles between the
-// columns, and the details panel's least, 340 px or, where any is wider, its row of decisions, the
-// widest group of the video's control bar, or One by One's row under the line, which the panel
-// keeps room for in List too, with the column's margins, 8 px each side, the view's upright scroll
-// bar and the view's frame beside it; whole pixels up. The row of decisions counts as wide as it
-// is with the wider of the pairs at its right, Reject and Accept or Cancel and Save and Accept,
-// whichever shows, each button rounded up to a whole pixel, as the row lays each out. -1, which no
-// window is, without the row under the line or the upright bar.
+// columns, and the details panel's least, 340 px or, where any is wider, its decisions or the
+// widest group of the row's control bar, each padded by the row, or One by One's row under the
+// line, which the panel keeps room for in List too, with the column's margins, 8 px each side, the
+// view's upright scroll bar and the view's frame beside it; whole pixels up. The decisions count
+// from their parts: Undo, two of the row's spacings and the wider of the pairs beside it, Reject
+// and Accept or Cancel and the edit's Accept, whichever shows, each button rounded up to a whole
+// pixel, as the row lays each out. -1, which no window is, without one of the row's parts, the row
+// under the line, the details' scroll view or its upright bar.
 int leastWindowWidth(const Shown &w) {
+    QQuickItem *decisions = w.item("decisions");
+    QQuickItem *row = decisions ? Shown::item(decisions, "decisionRow") : nullptr;
+    QQuickItem *bar = w.item("rowBar");
+    QQuickItem *steps = w.item("steps");
+    QQuickItem *scroll = w.item("detailsScroll");
+    QQuickItem *upright = detailsBar(w, Qt::Vertical);
+    if (!row || !bar || !steps || !scroll || !upright) {
+        return -1;
+    }
+    for (const char *name :
+         {"undoButton", "rejectButton", "acceptButton", "cancelButton", "saveButton"}) {
+        if (!w.item(name)) {
+            return -1;
+        }
+    }
     const auto wide = [&w](const char *name) { return std::ceil(w.item(name)->implicitWidth()); };
     const qreal decide = wide("rejectButton") + wide("acceptButton");
     const qreal edit = wide("cancelButton") + wide("saveButton");
-    const qreal shown = w.item("acceptButton")->isVisible() ? decide : edit;
-    const qreal decisions = w.item("decisions")->implicitWidth() - shown + std::max(decide, edit);
-    const qreal bar = w.videoItem("controlBar")->property("leastWidth").toReal();
-    QQuickItem *steps = w.item("steps");
-    QQuickItem *upright = detailsBar(w, Qt::Vertical);
-    if (!steps || !upright) {
-        return -1;
-    }
+    const qreal paddings =
+        decisions->property("leftPadding").toReal() + decisions->property("rightPadding").toReal();
+    const qreal group =
+        wide("undoButton") + 2 * row->property("spacing").toReal() + std::max(decide, edit);
+    const qreal barLeast = bar->property("leastWidth").toReal();
     const qreal under = steps->property("leastWidth").toReal() + 16 + upright->width() +
-                        w.item("detailsScroll")->property("framePadding").toReal();
-    return 160 + 260 + 2 + std::max(340, int(std::ceil(std::max({decisions, bar, under}))));
+                        scroll->property("framePadding").toReal();
+    return 160 + 260 + 2 +
+           std::max(340, int(std::ceil(std::max({paddings + group, paddings + barLeast, under}))));
 }
 
 // The window at its least width. Read each time: the decisions' and the bar's widths follow their
 // font's, and settle after a size of text does; and a window is never shrunk to a lowered minimum,
 // so it is asked for the least each time the least has moved.
 void toTheLeastWidth(Shown &w) {
-    QVERIFY2(w.item("decisions") && w.videoItem("controlBar") && w.item("steps"),
-             "no decisions, controlBar or steps");
+    QVERIFY2(w.item("decisions") && w.item("rowBar") && w.item("steps"),
+             "no decisions, rowBar or steps");
     QTRY_VERIFY2(
         [&w] {
             w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
@@ -874,6 +953,179 @@ void detailsToTheirLeast(Shown &w) {
                                 .arg(least)));
 }
 
+// In One by One, the details panel `width` wide: the window made as wide as the slim list, the
+// handle after it and `width`, its height kept, as the panel takes all the window's width past
+// the two. Fails the test, saying what it got, when the panel does not take the width or the
+// video's place is not laid out at it.
+void detailsToWidth(Shown &w, int width) {
+    QQuickItem *listColumn = w.item("listColumn");
+    QQuickItem *details = w.item("details");
+    QVERIFY2(listColumn && details, "no listColumn or details");
+    const int beside = qRound(listColumn->width() + w.window->property("handleWidth").toReal());
+    w.window->resize(beside + width, w.window->height());
+    QTRY_VERIFY2(qAbs(details->width() - width) < 0.5 && w.videoNotLaidOut().isEmpty(),
+                 qPrintable(QStringLiteral("asked for details %1 wide; they are %2 wide in a "
+                                           "window %3 wide, its least %4; %5")
+                                .arg(width)
+                                .arg(details->width())
+                                .arg(w.window->width())
+                                .arg(w.window->minimumWidth())
+                                .arg(w.videoNotLaidOut())));
+}
+
+// What keeps the row under the video from being laid out for its width as the window draws it
+// next, said; nothing once it is: the row as wide as the details panel, on one line where it is as
+// wide as its one-line need and on two where it is not; the decisions at the row's right inside
+// its padding, Undo last and the pair that shows against it, each button whole, and inside the
+// row's top and bottom paddings; and while the row shows the video's control bar, the bar inside
+// them too: on one line the bar level with the decisions, both tops on whole pixels, the bar
+// ending where the row's room less the gap and the decisions at their widest ends and its last
+// group the row's gap or more before them, and on two lines the bar across the row with the
+// decisions the line gap or more under its foot. A resize, a switch of view or a Pop Out gives the
+// row its width only as the panel's column is laid out, before the window's next frame, and the
+// row picks its lines from that width.
+QString rowNotLaidOut(const Shown &w) {
+    QQuickItem *details = w.item("details");
+    QQuickItem *decisions = w.item("decisions");
+    QQuickItem *bar = w.item("rowBar");
+    QQuickItem *row = decisions ? Shown::item(decisions, "decisionRow") : nullptr;
+    QQuickItem *undo = row ? Shown::item(row, "undoButton") : nullptr;
+    if (!details || !bar || !undo) {
+        return QStringLiteral("no details, decisions, rowBar, decisionRow or undoButton");
+    }
+    if (!decisions->property("oneLineWidth").isValid()) {
+        return QStringLiteral("the row has no oneLineWidth");
+    }
+    layOut(decisions);
+    const auto of = [decisions](const char *name) { return decisions->property(name).toReal(); };
+    const auto left = [decisions](QQuickItem *item) {
+        return item->mapToItem(decisions, QPointF()).x();
+    };
+    const auto right = [&left](QQuickItem *item) { return left(item) + item->width(); };
+    const auto top = [decisions](QQuickItem *item) {
+        return item->mapToItem(decisions, QPointF()).y();
+    };
+    const bool oneLine = decisions->property("oneLine").toBool();
+    QStringList off;
+    if (qAbs(decisions->width() - details->width()) >= 0.5) {
+        off << QStringLiteral("the row is %1 wide in a panel %2 wide")
+                   .arg(decisions->width())
+                   .arg(details->width());
+    }
+    if (oneLine != (decisions->width() >= of("oneLineWidth"))) {
+        off << QStringLiteral("the row is on %1, %2 wide, where one line takes %3")
+                   .arg(oneLine ? "one line" : "two lines")
+                   .arg(decisions->width())
+                   .arg(of("oneLineWidth"));
+    }
+    const qreal end = decisions->width() - of("rightPadding");
+    if (qAbs(right(row) - end) >= 0.5 || qAbs(right(undo) - end) >= 0.5) {
+        off << QStringLiteral("the decisions end at %1 and Undo at %2, the row's room at %3")
+                   .arg(right(row))
+                   .arg(right(undo))
+                   .arg(end);
+    }
+    QQuickItem *last = nullptr;
+    for (const char *name : {"rejectButton", "acceptButton", "cancelButton", "saveButton"}) {
+        QQuickItem *button = Shown::item(row, name);
+        if (!button) {
+            return QStringLiteral("no %1").arg(QLatin1String(name));
+        }
+        if (button->isVisible()) {
+            last = button;
+        }
+    }
+    const qreal beforeUndo = left(undo) - row->property("spacing").toReal();
+    if (!last) {
+        off << QStringLiteral("the row shows neither pair");
+    } else if (qAbs(right(last) - beforeUndo) >= 0.5) {
+        off << QStringLiteral("%1 ends at %2, where Undo's left less the spacing is %3")
+                   .arg(last->objectName())
+                   .arg(right(last))
+                   .arg(beforeUndo);
+    }
+    const QList<QQuickItem *> buttons = row->childItems();
+    for (QQuickItem *button : buttons) {
+        if (button->isVisible() && button->width() < button->implicitWidth() - 0.5) {
+            off << QStringLiteral("%1 is %2 wide, its own width %3")
+                       .arg(button->objectName())
+                       .arg(button->width())
+                       .arg(button->implicitWidth());
+        }
+    }
+    const qreal roomTop = of("topPadding");
+    const qreal roomFoot = decisions->height() - of("bottomPadding");
+    const auto inside = [&off, &top, roomTop, roomFoot](QQuickItem *part) {
+        if (top(part) < roomTop - 0.5 || top(part) + part->height() > roomFoot + 0.5) {
+            off << QStringLiteral("%1 is from %2 to %3 down the row, whose room is from %4 to %5")
+                       .arg(part->objectName())
+                       .arg(top(part))
+                       .arg(top(part) + part->height())
+                       .arg(roomTop)
+                       .arg(roomFoot);
+        }
+    };
+    inside(row);
+    if (!bar->isVisible()) {
+        return off.join(QStringLiteral("; "));
+    }
+    inside(bar);
+    if (oneLine) {
+        // On whole pixels: a part centred on a half pixel draws its text and its borders across
+        // two rows of pixels.
+        for (QQuickItem *part : {bar, row}) {
+            if (qAbs(top(part) - std::round(top(part))) > 0.01) {
+                off << QStringLiteral("on one line %1's top is at %2, between two pixels")
+                           .arg(part->objectName())
+                           .arg(top(part));
+            }
+        }
+        const qreal barEnd = end - of("groupWidth") - of("gap");
+        if (qAbs(right(bar) - barEnd) >= 0.5) {
+            off << QStringLiteral("on one line the bar ends at %1, where the row's room less the "
+                                  "gap and the decisions at their widest ends at %2")
+                       .arg(right(bar))
+                       .arg(barEnd);
+        }
+        const qreal barMiddle = top(bar) + bar->height() / 2;
+        const qreal rowMiddle = top(row) + row->height() / 2;
+        if (qAbs(barMiddle - rowMiddle) > 0.5) {
+            off << QStringLiteral("on one line the bar's middle is at %1, the decisions' at %2")
+                       .arg(barMiddle)
+                       .arg(rowMiddle);
+        }
+        QQuickItem *flow = bar->property("contentItem").value<QQuickItem *>();
+        const QList<QQuickItem *> groups = flow ? flow->childItems() : QList<QQuickItem *>();
+        if (groups.isEmpty()) {
+            off << QStringLiteral("the bar has no groups");
+            return off.join(QStringLiteral("; "));
+        }
+        const qreal between = left(row) - right(groups.last());
+        if (between < of("gap") - 0.5) {
+            off << QStringLiteral("on one line the bar's last group ends %1 before the decisions, "
+                                  "the gap %2")
+                       .arg(between)
+                       .arg(of("gap"));
+        }
+    } else {
+        if (qAbs(left(bar) - of("leftPadding")) >= 0.5 || qAbs(right(bar) - end) >= 0.5) {
+            off << QStringLiteral("on two lines the bar is from %1 to %2 in a row from %3 to %4")
+                       .arg(left(bar))
+                       .arg(right(bar))
+                       .arg(of("leftPadding"))
+                       .arg(end);
+        }
+        const qreal under = top(row) - (top(bar) + bar->height());
+        if (under < of("lineGap") - 0.5) {
+            off << QStringLiteral("on two lines the decisions start %1 under the bar's foot, the "
+                                  "line gap %2")
+                       .arg(under)
+                       .arg(of("lineGap"));
+        }
+    }
+    return off.join(QStringLiteral("; "));
+}
+
 // What keeps the window, asked for its least size, from showing the row under the video wholly
 // inside the details panel and, in the details' view under it scrolled to its top, the finding as
 // it is laid out down to the foot of the first line of what is in the subtitles now: the kind's
@@ -889,6 +1141,9 @@ QString offAtTheLeast(Shown &w) {
         return QStringLiteral("no details, decisions or nowBlock's lineLayout");
     }
     QQuickItem *view = detailsView(w);
+    if (!view) {
+        return QStringLiteral("no detailsScroll");
+    }
     w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
     view->setProperty("contentY", 0);
     QStringList off;
@@ -997,6 +1252,18 @@ QStringList accessibleNames(QAccessibleInterface *in) {
         }
     }
     return names;
+}
+
+// The objects a screen reader is told of under `in`: what tells two parts of one name apart.
+QList<QObject *> accessibleObjects(QAccessibleInterface *in) {
+    QList<QObject *> objects;
+    for (int i = 0; in && i < in->childCount(); ++i) {
+        QAccessibleInterface *child = in->child(i);
+        if (child) {
+            objects << child->object() << accessibleObjects(child);
+        }
+    }
+    return objects;
 }
 
 // The View menu's Rows items checked now, by name.
@@ -4776,14 +5043,15 @@ Window {
         QTRY_COMPARE(w.rows(), 2);
     }
 
-    // Undo, Reject and Accept sit in a row of their own under the video, Undo at its left and the
-    // other two at its right, whole at each size of text the window takes, and the details panel
-    // and the window are never narrower than the row. At the window's least size the row lies
-    // wholly inside the panel, with room under it for a few lines of the finding: the least height
-    // counts the video's place, whose bar takes more lines as the text grows, and while the video
-    // is out it no longer does. The row takes the window's size of text, not the details panel's,
-    // takes no focus, and stays where it is as the details scroll, the finding changes and a
-    // decision is made and taken back.
+    // Reject, Accept and Undo sit in a row of their own under the video, at its right with Undo
+    // last, under the video's control bar, which spans the row; each whole at each size of text the
+    // window takes, and the details panel and the window are never narrower than the row. The
+    // video's place holds the video alone. At the window's least size the row lies wholly inside
+    // the panel, with room under it for a few lines of the finding: the least height counts the
+    // video's place and the row as it is laid out at the panel's least width, whose bar takes more
+    // lines as the text grows, and while the video is out it counts neither the place nor the bar.
+    // The row takes the window's size of text, not the details panel's, takes no focus, and stays
+    // where it is as the details scroll, the finding changes and a decision is made and taken back.
     void theDecisionsSitUnderTheVideo_data() {
         QTest::addColumn<qreal>("points");
         // Only for its least and most sizes.
@@ -4793,7 +5061,7 @@ Window {
             QGuiApplication::platformName());
         QTest::newRow("the least size") << sizes.leastHalfPoints() / 2.0;
         QTest::newRow("the platform's size") << qreal(0);
-        // Between them, where the bar under the video first wraps onto more lines at the least
+        // Between them, where the video's control bar first wraps onto more lines at the least
         // width, in the desktop's fonts and in DejaVu.
         QTest::newRow("14 pt") << qreal(14);
         QTest::newRow("18 pt") << qreal(18);
@@ -4814,8 +5082,10 @@ Window {
         QQuickItem *toolbar = w.item("toolbar");
         QQuickItem *scroll = w.item("detailsScroll");
         QQuickItem *slot = w.item("videoSlot");
-        QQuickItem *bar = w.videoItem("controlBar");
+        QQuickItem *bar = w.item("rowBar");
         QVERIFY(panel && decisions && toolbar && scroll && slot && bar);
+        QQuickItem *row = Shown::item(decisions, "decisionRow");
+        QVERIFY(row);
         toTheLeastWidth(w);
         if (QTest::currentTestFailed()) {
             return;
@@ -4841,16 +5111,37 @@ Window {
         }
         QVERIFY(buttons[2]->property("highlighted").toBool());
         const auto left = [panel](QQuickItem *of) { return of->mapToItem(panel, QPointF()).x(); };
-        QVERIFY(left(buttons[0]) < left(buttons[1]));
-        QVERIFY(left(buttons[1]) < left(buttons[2]));
-        QVERIFY(qAbs(left(buttons[0]) - 8) < 0.5);
-        QVERIFY(qAbs(left(buttons[2]) + buttons[2]->width() - (panel->width() - 8)) < 0.5);
-        // The video's place holds the video, 16:9, and its control bar under it.
-        QTRY_VERIFY2(qAbs(slot->height() - (slot->width() * 9 / 16 + bar->height())) <= 1,
-                     qPrintable(QStringLiteral("the place is %1x%2, the bar %3 tall")
-                                    .arg(slot->width())
-                                    .arg(slot->height())
-                                    .arg(bar->height())));
+        const auto right = [&left](QQuickItem *of) { return left(of) + of->width(); };
+        const qreal spacing = row->property("spacing").toReal();
+        // Reject, Accept, Undo: Undo last at the row's right, the pair against it.
+        QVERIFY(left(buttons[1]) < left(buttons[2]) && left(buttons[2]) < left(buttons[0]));
+        QVERIFY(qAbs(right(buttons[0]) - (panel->width() - 8)) < 0.5);
+        QVERIFY(qAbs(right(buttons[2]) - (left(buttons[0]) - spacing)) < 0.5);
+        QVERIFY(qAbs(right(row) - (panel->width() - 8)) < 0.5);
+        // Two lines, which the checks below take. The panel's least is the widest of the bar's
+        // widest group, the decisions, the row under the line and the window's floor: by its terms
+        // narrower than the bar's three groups beside the decisions for the first two alone, so
+        // read here rather than assumed, once the row is laid out at the size of text set above,
+        // as the bar's groups are as wide as they are at it only then.
+        layOut(decisions);
+        const qreal oneLineWidth = decisions->property("oneLineWidth").toReal();
+        QVERIFY2(panel->width() < oneLineWidth,
+                 qPrintable(QStringLiteral("the panel is %1 wide at its least, the row's one "
+                                           "line %2")
+                                .arg(panel->width())
+                                .arg(oneLineWidth)));
+        // The bar across the row, above the decisions.
+        QVERIFY(qAbs(left(bar) - 8) < 0.5 && qAbs(right(bar) - (panel->width() - 8)) < 0.5);
+        QVERIFY(bar->mapToItem(panel, QPointF(0, bar->height())).y() +
+                    decisions->property("lineGap").toReal() <=
+                row->mapToItem(panel, QPointF()).y() + 0.5);
+        QVERIFY(!w.videoItem("controlBar")->isVisible());
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty(), qPrintable(rowNotLaidOut(w)));
+        // The video's place holds the video alone, 16:9.
+        QTRY_VERIFY2(
+            qAbs(slot->height() - slot->width() * 9 / 16) <= 1,
+            qPrintable(
+                QStringLiteral("the place is %1x%2").arg(slot->width()).arg(slot->height())));
         const qreal videoBottom = slot->mapToItem(panel, QPointF(0, slot->height())).y();
         const qreal top = decisions->mapToItem(panel, QPointF()).y();
         QVERIFY(top >= videoBottom - 0.5);
@@ -4862,14 +5153,15 @@ Window {
         QQuickItem *view = detailsView(w);
         QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
         const int leastHeight = w.window->minimumHeight();
-        // The height the window counts for the bar at the least width is the one it is laid out at.
+        // The height the window counts for the row at the least width, the bar in it, is the one it
+        // is laid out at.
         qreal counted = 0;
-        QVERIFY(QMetaObject::invokeMethod(w.videoItem("videoPane"), "barHeightAt",
-                                          Q_RETURN_ARG(qreal, counted),
-                                          Q_ARG(qreal, slot->width())));
+        QVERIFY(QMetaObject::invokeMethod(decisions, "heightAt", Q_RETURN_ARG(qreal, counted),
+                                          Q_ARG(qreal, panel->width())));
         QVERIFY2(
-            qAbs(counted - bar->height()) <= 0.5,
-            qPrintable(QStringLiteral("counted %1, laid out %2").arg(counted).arg(bar->height())));
+            qAbs(counted - decisions->height()) <= 0.5,
+            qPrintable(
+                QStringLiteral("counted %1, laid out %2").arg(counted).arg(decisions->height())));
 
         // Where the row is in the window, kept and compared after what would move it.
         const auto sceneY = [decisions] { return decisions->mapToScene(QPointF()).y(); };
@@ -4993,20 +5285,27 @@ Window {
         QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
         QCOMPARE(w.window->minimumHeight(), leastHeight);
 
-        // Out, the least height no longer counts the video's place, and back in it does again.
+        // Out, the least height no longer counts the video's place nor the bar's part of the row,
+        // which the row is shorter by, and back in it counts both again.
         const int held = w.window->minimumHeight();
         const qreal place = slot->height();
+        const qreal rowIn = decisions->height();
         QObject *popOut = w.find("popOutVideo");
         QVERIFY(popOut);
         QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
-        QTRY_VERIFY2(qAbs(w.window->minimumHeight() - std::max(480.0, held - place)) <= 1,
-                     qPrintable(QStringLiteral("held, the least height %1, the place %2 tall; out, "
-                                               "%3")
+        QTRY_VERIFY(!bar->isVisible());
+        QTRY_VERIFY2(qAbs(w.window->minimumHeight() -
+                          std::max(480.0, held - place - (rowIn - decisions->height()))) <= 1,
+                     qPrintable(QStringLiteral("held, the least height %1, the place %2 tall, the "
+                                               "row %3; out, %4, the row %5")
                                     .arg(held)
                                     .arg(place)
-                                    .arg(w.window->minimumHeight())));
+                                    .arg(rowIn)
+                                    .arg(w.window->minimumHeight())
+                                    .arg(decisions->height())));
         QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
         QTRY_COMPARE(w.window->minimumHeight(), held);
+        QVERIFY(bar->isVisible());
         QTRY_VERIFY(w.videoNotLaidOut().isEmpty());
 
         // The least height is counted at the details panel's least width, whatever its width now,
@@ -5019,6 +5318,101 @@ Window {
         QTRY_VERIFY(panel->width() > leastWindowWidth(w) - 160 - 260 - 2 + 100);
         QTRY_VERIFY(w.videoNotLaidOut().isEmpty());
         QCOMPARE(w.window->minimumHeight(), leastHeight);
+    }
+
+    // Undo is as wide as its words and the style's paddings, and Reject, Accept, Cancel and the
+    // edit's Accept as the widest of their four, not the style's least width for a button, which,
+    // counted for a decision whose words are narrower, would keep the bar and the decisions off one
+    // line in a panel that holds both at their words' widths. The four are one width so that each
+    // pair reads as a pair and an edit's swap of one pair for the other moves no edge. Each one's
+    // content is as wide as its text in its own font too, to within 2 px: where a style's button
+    // counts no width for its content, as one that draws the words in its background does, both
+    // sides of each width check are paddings alone, however wide. At the least size of text, the
+    // platform's and the largest.
+    void theDecisionsAreAsWideAsTheirWords_data() {
+        QTest::addColumn<qreal>("points");
+        // Only for its least and most sizes.
+        QTemporaryDir dir;
+        WindowSettings sizes(
+            std::make_unique<QSettings>(dir.path() + "/subcheck-qt.conf", QSettings::IniFormat),
+            QGuiApplication::platformName());
+        QTest::newRow("the least size") << sizes.leastHalfPoints() / 2.0;
+        QTest::newRow("the platform's size") << qreal(0);
+        QTest::newRow("the largest size") << sizes.mostHalfPoints() / 2.0;
+    }
+    void theDecisionsAreAsWideAsTheirWords() {
+        QFETCH(qreal, points);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+        }
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *reject = w.item("rejectButton");
+        QQuickItem *accept = w.item("acceptButton");
+        QVERIFY(decisions && reject && accept);
+        for (const char *name : {"undoButton", "cancelButton", "saveButton"}) {
+            QVERIFY2(w.item(name), name);
+        }
+        // Each at the size set before a width is read.
+        for (const char *name :
+             {"undoButton", "rejectButton", "acceptButton", "cancelButton", "saveButton"}) {
+            QTRY_COMPARE(w.item(name)->property("font").value<QFont>().pointSizeF(),
+                         w.settings.windowTextSize());
+        }
+        // Read from each button, its words and its paddings, as the font the scene draws them in
+        // is the one that counts.
+        const auto words = [&w](const char *name) {
+            QQuickItem *button = w.item(name);
+            return button->property("implicitContentWidth").toReal() +
+                   button->property("leftPadding").toReal() +
+                   button->property("rightPadding").toReal();
+        };
+        const auto implicitWidth = [&w](const char *name) { return w.item(name)->implicitWidth(); };
+        const auto said = [&](const char *name, qreal expected) {
+            return QStringLiteral("%1 is %2 wide, where it should be %3; its words and paddings %4")
+                .arg(QLatin1String(name))
+                .arg(implicitWidth(name))
+                .arg(expected)
+                .arg(words(name));
+        };
+        QVERIFY2(qAbs(implicitWidth("undoButton") - words("undoButton")) <= 0.5,
+                 qPrintable(said("undoButton", words("undoButton"))));
+        const std::vector<const char *> four = {"rejectButton", "acceptButton", "cancelButton",
+                                                "saveButton"};
+        qreal widest = 0;
+        for (const char *name : four) {
+            widest = std::max(widest, words(name));
+        }
+        for (const char *name : four) {
+            QVERIFY2(qAbs(implicitWidth(name) - widest) <= 0.5, qPrintable(said(name, widest)));
+        }
+        // Each text measured in Qt Quick, in the button's font: a QFontMetricsF made here can
+        // resolve the font to another face than the scene's text does. Each content is read
+        // against it with 2 px to spare, for a text drawn another way, whose hinted advances can
+        // differ from this measure's; a fixed slack, not the paddings, as wide paddings would pass
+        // a content of no width.
+        QQmlComponent metricsKind(&w.engine);
+        metricsKind.setData("import QtQuick\nTextMetrics {}", QUrl());
+        std::unique_ptr<QObject> metrics(metricsKind.create());
+        QVERIFY2(metrics, qPrintable(metricsKind.errorString()));
+        for (const char *name :
+             {"undoButton", "rejectButton", "acceptButton", "cancelButton", "saveButton"}) {
+            QQuickItem *button = w.item(name);
+            QVERIFY(metrics->setProperty("font", button->property("font")));
+            QVERIFY(metrics->setProperty("text", button->property("text")));
+            const qreal text = metrics->property("advanceWidth").toReal();
+            const qreal content = button->property("implicitContentWidth").toReal();
+            QVERIFY2(content >= text - 2,
+                     qPrintable(QStringLiteral("%1's content is %2 wide, its text %3")
+                                    .arg(QLatin1String(name))
+                                    .arg(content)
+                                    .arg(text)));
+        }
+        layOut(decisions);
+        // Laid out, one width.
+        QCOMPARE(reject->width(), accept->width());
     }
 
     // Accept and Reject act on the finding shown, so with none to act on they are greyed, never
@@ -5155,7 +5549,7 @@ Window {
         QTRY_COMPARE(w.decision(0), "To review");
     }
 
-    // Esc in the field, or Cancel, ends the edit, as review is asked to. Save and Accept with no
+    // Esc in the field, or Cancel, ends the edit, as review is asked to. The edit's Accept with no
     // wording is refused by review, on the status bar, and the edit goes on, the field with the
     // keys.
     void escOrCancelEndsTheEditAndAnEmptyWordingIsRefused() {
@@ -5166,7 +5560,7 @@ Window {
         QQuickItem *save = w.item("saveButton");
         QQuickItem *cancel = w.item("cancelButton");
         QVERIFY(field && save && cancel);
-        QCOMPARE(save->property("text").toString(), "Save and Accept");
+        QCOMPARE(save->property("text").toString(), "Accept");
         QVERIFY(save->property("highlighted").toBool());
         QCOMPARE(cancel->property("text").toString(), "Cancel");
         for (QQuickItem *button : {save, cancel}) {
@@ -5204,14 +5598,14 @@ Window {
         QCOMPARE(w.decision(0), "To review");
     }
 
-    // While an edit is open, Cancel and Save and Accept stand in Reject's and Accept's places in
-    // the row of decisions, Save and Accept's right edge at Accept's and Cancel left of it, and
-    // Reject and Accept are back once it ends: at each size of text the window takes, in the
-    // window at its least width, and with the video in or out, where the row is the panel's first.
-    // The two take the window's size of text and no focus, and lie whole inside the panel after
-    // Undo, none over another; the row's height, the panel's least width and the window's are as
-    // they were.
-    void anEditSwapsRejectAndAcceptForCancelAndSaveAndAccept_data() {
+    // While an edit is open, Cancel and the edit's Accept stand exactly in Reject's and Accept's
+    // places in the row of decisions, against Undo, so that the swap moves no edge, and Reject and
+    // Accept are back once it ends: at each size of text the window takes, in the window at its
+    // least width, and with the video in or out, where the row is the panel's first and holds no
+    // control bar. The two take the window's size of text and no focus, and lie whole inside the
+    // panel before Undo, none over another; Undo, last at the row's right, never moves; the row's
+    // height, the panel's least width and the window's are as they were.
+    void anEditSwapsRejectAndAcceptForItsCancelAndAccept_data() {
         QTest::addColumn<qreal>("points");
         QTest::addColumn<bool>("out");
         const std::vector<std::pair<const char *, qreal>> sizes = {
@@ -5221,7 +5615,7 @@ Window {
             QTest::addRow("%s, the video out", size) << points << true;
         }
     }
-    void anEditSwapsRejectAndAcceptForCancelAndSaveAndAccept() {
+    void anEditSwapsRejectAndAcceptForItsCancelAndAccept() {
         QFETCH(qreal, points);
         QFETCH(bool, out);
         Shown w({media()});
@@ -5242,10 +5636,13 @@ Window {
         QObject *popOut = w.find("popOutVideo");
         QVERIFY(panel && decisions && fixed && scroll && undo && reject && accept && cancel &&
                 save && popOut);
+        QQuickItem *row = Shown::item(decisions, "decisionRow");
+        QVERIFY(row);
         if (out) {
             QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
             QTRY_VERIFY(w.window->property("videoOut").toBool());
             QTRY_VERIFY(!w.item("videoSlot")->isVisible());
+            QVERIFY(!w.item("rowBar")->isVisible());
             QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
         }
         toTheLeastWidth(w);
@@ -5253,18 +5650,26 @@ Window {
             return;
         }
         QTRY_COMPARE(panel->width(), qreal(leastWindowWidth(w) - 160 - 260 - 2));
+        const auto leftEdge = [panel](QQuickItem *of) {
+            return of->mapToItem(panel, QPointF()).x();
+        };
         const auto rightEdge = [panel](QQuickItem *of) {
             return of->mapToItem(panel, QPointF(of->width(), 0)).x();
         };
         layOut(panel);
-        const qreal acceptEdge = rightEdge(accept);
+        // Reject's and Accept's places, left and right edges, with no edit open.
+        const QList<std::pair<qreal, qreal>> places = {{leftEdge(reject), rightEdge(reject)},
+                                                       {leftEdge(accept), rightEdge(accept)}};
+        const qreal undoLeft = leftEdge(undo);
+        const qreal spacing = row->property("spacing").toReal();
         const qreal rowTall = decisions->height();
         const qreal least = panel->property("leastWidth").toReal();
         const int leastWindow = w.window->minimumWidth();
-        // What keeps the row from showing Undo then `shown`, each whole, inside the panel and
-        // clear of the one before it, the last ending where Accept did, from hiding `hidden`, and
-        // from being as tall as it was, which would move the details' view under it, said; nothing
-        // once it does.
+        // What keeps the row from showing `shown` then Undo, each of `shown` whole, inside the
+        // panel and clear of the one before it, each in the place Reject or Accept, in their order,
+        // had with no edit open, the last against Undo, and Undo where it was, at the panel's right
+        // less the row's padding, from hiding `hidden`, and from being as tall as it was, which
+        // would move the details' view under it, said; nothing once it does.
         const auto offRow = [&](const QList<QQuickItem *> &shown,
                                 const QList<QQuickItem *> &hidden) {
             layOut(panel);
@@ -5275,9 +5680,19 @@ Window {
                 }
             }
             QQuickItem *before = nullptr;
-            for (QQuickItem *button : QList<QQuickItem *>{undo} + shown) {
+            for (qsizetype i = 0; i < shown.size(); ++i) {
+                QQuickItem *button = shown[i];
                 const QString name = button->objectName();
-                const qreal left = button->mapToItem(panel, QPointF()).x();
+                const qreal left = leftEdge(button);
+                const auto &[placeLeft, placeRight] = places[i];
+                if (qAbs(left - placeLeft) > 0.5 || qAbs(rightEdge(button) - placeRight) > 0.5) {
+                    said << QStringLiteral("%1 spans %2 to %3, its place %4 to %5")
+                                .arg(name)
+                                .arg(left)
+                                .arg(rightEdge(button))
+                                .arg(placeLeft)
+                                .arg(placeRight);
+                }
                 if (!button->isVisible()) {
                     said << QStringLiteral("%1 is hidden").arg(name);
                 }
@@ -5303,11 +5718,22 @@ Window {
                 }
                 before = button;
             }
-            if (qAbs(rightEdge(before) - acceptEdge) > 0.5) {
-                said << QStringLiteral("%1 ends at %2, Accept at %3")
+            // Undo never moves as an edit opens or ends, and the pair that shows stands against
+            // it.
+            if (qAbs(leftEdge(undo) - undoLeft) > 0.5) {
+                said
+                    << QStringLiteral("Undo is at %1, was at %2").arg(leftEdge(undo)).arg(undoLeft);
+            }
+            if (qAbs(rightEdge(undo) - (panel->width() - 8)) > 0.5) {
+                said << QStringLiteral("Undo ends at %1, the panel's right less 8 at %2")
+                            .arg(rightEdge(undo))
+                            .arg(panel->width() - 8);
+            }
+            if (qAbs(rightEdge(before) - (leftEdge(undo) - spacing)) > 0.5) {
+                said << QStringLiteral("%1 ends at %2, Undo starts at %3")
                             .arg(before->objectName())
                             .arg(rightEdge(before))
-                            .arg(acceptEdge);
+                            .arg(leftEdge(undo));
             }
             if (qAbs(decisions->height() - rowTall) > 0.5) {
                 said << QStringLiteral("the row is %1 tall, was %2")
@@ -5335,7 +5761,7 @@ Window {
                      w.settings.windowTextSize());
         }
         QCOMPARE(cancel->property("text").toString(), "Cancel");
-        QCOMPARE(save->property("text").toString(), "Save and Accept");
+        QCOMPARE(save->property("text").toString(), "Accept");
         QVERIFY(save->property("highlighted").toBool());
         QCOMPARE(panel->property("leastWidth").toReal(), least);
         QCOMPARE(w.window->minimumWidth(), leastWindow);
@@ -5483,10 +5909,10 @@ Window {
         QVERIFY2(moved().isEmpty(), qPrintable(moved()));
     }
 
-    // Save and Accept under the video saves the words typed in the field, not review's wording,
+    // The edit's Accept under the video saves the words typed in the field, not review's wording,
     // and accepts the finding; Cancel there ends the edit and decides nothing. The decision is
     // undone, so that the run is left as found.
-    void saveAndAcceptUnderTheVideoSavesTheWordsTyped() {
+    void theEditsAcceptUnderTheVideoSavesTheWordsTyped() {
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
@@ -5524,17 +5950,18 @@ Window {
         QTRY_COMPARE(w.decision(0), "To review");
     }
 
-    // A double-click on Reject, Accept, Cancel or Save and Accept under the video acts once (Undo's
-    // is aDoubleClickOnTheDecisionsActsOnce_undo): the first click acts, and the second, within the
-    // double-click interval as the clicks' times say, does nothing, whether it lands on the same
-    // button or on Reject or Accept, which take the edit's pair's places as the edit ends and stand
-    // for the next finding once review moves on; and whether review answers the first click before
-    // the second comes or after, however long the window takes between the two. Save and Accept at
-    // the window's least width at 24 pt, where it is widest against Reject and Accept and lies over
-    // both their places; Cancel at the least width at the platform's size, where Reject and Accept
-    // are no wider than Fusion's least for a button and Cancel's right part lies over Reject's
-    // place. In One by One too, the details panel at its least width. Every decision sent is
-    // undone, so that the run is left as found.
+    // A double-click on Reject, Accept, Cancel or the edit's Accept under the video acts once
+    // (Undo's is aDoubleClickOnTheDecisionsActsOnce_undo): the first click acts, and the second,
+    // within the double-click interval as the clicks' times say, does nothing, whether it lands on
+    // the same button or on Reject or Accept, which take the edit's pair's places as the edit ends
+    // and stand for the next finding once review moves on; and whether review answers the first
+    // click before the second comes or after, however long the window takes between the two. The
+    // edit's Accept over Accept's place, which it stands in, as Cancel stands in Reject's, at the
+    // window's least width at 24 pt, so that the guard runs at a large size of text too. Cancel at
+    // the least width at the platform's size: in a double-click on its own place, whose second
+    // press reaches it before review has answered the first, as Cancel hides once review has; and
+    // over Reject's place with review answering between. In One by One too, the details panel at
+    // its least width. Every decision sent is undone, so that the run is left as found.
     void aDoubleClickOnTheDecisionsActsOnce_data() {
         QTest::addColumn<QString>("on");
         QTest::addColumn<QString>("over");
@@ -5549,9 +5976,7 @@ Window {
             const char *over;
             qreal points;
         } buttons[] = {
-            {"Save and Accept over Reject's place", "saveButton", "rejectButton", 24},
-            {"Save and Accept over Accept's place", "saveButton", "acceptButton", 24},
-            {"Cancel over Reject's place", "cancelButton", "rejectButton", 0},
+            {"the edit's Accept over Accept's place", "saveButton", "acceptButton", 24},
             {"Accept", "acceptButton", "acceptButton", 0},
             {"Reject", "rejectButton", "rejectButton", 0},
         };
@@ -5563,8 +5988,21 @@ Window {
                     << button.on << button.over << button.points << how << QStringLiteral("list");
             }
         }
+        // Cancel in a double-click alone: it hides once review has answered, so only a second
+        // press before that reaches it.
+        QTest::newRow("Cancel, a double-click")
+            << QStringLiteral("cancelButton") << QStringLiteral("cancelButton") << qreal(0)
+            << QStringLiteral("a double-click") << QStringLiteral("list");
+        // Cancel over Reject's place with review answering between alone: in a double-click both
+        // presses reach Cancel before review answers, as the row above has them.
+        for (const char *how : {"review answering between",
+                                "review answering between, the window held past the interval"}) {
+            QTest::addRow("Cancel over Reject's place, %s", how)
+                << QStringLiteral("cancelButton") << QStringLiteral("rejectButton") << qreal(0)
+                << how << QStringLiteral("list");
+        }
         // The same row under the video in One by One's main area, at the panel's least width.
-        QTest::newRow("Save and Accept over Accept's place, in One by One, a double-click")
+        QTest::newRow("the edit's Accept over Accept's place, in One by One, a double-click")
             << QStringLiteral("saveButton") << QStringLiteral("acceptButton") << qreal(24)
             << QStringLiteral("a double-click") << QStringLiteral("oneByOne");
         QTest::newRow("Accept, in One by One, a double-click")
@@ -5611,9 +6049,10 @@ Window {
             return item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
         };
         // Where the button the second click is to land on lies, as the row lays it out with no
-        // edit open, and again once review has answered the first.
+        // edit open, and again once review has answered the first; the button clicked first, where
+        // it is drawn for that click, as Cancel shows only while an edit is open.
         layOut(panel);
-        const QRectF place = sceneRect(under);
+        const QRectF before = sceneRect(under);
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
         const qsizetype from = w.bridge.sent.size();
         QStringList acted;
@@ -5628,9 +6067,27 @@ Window {
         }
         layOut(panel);
         const QRectF drawn = sceneRect(button);
-        // In the middle of where the button and that place meet; with none, the row would prove
-        // nothing.
-        const QPoint at = drawn.intersected(place).center().toPoint();
+        const QRectF place = under == button ? drawn : before;
+        // The whole pixels where the button and that place meet: a press lands at a pixel's top
+        // left corner, which an item holds on its left and top edges but not on its right and
+        // bottom ones, so a point rounded from where they meet can land on an edge one does not.
+        const QRectF meet = drawn.intersected(place);
+        const QRect pixels(
+            QPoint(int(std::ceil(meet.left())), int(std::ceil(meet.top()))),
+            QPoint(int(std::ceil(meet.right())) - 1, int(std::ceil(meet.bottom())) - 1));
+        // With no whole pixel shared, a press would prove nothing: the row fails here.
+        const auto rectText = [](const QRectF &rect) {
+            return QStringLiteral("%1,%2 %3x%4")
+                .arg(rect.x())
+                .arg(rect.y())
+                .arg(rect.width())
+                .arg(rect.height());
+        };
+        QVERIFY2(!pixels.isEmpty(),
+                 qPrintable(QStringLiteral("%1 at %2 and %3's place at %4 share no whole pixel")
+                                .arg(on, rectText(drawn), over, rectText(place))));
+        // In the middle of those pixels.
+        const QPoint at = pixels.center();
         const auto where = [&at](const QString &name, const QRectF &rect) {
             return QStringLiteral("%1,%2 not on %3 at %4,%5 %6x%7")
                 .arg(at.x())
@@ -5762,8 +6219,9 @@ Window {
     }
 
     // A screen reader is told of the pair at the right of the row under the video that shows,
-    // Reject and Accept or, while an edit is open, Cancel and Save and Accept, never of the pair
-    // hidden.
+    // Reject and Accept or, while an edit is open, Cancel and the edit's Accept, never of the pair
+    // hidden: of one Accept, as the two read alike, the edit's described as saving the wording
+    // typed too.
     void aScreenReaderIsToldOfThePairThatShows() {
         QAccessible::setActive(true);
         const auto inactive = qScopeGuard([] { QAccessible::setActive(false); });
@@ -5771,31 +6229,117 @@ Window {
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *field = inEdit(w, "editField");
-        QVERIFY(field);
-        // How many of the window's parts a screen reader is told of by each pair's words.
-        const auto told = [&w] {
-            const QStringList names =
-                accessibleNames(QAccessible::queryAccessibleInterface(w.window));
-            QList<qsizetype> each;
-            for (const char *words : {"Reject", "Accept", "Cancel", "Save and Accept"}) {
-                each << names.count(QString::fromLatin1(words));
+        QQuickItem *save = w.item("saveButton");
+        QVERIFY(field && save);
+        const std::vector<const char *> names = {"rejectButton", "acceptButton", "cancelButton",
+                                                 "saveButton"};
+        for (const char *name : names) {
+            QVERIFY2(w.item(name), name);
+        }
+        // Which of the two pairs' buttons a screen reader is told of, by name, as the edit's Accept
+        // and Accept say the same words.
+        const auto told = [&w, &names] {
+            const QList<QObject *> objects =
+                accessibleObjects(QAccessible::queryAccessibleInterface(w.window));
+            QStringList each;
+            for (const char *name : names) {
+                if (objects.contains(w.item(name))) {
+                    each << QString::fromLatin1(name);
+                }
             }
             return each;
         };
-        QTRY_COMPARE(told(), (QList<qsizetype>{1, 1, 0, 0}));
+        // How many of the window's parts a screen reader is told of by the words Accept.
+        const auto accepts = [&w] {
+            return accessibleNames(QAccessible::queryAccessibleInterface(w.window))
+                .count(QStringLiteral("Accept"));
+        };
+        QAccessibleInterface *saveSaid = QAccessible::queryAccessibleInterface(save);
+        QVERIFY(saveSaid);
+        QCOMPARE(saveSaid->text(QAccessible::Name), "Accept");
+        QCOMPARE(saveSaid->text(QAccessible::Description),
+                 "Saves the wording typed and accepts the finding");
+        QTRY_COMPARE(told(), (QStringList{"rejectButton", "acceptButton"}));
+        QCOMPARE(accepts(), 1);
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
         QTest::keyClick(w.window, Qt::Key_E);
         QTRY_VERIFY(field->hasActiveFocus());
-        QTRY_COMPARE(told(), (QList<qsizetype>{0, 0, 1, 1}));
+        QTRY_COMPARE(told(), (QStringList{"cancelButton", "saveButton"}));
+        QCOMPARE(accepts(), 1);
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!w.bridge.editing());
-        QTRY_COMPARE(told(), (QList<qsizetype>{1, 1, 0, 0}));
+        QTRY_COMPARE(told(), (QStringList{"rejectButton", "acceptButton"}));
+        QCOMPARE(accepts(), 1);
+    }
+
+    // A screen reader is told of one control bar, the one that shows: the row's while the video is
+    // in, the pop-out's while it is out, never of the one hidden, which is still an item of its
+    // window. Each of the bar's parts, by its name, and the clock, by the time it says.
+    void aScreenReaderIsToldOfTheBarThatShows() {
+        QAccessible::setActive(true);
+        const auto inactive = qScopeGuard([] { QAccessible::setActive(false); });
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickWindow *video = w.videoWindow();
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QObject *popOut = w.find("popOutVideo");
+        QVERIFY(video && mpv && popOut);
+        // A time, so that each bar's clock says one.
+        mpv->heard(QStringLiteral("time-pos"), 754.45);
+        const QString time = mpv->clock();
+        QVERIFY(!time.isEmpty());
+        // Every name a part of a bar can have: Pop Out reads Pop In on the bar of a video that is
+        // out.
+        const QStringList names = {QStringLiteral("Play/Pause"), time,
+                                   QStringLiteral("Back 5 s"),   QStringLiteral("Previous Frame"),
+                                   QStringLiteral("Next Frame"), QStringLiteral("Forward 5 s"),
+                                   QStringLiteral("Pop Out"),    QStringLiteral("Pop In")};
+        const auto line = [](const QString &name, qsizetype here, qsizetype there) {
+            return QStringLiteral("%1: %2 in the main window, %3 in the video's")
+                .arg(name)
+                .arg(here)
+                .arg(there);
+        };
+        // How many parts of the main window, then of the video's, a screen reader is told of by
+        // each name. Held, the video's window may give a screen reader nothing at all, which
+        // counts as none told there.
+        const auto told = [&w, video, &names, &line] {
+            const QStringList here =
+                accessibleNames(QAccessible::queryAccessibleInterface(w.window));
+            const QStringList there = accessibleNames(QAccessible::queryAccessibleInterface(video));
+            QStringList each;
+            for (const QString &name : names) {
+                each << line(name, here.count(name), there.count(name));
+            }
+            return each;
+        };
+        // Each part told of once, in the main window while the video is in and in the video's
+        // while it is out; and the one of Pop Out and Pop In that the bar there does not read,
+        // nowhere.
+        const auto once = [&names, &line](bool out) {
+            const QString unread = out ? QStringLiteral("Pop Out") : QStringLiteral("Pop In");
+            QStringList each;
+            for (const QString &name : names) {
+                const int shown = name == unread ? 0 : 1;
+                each << line(name, out ? 0 : shown, out ? shown : 0);
+            }
+            return each;
+        };
+        QTRY_COMPARE(told(), once(false));
+        QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+        QTRY_VERIFY(w.window->property("videoOut").toBool());
+        QTRY_COMPARE(told(), once(true));
+        QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+        QTRY_VERIFY(!w.window->property("videoOut").toBool());
+        QTRY_COMPARE(told(), once(false));
+        QTRY_VERIFY(w.videoNotLaidOut().isEmpty());
     }
 
     // While a greyed episode's log shows over an open edit, its field hidden with the finding, the
-    // row under the video shows Reject and Accept, greyed, rather than a Save and Accept of words
-    // no one can see; with the finding back, Cancel and Save and Accept are too, and the field
-    // has the keys.
+    // row under the video shows Reject and Accept, greyed, rather than the edit's Accept, which
+    // would save words no one can see; with the finding back, Cancel and the edit's Accept are too,
+    // and the field has the keys.
     void aGreyedEpisodesLogOverAnOpenEditShowsRejectAndAcceptGreyed() {
         Shown w({clean(), media()});
         QVERIFY(w.start());
@@ -6155,9 +6699,9 @@ Window {
 
     // While an edit is open, the decisions and Undo wait, by menu, key and button alike: a
     // decision would decide the plain fix, and Undo would undo another, either dropping the typed
-    // wording. Reject and Accept are hidden, Cancel and Save and Accept in their places, which
+    // wording. Reject and Accept are hidden, Cancel and the edit's Accept in their places, which
     // decide the edit, and Undo is greyed. Once it ends Reject, Accept and Undo are back, and
-    // Cancel and Save and Accept hidden.
+    // Cancel and the edit's Accept hidden.
     void theDecisionsWaitWhileAnEditIsOpen() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -6166,7 +6710,7 @@ Window {
         QQuickItem *cancel = w.item("cancelButton");
         QQuickItem *save = w.item("saveButton");
         QVERIFY(field && cancel && save);
-        // Whether Cancel and Save and Accept each show, and each is enabled.
+        // Whether Cancel and the edit's Accept each show, and each is enabled.
         const auto editsOwn = [cancel, save] {
             return QList<bool>{cancel->isVisible(), cancel->property("enabled").toBool(),
                                save->isVisible(), save->property("enabled").toBool()};
@@ -6199,8 +6743,8 @@ Window {
         QCOMPARE(enabled(), (QStringList{"rejectButton hidden", "acceptButton hidden"}));
         QCOMPARE(editsOwn(), (QList<bool>{true, true, true, true}));
         const qsizetype from = w.bridge.sent.size();
-        // Only those that show: a hidden button takes no click, and its place is now Cancel's or
-        // Save and Accept's.
+        // Only those that show: a hidden button takes no click, and Cancel or the edit's Accept now
+        // stands in its place.
         for (const QString &name : buttons) {
             QQuickItem *button = w.item(qPrintable(name));
             if (button->isVisible()) {
@@ -6216,14 +6760,22 @@ Window {
     }
 
     // The row's buttons that the swap of an edit shows or hides stand where they are drawn the
-    // moment they change, not at the next frame: a press between the two on Undo's place would
-    // reach Save and Accept, which saves the wording. Cancel and Save and Accept as they show lie
-    // clear of Undo, and the pair the swap leaves, as its last change is made, lies where the
-    // frame after puts it.
+    // moment they change, not at the next frame: until laid out, a button just shown stands at the
+    // row's start, and a press between the two on the button drawn there would reach it, the edit's
+    // Accept, which saves the wording, being the worst. Each of the four, as it shows, lies clear
+    // of every other button the row shows then, Undo and the other pair's still shown among them,
+    // and the pair the swap leaves, as its last change is made, lies where the frame after puts it.
+    // On two lines, the decisions under the bar, and on one, beside it.
+    void theRowLaysOutTheMomentAnEditSwapsIt_data() {
+        QTest::addColumn<bool>("oneLine");
+        QTest::newRow("two lines, List") << false;
+        QTest::newRow("one line, One by One") << true;
+    }
     void theRowLaysOutTheMomentAnEditSwapsIt() {
+        QFETCH(bool, oneLine);
         // Before the window, so that they outlive the event loops its teardown runs.
-        QRectF undoAt;
-        QStringList overUndo;
+        QList<QQuickItem *> rowButtons;
+        QStringList overAnother;
         QMap<QString, QRectF> atTheLastChange;
         QList<QMetaObject::Connection> connections;
         Shown w({media()});
@@ -6232,7 +6784,18 @@ Window {
         QQuickItem *field = inEdit(w, "editField");
         QQuickItem *undo = w.item("undoButton");
         QQuickItem *save = w.item("saveButton");
-        QVERIFY(field && undo && save);
+        QQuickItem *decisions = w.item("decisions");
+        QVERIFY(field && undo && save && decisions);
+        if (oneLine) {
+            QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+            QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+            detailsToWidth(w, qCeil(decisions->property("oneLineWidth").toReal()));
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QTRY_VERIFY2(rowNotLaidOut(w).isEmpty(), qPrintable(rowNotLaidOut(w)));
+        }
+        QCOMPARE(decisions->property("oneLine").toBool(), oneLine);
         const auto disconnect = qScopeGuard([&] {
             for (const QMetaObject::Connection &each : connections) {
                 QObject::disconnect(each);
@@ -6243,13 +6806,24 @@ Window {
             return item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
         };
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
-        undoAt = sceneRect(undo);
-        for (const char *name : {"cancelButton", "saveButton"}) {
-            QQuickItem *button = w.item(name);
+        rowButtons << undo;
+        for (const QString &name : names) {
+            QQuickItem *button = w.item(qPrintable(name));
+            QVERIFY2(button, qPrintable(name));
+            rowButtons << button;
+        }
+        for (QQuickItem *button : std::as_const(rowButtons).mid(1)) {
             connections << QObject::connect(
-                button, &QQuickItem::visibleChanged, button, [&, button, name] {
-                    if (button->isVisible() && sceneRect(button).intersects(undoAt)) {
-                        overUndo << name;
+                button, &QQuickItem::visibleChanged, button, [&, button] {
+                    if (!button->isVisible()) {
+                        return;
+                    }
+                    for (QQuickItem *other : std::as_const(rowButtons)) {
+                        if (other != button && other->isVisible() &&
+                            sceneRect(button).intersects(sceneRect(other))) {
+                            overAnother << QStringLiteral("%1 over %2")
+                                               .arg(button->objectName(), other->objectName());
+                        }
                     }
                 });
         }
@@ -6291,8 +6865,8 @@ Window {
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!w.bridge.editing());
         const QStringList closed = settledAgainstTheLastChange({"rejectButton", "acceptButton"});
-        QVERIFY2(overUndo.isEmpty(),
-                 qPrintable(overUndo.join(QStringLiteral(", ")) + " lay over Undo as shown"));
+        QVERIFY2(overAnother.isEmpty(),
+                 qPrintable(overAnother.join(QStringLiteral(", ")) + ", as shown"));
         QVERIFY2(opened.isEmpty(), qPrintable(opened.join(QStringLiteral(" | "))));
         QVERIFY2(closed.isEmpty(), qPrintable(closed.join(QStringLiteral(" | "))));
     }
@@ -6666,7 +7240,7 @@ Window {
 
     // A double-click on the fix, as on words to select them, opens one edit and asks nothing else,
     // whether review answers the first click before the second comes or after it. Once the edit
-    // is open, the block holds no button and is as tall as it was, Save and Accept and Cancel
+    // is open, the block holds no button and is as tall as it was, Cancel and the edit's Accept
     // under the video, clear of every point a click on the block could be at, so that a second
     // click that comes after the edit has opened lands on the field or the block's empty room: at
     // the foot of a line of one, which keeps room for two, on the lower half of a wrapped line's
@@ -7461,11 +8035,11 @@ Window {
         QCOMPARE(field->property("text").toString(), "befor");
     }
 
-    // A click on Undo, Reject or Accept under the video, on the video or on the list's Rows button,
-    // while the Find field has the keys, gives the window its keys back, the words kept: none of
-    // them takes the keys, and the box stays, so a letter after the click is the window's, not
-    // typed into the field. The Rows menu the button opens leaves the keys with the window as it
-    // closes.
+    // A click on Undo, Reject or Accept under the video, on the control bar's Play/Pause beside
+    // them, on the video or on the list's Rows button, while the Find field has the keys, gives the
+    // window its keys back, the words kept: none of them takes the keys, and the box stays, so a
+    // letter after the click is the window's, not typed into the field. The Rows menu the button
+    // opens leaves the keys with the window as it closes.
     void aClickUnderTheVideoOrOnRowsTakesTheKeysFromTheFindBox_data() {
         QTest::addColumn<QString>("control");
         QTest::addColumn<QStringList>("asks");
@@ -7473,6 +8047,8 @@ Window {
         QTest::newRow("Undo") << "undoButton" << QStringList{"Undo"} << "To review";
         QTest::newRow("Reject") << "rejectButton" << QStringList{"Reject"} << "Rejected";
         QTest::newRow("Accept") << "acceptButton" << QStringList{"Accept"} << "Accepted";
+        QTest::newRow("the bar's Play/Pause")
+            << "playButton" << QStringList{"Playback Pause"} << "To review";
         QTest::newRow("the video") << "video" << QStringList() << "To review";
         QTest::newRow("the Rows button") << "rowStyleButton" << QStringList() << "To review";
     }
@@ -7484,7 +8060,8 @@ Window {
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *field = w.item("findField");
-        // The video in its own window, where the click lands.
+        // The video in its own window, where the click lands; the bar's button the row's, the one
+        // the main window's scene holds while the pane draws in that window.
         QQuickItem *clicked =
             control == "video" ? w.videoItem("video") : w.item(qPrintable(control));
         QObject *rowsMenu = w.find("rowsMenu");
@@ -7617,8 +8194,7 @@ Window {
         QQuickItem *details = w.item("details");
         QQuickItem *slot = w.item("videoSlot");
         QQuickItem *video = w.videoItem("video");
-        QQuickItem *bar = w.videoItem("controlBar");
-        QVERIFY(sidebar && list && details && slot && video && bar);
+        QVERIFY(sidebar && list && details && slot && video);
         const auto left = [](QQuickItem *of) { return of->mapToScene(QPointF(0, 0)).x(); };
         QCOMPARE(left(sidebar), 0.0);
         QVERIFY(left(list) >= sidebar->width());
@@ -7627,7 +8203,7 @@ Window {
         QCOMPARE(video->property("player").value<PlayerPort *>(), &w.player);
         QCOMPARE(left(slot), left(details));
         QCOMPARE(slot->width(), details->width());
-        QTRY_VERIFY(qAbs(slot->height() - (slot->width() * 9 / 16 + bar->height())) < 1);
+        QTRY_VERIFY(qAbs(slot->height() - slot->width() * 9 / 16) < 1);
         QCOMPARE(slot->mapToItem(details, QPointF(0, 0)).y(), 0.0);
 
         QObject *status = w.find("statusLine");
@@ -7643,10 +8219,11 @@ Window {
     }
 
     // The video draws in a window of its own, black, which a container in the details panel holds
-    // at the video's place, 16:9 at the panel's width with the video's control bar under it: the
-    // video, the mark in its corner, the busy animation and the bar are that window's, and none of
-    // them is in the main window's scene. The window keeps to the place as the main window is
-    // resized and as the columns are dragged.
+    // at the video's place, 16:9 at the panel's width: the video, the mark in its corner, the busy
+    // animation and the pane's own control bar are that window's, and none of them is in the main
+    // window's scene. Held, that bar is hidden, as the row under the video has the one that shows,
+    // and the video fills the pane. The window keeps to the place as the main window is resized and
+    // as the columns are dragged.
     void theVideoDrawsInAWindowOfItsOwnThatTheDetailsPanelHolds() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -7667,9 +8244,9 @@ Window {
         QQuickItem *bar = w.videoItem("controlBar");
         QVERIFY(mpv && pane && bar);
         QCOMPARE(mpv->player(), &w.player);
-        // The video fills the pane above the bar.
-        QTRY_COMPARE(mpv->mapRectToItem(pane, mpv->boundingRect()),
-                     pane->boundingRect().adjusted(0, 0, 0, -bar->height()));
+        // Held, the pane's bar is hidden, and the video fills the pane.
+        QVERIFY(!bar->isVisible());
+        QTRY_COMPARE(mpv->mapRectToItem(pane, mpv->boundingRect()), pane->boundingRect());
         auto *container = qobject_cast<QQuickItem *>(w.find("videoContainer"));
         QQuickItem *slot = w.item("videoSlot");
         QQuickItem *details = w.item("details");
@@ -7688,12 +8265,11 @@ Window {
                             .arg(slot->height());
             }
             if (qAbs(slot->width() - details->width()) >= 0.5 ||
-                qAbs(slot->height() - (slot->width() * 9 / 16 + bar->height())) > 1) {
-                said << QStringLiteral("the place is %1x%2 in a panel %3 wide, the bar %4 tall")
+                qAbs(slot->height() - slot->width() * 9 / 16) > 1) {
+                said << QStringLiteral("the place is %1x%2 in a panel %3 wide")
                             .arg(slot->width())
                             .arg(slot->height())
-                            .arg(details->width())
-                            .arg(bar->height());
+                            .arg(details->width());
             }
             const QRect held(container->mapToScene(QPointF()).toPoint(),
                              container->size().toSize());
@@ -7875,7 +8451,9 @@ Window {
     // Held in the details panel, the video's window takes no focus, so that a click on the video
     // leaves the keys where they were: with an open edit's field, which the next letter is typed
     // into. Out, it takes focus, and in again, none. Offscreen, no click moves the focus between
-    // windows: this sees the flag, and that no part of the video takes the keys.
+    // windows: this sees the flag, and that no part of the video takes the keys. Nor does the
+    // control bar in the row under the video, in the main window: a click on its Play/Pause does
+    // what the button does and leaves the field the keys.
     void theEmbeddedVideoTakesNoFocus() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -7902,9 +8480,16 @@ Window {
         QTest::keyClick(w.window, 'q');
         QCOMPARE(w.since(clicked), QStringList());
         QCOMPARE(field->property("text").toString(), wording + "q");
+        QVERIFY(w.item("rowBar"));
+        w.click(Shown::item(w.item("rowBar"), "playButton"));
+        QCOMPARE(w.since(clicked), QStringList{"Playback Pause"});
+        QVERIFY(field->hasActiveFocus());
+        QTest::keyClick(w.window, 'q');
+        QCOMPARE(w.since(clicked), QStringList{"Playback Pause"});
+        QCOMPARE(field->property("text").toString(), wording + "qq");
         // Ended unsaved, so that the run is left as found.
         QTest::keyClick(w.window, Qt::Key_Escape);
-        QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
+        QCOMPARE(w.since(from), (QStringList{"Edit", "Playback Pause", "CancelEdit"}));
         QTRY_VERIFY(!w.bridge.editing());
     }
 
@@ -8078,7 +8663,10 @@ Window {
     }
 
     // While the video is out, its place in the details panel goes, and the row of decisions is the
-    // panel's first; put back, the row is under the place again.
+    // panel's first, holding the decisions alone at the right edge they keep, inside its paddings,
+    // and as tall as it counts itself at the panel's width: the row's control bar hides and the
+    // pane's, in the pop-out, shows. Put back, the row is under the place again, its bar the one
+    // that shows.
     void whileTheVideoIsOutTheDecisionsSitAtTheTopOfTheDetails() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -8086,23 +8674,151 @@ Window {
         QQuickItem *details = w.item("details");
         QQuickItem *slot = w.item("videoSlot");
         QQuickItem *decisions = w.item("decisions");
+        QQuickItem *rowBar = w.item("rowBar");
+        QQuickItem *paneBar = w.videoItem("controlBar");
         QObject *popOut = w.find("popOutVideo");
-        QVERIFY(details && slot && decisions && popOut);
+        QVERIFY(details && slot && decisions && rowBar && paneBar && popOut);
+        QQuickItem *row = Shown::item(decisions, "decisionRow");
+        QVERIFY(row);
         const auto top = [details, decisions] {
             return decisions->mapToItem(details, QPointF(0, 0)).y();
         };
         const auto slotFoot = [details, slot] {
             return slot->mapToItem(details, QPointF(0, slot->height())).y();
         };
+        const auto edge = [details, row] {
+            return row->mapToItem(details, QPointF(row->width(), 0)).x();
+        };
         QVERIFY(slotFoot() > 0);
         QTRY_VERIFY(qAbs(top() - slotFoot()) < 0.5);
+        QVERIFY(rowBar->isVisible() && !paneBar->isVisible());
+        const qreal edgeIn = edge();
         QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
         QTRY_VERIFY(!slot->isVisible());
         QTRY_COMPARE(top(), 0.0);
+        QTRY_VERIFY(!rowBar->isVisible());
+        QVERIFY(paneBar->isVisible());
+        // On two lines in List's panel, where the decisions would stand under the hidden bar's
+        // place were its lines still counted.
+        const qreal oneLineWidth = decisions->property("oneLineWidth").toReal();
+        QVERIFY2(details->width() < oneLineWidth,
+                 qPrintable(QStringLiteral("the panel is %1 wide, the row's one line %2")
+                                .arg(details->width())
+                                .arg(oneLineWidth)));
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty(), qPrintable(rowNotLaidOut(w)));
+        // The row's height at a width, which the window's least height counts at the panel's
+        // least.
+        const auto counted = [decisions, details] {
+            qreal height = 0;
+            QMetaObject::invokeMethod(decisions, "heightAt", Q_RETURN_ARG(qreal, height),
+                                      Q_ARG(qreal, details->width()));
+            return height;
+        };
+        QTRY_VERIFY2(
+            qAbs(counted() - decisions->height()) <= 0.5,
+            qPrintable(
+                QStringLiteral("counted %1, laid out %2").arg(counted()).arg(decisions->height())));
+        QTRY_VERIFY2(
+            qAbs(edge() - edgeIn) < 0.5,
+            qPrintable(
+                QStringLiteral("the decisions end at %1 out, %2 in").arg(edge()).arg(edgeIn)));
         QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
         QTRY_VERIFY(slot->isVisible());
         QTRY_VERIFY(slotFoot() > 0 && qAbs(top() - slotFoot()) < 0.5);
+        QVERIFY(rowBar->isVisible() && !paneBar->isVisible());
+        QTRY_VERIFY2(qAbs(edge() - edgeIn) < 0.5,
+                     qPrintable(QStringLiteral("the decisions end at %1 back in, %2 at first")
+                                    .arg(edge())
+                                    .arg(edgeIn)));
         QTRY_VERIFY(w.videoNotLaidOut().isEmpty());
+    }
+
+    // The row's control bar and the pop-out's ask the same room, the row's inside the row's
+    // paddings and the pop-out's inside its own, and the details panel counts the row's whether it
+    // shows or not: Pop Out and Pop In leave the window's least width as it was, at each size of
+    // text, and a size set while the video is out is measured in the hidden bar then, so that a
+    // Pop In measures nothing afresh and never widens the window.
+    void bothBarsKeepOneLeastWidthInAndOut_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::addColumn<bool>("whileOut");
+        QTest::newRow("the platform's size") << qreal(0) << false;
+        QTest::newRow("18 pt") << qreal(18) << false;
+        QTest::newRow("24 pt") << qreal(24) << false;
+        QTest::newRow("24 pt set while out") << qreal(24) << true;
+    }
+    void bothBarsKeepOneLeastWidthInAndOut() {
+        QFETCH(qreal, points);
+        QFETCH(bool, whileOut);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0 && !whileOut) {
+            w.settings.setWindowTextSize(points);
+        }
+        QQuickItem *details = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *rowBar = w.item("rowBar");
+        QQuickItem *paneBar = w.videoItem("controlBar");
+        QObject *popOut = w.find("popOutVideo");
+        QVERIFY(details && decisions && rowBar && paneBar && popOut);
+        const qreal paddings = decisions->property("leftPadding").toReal() +
+                               decisions->property("rightPadding").toReal();
+        const auto least = [](QQuickItem *of) { return of->property("leastWidth").toReal(); };
+        QQuickItem *rowPop = Shown::item(rowBar, "popButton");
+        QQuickItem *panePop = Shown::item(paneBar, "popButton");
+        QVERIFY2(rowPop, "no popButton in rowBar");
+        QVERIFY2(panePop, "no popButton in the pop-out's controlBar");
+        // Whether a bar's buttons, by its Pop Out `pop`, have taken the window's size of text,
+        // which they take at once; its groups are as wide as they are at it only once laid out.
+        const auto atTheSize = [&w](QQuickItem *pop) {
+            const QFont font = pop->property("font").value<QFont>();
+            return font.pointSizeF() == w.settings.windowTextSize();
+        };
+        QTRY_VERIFY(atTheSize(rowPop) && atTheSize(panePop));
+        layOut(details);
+        layOut(paneBar);
+        // The two bars ask the same room.
+        QTRY_COMPARE(least(rowBar) + paddings, least(paneBar));
+        // The bar made the widest term of the panel's least, whatever the fonts, so that what
+        // follows passes only if the bar is counted: its left padding written wide, then put back
+        // to the 0 the row gives it, as a reset would give it the style's padding.
+        const qreal written = least(details);
+        const auto unwritten = qScopeGuard([rowBar] { rowBar->setProperty("leftPadding", 0); });
+        rowBar->setProperty("leftPadding", written);
+        QTRY_COMPARE(least(details), least(rowBar) + paddings);
+        toTheLeastWidth(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        int leastWindow = w.window->minimumWidth();
+
+        QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+        QTRY_VERIFY(!rowBar->isVisible());
+        // Laid out first, so that a width the Pop Out changed has reached the window's least.
+        layOut(details);
+        QCOMPARE(w.window->minimumWidth(), leastWindow);
+        // The hidden bar still counted.
+        QCOMPARE(least(details), least(rowBar) + paddings);
+        // Hidden, its Pop Out keeps its words: the pop-out's, Pop In, would give the bar other
+        // widths than the ones it shows with.
+        QCOMPARE(Shown::text(rowBar, "popButton"), "Pop Out");
+        if (whileOut) {
+            w.settings.setWindowTextSize(points);
+            QTRY_VERIFY(atTheSize(panePop));
+            layOut(paneBar);
+            // The hidden bar measured at the new size, as the shown one is, and left to: nothing
+            // here lays it out.
+            QTRY_COMPARE(least(rowBar) - written + paddings, least(paneBar));
+            QTRY_VERIFY(w.window->minimumWidth() > leastWindow);
+            leastWindow = w.window->minimumWidth();
+        }
+
+        QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+        QTRY_VERIFY(rowBar->isVisible());
+        QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+        layOut(details);
+        // Nothing measured afresh once it shows.
+        QCOMPARE(w.window->minimumWidth(), leastWindow);
     }
 
     // A key typed in the pop-out reaches review once, as from the main window; Settings, opened
@@ -8235,7 +8951,7 @@ Window {
         QString wording = field->property("text").toString();
         for (const bool byTheBar : {false, true}) {
             if (byTheBar) {
-                w.click(w.videoItem("popButton"));
+                w.click(Shown::item(w.item("rowBar"), "popButton"));
             } else {
                 QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
             }
@@ -8463,8 +9179,9 @@ Window {
     }
 
     // Where the video has no window of its own, its pane draws in the main window's scene, at its
-    // place in the details panel, the control bar under the video and the quiet line on it, and
-    // Pop Out is greyed, on the bar too: Ctrl+W quits, as it always does there.
+    // place in the details panel, the video filling it with the quiet line on it and the pane's
+    // own control bar hidden; the bar that shows is the row's, under the place, and Pop Out is
+    // greyed, on the bar too: Ctrl+W quits, as it always does there.
     void withoutAWindowOfItsOwnTheVideoDrawsInTheWindowAndCannotPopOut() {
         Shown w({media()}, {}, {{QStringLiteral("videoWindowed"), false}});
         QSignalSpy finished(&w.bridge, &SessionBridge::finished);
@@ -8482,19 +9199,23 @@ Window {
         QCOMPARE(container->property("window").value<QWindow *>(), nullptr);
         QVERIFY(!w.videoWindow()->isVisible());
         QVERIFY(!popOut->property("enabled").toBool());
-        QQuickItem *bar = w.item("controlBar");
+        QQuickItem *paneBar = Shown::item(pane, "controlBar");
+        QQuickItem *bar = w.item("rowBar");
         QQuickItem *line = w.item("quietLine");
-        QVERIFY(bar && line);
-        QVERIFY(qAbs(bar->mapToItem(pane, QPointF()).y() -
-                     video->mapToItem(pane, QPointF(0, video->height())).y()) <= 0.5);
-        QTRY_VERIFY2(qAbs(slot->height() - (slot->width() * 9 / 16 + bar->height())) <= 1,
-                     qPrintable(QStringLiteral("the place is %1x%2, the bar %3 tall")
-                                    .arg(slot->width())
-                                    .arg(slot->height())
-                                    .arg(bar->height())));
-        QVERIFY(!w.item("popButton")->property("enabled").toBool());
+        QVERIFY(paneBar && bar && line);
+        QVERIFY(!paneBar->isVisible());
+        QVERIFY(bar->isVisible());
+        QCOMPARE(bar->window(), w.window);
+        QVERIFY(w.item("decisions")->isAncestorOf(bar));
+        QTRY_COMPARE(video->mapRectToItem(pane, video->boundingRect()), pane->boundingRect());
+        QTRY_VERIFY2(
+            qAbs(slot->height() - slot->width() * 9 / 16) <= 1,
+            qPrintable(
+                QStringLiteral("the place is %1x%2").arg(slot->width()).arg(slot->height())));
+        QVERIFY(!Shown::item(bar, "popButton")->property("enabled").toBool());
+        // The row's button, by its bar: the main window's scene holds the pane's too here.
         qsizetype from = w.bridge.sent.size();
-        w.click(w.item("playButton"));
+        w.click(Shown::item(bar, "playButton"));
         QCOMPARE(w.since(from), QStringList{"Playback Pause"});
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_W, Qt::ControlModifier);
@@ -8504,55 +9225,94 @@ Window {
 
     // The control bar's clock says where mpv last said the video is, to the millisecond, as the
     // details panel says a time; nothing while mpv has no place to say, as with no file open. The
-    // same time said again changes nothing.
+    // same time said again changes nothing. The row's bar says what the pane's does.
     void theClockSaysWhereMpvIsToTheMillisecond() {
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         auto *video = qobject_cast<MpvItem *>(w.videoItem("video"));
         QQuickItem *label = w.videoItem("clockLabel");
-        QVERIFY(video && label);
+        QVERIFY(video && label && w.item("rowBar"));
+        QQuickItem *rowClock = Shown::item(w.item("rowBar"), "clockLabel");
+        QVERIFY(rowClock);
         QCOMPARE(video->clock(), QString());
         QSignalSpy changed(video, &MpvItem::clockChanged);
         video->heard(QStringLiteral("time-pos"), 754.45);
         QCOMPARE(video->clock(), "0:12:34.450");
         QCOMPARE(label->property("text").toString(), "0:12:34.450");
+        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
         QCOMPARE(changed.count(), 1);
         video->heard(QStringLiteral("time-pos"), 754.45);
+        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
         QCOMPARE(changed.count(), 1);
         video->heard(QStringLiteral("time-pos"), 0.0);
         QCOMPARE(video->clock(), "0:00:00.000");
         QCOMPARE(label->property("text").toString(), "0:00:00.000");
+        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
         QCOMPARE(changed.count(), 2);
         video->heard(QStringLiteral("time-pos"), QVariant());
         QCOMPARE(video->clock(), QString());
         QCOMPARE(label->property("text").toString(), QString());
+        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
         QCOMPARE(changed.count(), 3);
     }
 
-    // Under the video, in its window, a bar: Play/Pause with the state's mark and word, which a
-    // toggle never moves, the seeks and the frame steps, each sending what its item of the Video
-    // menu sends and named as that item is; and Pop Out, which sends nothing and takes the video
-    // out, then, as Pop In, puts it back. None takes the keys, and the bar waits while Settings is
-    // open. The mark grows with the word's text, where the one in the video's corner keeps its
-    // size.
+    // The control bar, in the row under the video while the video is in and under the video in its
+    // own window while it is out: Play/Pause with the action's mark and word, which a toggle never
+    // moves, the seeks and the frame steps, each sending what its item of the Video menu sends and
+    // named as that item is; and Pop Out, which sends nothing and takes the video out, where the
+    // pop-out's bar shows in the row's place and its Pop In puts the video back. None takes the
+    // keys, and the bar waits while Settings is open. The mark grows with the word's text, where
+    // the one in the video's corner keeps its size.
+    void theControlBarSitsUnderTheVideoAndSendsWhatTheVideoMenuSends_data() {
+        QTest::addColumn<bool>("out");
+        QTest::newRow("in the row under the video") << false;
+        QTest::newRow("out, in the pop-out") << true;
+    }
     void theControlBarSitsUnderTheVideoAndSendsWhatTheVideoMenuSends() {
+        QFETCH(bool, out);
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickWindow *video = w.videoWindow();
         auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
         QQuickItem *pane = w.videoItem("videoPane");
-        QQuickItem *bar = w.videoItem("controlBar");
-        QQuickItem *play = w.videoItem("playButton");
-        QQuickItem *word = w.videoItem("playWord");
-        QQuickItem *pop = w.videoItem("popButton");
+        QQuickItem *rowBar = w.item("rowBar");
+        QQuickItem *paneBar = w.videoItem("controlBar");
+        QQuickItem *slot = w.item("videoSlot");
+        QQuickItem *decisions = w.item("decisions");
         QObject *container = w.find("videoContainer");
-        QVERIFY(video && mpv && pane && bar && play && word && pop && container);
-        QCOMPARE(bar->window(), video);
-        const qreal videoFoot = mpv->mapToItem(pane, QPointF(0, mpv->height())).y();
-        QVERIFY(qAbs(bar->mapToItem(pane, QPointF()).y() - videoFoot) <= 0.5);
-        QVERIFY(qAbs(bar->mapToItem(pane, QPointF(0, bar->height())).y() - pane->height()) <= 0.5);
+        QObject *popOut = w.find("popOutVideo");
+        QVERIFY(video && mpv && pane && rowBar && paneBar && slot && decisions && container &&
+                popOut);
+        if (out) {
+            QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+            QTRY_VERIFY(w.window->property("videoOut").toBool());
+            QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+        }
+        QQuickItem *bar = w.shownBar();
+        QCOMPARE(bar, out ? paneBar : rowBar);
+        QVERIFY(bar->isVisible());
+        QQuickItem *play = Shown::item(bar, "playButton");
+        QQuickItem *word = Shown::item(bar, "playWord");
+        QQuickItem *pop = Shown::item(bar, "popButton");
+        QVERIFY(play && word && pop);
+        if (out) {
+            // In the video's window, under the video, at the pane's foot.
+            QCOMPARE(bar->window(), video);
+            const auto videoFoot = [mpv, pane] {
+                return mpv->mapToItem(pane, QPointF(0, mpv->height())).y();
+            };
+            QTRY_VERIFY(qAbs(bar->mapToItem(pane, QPointF()).y() - videoFoot()) <= 0.5);
+            QVERIFY(qAbs(bar->mapToItem(pane, QPointF(0, bar->height())).y() - pane->height()) <=
+                    0.5);
+        } else {
+            // In the main window, in the row under the video's place.
+            QCOMPARE(bar->window(), w.window);
+            QVERIFY(decisions->isAncestorOf(bar));
+            QVERIFY(bar->mapToScene(QPointF()).y() >=
+                    slot->mapToScene(QPointF(0, slot->height())).y() - 0.5);
+        }
 
         struct Part {
             const char *name;
@@ -8561,16 +9321,15 @@ Window {
             QStringList sends;
         };
         const std::vector<Part> parts = {
-            {"playButton", "Paused", "Play/Pause", {"Playback Pause"}},
+            {"playButton", "Play", "Play/Pause", {"Playback Pause"}},
             {"back5Button", "−5 s", "Back 5 s", {"Playback Seek -5"}},
             {"previousFrameButton", "‹ Frame", "Previous Frame", {"Playback PreviousFrame"}},
             {"nextFrameButton", "Frame ›", "Next Frame", {"Playback NextFrame"}},
             {"forward5Button", "+5 s", "Forward 5 s", {"Playback Seek 5"}},
         };
         for (const Part &part : parts) {
-            QQuickItem *button = w.videoItem(part.name);
+            QQuickItem *button = Shown::item(bar, part.name);
             QVERIFY2(button, part.name);
-            QVERIFY2(bar->isAncestorOf(button), part.name);
             // Play/Pause's words are its word's, beside the mark.
             QQuickItem *words = button == play ? word : button;
             QCOMPARE(words->property("text").toString(), part.words);
@@ -8585,55 +9344,105 @@ Window {
                          part.name, w.since(from).join(QStringLiteral(" | ")))));
         }
 
-        // Pop Out and Pop In are named as they read, as the bar's other buttons are named.
-        const auto popSaid = [pop] {
-            QAccessibleInterface *named = QAccessible::queryAccessibleInterface(pop);
+        // Pop Out and Pop In are named as they read, as the bar's other buttons are named. The
+        // row's is always Pop Out, as it shows only while the video is in, and the pop-out's Pop In
+        // while it shows.
+        const auto said = [](QQuickItem *button) {
+            QAccessibleInterface *named = QAccessible::queryAccessibleInterface(button);
             return named ? named->text(QAccessible::Name) : QStringLiteral("(no interface)");
         };
-        QCOMPARE(pop->property("text").toString(), "Pop Out");
-        QCOMPARE(popSaid(), "Pop Out");
+        QQuickItem *rowPop = Shown::item(rowBar, "popButton");
+        QQuickItem *panePop = Shown::item(paneBar, "popButton");
+        QVERIFY(rowPop && panePop);
         QCOMPARE(pop->property("focusPolicy").value<Qt::FocusPolicy>(), Qt::NoFocus);
         const qsizetype beforePop = w.bridge.sent.size();
-        w.click(pop);
-        QCOMPARE(w.since(beforePop), QStringList());
-        QVERIFY(w.window->property("videoOut").toBool());
-        QCOMPARE(container->property("window").value<QWindow *>(), nullptr);
-        QCOMPARE(pop->property("text").toString(), "Pop In");
-        QCOMPARE(popSaid(), "Pop In");
-        QCOMPARE(pop->window(), video);
-        w.click(pop);
-        QCOMPARE(w.since(beforePop), QStringList());
-        QVERIFY(!w.window->property("videoOut").toBool());
-        QCOMPARE(container->property("window").value<QWindow *>(), video);
-        QCOMPARE(pop->property("text").toString(), "Pop Out");
+        if (out) {
+            QCOMPARE(panePop->property("text").toString(), "Pop In");
+            QCOMPARE(said(panePop), "Pop In");
+            QCOMPARE(panePop->window(), video);
+            w.click(panePop);
+            QCOMPARE(w.since(beforePop), QStringList());
+            QVERIFY(!w.window->property("videoOut").toBool());
+            QCOMPARE(container->property("window").value<QWindow *>(), video);
+            QVERIFY(rowBar->isVisible());
+            QVERIFY(!paneBar->isVisible());
+            QCOMPARE(rowPop->property("text").toString(), "Pop Out");
+            QCOMPARE(said(rowPop), "Pop Out");
+            // Out again, so that the rest runs on the pop-out's bar.
+            QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+            QTRY_VERIFY(w.window->property("videoOut").toBool());
+            QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+            QCOMPARE(panePop->property("text").toString(), "Pop In");
+        } else {
+            QCOMPARE(rowPop->property("text").toString(), "Pop Out");
+            QCOMPARE(said(rowPop), "Pop Out");
+            w.click(rowPop);
+            QCOMPARE(w.since(beforePop), QStringList());
+            QVERIFY(w.window->property("videoOut").toBool());
+            QCOMPARE(container->property("window").value<QWindow *>(), nullptr);
+            QVERIFY(!rowBar->isVisible());
+            QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+            QVERIFY(paneBar->isVisible());
+            QCOMPARE(panePop->property("text").toString(), "Pop In");
+            QCOMPARE(said(panePop), "Pop In");
+            QCOMPARE(panePop->window(), video);
+            w.click(panePop);
+            QCOMPARE(w.since(beforePop), QStringList());
+            QVERIFY(!w.window->property("videoOut").toBool());
+            QCOMPARE(container->property("window").value<QWindow *>(), video);
+            QVERIFY(rowBar->isVisible());
+            QCOMPARE(rowPop->property("text").toString(), "Pop Out");
+            QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+        }
 
-        // The word and the mark say the state, and nothing plays while nothing shows.
-        QQuickItem *bars = Shown::item(play, "pausedBars");
-        QQuickItem *triangle = Shown::item(play, "playingTriangle");
+        // The word and the mark say what a click does: the triangle and Play while the video is
+        // paused, the two bars and Pause while it plays; and Play while nothing shows, which
+        // nothing plays.
+        QQuickItem *bars = Shown::item(play, "barsMark");
+        QQuickItem *triangle = Shown::item(play, "triangleMark");
         QVERIFY(bars && triangle);
-        QCOMPARE(word->property("text").toString(), "Paused");
-        QVERIFY(bars->isVisible());
-        QVERIFY(!triangle->isVisible());
-        // One width playing and paused: this can fail only in a font that sets the two words more
-        // than half a pixel apart, as DejaVu, CI's, does; in the desktop's font it cannot.
-        layOut(bar);
-        const qreal pausedWidth = play->width();
-        mpv->heard(QStringLiteral("vo-configured"), true);
-        mpv->heard(QStringLiteral("pause"), false);
-        QCOMPARE(word->property("text").toString(), "Playing");
+        QCOMPARE(word->property("text").toString(), "Play");
         QVERIFY(triangle->isVisible());
         QVERIFY(!bars->isVisible());
+        // One width playing and paused, and one need of the row's bar for a line: the word's room
+        // is the wider of the two words, and no more.
+        layOut(bar);
+        // Each word measured as Qt Quick measures it, as the word's room is: a QFontMetricsF made
+        // here can resolve the font to another face than the scene's text does.
+        QQmlComponent metricsKind(&w.engine);
+        metricsKind.setData("import QtQuick\nTextMetrics {}", QUrl());
+        std::unique_ptr<QObject> metrics(metricsKind.create());
+        QVERIFY2(metrics, qPrintable(metricsKind.errorString()));
+        QVERIFY(metrics->setProperty("font", word->property("font")));
+        const auto advance = [&metrics](const QString &text) {
+            metrics->setProperty("text", text);
+            return metrics->property("advanceWidth").toReal();
+        };
+        const qreal room =
+            std::ceil(std::max(advance(QStringLiteral("Play")), advance(QStringLiteral("Pause"))));
+        QVERIFY2(qAbs(word->width() - room) <= 0.5,
+                 qPrintable(QStringLiteral("the word is %1 wide, the wider word %2")
+                                .arg(word->width())
+                                .arg(room)));
+        const qreal pausedWidth = play->width();
+        const qreal pausedNeed = rowBar->property("oneLineWidth").toReal();
+        mpv->heard(QStringLiteral("vo-configured"), true);
+        mpv->heard(QStringLiteral("pause"), false);
+        QCOMPARE(word->property("text").toString(), "Pause");
+        QVERIFY(bars->isVisible());
+        QVERIFY(!triangle->isVisible());
         layOut(bar);
         QVERIFY2(
             qAbs(play->width() - pausedWidth) <= 0.5,
             qPrintable(
                 QStringLiteral("%1 wide playing, %2 paused").arg(play->width()).arg(pausedWidth)));
+        QCOMPARE(rowBar->property("oneLineWidth").toReal(), pausedNeed);
         mpv->heard(QStringLiteral("pause"), true);
-        QCOMPARE(word->property("text").toString(), "Paused");
-        QVERIFY(bars->isVisible());
-        QVERIFY(!triangle->isVisible());
+        QCOMPARE(word->property("text").toString(), "Play");
+        QVERIFY(triangle->isVisible());
+        QVERIFY(!bars->isVisible());
         mpv->heard(QStringLiteral("vo-configured"), false);
-        QCOMPARE(word->property("text").toString(), "Paused");
+        QCOMPARE(word->property("text").toString(), "Play");
 
         QQuickWindow *settings = w.settingsWindow();
         QVERIFY(settings);
@@ -8670,10 +9479,10 @@ Window {
         QTest::newRow("18 pt") << qreal(18);
         QTest::newRow("24 pt") << qreal(24);
     }
-    // At each size of text, with the window at its least width, the control bar wraps between its
-    // groups, never inside one, as the window's least width counts its widest group: each part
-    // whole and inside the bar, the four seeks on one line, and Play/Pause on the clock's. Each
-    // part is drawn at the window's size of text.
+    // At each size of text, with the window at its least width, the control bar in the row under
+    // the video wraps between its groups, never inside one, as the window's least width counts its
+    // widest group: each part whole and inside the bar, the four seeks on one line, and Play/Pause
+    // on the clock's. Each part is drawn at the window's size of text.
     void theControlBarKeepsEachGroupWholeAtEveryTextSize() {
         QFETCH(qreal, points);
         Shown w({media()});
@@ -8683,7 +9492,7 @@ Window {
             w.settings.setWindowTextSize(points);
         }
         auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
-        QQuickItem *bar = w.videoItem("controlBar");
+        QQuickItem *bar = w.item("rowBar");
         QVERIFY(mpv && bar);
         // A time, so that the clock draws one.
         mpv->heard(QStringLiteral("time-pos"), 754.45);
@@ -8695,7 +9504,7 @@ Window {
             "playButton",          "playWord",        "clockLabel",     "back5Button",
             "previousFrameButton", "nextFrameButton", "forward5Button", "popButton"};
         for (const char *name : names) {
-            QVERIFY2(w.videoItem(name), name);
+            QVERIFY2(Shown::item(bar, name), name);
         }
         // What keeps a part from being whole, inside the bar, on its group's line and at the
         // window's size of text, said; nothing once each is.
@@ -8704,7 +9513,7 @@ Window {
             const qreal left = bar->property("leftPadding").toReal();
             const qreal right = bar->width() - bar->property("rightPadding").toReal();
             for (const char *name : names) {
-                QQuickItem *part = w.videoItem(name);
+                QQuickItem *part = Shown::item(bar, name);
                 const QRectF at = part->mapRectToItem(bar, part->boundingRect());
                 if (part->width() < part->implicitWidth() - 0.5) {
                     said << QStringLiteral("%1 is %2 wide of %3")
@@ -8728,8 +9537,8 @@ Window {
                     said << QStringLiteral("%1 is at %2 pt").arg(name).arg(size);
                 }
             }
-            const auto middle = [&w, bar](const char *name) {
-                QQuickItem *part = w.videoItem(name);
+            const auto middle = [bar](const char *name) {
+                QQuickItem *part = Shown::item(bar, name);
                 return part->mapToItem(bar, QPointF(0, part->height() / 2)).y();
             };
             for (const char *name : {"previousFrameButton", "nextFrameButton", "forward5Button"}) {
@@ -8823,39 +9632,46 @@ Window {
     // The control bar draws in the style's palette, its window colour behind it and its mark in
     // the button text's colour, as its buttons' words are, and follows a palette the platform
     // changes to; a palette of the window's own, which colours what review says, leaves it alone.
+    // The row's bar, in the main window, and the pane's, in the video's, alike.
     void theControlBarDrawsInTheStylesPalette() {
         const auto restore = qScopeGuard([] { useColours(Colours::Default); });
         Shown w({media()});
         QVERIFY(w.show());
-        QQuickItem *bar = w.videoItem("controlBar");
-        QQuickItem *play = w.videoItem("playButton");
-        QVERIFY(bar && play);
-        auto *background = bar->property("background").value<QQuickItem *>();
-        QQuickItem *glyph = glyphIn(play);
-        QVERIFY(background && glyph);
-        const auto behind = [background] { return background->property("color").value<QColor>(); };
-        const auto mark = [glyph] { return glyph->property("colour").value<QColor>(); };
-        const QColor window = paletteColour(w, "window");
-        const QColor buttonText = paletteColour(w, "buttonText");
-        QCOMPARE(behind(), window);
-        QCOMPARE(mark(), buttonText);
-        {
-            const auto putBack = qScopeGuard([] { QGuiApplication::setPalette(QPalette()); });
-            QPalette dark;
-            dark.setColor(QPalette::Window, QColor("#202020"));
-            dark.setColor(QPalette::ButtonText, QColor("#f0f0f0"));
-            QGuiApplication::setPalette(dark);
-            QTRY_COMPARE(behind(), QColor("#202020"));
-            QTRY_COMPARE(mark(), QColor("#f0f0f0"));
-            QCOMPARE(paletteColour(w, "window"), QColor("#202020"));
-            QCOMPARE(paletteColour(w, "buttonText"), QColor("#f0f0f0"));
-        }
-        QTRY_COMPARE(behind(), window);
-        QTRY_COMPARE(mark(), buttonText);
-        for (const Colours colours : everyColours) {
-            useColours(colours);
+        QVERIFY(w.item("rowBar") && w.videoItem("controlBar"));
+        for (QQuickItem *bar : {w.item("rowBar"), w.videoItem("controlBar")}) {
+            QQuickItem *play = Shown::item(bar, "playButton");
+            QVERIFY(play);
+            auto *background = bar->property("background").value<QQuickItem *>();
+            QQuickItem *glyph = glyphIn(play);
+            QVERIFY(background && glyph);
+            const auto behind = [background] {
+                return background->property("color").value<QColor>();
+            };
+            const auto mark = [glyph] { return glyph->property("colour").value<QColor>(); };
+            const QColor window = paletteColour(w, "window");
+            const QColor buttonText = paletteColour(w, "buttonText");
             QCOMPARE(behind(), window);
             QCOMPARE(mark(), buttonText);
+            {
+                const auto putBack = qScopeGuard([] { QGuiApplication::setPalette(QPalette()); });
+                QPalette dark;
+                dark.setColor(QPalette::Window, QColor("#202020"));
+                dark.setColor(QPalette::ButtonText, QColor("#f0f0f0"));
+                QGuiApplication::setPalette(dark);
+                QTRY_COMPARE(behind(), QColor("#202020"));
+                QTRY_COMPARE(mark(), QColor("#f0f0f0"));
+                QCOMPARE(paletteColour(w, "window"), QColor("#202020"));
+                QCOMPARE(paletteColour(w, "buttonText"), QColor("#f0f0f0"));
+            }
+            QTRY_COMPARE(behind(), window);
+            QTRY_COMPARE(mark(), buttonText);
+            for (const Colours colours : everyColours) {
+                useColours(colours);
+                QCOMPARE(behind(), window);
+                QCOMPARE(mark(), buttonText);
+            }
+            // The next bar starts from the palette this one did.
+            useColours(Colours::Default);
         }
     }
 
@@ -10465,11 +11281,11 @@ Window {
 
     // In One by One the video leaves room under it for the row under the video, the finding's kind,
     // both blocks with their two lines and the row under the line, which then ends above the
-    // details' sideways scroll bar; never taller than 16:9 at the panel's width with its bar under
-    // it, and never shorter than the window's least size gives it, where the rest scrolls and the
-    // row under the video stays whole in the panel. The room is counted exactly: beyond what is
-    // laid out, it holds only what each block's label leaves of the lines it is counted at and
-    // what the state's glyph shown leaves of the tallest of them.
+    // details' sideways scroll bar; never taller than 16:9 at the panel's width, and never shorter
+    // than the window's least size gives it, where the rest scrolls and the row under the video,
+    // the video's control bar in it, stays whole in the panel. The room is counted exactly: beyond
+    // what is laid out, it holds only what each block's label leaves of the lines it is counted at
+    // and what the state's glyph shown leaves of the tallest of them.
     void oneByOnesVideoLeavesRoomForTheLineAndItsRow_data() {
         QTest::addColumn<qreal>("points");
         QTest::addColumn<int>("height");
@@ -10497,27 +11313,25 @@ Window {
         QQuickItem *steps = w.item("steps");
         QQuickItem *now = w.item("nowBlock");
         QQuickItem *fixed = w.item("fixedBlock");
-        QQuickItem *bar = w.videoItem("controlBar");
         QQuickItem *sideways = detailsBar(w, Qt::Horizontal);
-        QVERIFY(details && decisions && scroll && slot && steps && now && fixed && bar && sideways);
+        QVERIFY(details && decisions && scroll && slot && steps && now && fixed && sideways);
         w.window->resize(1280, height);
         QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
         QTRY_VERIFY(steps->isVisible());
         detailsView(w)->setProperty("contentY", 0);
         QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
         layOut(details);
-        const qreal whole = slot->width() * 9 / 16 + bar->height();
+        const qreal whole = slot->width() * 9 / 16;
         const qreal least = details->property("videoLeastHeight").toReal();
         const qreal room = details->property("roomUnderVideo").toReal();
         const qreal left = details->height() - room;
-        const QString sizes =
-            QStringLiteral("the place %1 tall, 16:9 with the bar %2, the least %3, "
-                           "the panel %4 tall with room %5 under the video")
-                .arg(slot->height())
-                .arg(whole)
-                .arg(least)
-                .arg(details->height())
-                .arg(room);
+        const QString sizes = QStringLiteral("the place %1 tall, 16:9 %2, the least %3, "
+                                             "the panel %4 tall with room %5 under the video")
+                                  .arg(slot->height())
+                                  .arg(whole)
+                                  .arg(least)
+                                  .arg(details->height())
+                                  .arg(room);
         QVERIFY2(qAbs(slot->height() - std::max(least, std::min(whole, left))) <= 1,
                  qPrintable(sizes));
         const auto sceneY = [](QQuickItem *of, qreal y) {
@@ -10765,6 +11579,471 @@ Window {
         QCOMPARE(w.videoItem("video"), mpv.data());
     }
 
+    // The video's control bar and the decisions share one line wherever the details panel holds the
+    // bar's three groups end to end, the row's gap and the decisions at their widest, whichever
+    // pair shows, as the two are one width. At that width the row is one line, and an edit leaves
+    // its lines, its height and the decisions' left edge as they were, the bar ending within a
+    // pixel of the gap before either pair; a pixel narrower it is two, before, during and after an
+    // edit. On one line the shorter of the bar and the decisions stands on a whole pixel, at a size
+    // where the two differ in height by an odd number of pixels too. In One by One the line the row
+    // gives back goes to the video, where the window's height holds the video between its least and
+    // 16:9.
+    void theBarAndTheDecisionsShareALineWhereBothFit_data() {
+        QTest::addColumn<qreal>("points");
+        // The sizes whose one line fits a window no wider than the screen, in One by One, in every
+        // font this suite meets.
+        QTest::newRow("the platform's size") << qreal(0);
+        QTest::newRow("14 pt") << qreal(14);
+        QTest::newRow("18 pt") << qreal(18);
+        // -1: the first size from the least up to 18 pt at which the bar on one line and the
+        // decisions differ in height by an odd number of pixels, read from them, as no size gives
+        // that in every font; 18 pt where none does, and the platform's size where the least is
+        // above 18 pt.
+        QTest::newRow("an odd difference in height") << qreal(-1);
+    }
+    void theBarAndTheDecisionsShareALineWhereBothFit() {
+        QFETCH(qreal, points);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+        }
+        QQuickItem *details = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *slot = w.item("videoSlot");
+        QQuickItem *rowBar = w.item("rowBar");
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *reject = w.item("rejectButton");
+        QQuickItem *accept = w.item("acceptButton");
+        QQuickItem *cancel = w.item("cancelButton");
+        QQuickItem *save = w.item("saveButton");
+        QVERIFY(details && decisions && slot && rowBar && field);
+        QVERIFY(reject && accept && cancel && save);
+        QQuickItem *decisionRow = Shown::item(decisions, "decisionRow");
+        QQuickItem *flow = rowBar->property("contentItem").value<QQuickItem *>();
+        const QList<QQuickItem *> groups = flow ? flow->childItems() : QList<QQuickItem *>();
+        QQuickItem *popButton = Shown::item(rowBar, "popButton");
+        QVERIFY(decisionRow && !groups.isEmpty() && popButton);
+        QQuickItem *popGroup = groups.last();
+        // Whether the row's buttons have taken the window's size of text, which they take at once;
+        // its groups are as wide and as tall as they are at it only once laid out.
+        const auto atTheSize = [&w, popButton, save] {
+            const qreal points = w.settings.windowTextSize();
+            return popButton->property("font").value<QFont>().pointSizeF() == points &&
+                   save->property("font").value<QFont>().pointSizeF() == points;
+        };
+        if (points < 0) {
+            // Whether the bar on one line, as tall as its tallest group as it has no paddings in
+            // the row, and the decisions differ in height by an odd number of pixels, so that the
+            // shorter, centred on the line, would stand on a half pixel.
+            const auto theSizeWanted = [&groups, decisionRow] {
+                qreal bar = 0;
+                for (QQuickItem *group : groups) {
+                    bar = qMax(bar, group->implicitHeight());
+                }
+                const qreal half = (bar - decisionRow->implicitHeight()) / 2;
+                return qAbs(half - std::round(half)) > 0.01;
+            };
+            // The search's last size, in half points: the largest of the rows above.
+            constexpr int lastHalves = 36;
+            const int firstHalves = w.settings.leastHalfPoints();
+            bool found = false;
+            for (int halves = firstHalves; halves <= lastHalves; ++halves) {
+                w.settings.setWindowTextSize(halves / 2.0);
+                QTRY_VERIFY(atTheSize());
+                layOut(details);
+                if (theSizeWanted()) {
+                    found = true;
+                    break;
+                }
+            }
+            // Said, so that a by-hand or verbose run in a font with no such size shows that the
+            // row never met a half pixel, rather than that it met one and passed; ctest prints
+            // nothing of a test that passes.
+            if (!found) {
+                const QFont font = popButton->property("font").value<QFont>();
+                const QString said =
+                    firstHalves > lastHalves
+                        ? QStringLiteral("no search: the least size, %1 pt, is above %2 pt")
+                              .arg(firstHalves / 2.0)
+                              .arg(lastHalves / 2.0)
+                        : QStringLiteral("no size from %1 pt to %2 pt gives an odd "
+                                         "difference in %3")
+                              .arg(firstHalves / 2.0)
+                              .arg(lastHalves / 2.0)
+                              .arg(QFontInfo(font).family());
+                qInfo("%s; the row checks whole-pixel tops at %g pt", qPrintable(said),
+                      w.settings.windowTextSize());
+            }
+        }
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        QTRY_VERIFY(atTheSize());
+        layOut(details);
+        const auto wide = [](QQuickItem *of) { return std::ceil(of->implicitWidth()); };
+        const auto left = [](QQuickItem *of) { return of->mapToScene(QPointF()).x(); };
+        const auto right = [&left](QQuickItem *of) { return left(of) + of->width(); };
+        const auto oneLine = [decisions] { return decisions->property("oneLine").toBool(); };
+        // What the row is, for a wait that ends without it laid out on the lines asked.
+        const auto said = [&w, decisions, &oneLine] {
+            return QStringLiteral("the row is %1 wide and %2 tall, on %3, where one line takes "
+                                  "%4; %5")
+                .arg(decisions->width())
+                .arg(decisions->height())
+                .arg(oneLine() ? "one line" : "two lines")
+                .arg(decisions->property("oneLineWidth").toReal())
+                .arg(rowNotLaidOut(w));
+        };
+        const int need = qCeil(decisions->property("oneLineWidth").toReal());
+        const qreal gap = decisions->property("gap").toReal();
+        QVERIFY2(need > 0 && gap > 0, qPrintable(said()));
+        // The two pairs are one width, so that an edit's swap of one for the other moves no edge.
+        // With either shown the decisions are at their widest, and the bar ends within a pixel of
+        // the gap before them: the need holds no pixel it could do without.
+        QCOMPARE(wide(cancel) + wide(save), wide(reject) + wide(accept));
+        // What keeps the bar from ending within a pixel of the gap before the decisions, said.
+        const auto offTheGap = [&] {
+            const qreal between = left(decisionRow) - right(popGroup);
+            return between >= gap - 0.5 && between < gap + 1.5
+                       ? QString()
+                       : QStringLiteral("the bar ends %1 before the decisions, the gap %2")
+                             .arg(between)
+                             .arg(gap);
+        };
+
+        detailsToWidth(w, need);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && oneLine(), qPrintable(said()));
+        QCOMPARE(qCeil(decisions->property("oneLineWidth").toReal()), need);
+        // The window's height moved so that the video lies midway between its least and 16:9: where
+        // that is further from each than the row's second line is tall, neither bound holds the
+        // video as the row gives its line back or takes it.
+        const qreal least = details->property("videoLeastHeight").toReal();
+        const qreal midway = (least + slot->width() * 9 / 16) / 2;
+        const qreal under = details->height() - details->property("roomUnderVideo").toReal();
+        w.window->resize(w.window->width(), w.window->height() + qRound(midway - under));
+        QTRY_VERIFY2(qAbs(slot->height() - midway) <= 1 && w.videoNotLaidOut().isEmpty(),
+                     qPrintable(QStringLiteral("the place is %1 tall, midway %2, in a window %3 "
+                                               "tall; %4")
+                                    .arg(slot->height())
+                                    .arg(midway)
+                                    .arg(w.window->height())
+                                    .arg(w.videoNotLaidOut())));
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && oneLine(), qPrintable(said()));
+        const qreal rowOne = decisions->height();
+        const qreal slotOne = slot->height();
+        const qreal wholeOne = slot->width() * 9 / 16;
+        // The height the row counts for a width is the one it is laid out at there, on one line
+        // as on two.
+        const auto counted = [decisions, details] {
+            qreal height = 0;
+            QMetaObject::invokeMethod(decisions, "heightAt", Q_RETURN_ARG(qreal, height),
+                                      Q_ARG(qreal, details->width()));
+            return height;
+        };
+        QVERIFY2(qAbs(counted() - rowOne) <= 0.5,
+                 qPrintable(QStringLiteral("counted %1, laid out %2").arg(counted()).arg(rowOne)));
+        QVERIFY2(offTheGap().isEmpty(), qPrintable(offTheGap()));
+        const qreal pairLeft = left(reject);
+
+        // An edit at the need: still one line and as tall, Cancel and the edit's Accept whole,
+        // Cancel where Reject was.
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && cancel->isVisible() && save->isVisible(),
+                     qPrintable(said()));
+        QVERIFY2(oneLine() && qAbs(decisions->height() - rowOne) < 0.5, qPrintable(said()));
+        QVERIFY2(offTheGap().isEmpty(), qPrintable(offTheGap()));
+        QVERIFY2(qAbs(left(cancel) - pairLeft) < 0.5,
+                 qPrintable(QStringLiteral("Cancel starts at %1, Reject did at %2")
+                                .arg(left(cancel))
+                                .arg(pairLeft)));
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+
+        // A pixel short of it: two lines, and the video shorter by the line the row takes.
+        detailsToWidth(w, need - 1);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && w.videoNotLaidOut().isEmpty() && !oneLine(),
+                     qPrintable(said()));
+        const qreal rowTwo = decisions->height();
+        QVERIFY2(rowTwo > rowOne, qPrintable(said()));
+        QVERIFY2(qAbs(counted() - rowTwo) <= 0.5,
+                 qPrintable(QStringLiteral("counted %1, laid out %2").arg(counted()).arg(rowTwo)));
+        const qreal wholeTwo = slot->width() * 9 / 16;
+        const QString places = QStringLiteral("the place %1 tall on one line and %2 on two, its "
+                                              "least %3, 16:9 %4 and %5; the row %6 and %7 tall")
+                                   .arg(slotOne)
+                                   .arg(slot->height())
+                                   .arg(least)
+                                   .arg(wholeOne)
+                                   .arg(wholeTwo)
+                                   .arg(rowOne)
+                                   .arg(rowTwo);
+        QVERIFY2(slotOne > least && slotOne < wholeOne, qPrintable(places));
+        // Where the video midway is more than the row's second line above its least, and a pixel
+        // more, as the heights it is read from are rounded, it gives the row that line and stays
+        // off both bounds; elsewhere, as where the one-line need is little wider than the panel's
+        // least, it gives what it has down to its least, said.
+        const qreal given = slotOne - (rowTwo - rowOne);
+        if (given > least + 1) {
+            QVERIFY2(slot->height() > least && slot->height() < wholeTwo, qPrintable(places));
+            QVERIFY2(qAbs((slotOne - slot->height()) - (rowTwo - rowOne)) <= 1, qPrintable(places));
+        } else {
+            qInfo("the video midway is no more than the row's second line above its least at %g pt",
+                  w.settings.windowTextSize());
+            QVERIFY2(slot->height() >= least - 0.5 && slot->height() <= std::max(least, given) + 1,
+                     qPrintable(places));
+        }
+        // An edit there: still two lines and as tall.
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && cancel->isVisible() && save->isVisible(),
+                     qPrintable(said()));
+        QVERIFY2(!oneLine() && qAbs(decisions->height() - rowTwo) < 0.5, qPrintable(said()));
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && reject->isVisible() && accept->isVisible(),
+                     qPrintable(said()));
+        QVERIFY2(!oneLine() && qAbs(decisions->height() - rowTwo) < 0.5, qPrintable(said()));
+
+        // Back at the need: one line, the row and the video as tall as they were on one.
+        detailsToWidth(w, need);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && w.videoNotLaidOut().isEmpty() && oneLine(),
+                     qPrintable(said()));
+        QVERIFY2(qAbs(decisions->height() - rowOne) <= 1 && qAbs(slot->height() - slotOne) <= 1,
+                 qPrintable(QStringLiteral("the row is %1 tall and the place %2, where they were "
+                                           "%3 and %4")
+                                .arg(decisions->height())
+                                .arg(slot->height())
+                                .arg(rowOne)
+                                .arg(slotOne)));
+    }
+
+    // A resize across the width where the row goes from one line to two, and back, while an edit
+    // is open leaves the edit as it was: open, its field with the keys and its words, Cancel and
+    // the edit's Accept shown; and moves no decision sideways, the edit's Accept ending as far from
+    // the panel's right as Accept did before the edit, and Undo where it was.
+    void aResizeAcrossTheLineKeepsAnOpenEditAndTheDecisionsRightEdge() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *details = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *accept = w.item("acceptButton");
+        QQuickItem *cancel = w.item("cancelButton");
+        QQuickItem *save = w.item("saveButton");
+        QQuickItem *undo = w.item("undoButton");
+        QVERIFY(details && decisions && field && accept && cancel && save && undo);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        const int need = qCeil(decisions->property("oneLineWidth").toReal());
+        detailsToWidth(w, need);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty(), qPrintable(rowNotLaidOut(w)));
+        // How far from the panel's right edge `of`'s left edge is, and its right.
+        const auto leftFromRight = [details](QQuickItem *of) {
+            return details->width() - of->mapToItem(details, QPointF()).x();
+        };
+        const auto rightFromRight = [&leftFromRight](QQuickItem *of) {
+            return leftFromRight(of) - of->width();
+        };
+        const qreal acceptFromRight = rightFromRight(accept);
+        const qreal undoFromRight = leftFromRight(undo);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        typeIn(w, "x");
+        for (const int width : {need - 1, need, need - 1}) {
+            detailsToWidth(w, width);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QTRY_VERIFY2(rowNotLaidOut(w).isEmpty(), qPrintable(rowNotLaidOut(w)));
+            QCOMPARE(decisions->property("oneLine").toBool(), width >= need);
+            QVERIFY(w.bridge.editing());
+            QVERIFY(field->hasActiveFocus());
+            QVERIFY(cancel->isVisible() && save->isVisible());
+            QVERIFY2(qAbs(rightFromRight(save) - acceptFromRight) < 0.5 &&
+                         qAbs(leftFromRight(undo) - undoFromRight) < 0.5,
+                     qPrintable(QStringLiteral("at %1 wide the edit's Accept ends %2 from the "
+                                               "panel's right, where Accept ended %3, and Undo "
+                                               "starts %4 from it, where it started %5")
+                                    .arg(width)
+                                    .arg(rightFromRight(save))
+                                    .arg(acceptFromRight)
+                                    .arg(leftFromRight(undo))
+                                    .arg(undoFromRight)));
+        }
+        typeIn(w, "y");
+        QVERIFY(field->property("text").toString().endsWith("xy"));
+        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
+    }
+
+    // A switch of view lays the row out for the width the panel has in the view it goes to: two
+    // lines in List's panel, which is short of the one-line need, and one in One by One where the
+    // panel holds it, as it does in a window as large as the screen; an open edit keeping its
+    // field and the keys through each switch.
+    void aViewSwitchLaysTheRowOutForItsWidth_data() {
+        QTest::addColumn<QSize>("size");
+        QTest::newRow("1280x800") << QSize(1280, 800);
+        QTest::newRow("1920x1080") << QSize(1920, 1080);
+    }
+    void aViewSwitchLaysTheRowOutForItsWidth() {
+        QFETCH(QSize, size);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *details = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(details && decisions && field);
+        const auto oneLine = [decisions] { return decisions->property("oneLine").toBool(); };
+        const auto need = [decisions] { return decisions->property("oneLineWidth").toReal(); };
+        // The panel against the need, for a check that fails.
+        const auto widths = [details, &need] {
+            return QStringLiteral("the panel is %1 wide, where one line takes %2")
+                .arg(details->width())
+                .arg(need());
+        };
+        w.window->resize(size);
+        QTRY_VERIFY2(w.window->size() == size && w.videoNotLaidOut().isEmpty() &&
+                         rowNotLaidOut(w).isEmpty(),
+                     qPrintable(QStringLiteral("the window is %1 wide and %2 tall; %3; %4")
+                                    .arg(w.window->width())
+                                    .arg(w.window->height())
+                                    .arg(w.videoNotLaidOut(), rowNotLaidOut(w))));
+        const qreal inList = details->width();
+        QVERIFY2(inList < need(), qPrintable(widths()));
+        QVERIFY(!oneLine());
+        // Laid out in One by One at the window's width, and in List with the panel as wide as it
+        // was there.
+        const auto laidOut = [&w, details, inList](bool oneByOne) {
+            const QString view = oneByOne ? notInOneByOne(w)
+                                 : qAbs(details->width() - inList) < 0.5
+                                     ? w.videoNotLaidOut()
+                                     : QStringLiteral("the panel is %1 wide, in List %2")
+                                           .arg(details->width())
+                                           .arg(inList);
+            const QString row = rowNotLaidOut(w);
+            return view.isEmpty() ? row : row.isEmpty() ? view : view + "; " + row;
+        };
+
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(laidOut(true).isEmpty(), qPrintable(laidOut(true)));
+        if (size.width() == 1920) {
+            QVERIFY2(details->width() >= need(), qPrintable(widths()));
+            QVERIFY(oneLine());
+        }
+        const bool oneLineInOneByOne = oneLine();
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTRY_VERIFY2(laidOut(true).isEmpty(), qPrintable(laidOut(true)));
+        QCOMPARE(oneLine(), oneLineInOneByOne);
+
+        QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
+        QTRY_VERIFY2(laidOut(false).isEmpty(), qPrintable(laidOut(false)));
+        QVERIFY(!oneLine());
+        QVERIFY(field->hasActiveFocus());
+
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(laidOut(true).isEmpty(), qPrintable(laidOut(true)));
+        QCOMPARE(oneLine(), oneLineInOneByOne);
+        QVERIFY(field->hasActiveFocus());
+        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
+    }
+
+    // Pop Out and Pop In where the row is one line move only the bar: out, the row holds the
+    // decisions alone, at the panel's top and as tall as they are, their right edge and Undo where
+    // they were, and the pop-out's own bar shows; back in, the row is the one line it was, the
+    // decisions still where they were.
+    void popOutAndPopInAtOneLineMoveOnlyTheBar() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *details = w.item("details");
+        QQuickItem *decisions = w.item("decisions");
+        QQuickItem *rowBar = w.item("rowBar");
+        QQuickItem *undo = w.item("undoButton");
+        QObject *popOut = w.find("popOutVideo");
+        QVERIFY(details && decisions && rowBar && undo && popOut);
+        QQuickItem *decisionRow = Shown::item(decisions, "decisionRow");
+        QVERIFY(decisionRow);
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        detailsToWidth(w, qCeil(decisions->property("oneLineWidth").toReal()));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto oneLine = [decisions] { return decisions->property("oneLine").toBool(); };
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && oneLine(), qPrintable(rowNotLaidOut(w)));
+        const auto left = [details](QQuickItem *of) {
+            return of->mapToItem(details, QPointF()).x();
+        };
+        const auto top = [details, decisions] {
+            return decisions->mapToItem(details, QPointF()).y();
+        };
+        const qreal rowRight = left(decisionRow) + decisionRow->width();
+        const qreal undoLeft = left(undo);
+        const qreal rowOne = decisions->height();
+        // Where the decisions are now against where they were on the one line, said where either
+        // moved; nothing where neither did.
+        const auto moved = [&] {
+            const qreal nowRight = left(decisionRow) + decisionRow->width();
+            return qAbs(nowRight - rowRight) < 0.5 && qAbs(left(undo) - undoLeft) < 0.5
+                       ? QString()
+                       : QStringLiteral("the decisions end at %1 and Undo starts at %2, where "
+                                        "they were at %3 and %4")
+                             .arg(nowRight)
+                             .arg(left(undo))
+                             .arg(rowRight)
+                             .arg(undoLeft);
+        };
+
+        QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+        QTRY_VERIFY(!rowBar->isVisible());
+        QTRY_VERIFY2(
+            rowNotLaidOut(w).isEmpty() && qAbs(top()) < 0.5,
+            qPrintable(QStringLiteral("the row is at %1; %2").arg(top()).arg(rowNotLaidOut(w))));
+        QVERIFY2(moved().isEmpty(), qPrintable(moved()));
+        const qreal alone = decisionRow->height() + decisions->property("topPadding").toReal() +
+                            decisions->property("bottomPadding").toReal();
+        QVERIFY2(qAbs(decisions->height() - alone) < 0.5,
+                 qPrintable(QStringLiteral("the row is %1 tall, the decisions in its paddings %2")
+                                .arg(decisions->height())
+                                .arg(alone)));
+        QVERIFY(w.videoItem("controlBar")->isVisible());
+
+        QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+        QTRY_VERIFY(rowBar->isVisible());
+        QTRY_VERIFY2(rowNotLaidOut(w).isEmpty() && w.videoNotLaidOut().isEmpty() && oneLine() &&
+                         qAbs(decisions->height() - rowOne) < 0.5,
+                     qPrintable(QStringLiteral("the row is %1 tall, on one line %2; %3; %4")
+                                    .arg(decisions->height())
+                                    .arg(rowOne)
+                                    .arg(rowNotLaidOut(w), w.videoNotLaidOut())));
+        QVERIFY2(moved().isEmpty(), qPrintable(moved()));
+    }
+
     // A drag of one column's edge at a narrow window keeps that column's width and leaves the
     // other's as the person last chose it, though the window squeezes it for now: widened again,
     // each column has its own.
@@ -10882,6 +12161,9 @@ Window {
         auto *video = qobject_cast<MpvItem *>(w.videoItem("video"));
         QQuickItem *indicator = w.videoItem("playIndicator");
         QVERIFY(video && indicator);
+        QQuickItem *bars = Shown::item(indicator, "barsMark");
+        QQuickItem *triangle = Shown::item(indicator, "triangleMark");
+        QVERIFY(bars && triangle);
         QVERIFY(!indicator->isVisible());
         video->MpvAbstractItem::setProperty(QStringLiteral("pause"), true);
         QTRY_VERIFY(video->paused());
@@ -10894,8 +12176,8 @@ Window {
         for (const bool paused : {true, false, true}) {
             video->heard(QStringLiteral("pause"), paused);
             QCOMPARE(video->paused(), paused);
-            QCOMPARE(Shown::item(indicator, "pausedBars")->isVisible(), paused);
-            QCOMPARE(Shown::item(indicator, "playingTriangle")->isVisible(), !paused);
+            QCOMPARE(bars->isVisible(), paused);
+            QCOMPARE(triangle->isVisible(), !paused);
             QCOMPARE(indicator->property("said").toString(), paused ? "Paused" : "Playing");
         }
         QCOMPARE(indicator->acceptedMouseButtons(), Qt::NoButton);
@@ -11621,12 +12903,25 @@ Window {
             return of->property("font").value<QFont>().pointSizeF();
         };
         QQuickItem *panel = w.item("details");
-        const QList<QObject *> windowParts = {
-            w.item("title"),          w.item("rejectButton"), w.item("acceptButton"),
-            w.item("cancelButton"),   w.item("saveButton"),   w.item("undoButton"),
-            w.item("previousButton"), w.item("position"),     w.item("nextButton"),
-            w.find("statusLine"),     w.item("episode0"),     w.menu("&File"),
-            w.settingsWindow()};
+        QQuickItem *rowBar = w.item("rowBar");
+        QVERIFY(rowBar);
+        const QList<QObject *> windowParts = {w.item("title"),
+                                              w.item("rejectButton"),
+                                              w.item("acceptButton"),
+                                              w.item("cancelButton"),
+                                              w.item("saveButton"),
+                                              w.item("undoButton"),
+                                              w.item("previousButton"),
+                                              w.item("position"),
+                                              w.item("nextButton"),
+                                              w.find("statusLine"),
+                                              w.item("episode0"),
+                                              w.menu("&File"),
+                                              w.settingsWindow(),
+                                              Shown::item(rowBar, "playWord"),
+                                              Shown::item(rowBar, "clockLabel"),
+                                              Shown::item(rowBar, "back5Button"),
+                                              Shown::item(rowBar, "popButton")};
         const QList<QObject *> listParts = {w.item("heading"),
                                             Shown::item(w.delegate(0), "rowLine"),
                                             Shown::item(w.delegate(0), "rowState")};
@@ -11767,8 +13062,8 @@ Window {
 
     // The toolbar and the Find box in it, and the Controls that carry the list's and the details
     // panel's sizes, leave hover on, so that what is in them still follows the pointer where the
-    // platform lets it: the Find box's ‹ and ›, the buttons under the video, the list's scroll bar
-    // and the details' disclosure.
+    // platform lets it: the Find box's ‹ and ›, the buttons under the video, the control bar's
+    // among them, the list's scroll bar and the details' disclosure.
     void theToolbarAndTheListAndDetailsControlsKeepHoverOn() {
         QStyleHints *hints = QGuiApplication::styleHints();
         const auto restore = qScopeGuard(
@@ -11777,9 +13072,10 @@ Window {
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
-        for (const char *name : {"findPrevious", "findNext", "rejectButton", "acceptButton",
-                                 "cancelButton", "saveButton", "undoButton", "previousButton",
-                                 "nextButton", "findingsScrollBar", "technical"}) {
+        for (const char *name :
+             {"findPrevious", "findNext", "rejectButton", "acceptButton", "cancelButton",
+              "saveButton", "undoButton", "playButton", "back5Button", "popButton",
+              "previousButton", "nextButton", "findingsScrollBar", "technical"}) {
             QQuickItem *item = w.item(name);
             QVERIFY2(item, name);
             QVERIFY2(item->property("hoverEnabled").toBool(), name);
@@ -12480,6 +13776,9 @@ Window {
             QVERIFY2(video, round);
             QVERIFY2(!video->isVisible(), round);
             QVERIFY2(!popOut->property("enabled").toBool(), round);
+            QQuickItem *rowBar = w.item("rowBar");
+            QQuickItem *rowPop = rowBar ? Shown::item(rowBar, "popButton") : nullptr;
+            QVERIFY2(rowPop && !rowPop->isEnabled(), round);
             if (before == Before::Out) {
                 QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
             }
