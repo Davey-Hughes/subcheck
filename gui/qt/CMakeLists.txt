@@ -295,6 +295,17 @@ subcheck_window_test(window_test)
 # window_test checks the window's default size and its columns, which the large screen holds.
 set_property(TEST window_test APPEND PROPERTY ENVIRONMENT_MODIFICATION
              "QT_QPA_PLATFORM=set:offscreen:configfile=${TEST_SCREENS}")
+# Runs window_test's aMenuOfTheBarClosesBeforeTheNextOpens once more in Material, a style of Qt's
+# own that fades a menu out as it closes, as KDE's styles do; in Fusion it skips.
+add_test(NAME window_test_material COMMAND window_test aMenuOfTheBarClosesBeforeTheNextOpens)
+get_test_property(window_test ENVIRONMENT window_test_env)
+get_test_property(window_test ENVIRONMENT_MODIFICATION window_test_env_changes)
+set_tests_properties(window_test_material PROPERTIES
+    FIXTURES_REQUIRED window_test_run ENVIRONMENT "${window_test_env}"
+    ENVIRONMENT_MODIFICATION "${window_test_env_changes}"
+    TIMEOUT ${SUBCHECK_WINDOW_TEST_TIMEOUT})
+# The two share window_test's seeded store and state, so never at once under ctest -j.
+set_tests_properties(window_test window_test_material PROPERTIES RESOURCE_LOCK seeded-window_test)
 
 # With optimisation, GCC reports members of the bindings' nested variants as maybe uninitialized
 # on the path a throwing copy takes, where they are never read (GCC PR 114592), and under -Werror
@@ -445,9 +456,13 @@ set(DESKTOP_SESSION_NAMES DISPLAY WAYLAND_DISPLAY PULSE_SERVER PIPEWIRE_REMOTE
 list(TRANSFORM DESKTOP_SESSION_NAMES APPEND "=unset:" OUTPUT_VARIABLE unset_desktop_session)
 # And every test draws the window in Fusion, whatever style the desktop would pick, so that the
 # window's sizes are the same on every machine, gui-macos's among them; a person's run sees the
-# platform's own.
+# platform's own. window_test_material alone draws it in Material, for the menu that fades.
 get_property(tests DIRECTORY PROPERTY TESTS)
 foreach(test IN LISTS tests)
+    set(style Fusion)
+    if(test STREQUAL "window_test_material")
+        set(style Material)
+    endif()
     set_property(TEST ${test} APPEND PROPERTY ENVIRONMENT_MODIFICATION ${unset_desktop_session}
-                 QT_QUICK_CONTROLS_STYLE=set:Fusion)
+                 QT_QUICK_CONTROLS_STYLE=set:${style})
 endforeach()

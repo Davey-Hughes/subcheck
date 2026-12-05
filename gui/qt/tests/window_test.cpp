@@ -1480,6 +1480,28 @@ QString popupWindowsOpen() {
     return open.join(QStringLiteral(", "));
 }
 
+// Each popup window that shows while others of the application's still do, by title, for as long
+// as it is installed on the application: on Wayland a popup window that shows over another is
+// placed under that one, and goes when that one does.
+class PopupsShownOverOthers : public QObject {
+public:
+    QStringList met;
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        auto *shown = qobject_cast<QWindow *>(watched);
+        if (event->type() == QEvent::Show && shown && shown->type() == Qt::Popup) {
+            const QWindowList windows = QGuiApplication::allWindows();
+            for (QWindow *each : windows) {
+                if (each != shown && each->type() == Qt::Popup && each->isVisible()) {
+                    met << shown->title() + QStringLiteral(" over ") + each->title();
+                }
+            }
+        }
+        return false;
+    }
+};
+
 // The rect Qt hands Wayland to place a menu it draws in a popup window of its own, below the rect's
 // bottom-left corner, whatever the menu's place in its parent: the parent item's rect in the
 // window, moved right by the menu's overlap and narrowed by twice it, to no less than a quarter of
@@ -1660,9 +1682,13 @@ private slots:
             QFile::exists(conf),
             qPrintable("the test's mpvqt.conf, which CMake writes as it configures, is not at " +
                        conf));
-        // The fixed style CTest gives every test, so that sizes here are alike on every machine;
-        // and a screen larger than the window's default, which the offscreen platform's is not.
-        QCOMPARE(qEnvironmentVariable("QT_QUICK_CONTROLS_STYLE"), "Fusion");
+        // A fixed style CTest gives, so that sizes here are alike on every machine: Fusion, or
+        // Material for window_test_material's aMenuOfTheBarClosesBeforeTheNextOpens, which needs
+        // a style that fades a menu out. And a screen larger than the window's default, which the
+        // offscreen platform's is not.
+        const QString style = qEnvironmentVariable("QT_QUICK_CONTROLS_STYLE");
+        QVERIFY2(style == QLatin1String("Fusion") || style == QLatin1String("Material"),
+                 qPrintable("the style is " + style + ", not one CTest gives"));
         QVERIFY2(QGuiApplication::primaryScreen()->availableSize() == QSize(1920, 1080),
                  "run through ctest, which gives this test a large screen");
         // As main.cpp, before the first window.
@@ -2571,6 +2597,55 @@ Window {
         QVERIFY(rowsMenu && rowMenu);
         QCOMPARE(rowsMenu->property("popupType").toInt(), 0);
         QCOMPARE(rowMenu->property("popupType").toInt(), 2);
+    }
+
+    // Moved along the bar while one of its menus is open, the bar closes that menu before it opens
+    // the next one, in a style that fades a menu out as it closes, as KDE's do: each menu of the
+    // bar opens in a window of its own. The arrow keys move along it here: offscreen, a move of the
+    // pointer that the open menu's window passes on to the bar hovers no entry. The pointer moves
+    // along the bar by the same switch. Material, a style of Qt's own, fades its menus, and
+    // window_test_material runs this in it; Fusion fades none, and its run skips this.
+    void aMenuOfTheBarClosesBeforeTheNextOpens() {
+        Shown w({media()});
+        QVERIFY(w.show());
+        QQmlComponent plain(&w.engine);
+        plain.setData("import QtQuick.Controls\nMenu {}", QUrl());
+        const std::unique_ptr<QObject> stylesOwn(plain.create());
+        QVERIFY2(stylesOwn, qPrintable(plain.errorString()));
+        if (!stylesOwn->property("exit").value<QObject *>()) {
+            QVERIFY2(qEnvironmentVariable("QT_QUICK_CONTROLS_STYLE") != QLatin1String("Material"),
+                     "Material fades its menus out no more: window_test_material tests nothing");
+            QSKIP("The style fades no menu out as it closes");
+        }
+        PopupsShownOverOthers over;
+        QCoreApplication::instance()->installEventFilter(&over);
+        const auto removed =
+            qScopeGuard([&over] { QCoreApplication::instance()->removeEventFilter(&over); });
+        auto *bar = w.window->property("menuBar").value<QObject *>();
+        QVERIFY(bar);
+        const int entries = bar->property("count").toInt();
+        QVERIFY(entries > 1);
+        QQuickItem *entry = w.barEntry(0);
+        QVERIFY(entry);
+        w.click(entry);
+        for (int next = 1; next < entries; ++next) {
+            auto *menu = entry->property("menu").value<QObject *>();
+            QVERIFY(menu);
+            QTRY_VERIFY2(menu->property("opened").toBool(),
+                         qPrintable(menu->property("title").toString()));
+            entry = w.barEntry(next);
+            QVERIFY(entry);
+            // To the open menu's window, which has the keys.
+            QWindow *open = QGuiApplication::focusWindow();
+            QVERIFY(open && open != w.window);
+            QTest::keyClick(open, Qt::Key_Right);
+        }
+        auto *last = entry->property("menu").value<QObject *>();
+        QVERIFY(last);
+        QTRY_VERIFY(last->property("opened").toBool());
+        QCOMPARE(over.met, QStringList());
+        QTest::keyClick(QGuiApplication::focusWindow(), Qt::Key_Escape);
+        QTRY_COMPARE(popupWindowsOpen(), QString());
     }
 
     // Every menu the window draws is as wide as its items, each drawn whole with its shortcut, at

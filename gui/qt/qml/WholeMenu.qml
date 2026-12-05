@@ -144,6 +144,10 @@ Menu {
     // Whole pixels, rounded up: a menu drawn in a window of its own is cut to whole pixels, which
     // would take the fraction from the widest item's shortcut.
     width: Math.ceil(Math.max(implicitWidth, leftPadding + rightPadding + widest))
+    // Gone at once as it closes, whatever fade the style gives it, and KDE's styles give one: the
+    // bar opens the next menu as it closes one, and on Wayland a menu in a window of its own that
+    // opens while another still shows is placed under that one, and goes when that one does.
+    exit: null
 
     Instantiator {
         id: needs
