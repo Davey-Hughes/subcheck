@@ -86,6 +86,18 @@ class SessionBridge : public QObject {
     // Open, has lasted a moment, until a moment after it ends.
     Q_PROPERTY(PlayerPort *player READ player CONSTANT)
     Q_PROPERTY(bool videoLoading READ videoLoading NOTIFY videoLoadingChanged)
+    // Whether Show in Video waits, as waitingForVideo says, from the moment it does, with none of
+    // the arc's delay; and while it does, whether the video will land playing: playing if review
+    // holds a Space for it while its file's check waits, and so on until the player has the Open
+    // that follows the check, or if the Opens the player still runs leave mpv playing, as that Open
+    // reads mpv after them; then as the player says (PlayerPort::landsPlaying). Play/Pause says
+    // from these what a click does to how the video lands.
+    Q_PROPERTY(bool videoWaits READ videoWaits NOTIFY videoWaitsChanged)
+    Q_PROPERTY(bool opensPlaying READ opensPlaying NOTIFY opensPlayingChanged)
+    // Whether Play/Pause acts. On a greyed episode's view, as showingEpisode says, a press would
+    // open a finding not in view, as Show in Video would, so it waits there unless a video of
+    // review's is open, which it pauses and plays.
+    Q_PROPERTY(bool canPlayPause READ canPlayPause NOTIFY summaryChanged)
     // The name the episodes list gives the file of an Open that the player last said shows, which
     // the popped-out video's title says: empty before the first shows, from a Close's hand-over
     // until an Open handed over after it shows, and should the list not name the file, as it names
@@ -147,6 +159,9 @@ public:
     bool showingEpisode() const;
     QString fatal() const;
     bool videoLoading() const;
+    bool videoWaits() const;
+    bool opensPlaying() const;
+    bool canPlayPause() const;
     QString videoLabel() const;
     bool following() const;
     void setFollowing(bool on);
@@ -185,7 +200,8 @@ public:
     // findFrom says.
     Q_INVOKABLE bool findNext(const QString &words, bool back);
     // The selected entry's moment in the video pane, after which the video follows the selection as
-    // following says, until it is closed; closing it; and the video's own.
+    // following says, until it is closed; closing it; and the video's own. Play/Pause sends nothing
+    // while it waits, as canPlayPause says.
     Q_INVOKABLE void play();
     Q_INVOKABLE void closePlayer();
     Q_INVOKABLE void pause();
@@ -248,6 +264,8 @@ signals:
     void episodeShown();
     void fatalChanged();
     void videoLoadingChanged();
+    void videoWaitsChanged();
+    void opensPlayingChanged();
     void videoLabelChanged();
     void followingChanged();
     // The window is done, and the process exits with `status`.
@@ -362,6 +380,9 @@ private:
     // hand-over from the check to the Open nor at a change review sends while the Open runs, whose
     // summary has no check waiting and no Open to follow.
     bool waitingForVideo() const;
+    // The arc's flag, and what videoWaits and opensPlaying say, brought up to review's summary and
+    // the player's state, each said should it have changed.
+    void noteWait();
     // The player's command from review, handed to the port; an Open uses up `openFollows`, and a
     // Close leaves the video nameless until the next Open.
     void handOver(const subcheck_ffi::PlayerCommand &command);
@@ -415,6 +436,14 @@ private:
     // the next do. Review's check of a file and the Open it sends as the check ends come to it as
     // one wait (waitingForVideo).
     LoadingFlag loading{std::chrono::milliseconds(500), std::chrono::milliseconds(100)};
+    // What videoWaitsChanged and opensPlayingChanged last said.
+    bool saidWaits = false;
+    bool saidOpensPlaying = false;
+    // The Space review last held while it waited on a file's check (summary.held then), which the
+    // Open said to follow the check carries as its play: opensPlaying reads it until the player
+    // has that Open, as the change that ends the check says no Space is held. An Open's hand-over
+    // clears it.
+    bool heldForOpen = false;
     subcheck_ffi::Summary summary{};
     // Whether an Open is still to come that review's last change said follows: the change sets it
     // and the Open clears it, as review's next change is not to be waited on to say it has come.

@@ -1397,12 +1397,13 @@ QStringList itemsNotWhole(QObject *menu) {
 }
 
 // What is wrong with how the items of `menu` mark their check, each said with its action's name: an
-// item whose action is among `choices` with no check box to place a radio in, with no radio, with
-// the style's check box beside its radio, with its radio outside the box's place or narrower or
-// wider than the box's narrower side, or with the radio's dot on while the action is not checked or
-// off while it is; any other item with a radio, or a checkable one with no check box, which Fusion,
-// which the tests draw in, draws on every checkable item. Adds the name of each action it looks at
-// to `met`.
+// item whose action is among `choices` that is not autoExclusive, which a style that draws a radio
+// of its own reads, with no check box to place a radio in, with no radio, with the style's check
+// box beside its radio, with its radio outside the box's place or narrower or wider than the box's
+// narrower side, or with the radio's dot on while the action is not checked or off while it is; any
+// other item that is autoExclusive or has a radio, or a checkable one with no check box, which
+// Fusion, which the tests draw in, draws on every checkable item. Adds the name of each action it
+// looks at to `met`.
 QStringList checksWrong(QObject *menu, const QStringList &choices, QStringList &met) {
     QStringList wrong;
     const int count = menu->property("count").toInt();
@@ -1422,7 +1423,11 @@ QStringList checksWrong(QObject *menu, const QStringList &choices, QStringList &
         auto *box = each->property("indicator").value<QQuickItem *>();
         const bool drawsRadio = radio && radio->isVisible();
         const bool drawsBox = box && box->isVisible();
+        const bool exclusive = each->property("autoExclusive").toBool();
         if (!choices.contains(name)) {
+            if (exclusive) {
+                wrong << QStringLiteral("%1: autoExclusive").arg(name);
+            }
             if (drawsRadio) {
                 wrong << QStringLiteral("%1: a radio").arg(name);
             }
@@ -1430,6 +1435,9 @@ QStringList checksWrong(QObject *menu, const QStringList &choices, QStringList &
                 wrong << QStringLiteral("%1: no check box").arg(name);
             }
             continue;
+        }
+        if (!exclusive) {
+            wrong << QStringLiteral("%1: not autoExclusive").arg(name);
         }
         if (!box) {
             wrong << QStringLiteral("%1: no check box to place its radio in").arg(name);
@@ -1513,6 +1521,19 @@ QString menusMet(const Shown &w) {
              current.join(QStringLiteral(", ")));
 }
 
+// The item of `menu` that triggers `action`; none while it has none.
+QQuickItem *actionItem(QObject *menu, QObject *action) {
+    const int count = menu->property("count").toInt();
+    for (int i = 0; i < count; ++i) {
+        QQuickItem *each = nullptr;
+        QMetaObject::invokeMethod(menu, "itemAt", Q_RETURN_ARG(QQuickItem *, each), Q_ARG(int, i));
+        if (each && each->property("action").value<QObject *>() == action) {
+            return each;
+        }
+    }
+    return nullptr;
+}
+
 // The item of `menu` that opens its menu `sub`; none while it has none.
 QQuickItem *subMenuItem(QObject *menu, QObject *sub) {
     const int count = menu->property("count").toInt();
@@ -1542,6 +1563,9 @@ void untilReviewQuiet(Shown &w) {
         QTest::qWait(300);
     }
 }
+
+// What the control bar's clock shows while mpv has no time to say: dashes shaped like a time.
+const QString clockDashes = QStringLiteral("‒:‒‒:‒‒.‒‒‒");
 
 // What keeps the window from having sent `actions` since `from`, in order, and nothing more a
 // moment later, said; nothing once it has. The Follow after a move comes with review's answer to
@@ -2856,6 +2880,135 @@ Window {
         QCOMPARE(radio->property("color").value<QColor>(), base);
     }
 
+    // A choice of several is autoExclusive, so that a style that loads its own radio for such an
+    // item draws it, as KDE's Breeze does: here a box that, as Breeze's, is a Loader at the item's
+    // corner, which loads a radio for an autoExclusive item and a check box for any other, and
+    // unloads its box while hidden. WholeMenu leaves that box shown and draws no radio of its own,
+    // and an item that is no choice keeps the check box. A click on the other choice checks it
+    // alone, as does a click on the choice checked already.
+    void aWholeMenuLeavesTheRadioToAStyleThatLoadsItsBox() {
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral(R"(
+import QtQuick
+import QtQuick.Controls
+import Subcheck
+
+Window {
+    width: 300
+    height: 300
+
+    ActionGroup {
+        id: choices
+    }
+    Component {
+        id: styleRadio
+
+        Rectangle {
+            objectName: "styleRadio"
+            implicitWidth: 14
+            implicitHeight: 14
+        }
+    }
+    Component {
+        id: styleCheck
+
+        Rectangle {
+            objectName: "styleCheck"
+            implicitWidth: 14
+            implicitHeight: 14
+        }
+    }
+    WholeMenu {
+        objectName: "menu"
+        popupType: Popup.Item
+
+        delegate: MenuItem {
+            id: drawn
+
+            indicator: Loader {
+                active: visible
+                sourceComponent: drawn.autoExclusive ? styleRadio : styleCheck
+            }
+        }
+
+        Action {
+            objectName: "first"
+            text: "First"
+            checkable: true
+            checked: true
+            ActionGroup.group: choices
+        }
+        Action {
+            objectName: "second"
+            text: "Second"
+            checkable: true
+            ActionGroup.group: choices
+        }
+        Action {
+            objectName: "alone"
+            text: "Alone"
+            checkable: true
+        }
+    }
+}
+)"),
+                          QUrl(QStringLiteral("loaded-radios.qml")));
+        const std::unique_ptr<QObject> made(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(made.get());
+        QVERIFY2(window, qPrintable(component.errorString()));
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *menu = window->findChild<QObject *>("menu");
+        QObject *first = window->findChild<QObject *>("first");
+        QObject *second = window->findChild<QObject *>("second");
+        QObject *alone = window->findChild<QObject *>("alone");
+        QVERIFY(menu && first && second && alone);
+        QVERIFY(QMetaObject::invokeMethod(menu, "open"));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        for (const auto &[action, loads] :
+             {std::pair{first, "styleRadio"}, std::pair{second, "styleRadio"},
+              std::pair{alone, "styleCheck"}}) {
+            const QString name = action->objectName();
+            QQuickItem *item = actionItem(menu, action);
+            QVERIFY2(item, qPrintable(name));
+            QTRY_VERIFY2(item->isVisible(), qPrintable(name));
+            QCOMPARE(item->property("autoExclusive").toBool(), action != alone);
+            auto *box = item->property("indicator").value<QQuickItem *>();
+            QVERIFY2(box && box->inherits("QQuickLoader"), qPrintable(name));
+            QVERIFY2(box->isVisible(), qPrintable(name));
+            auto *loaded = box->property("item").value<QObject *>();
+            QVERIFY2(loaded, qPrintable(name));
+            QCOMPARE(loaded->objectName(), QLatin1String(loads));
+            QQuickItem *radio = radioOf(item);
+            QVERIFY2(!radio || !radio->isVisible(), qPrintable(name));
+        }
+        // The choices checked, by their actions' names.
+        const auto checked = [first, second] {
+            QStringList names;
+            for (QObject *each : {first, second}) {
+                if (each->property("checked").toBool()) {
+                    names << each->objectName();
+                }
+            }
+            return names;
+        };
+        for (QObject *click : {second, second, first}) {
+            if (!menu->property("opened").toBool()) {
+                QTRY_VERIFY(!menu->property("visible").toBool());
+                QVERIFY(QMetaObject::invokeMethod(menu, "open"));
+                QTRY_VERIFY(menu->property("opened").toBool());
+            }
+            QQuickItem *item = actionItem(menu, click);
+            QVERIFY(item);
+            QTest::mouseClick(
+                window, Qt::LeftButton, {},
+                item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+            QTRY_VERIFY(!menu->property("visible").toBool());
+            QCOMPARE(checked(), QStringList{click->objectName()});
+        }
+    }
+
     // Return is named by its symbol, ⏎, wherever Qt names it for a person, Shift+Return as
     // Shift+⏎, so that the word beside a menu item's words does not read as more of them; the
     // keypad's Enter keeps its name, and the window's "Return" still names the key. A menu measures
@@ -3842,8 +3995,9 @@ Window {
 
     // While a greyed episode's view shows, the keys, menu items and buttons that act on the finding
     // wait, as the finding is not shown: Accept, Reject, Back to Undecided, Edit Wording…, Show in
-    // Video, Show Each Episode, by Return or Enter, and Copy Subtitle Line, by Ctrl+C. The rest
-    // still work. Undo, which takes a decision back and with it the selection, ends the view.
+    // Video, Show Each Episode, by Return or Enter, Copy Subtitle Line, by Ctrl+C, and, with no
+    // video open, Play/Pause, by Space, which would open the finding. The rest still work. Undo,
+    // which takes a decision back and with it the selection, ends the view.
     void theFindingKeysWaitWhileAnEpisodesViewShows() {
         Shown w({clean(), media()});
         QVERIFY(w.start());
@@ -3854,16 +4008,16 @@ Window {
 
         const qsizetype from = w.bridge.sent.size();
         QGuiApplication::clipboard()->setText(QStringLiteral("held before the view"));
-        for (const Qt::Key key :
-             {Qt::Key_A, Qt::Key_R, Qt::Key_X, Qt::Key_E, Qt::Key_O, Qt::Key_Return}) {
+        for (const Qt::Key key : {Qt::Key_A, Qt::Key_R, Qt::Key_X, Qt::Key_E, Qt::Key_O,
+                                  Qt::Key_Return, Qt::Key_Space}) {
             QTest::keyClick(w.window, key);
         }
         QTest::keyClick(w.window, Qt::Key_Enter, Qt::KeypadModifier);
         QTest::keyClick(w.window, Qt::Key_C, Qt::ControlModifier);
         QCOMPARE(w.since(from), QStringList());
         QCOMPARE(QGuiApplication::clipboard()->text(), "held before the view");
-        for (const char *name :
-             {"accept", "reject", "clear", "edit", "play", "showEachEpisode", "copyLine"}) {
+        for (const char *name : {"accept", "reject", "clear", "edit", "play", "showEachEpisode",
+                                 "copyLine", "pause"}) {
             QObject *action = w.find(name);
             QVERIFY2(action, name);
             QVERIFY2(!action->property("enabled").toBool(), name);
@@ -3873,17 +4027,15 @@ Window {
 
         QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
         QCOMPARE(w.since(from), QStringList{"ClosePlayer"});
-        QTest::keyClick(w.window, Qt::Key_Space);
-        QCOMPARE(w.since(from), (QStringList{"ClosePlayer", "Playback Pause"}));
         QVERIFY(w.bridge.showingEpisode());
 
         QTest::keyClick(w.window, Qt::Key_U);
-        QCOMPARE(w.since(from), (QStringList{"ClosePlayer", "Playback Pause", "Undo"}));
+        QCOMPARE(w.since(from), (QStringList{"ClosePlayer", "Undo"}));
         QTRY_VERIFY(!w.bridge.showingEpisode());
         QTRY_VERIFY(w.item("nowBlock")->isVisible());
         QTRY_COMPARE(selectionOutline(w), paletteColour(w, "highlight"));
-        for (const char *name :
-             {"accept", "reject", "clear", "edit", "play", "showEachEpisode", "copyLine"}) {
+        for (const char *name : {"accept", "reject", "clear", "edit", "play", "showEachEpisode",
+                                 "copyLine", "pause"}) {
             QVERIFY2(w.find(name)->property("enabled").toBool(), name);
         }
 
@@ -3909,6 +4061,70 @@ Window {
         QTRY_COMPARE(w.decision(1), "Accepted");
         w.bridge.undo();
         QTRY_COMPARE(w.decision(1), "To review");
+    }
+
+    // On a greyed episode's view, with no video open, Play/Pause waits, as Show in Video does
+    // there: a press would open the finding review still has selected, which is not in view. The
+    // row's button and the Video menu's item are greyed, and Space sends nothing. With a video
+    // open, both work, and Space pauses or plays it. Review is held once it has gone quiet, and its
+    // change stood in for, as no video opens here.
+    void onAGreyedEpisodePlayPauseWaitsUnlessAVideoIsOpen() {
+        // Review's last change, with the count of any answer alone after it. Declared before the
+        // window, whose bridge's handler below writes it, so that it outlives the handler.
+        std::optional<subcheck_ffi::Event::kChanged> last;
+        Shown w({clean(), media()});
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                         [&w, &last](const subcheck_ffi::Event &e) {
+                             if (w.bridge.holding) {
+                                 return;
+                             }
+                             if (const auto *answer =
+                                     std::get_if<subcheck_ffi::Event::kAnswered>(&e.get_variant());
+                                 answer && last) {
+                                 last->summary.answered = answer->answered;
+                             }
+                             if (const auto *change =
+                                     std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
+                                 last = *change;
+                             }
+                         });
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0"));
+        QQuickItem *play = Shown::item(w.item("rowBar"), "playButton");
+        QObject *pause = w.find("pause");
+        QVERIFY(play && pause);
+        QQuickItem *word = Shown::item(play, "playWord");
+        QVERIFY(word);
+        // The word's colour: the button draws its word itself, which looks greyed only if that
+        // colour follows the button's state.
+        const auto colour = [word] { return word->property("color").value<QColor>(); };
+        const QColor live = colour();
+        QVERIFY(play->property("enabled").toBool());
+        QVERIFY(pause->property("enabled").toBool());
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+        QVERIFY(!play->property("enabled").toBool());
+        QVERIFY(!pause->property("enabled").toBool());
+        QVERIFY(colour() != live);
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QCOMPARE(w.since(from), QStringList());
+
+        untilReviewQuiet(w);
+        w.bridge.holding = true;
+        QVERIFY(last);
+        subcheck_ffi::Summary open = last->summary;
+        open.video_open = true;
+        emit w.bridge.eventArrived(subcheck_ffi::Event(subcheck_ffi::Event::kChanged{
+            std::nullopt, open, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        QTRY_VERIFY(play->property("enabled").toBool());
+        QVERIFY(pause->property("enabled").toBool());
+        QCOMPARE(colour(), live);
+        QVERIFY(w.bridge.showingEpisode());
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QCOMPARE(w.since(from), QStringList{"Playback Pause"});
     }
 
     // A click on the grey row, the row already selected, moves nothing in review, and still ends a
@@ -6620,9 +6836,9 @@ Window {
 
     // A greyed episode clicked while an edit is open moves no selection, so the edit stays open
     // under the episode's view, but its field, hidden there, gives the window its keys: Return and
-    // the keypad's Enter send nothing, as Show Each Episode waits in that view, and Space plays and
-    // pauses. A click on the grey row ends the view, and the field has its words and the keys
-    // again.
+    // the keypad's Enter send nothing, as Show Each Episode waits in that view, nor does Space, as
+    // Play/Pause waits there with no video open, and Right seeks. A click on the grey row ends the
+    // view, and the field has its words and the keys again.
     void aGreyedEpisodesViewHasTheKeysOfAnOpenEditUntilItEnds() {
         Shown w({clean(), media()});
         QVERIFY(w.start());
@@ -6648,9 +6864,10 @@ Window {
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_Return);
         QTest::keyClick(w.window, Qt::Key_Enter, Qt::KeypadModifier);
-        QCOMPARE(w.since(from), QStringList());
         QTest::keyClick(w.window, Qt::Key_Space);
-        QCOMPARE(w.since(from), QStringList{"Playback Pause"});
+        QCOMPARE(w.since(from), QStringList());
+        QTest::keyClick(w.window, Qt::Key_Right);
+        QCOMPARE(w.since(from), QStringList{"Playback Seek 5"});
         QCOMPARE(field->property("text").toString(), typed);
         QVERIFY(w.bridge.editing());
 
@@ -8183,8 +8400,9 @@ Window {
 
     // The three columns side by side, the list between; the video's place at the top of the
     // details panel, 16:9 at its width, and the video the mpv of the window's player; a key of the
-    // video's reaches it through review, whose answer is the status bar. Offscreen, mpv never
-    // becomes ready, so Show in Video waits there.
+    // video's reaches it through review, whose answer is the status bar, and Space with no video
+    // open opens the selected finding to play. Offscreen, mpv never becomes ready, so Show in
+    // Video waits there.
     void theColumnsAndTheVideoAreWhereTheyBelong() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -8207,7 +8425,7 @@ Window {
         QCOMPARE(slot->mapToItem(details, QPointF(0, 0)).y(), 0.0);
 
         QObject *status = w.find("statusLine");
-        QTest::keyClick(w.window, Qt::Key_Space);
+        QTest::keyClick(w.window, Qt::Key_Right);
         QTRY_COMPARE(status->property("text").toString(),
                      "The video has no file open; Show in Video opens one");
         QTest::keyClick(w.window, Qt::Key_O);
@@ -8216,6 +8434,8 @@ Window {
         QTRY_COMPARE(status->property("text").toString(), "The video is still opening the file");
         QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
         QTRY_COMPARE(status->property("text").toString(), "Video closed");
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QTRY_COMPARE(status->property("text").toString(), "Opening E01 at 0:00:01.000, will play");
     }
 
     // The video draws in a window of its own, black, which a container in the details panel holds
@@ -9224,9 +9444,10 @@ Window {
     }
 
     // The control bar's clock says where mpv last said the video is, to the millisecond, as the
-    // details panel says a time; nothing while mpv has no place to say, as with no file open. The
-    // same time said again changes nothing. The row's bar says what the pane's does.
-    void theClockSaysWhereMpvIsToTheMillisecond() {
+    // details panel says a time; while mpv has no place to say, as with no file open, dashes shaped
+    // like a time, dimmed, which a screen reader hears as no video. The same time said again
+    // changes nothing. The row's bar says what the pane's does.
+    void theClockSaysWhereMpvIsOrShowsDashes() {
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
@@ -9235,26 +9456,94 @@ Window {
         QVERIFY(video && label && w.item("rowBar"));
         QQuickItem *rowClock = Shown::item(w.item("rowBar"), "clockLabel");
         QVERIFY(rowClock);
+        // A clock's text, its opacity and the name a screen reader hears.
+        const auto says = [](QQuickItem *clock) {
+            QAccessibleInterface *named = QAccessible::queryAccessibleInterface(clock);
+            return QStringList{clock->property("text").toString(),
+                               QString::number(clock->opacity()),
+                               named ? named->text(QAccessible::Name) : "(no interface)"};
+        };
+        const QStringList dashes = {clockDashes, "0.7", "No video"};
+        const auto time = [](const QString &said) { return QStringList{said, "1", said}; };
         QCOMPARE(video->clock(), QString());
+        QCOMPARE(says(label), dashes);
+        QCOMPARE(says(rowClock), dashes);
         QSignalSpy changed(video, &MpvItem::clockChanged);
         video->heard(QStringLiteral("time-pos"), 754.45);
         QCOMPARE(video->clock(), "0:12:34.450");
-        QCOMPARE(label->property("text").toString(), "0:12:34.450");
-        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
+        QCOMPARE(says(label), time("0:12:34.450"));
+        QCOMPARE(says(rowClock), time("0:12:34.450"));
         QCOMPARE(changed.count(), 1);
         video->heard(QStringLiteral("time-pos"), 754.45);
-        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
+        QCOMPARE(says(rowClock), time("0:12:34.450"));
         QCOMPARE(changed.count(), 1);
         video->heard(QStringLiteral("time-pos"), 0.0);
         QCOMPARE(video->clock(), "0:00:00.000");
-        QCOMPARE(label->property("text").toString(), "0:00:00.000");
-        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
+        QCOMPARE(says(label), time("0:00:00.000"));
+        QCOMPARE(says(rowClock), time("0:00:00.000"));
         QCOMPARE(changed.count(), 2);
         video->heard(QStringLiteral("time-pos"), QVariant());
         QCOMPARE(video->clock(), QString());
-        QCOMPARE(label->property("text").toString(), QString());
-        QCOMPARE(rowClock->property("text").toString(), label->property("text").toString());
+        QCOMPARE(says(label), dashes);
+        QCOMPARE(says(rowClock), dashes);
         QCOMPARE(changed.count(), 3);
+    }
+
+    // While Show in Video waits, the dashes are heard as the video opening, in the row's bar and
+    // in the pane's, and as no video once nothing waits; a time is heard as itself, waiting or
+    // not. Review is held, and its changes stood in for.
+    void theDashesAreHeardAsTheVideoOpeningWhileItWaits() {
+        // Review's last change. Declared before the window, whose bridge's handler below writes it,
+        // so that it outlives the handler.
+        std::optional<subcheck_ffi::Event::kChanged> last;
+        Shown w({media()});
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                         [&last](const subcheck_ffi::Event &e) {
+                             const auto *change =
+                                 std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant());
+                             if (change) {
+                                 last = *change;
+                             }
+                         });
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        auto *video = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QQuickItem *label = w.videoItem("clockLabel");
+        QVERIFY(video && label && w.item("rowBar"));
+        QQuickItem *rowClock = Shown::item(w.item("rowBar"), "clockLabel");
+        QVERIFY(rowClock);
+        w.bridge.holding = true;
+        QVERIFY(last);
+        // Review's last change, but for whether Show in Video waits on its file's check.
+        const auto stamping = [&w, &last](bool waits) {
+            subcheck_ffi::Summary summary = last->summary;
+            summary.stamping = waits;
+            emit w.bridge.eventArrived(subcheck_ffi::Event(subcheck_ffi::Event::kChanged{
+                std::nullopt, summary, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        };
+        // What a screen reader hears of each clock: the pane's, then the row's.
+        const auto heard = [label, rowClock] {
+            QStringList said;
+            for (QQuickItem *clock : {label, rowClock}) {
+                QAccessibleInterface *named = QAccessible::queryAccessibleInterface(clock);
+                said << (named ? named->text(QAccessible::Name) : "(no interface)");
+            }
+            return said;
+        };
+        const QStringList none = {"No video", "No video"};
+        const QStringList opening = {"Opening video", "Opening video"};
+        QCOMPARE(heard(), none);
+        stamping(true);
+        QTRY_VERIFY(w.bridge.videoWaits());
+        QCOMPARE(heard(), opening);
+        QCOMPARE(rowClock->property("text").toString(), clockDashes);
+        video->heard(QStringLiteral("time-pos"), 754.45);
+        QCOMPARE(heard(), (QStringList{"0:12:34.450", "0:12:34.450"}));
+        video->heard(QStringLiteral("time-pos"), QVariant());
+        QCOMPARE(heard(), opening);
+        stamping(false);
+        QTRY_VERIFY(!w.bridge.videoWaits());
+        QCOMPARE(heard(), none);
     }
 
     // The control bar, in the row under the video while the video is in and under the video in its
@@ -9327,6 +9616,10 @@ Window {
             {"nextFrameButton", "Frame ›", "Next Frame", {"Playback NextFrame"}},
             {"forward5Button", "+5 s", "Forward 5 s", {"Playback Seek 5"}},
         };
+        // Review is held, so that each click reaches the bridge alone: Play/Pause with no video
+        // open would open one to play, and the bar would then say how that open will land, where
+        // the rest of this test reads the bar as mpv alone leaves it.
+        w.bridge.holding = true;
         for (const Part &part : parts) {
             QQuickItem *button = Shown::item(bar, part.name);
             QVERIFY2(button, part.name);
@@ -9472,6 +9765,83 @@ Window {
         QCOMPARE(corner->height(), 16.0);
     }
 
+    // While Show in Video waits, Play/Pause's mark and word say what a click does to how the video
+    // will land, in the row's bar and in the pop-out's: the two bars and Pause while review holds a
+    // Space for it, the triangle and Play once a second click lets the Space go, and the triangle
+    // and Play with no open under way, as mpv shows nothing. Named Play/Pause throughout. Review is
+    // held, and its changes stood in for.
+    void playPauseSaysWhatAClickDoesToAnOpenUnderWay_data() {
+        QTest::addColumn<bool>("out");
+        QTest::newRow("in the row under the video") << false;
+        QTest::newRow("out, in the pop-out") << true;
+    }
+    void playPauseSaysWhatAClickDoesToAnOpenUnderWay() {
+        QFETCH(bool, out);
+        // Review's last change. Declared before the window, whose bridge's handler below writes it,
+        // so that it outlives the handler.
+        std::optional<subcheck_ffi::Event::kChanged> last;
+        Shown w({media()});
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                         [&last](const subcheck_ffi::Event &e) {
+                             const auto *change =
+                                 std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant());
+                             if (change) {
+                                 last = *change;
+                             }
+                         });
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (out) {
+            QObject *popOut = w.find("popOutVideo");
+            QVERIFY(popOut);
+            QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
+            QTRY_VERIFY(w.window->property("videoOut").toBool());
+            QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+        }
+        QQuickItem *bar = w.shownBar();
+        QVERIFY(bar && bar->isVisible());
+        QQuickItem *play = Shown::item(bar, "playButton");
+        QQuickItem *word = Shown::item(bar, "playWord");
+        QVERIFY(play && word);
+        QQuickItem *bars = Shown::item(play, "barsMark");
+        QQuickItem *triangle = Shown::item(play, "triangleMark");
+        QVERIFY(bars && triangle);
+        w.bridge.holding = true;
+        QVERIFY(last);
+        // Review's last change, but for whether Show in Video waits on its file's check, and
+        // whether a Space is held for the video it opens.
+        const auto stamping = [&w, &last](bool waits, bool held) {
+            subcheck_ffi::Summary summary = last->summary;
+            summary.stamping = waits;
+            summary.held = held;
+            emit w.bridge.eventArrived(subcheck_ffi::Event(subcheck_ffi::Event::kChanged{
+                std::nullopt, summary, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        };
+        // The button's word, its mark and the name a screen reader hears.
+        const auto says = [play, word, bars, triangle] {
+            QAccessibleInterface *named = QAccessible::queryAccessibleInterface(play);
+            const QString mark = bars->isVisible() == triangle->isVisible() ? "both or neither"
+                                 : bars->isVisible()                        ? "bars"
+                                                                            : "triangle";
+            return QStringList{word->property("text").toString(), mark,
+                               named ? named->text(QAccessible::Name) : "(no interface)"};
+        };
+        const QStringList playing = {"Pause", "bars", "Play/Pause"};
+        const QStringList paused = {"Play", "triangle", "Play/Pause"};
+        QCOMPARE(says(), paused);
+        const std::vector<std::tuple<const char *, bool, bool, QStringList>> steps = {
+            {"the check waits, a Space held", true, true, playing},
+            {"a second click", true, false, paused},
+            {"a Space held again", true, true, playing},
+            {"no open", false, false, paused},
+        };
+        for (const auto &[step, waits, held, said] : steps) {
+            stamping(waits, held);
+            QTRY_VERIFY2(says() == said,
+                         qPrintable(QStringLiteral("%1: %2").arg(step, says().join(", "))));
+        }
+    }
+
     void theControlBarKeepsEachGroupWholeAtEveryTextSize_data() {
         QTest::addColumn<qreal>("points");
         QTest::newRow("the platform's size") << qreal(0);
@@ -9552,6 +9922,52 @@ Window {
             return said.join(QStringLiteral("; "));
         };
         QTRY_VERIFY2(off().isEmpty(), qPrintable(off()));
+    }
+
+    void theDashesTakeTheTimesRoomAtEveryTextSize_data() {
+        QTest::addColumn<qreal>("points");
+        QTest::newRow("6 pt") << qreal(6);
+        QTest::newRow("the platform's size") << qreal(0);
+        QTest::newRow("24 pt") << qreal(24);
+    }
+    // At each size of text, the clock's dashes fit the room the bar keeps for a time, so that
+    // nothing moves as the first time comes: not the seeks beside the clock, nor the bar's width,
+    // which the details panel's least width counts.
+    void theDashesTakeTheTimesRoomAtEveryTextSize() {
+        QFETCH(qreal, points);
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (points > 0) {
+            w.settings.setWindowTextSize(points);
+        }
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QQuickItem *bar = w.item("rowBar");
+        QVERIFY(mpv && bar);
+        QQuickItem *clock = Shown::item(bar, "clockLabel");
+        QQuickItem *back5 = Shown::item(bar, "back5Button");
+        QVERIFY(clock && back5);
+        QTRY_COMPARE(clock->property("font").value<QFont>().pointSizeF(),
+                     w.settings.windowTextSize());
+        QTRY_VERIFY2(w.videoNotLaidOut().isEmpty(), qPrintable(w.videoNotLaidOut()));
+        // A frame drawn after the text size changed, by which the window has laid everything out.
+        QSignalSpy laidOut(w.window, &QQuickWindow::afterAnimating);
+        w.window->update();
+        QVERIFY(laidOut.wait());
+        QCOMPARE(clock->property("text").toString(), clockDashes);
+        QVERIFY2(clock->implicitWidth() <= clock->width() + 0.5,
+                 qPrintable(QStringLiteral("the dashes are %1 wide in a room %2 wide")
+                                .arg(clock->implicitWidth())
+                                .arg(clock->width())));
+        const qreal seeksAt = back5->mapToItem(bar, QPointF(0, 0)).x();
+        const qreal barWidth = bar->implicitWidth();
+
+        laidOut.clear();
+        mpv->heard(QStringLiteral("time-pos"), 754.45);
+        QCOMPARE(clock->property("text").toString(), "0:12:34.450");
+        QVERIFY(laidOut.wait());
+        QCOMPARE(back5->mapToItem(bar, QPointF(0, 0)).x(), seeksAt);
+        QCOMPARE(bar->implicitWidth(), barWidth);
     }
 
     // While the video is black, a quiet line at its foot says how to show a finding in it: a fixed
@@ -9961,10 +10377,11 @@ Window {
     }
 
     // View ▸ List and View ▸ One by One, first in the View menu, and their keys, Ctrl+1 and Ctrl+2,
-    // lay the window out in List's three columns or One by One's two, and ask review nothing. One
-    // by One hides the sidebar and the list's Rows button, and its slim list draws Compact rows
-    // whatever style View ▸ Rows has chosen, which stays chosen for List. The view is kept, so that
-    // the next start shows it from its first frame, and opens no video, nor at a move there.
+    // lay the window out in List's three columns or One by One's two, check the view chosen alone,
+    // whether its item is clicked or its action triggered, and ask review nothing. One by One hides
+    // the sidebar and the list's Rows button, and its slim list draws Compact rows whatever style
+    // View ▸ Rows has chosen, which stays chosen for List. The view is kept, so that the next start
+    // shows it from its first frame, and opens no video, nor at a move there.
     void theViewIsChosenFromTheViewMenuOrCtrl1AndCtrl2AndSticksAcrossARestart() {
         QTemporaryDir kept;
         QVERIFY(kept.isValid());
@@ -9987,21 +10404,39 @@ Window {
             QVERIFY(list->property("checked").toBool());
             QVERIFY(!oneByOne->property("checked").toBool());
             QCOMPARE(w.settings.layout(), "list");
-            // By the keys, there and back; then by the menu's items, there and back and there
-            // again, so that the next start finds One by One kept.
-            const std::vector<std::pair<bool, bool>> switches = {
-                {true, true}, {true, false}, {false, true}, {false, false}, {false, true}};
-            for (const auto &[byKey, toOneByOne] : switches) {
+            // How a view is chosen: by its key, by a click on its item in the open View menu, or
+            // by the item's action.
+            enum class By { Key, Click, Action };
+            // By the keys, there and back; by a click on the menu's items, there and back; then by
+            // their actions, there and back and there again, so that the next start finds One by
+            // One kept.
+            const std::vector<std::pair<By, bool>> switches = {
+                {By::Key, true},    {By::Key, false},    {By::Click, true}, {By::Click, false},
+                {By::Action, true}, {By::Action, false}, {By::Action, true}};
+            for (const auto &[by, toOneByOne] : switches) {
                 const QString layout =
                     toOneByOne ? QStringLiteral("oneByOne") : QStringLiteral("list");
                 const QString style =
                     toOneByOne ? QStringLiteral("compact") : QStringLiteral("twoLines");
+                QObject *chosen = toOneByOne ? oneByOne : list;
                 const qsizetype from = w.bridge.sent.size();
-                if (byKey) {
+                if (by == By::Key) {
                     QTest::keyClick(w.window, toOneByOne ? Qt::Key_2 : Qt::Key_1,
                                     Qt::ControlModifier);
+                } else if (by == By::Click) {
+                    QTRY_COMPARE(popupWindowsOpen(), QString());
+                    w.click(w.barEntry(2));
+                    QTRY_VERIFY2(view->property("opened").toBool(), qPrintable(menusMet(w)));
+                    QQuickItem *item = actionItem(view, chosen);
+                    QVERIFY(item);
+                    w.click(item);
+                    QTRY_VERIFY(!view->property("visible").toBool());
+                    // The window manager gives the keys back to the window a menu drawn in a window
+                    // of its own was over, which offscreen has none to do.
+                    w.window->requestActivate();
+                    QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
                 } else {
-                    QVERIFY(QMetaObject::invokeMethod(toOneByOne ? oneByOne : list, "trigger"));
+                    QVERIFY(QMetaObject::invokeMethod(chosen, "trigger"));
                 }
                 QCOMPARE(w.settings.layout(), layout);
                 QCOMPARE(w.window->property("oneByOne").toBool(), toOneByOne);

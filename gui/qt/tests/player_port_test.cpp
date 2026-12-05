@@ -1019,6 +1019,222 @@ private slots:
         QCOMPARE(changed.count(), 12);
     }
 
+    // While an Open is under way, how it will land, as far as the port can tell, for the window's
+    // Play/Pause: one waiting for the pane as its play says, turned by each Space made meanwhile;
+    // one under way as its play says until mpv says whether it plays, then playing if mpv did or
+    // the Open says play. A Space queued behind it toggles the video as it lands, and a Close
+    // queued behind it stops it. Not once it has landed. Each change is said once. `mpv` is what
+    // mpv has open as the Open comes: no file, or one, paused or playing; `behind`, what is handed
+    // over after the Open, each a "space" or a "close"; `said`, what the port says after the Open
+    // and after each of those; `read`, what it says once mpv has said whether it plays, through
+    // the load, until it lands.
+    void landsPlayingSaysHowTheOpenUnderWayWillLand_data() {
+        QTest::addColumn<bool>("waits");
+        QTest::addColumn<bool>("play");
+        QTest::addColumn<QString>("mpv");
+        QTest::addColumn<QStringList>("behind");
+        QTest::addColumn<QList<bool>>("said");
+        QTest::addColumn<bool>("read");
+        QTest::newRow("waiting, play false")
+            << true << false << "none" << QStringList{"space", "space"}
+            << QList<bool>{false, true, false} << false;
+        QTest::newRow("waiting, play true")
+            << true << true << "none" << QStringList() << QList<bool>{true} << true;
+        QTest::newRow("ready, mpv paused, play false")
+            << false << false << "paused" << QStringList() << QList<bool>{false} << false;
+        QTest::newRow("ready, mpv playing, play false")
+            << false << false << "playing" << QStringList() << QList<bool>{false} << true;
+        QTest::newRow("a Pause queued behind an Open that says play")
+            << false << true << "none" << QStringList{"space"} << QList<bool>{true, false} << false;
+        QTest::newRow("a Close queued behind an Open that says play")
+            << false << true << "none" << QStringList{"close"} << QList<bool>{true, false} << false;
+    }
+    void landsPlayingSaysHowTheOpenUnderWayWillLand() {
+        QFETCH(bool, waits);
+        QFETCH(bool, play);
+        QFETCH(QString, mpv);
+        QFETCH(QStringList, behind);
+        QFETCH(QList<bool>, said);
+        QFETCH(bool, read);
+        Rig r;
+        if (mpv != "none") {
+            r.loaded();
+        } else if (!waits) {
+            r.player.ready();
+        }
+        QSignalSpy changed(&r.player, &PlayerPort::landsPlayingChanged);
+        // Whether the port says `lands`, and has said each change once.
+        bool last = false;
+        qsizetype changes = 0;
+        const auto says = [&](bool lands) {
+            if (lands != last) {
+                last = lands;
+                ++changes;
+            }
+            return r.player.landsPlaying() == lands && changed.count() == changes;
+        };
+        QVERIFY(!r.player.landsPlaying());
+
+        r.player.run(open(moment("/m/b.mkv", 0, std::nullopt), How::kLoad, play));
+        QVERIFY2(says(said[0]), "the Open handed over");
+        for (qsizetype i = 0; i < behind.size(); ++i) {
+            r.player.run(behind[i] == "space" ? space() : close());
+            QVERIFY2(says(said[i + 1]), qPrintable(behind[i]));
+        }
+        if (waits) {
+            r.player.ready();
+            QVERIFY2(says(said.back()), "the pane ready");
+        }
+        QCOMPARE(r.mpv.last(), "get path");
+        if (mpv == "none") {
+            r.mpv.answer(r.player, {}, unavailable);
+        } else {
+            r.mpv.answer(r.player, QStringLiteral("/m/a.mkv"));
+            QVERIFY2(says(said.back()), "before mpv says whether it plays");
+            QCOMPARE(r.mpv.last(), "get pause");
+            r.mpv.answer(r.player, mpv == "paused");
+        }
+        QVERIFY2(says(read), "mpv has said whether it plays");
+        QCOMPARE(r.mpv.last(), "set pause yes");
+        r.mpv.answer(r.player);
+        QVERIFY(r.mpv.last().startsWith("loadfile /m/b.mkv "));
+        QVERIFY2(says(read), "loading");
+        r.mpv.answer(r.player);
+        QVERIFY2(says(read), "the load answered");
+        r.player.restarted();
+        QVERIFY(!r.player.opening());
+        QVERIFY2(says(false), "landed");
+    }
+
+    // A late load lands as it was loaded until a Space goes to mpv, which keeps the toggle while
+    // the file opens: queued, the Space turns how the load will land, and once mpv has run it, the
+    // load lands as mpv then says it is, in the Space's report, whether the file has a position
+    // yet or not. A Space mpv refuses toggles nothing.
+    void aLateLoadLandsAsTheSpacesSentToMpvLeaveIt() {
+        Rig r(std::chrono::milliseconds(100));
+        r.player.ready();
+        QSignalSpy changed(&r.player, &PlayerPort::landsPlayingChanged);
+        r.player.run(open(moment("/m/a.mkv", 0, std::nullopt)));
+        r.openWith();
+        r.mpv.answer(r.player);
+        QTRY_COMPARE_WITH_TIMEOUT(r.reports, QStringList{"opened paused"}, 2000);
+        QVERIFY(r.player.opening());
+        QVERIFY(!r.player.landsPlaying());
+        QCOMPARE(changed.count(), 0);
+
+        r.player.run(space());
+        QVERIFY(r.player.landsPlaying());
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(r.mpv.last(), "get time-pos");
+        r.mpv.answer(r.player, {}, unavailable);
+        r.mpv.answer(r.player, QStringLiteral("/m/a.mkv"));
+        QCOMPARE(r.mpv.last(), "cycle pause");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "get pause");
+        r.mpv.answer(r.player, false);
+        QCOMPARE(r.reports, (QStringList{"opened paused", "opened playing"}));
+        QVERIFY(r.player.opening());
+        QVERIFY(r.player.landsPlaying());
+        QCOMPARE(changed.count(), 1);
+
+        r.player.run(space());
+        QVERIFY(!r.player.landsPlaying());
+        QCOMPARE(changed.count(), 2);
+        QCOMPARE(r.mpv.last(), "get time-pos");
+        r.mpv.answer(r.player, 1.0);
+        QCOMPARE(r.mpv.last(), "cycle pause");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "get pause");
+        r.mpv.answer(r.player, true);
+        r.mpv.answer(r.player, 1.0);
+        QCOMPARE(r.reports, (QStringList{"opened paused", "opened playing", "played paused 1000"}));
+        QVERIFY(r.player.opening());
+        QVERIFY(!r.player.landsPlaying());
+        QCOMPARE(changed.count(), 2);
+
+        r.reports.clear();
+        r.player.run(space());
+        QVERIFY(r.player.landsPlaying());
+        QCOMPARE(changed.count(), 3);
+        r.mpv.answer(r.player, 1.0);
+        QCOMPARE(r.mpv.last(), "cycle pause");
+        r.mpv.answer(r.player, {}, refused);
+        QCOMPARE(r.reports, QStringList{"play failed: mpv: " + refused});
+        QVERIFY(r.player.opening());
+        QVERIFY(!r.player.landsPlaying());
+        QCOMPARE(changed.count(), 4);
+
+        r.player.restarted();
+        QVERIFY(!r.player.opening());
+        QVERIFY(!r.player.landsPlaying());
+        QCOMPARE(changed.count(), 4);
+    }
+
+    // An Open behind another reads whether mpv plays once the one ahead has landed, so it lands
+    // playing if that one leaves mpv playing, as one that read mpv playing and a late load that
+    // will play do, turned by each Space queued between, and by each queued behind it; a Close
+    // between leaves nothing playing. `late`: the one ahead is a late load, else an Open running;
+    // `between` and `behind`, what is handed over before and after the newer Open, each a "space"
+    // or a "close"; `lands`, what the port says then.
+    void aQueuedOpenLandsAsTheOpenAheadLeavesMpv_data() {
+        QTest::addColumn<bool>("late");
+        QTest::addColumn<QStringList>("between");
+        QTest::addColumn<QStringList>("behind");
+        QTest::addColumn<bool>("lands");
+        QTest::newRow("an Open queued behind a running Open that resumes")
+            << false << QStringList() << QStringList() << true;
+        QTest::newRow("the same with a Space queued between")
+            << false << QStringList{"space"} << QStringList() << false;
+        QTest::newRow("the same with a Space queued behind the newer Open")
+            << false << QStringList() << QStringList{"space"} << false;
+        QTest::newRow("the same with a Close queued between")
+            << false << QStringList{"close"} << QStringList() << false;
+        QTest::newRow("an Open run behind a late load that plays")
+            << true << QStringList() << QStringList() << true;
+        QTest::newRow("an Open queued behind a late load that plays, a Space between")
+            << true << QStringList{"space"} << QStringList() << false;
+    }
+    void aQueuedOpenLandsAsTheOpenAheadLeavesMpv() {
+        QFETCH(bool, late);
+        QFETCH(QStringList, between);
+        QFETCH(QStringList, behind);
+        QFETCH(bool, lands);
+        Rig r(std::chrono::milliseconds(100));
+        if (late) {
+            r.player.ready();
+        } else {
+            r.loaded();
+        }
+        QSignalSpy changed(&r.player, &PlayerPort::landsPlayingChanged);
+        QVERIFY(!r.player.landsPlaying());
+        if (late) {
+            r.player.run(open(moment("/m/b.mkv", 0, std::nullopt), How::kLoad, true));
+            r.openWith();
+            r.mpv.answer(r.player);
+            QTRY_COMPARE_WITH_TIMEOUT(r.reports, QStringList{"opened playing"}, 2000);
+            QVERIFY(r.player.opening());
+        } else {
+            r.player.run(open(moment("/m/b.mkv", 0, std::nullopt)));
+            QCOMPARE(r.mpv.last(), "get path");
+            r.mpv.answer(r.player, QStringLiteral("/m/a.mkv"));
+            QCOMPARE(r.mpv.last(), "get pause");
+            r.mpv.answer(r.player, false);
+            QCOMPARE(r.mpv.last(), "set pause yes");
+        }
+        QVERIFY(r.player.landsPlaying());
+
+        for (const QString &what : between) {
+            r.player.run(what == "space" ? space() : close());
+        }
+        r.player.run(open(moment("/m/c.mkv", 0, std::nullopt)));
+        for (const QString &what : behind) {
+            r.player.run(what == "space" ? space() : close());
+        }
+        QCOMPARE(r.player.landsPlaying(), lands);
+        // Each change said once, from false before the first Open.
+        QCOMPARE(changed.count() % 2 == 1, lands);
+    }
+
     // The position is read only once playback starts again after mpv's answer to the seek: a
     // restart before the answer was an earlier request's, and a position, before or after, can
     // be older than the seek, as mpv holds one until its queue of events is empty.

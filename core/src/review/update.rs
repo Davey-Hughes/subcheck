@@ -331,17 +331,16 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             opened(m, result);
             Vec::new()
         }
-        Input::Played(result) => {
-            m.status = Some(match result {
-                Ok(p) => Status::Played(p),
-                Err(e) => player_status(m, Asked::Playback, e),
-            });
-            Vec::new()
-        }
-        // Whatever it says, mpv may no longer have the file review loaded.
+        Input::Played(result) => played(m, result),
+        // Whatever it says, mpv may no longer have the file review loaded. Whether a video is open
+        // stays the presses' to say: one after the close may have opened again.
         Input::Closed(result) => {
+            m.closes_unanswered = m.closes_unanswered.saturating_sub(1);
             m.loaded = None;
             match result {
+                // The line is then that press's: the close's closing, or finding nothing to close,
+                // says nothing of its open. A close that failed is said all the same.
+                Ok(()) | Err(PlayerError::NotOpen) if m.video_open => {}
                 Ok(()) => m.status = Some(Status::Closed),
                 // A close that ended a wait has said so: mpv's "nothing open" would read as if the
                 // press had done nothing.
@@ -350,7 +349,15 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             }
             Vec::new()
         }
+        // mpv shows nothing once a load it had said opened fails. An open under way is still the
+        // person's video, with its own answer to come ([`Review::open_pending`]), but nothing
+        // shows until it does: should it fail, or its file be missing, the video ends.
         Input::PlayerFailed(e) => {
+            if m.stamping.is_some() || m.open_pending {
+                m.shown = false;
+            } else {
+                end_video(m);
+            }
             m.loaded = None;
             m.status = Some(player_status(m, Asked::Open, e));
             Vec::new()
@@ -1024,6 +1031,11 @@ fn open(m: &mut Review, follow: bool) -> Vec<Effect> {
         sid,
     };
     m.held = held;
+    // A video opened anew has shown nothing yet ([`Review::shown`]).
+    if !m.video_open {
+        m.shown = false;
+    }
+    m.video_open = true;
     // A UI shows the video loading from `stamping` on, so a message a follow keeps can stay.
     if m.follow_keeps.is_none() {
         m.status = Some(Status::Opening {
@@ -1037,21 +1049,93 @@ fn open(m: &mut Review, follow: bool) -> Vec<Effect> {
 }
 
 /// The player's word on an Open: where it left mpv, or why it did not open. A follow's open leaves
-/// the message it keeps on the line, while the line still shows it ([`Review::follow_keeps`]).
+/// the message it keeps on the line, while the line still shows it ([`Review::follow_keeps`]). A
+/// failure while a newer press waits for its file's check is an older open's, which leaves the
+/// video open and the line to the newer one. A word that comes while a close is unanswered is of
+/// an Open sent before it ([`Review::closes_unanswered`]), whose file the close stops, and a
+/// failure then leaves an Open sent since to its own word. Any other word is taken as that of the
+/// Open still out, as the player's words do not name the Open they answer
+/// ([`Review::open_pending`]).
 fn opened(m: &mut Review, result: Result<Opened, PlayerError>) {
+    m.pause_sent = false;
+    // Of an Open sent before the close, which put the flag down: one sent since may still be out.
+    let before_close = m.closes_unanswered > 0;
+    if !before_close {
+        m.open_pending = false;
+    }
     match result {
-        Ok(_) if m.follow_keeps.is_some() && m.status == m.follow_keeps => {}
-        Ok(Opened { paused }) => m.status = Some(Status::Opened { paused }),
+        Ok(_) if before_close => {}
+        Ok(Opened { paused }) => {
+            // mpv has a file review opened, whatever ended the video since that Open went out: an
+            // older Open's failure, or the player failing on a load it had said opened.
+            m.video_open = true;
+            m.shown = true;
+            if m.follow_keeps.is_none() || m.status != m.follow_keeps {
+                m.status = Some(Status::Opened { paused });
+            }
+        }
         Err(e) => {
+            // Even with a newer press waiting: its Open then loads, rather than seek in a file
+            // whose load failed.
             m.loaded = None;
+            // Said of the player before the open still under way (its check waiting, or its Open
+            // sent since an unanswered close), which is the person's video and has its own answer
+            // to come.
+            if m.stamping.is_some() || m.open_pending {
+                return;
+            }
+            // mpv's "nothing open" is its own word that it shows none. Any other failure leaves a
+            // video that has shown on screen ([`Review::video_open`]).
+            if matches!(e, PlayerError::NotOpen | PlayerError::NoFile) || !m.shown {
+                end_video(m);
+            }
             m.status = Some(player_status(m, Asked::Open, e));
         }
     }
 }
 
+/// The player's word on a playback: where mpv is now, or why it could not get there. Its "nothing
+/// open" to the person's Space ([`Review::pause_sent`]) is that press finding no video: it opens
+/// the focused finding to play, as a Space does with none open, but under a question or an edit,
+/// where it is said, as for a seek. While an open review sent is under way, as far as review can
+/// tell ([`Review::open_pending`]), a "nothing open" changes nothing.
+fn played(m: &mut Review, result: Result<PlayState, PlayerError>) -> Vec<Effect> {
+    let pause = std::mem::take(&mut m.pause_sent);
+    match result {
+        Ok(p) => m.status = Some(Status::Played(p)),
+        Err(e @ (PlayerError::NotOpen | PlayerError::NoFile)) => {
+            // Said of the player before the open under way (its check waiting, or its Open out,
+            // [`Review::open_pending`]), which has its own answer to come.
+            if m.stamping.is_some() || m.open_pending {
+                return Vec::new();
+            }
+            end_video(m);
+            m.loaded = None;
+            // A question or an edit opened since the press holds it, as it holds a follow: the
+            // person is answering or typing, and an open would act behind them.
+            if pause && m.confirm.is_none() && m.editing.is_none() {
+                m.held = true;
+                return open(m, false);
+            }
+            m.status = Some(player_status(m, Asked::Playback, e));
+        }
+        Err(e) => m.status = Some(player_status(m, Asked::Playback, e)),
+    }
+    Vec::new()
+}
+
+/// What review knows of the video once mpv shows nothing ([`Review::video_open`]).
+fn end_video(m: &mut Review) {
+    m.video_open = false;
+    m.shown = false;
+}
+
 /// A press that opens nothing. Should it have ended a wait, nothing waits any more, so the words
 /// that one does, `Opening` and `NotAnswering`, leave the line: the person's `Play` has put its
-/// own words there already, and a follow leaves any other message as it was.
+/// own words there already, and a follow leaves any other message as it was. And with nothing
+/// shown since the video was opened, nor an Open still out as far as [`Review::open_pending`] can
+/// tell, the wait was all of the video: mpv shows nothing, so no video is open
+/// ([`Review::video_open`]).
 fn opens_nothing(m: &mut Review, waited: bool) -> Vec<Effect> {
     if waited
         && matches!(
@@ -1060,6 +1144,9 @@ fn opens_nothing(m: &mut Review, waited: bool) -> Vec<Effect> {
         )
     {
         m.status = None;
+    }
+    if waited && !m.shown && !m.open_pending {
+        end_video(m);
     }
     Vec::new()
 }
@@ -1128,15 +1215,17 @@ fn of_the_video(status: &Status) -> bool {
     }
 }
 
-/// A `Playback` key, sent to the player; but a Space while `Play` waits for its file's check,
-/// with no file of review's in the player for it to toggle, is held for the arriving video
-/// ([`Review::held`]), and a second undoes it. The line says which, as the press's `Opening`
-/// with `play`. A Space sent while the line says the video will play, after the Open has gone out
-/// with `play`, toggles the video as it lands, so the line stops promising it. Seeks and frame
-/// steps are never held: they mean a place in a video already shown.
+/// A `Playback` key, sent to the player; but a Space while `Play` waits for its file's check, with
+/// no file of review's in the player for it to toggle, or only one a close not yet answered stops,
+/// is held for the arriving video ([`Review::held`]), and a second undoes it. The line says which,
+/// as the press's `Opening` with `play`. A Space with no video open ([`Review::video_open`]) is
+/// `Play`'s open with the Space held, so that it lands playing: the player would only say that
+/// nothing is open. A Space sent while the line says the video will play, after the Open has gone
+/// out with `play`, toggles the video as it lands, so the line stops promising it. Seeks and frame
+/// steps are never held, nor open anything: they mean a place in a video already shown.
 fn playback(m: &mut Review, p: Playback) -> Vec<Effect> {
     if p == Playback::Pause
-        && m.loaded.is_none()
+        && (m.loaded.is_none() || m.closes_unanswered > 0)
         && let Some(moment) = &m.stamping
     {
         let (label, at_ms) = (m.label(&moment.file), player::start_ms(moment.start_us));
@@ -1148,11 +1237,16 @@ fn playback(m: &mut Review, p: Playback) -> Vec<Effect> {
         });
         return Vec::new();
     }
+    if p == Playback::Pause && !m.video_open {
+        m.held = true;
+        return open(m, false);
+    }
     if p == Playback::Pause
         && let Some(Status::Opening { play, .. }) = &mut m.status
     {
         *play = false;
     }
+    m.pause_sent = p == Playback::Pause;
     vec![Effect::Player(PlayerCommand::Playback(p))]
 }
 
@@ -1188,6 +1282,9 @@ fn stamped(m: &mut Review, moment: Moment, stamp: Option<(u64, Timestamp)>) -> V
     m.fresh.insert(moment.file.clone());
     let Some(stamp) = stamp else {
         m.loaded = None;
+        if !m.shown {
+            end_video(m);
+        }
         m.status = Some(Status::Refused(Refusal::FileMissing { path: moment.file }));
         return Vec::new();
     };
@@ -1198,6 +1295,7 @@ fn stamped(m: &mut Review, moment: Moment, stamp: Option<(u64, Timestamp)>) -> V
         How::Load
     };
     m.loaded = now;
+    m.open_pending = true;
     vec![Effect::Player(PlayerCommand::Open {
         moment,
         how,
@@ -1208,10 +1306,15 @@ fn stamped(m: &mut Review, moment: Moment, stamp: Option<(u64, Timestamp)>) -> V
 
 /// `ClosePlayer`: the player closes what it has open, and a `Play` still waiting for its file's
 /// check stops waiting, so that the check's answer, however late, opens nothing, and a Space held
-/// for it plays nothing.
+/// for it plays nothing. No video is open from then on: the next Space opens one. The close counts
+/// until the player answers it ([`Review::closes_unanswered`]).
 fn close_player(m: &mut Review) -> Vec<Effect> {
+    m.closes_unanswered += 1;
     let waited = m.stamping.take();
     m.held = false;
+    end_video(m);
+    m.pause_sent = false;
+    m.open_pending = false;
     m.close_ended_wait = waited.is_some();
     if let Some(moment) = waited {
         m.status = Some(Status::StoppedWaiting {
@@ -3156,6 +3259,10 @@ mod tests {
                 stat(&mut m, effects, Some(stamp(1)))[..],
                 [Effect::Player(PlayerCommand::Open { how: How::Seek, .. })]
             ));
+            // A close's answer is to review's Close.
+            if matches!(after, Input::Closed(_)) {
+                act(&mut m, Action::ClosePlayer);
+            }
             update(&mut m, after, now());
             assert_eq!(m.status.as_ref(), Some(&said));
             let effects = act(&mut m, Action::Play);
@@ -3586,6 +3693,539 @@ mod tests {
         assert_eq!(m.stamping, Some(moment));
     }
 
+    /// `Play`, its file's check answering, and the player's word that the file opened, paused: a
+    /// video shows.
+    fn shown(m: &mut Review) {
+        let moment = asked(act(m, Action::Play));
+        checked(m, &moment, Some(stamp(1)));
+        update(m, Input::Opened(Ok(Opened { paused: true })), now());
+    }
+
+    #[test]
+    fn play_pause_with_no_video_opens_the_finding_to_play() {
+        let mut m = sample();
+        let moment = asked(space(&mut m));
+        assert_eq!(m.status, Some(will_play("E01", 165_060)));
+        assert!(m.held && m.video_open);
+        assert_eq!(
+            checked(&mut m, &moment, Some(stamp(1))),
+            open_to_play(moment, How::Load)
+        );
+    }
+
+    #[test]
+    fn a_second_press_before_the_check_answers_lands_it_paused() {
+        let mut m = sample();
+        let moment = asked(space(&mut m));
+        assert_eq!(space(&mut m), []);
+        assert!(!m.held && m.video_open);
+        assert_eq!(m.status, Some(opening("E01", 165_060)));
+        assert_eq!(
+            checked(&mut m, &moment, Some(stamp(1))),
+            open(moment, How::Load)
+        );
+    }
+
+    // A timing finding with no frame: the person pressed, so it says so; nothing opens.
+    #[test]
+    fn play_pause_with_nothing_to_open_refuses_and_leaves_the_video_closed() {
+        let mut m = nothing_to_open();
+        m.selected = 1;
+        assert_eq!(space(&mut m), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::NothingToOpen)));
+        assert!(!m.video_open && !m.held);
+    }
+
+    #[test]
+    fn with_a_video_open_play_pause_goes_to_the_player() {
+        let mut m = sample();
+        shown(&mut m);
+        assert_eq!(
+            space(&mut m),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+        assert!(m.video_open && m.pause_sent);
+    }
+
+    #[test]
+    fn a_missing_file_ends_a_first_open_but_not_a_shown_video() {
+        let mut m = sample();
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, None);
+        assert!(!m.video_open);
+        shown(&mut m);
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, None);
+        assert!(m.video_open);
+        assert_eq!(
+            space(&mut m),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+    }
+
+    #[test]
+    fn a_failed_first_open_leaves_the_video_closed_and_a_later_one_open() {
+        let failed = || Input::Opened(Err(PlayerError::CouldNotOpen { file: path(1) }));
+        let mut m = sample();
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        update(&mut m, failed(), now());
+        assert!(!m.video_open);
+        shown(&mut m);
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        update(&mut m, failed(), now());
+        assert!(m.video_open);
+    }
+
+    #[test]
+    fn nothing_open_said_to_a_pause_opens_the_finding_to_play() {
+        for said in [PlayerError::NotOpen, PlayerError::NoFile] {
+            let mut m = sample();
+            shown(&mut m);
+            space(&mut m);
+            let moment = asked(update(&mut m, Input::Played(Err(said)), now()));
+            assert_eq!(m.status, Some(will_play("E01", 165_060)));
+            assert!(m.video_open && m.held && !m.pause_sent && m.loaded.is_none());
+            assert_eq!(
+                checked(&mut m, &moment, Some(stamp(1))),
+                open_to_play(moment, How::Load)
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_open_said_to_a_seek_closes_the_video_and_says_so() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::Playback(Playback::Seek(5)));
+        assert_eq!(
+            update(&mut m, Input::Played(Err(PlayerError::NotOpen)), now()),
+            []
+        );
+        assert_eq!(
+            m.status,
+            Some(Status::NotOpen {
+                asked: Asked::Playback
+            })
+        );
+        assert!(!m.video_open);
+        asked(space(&mut m));
+    }
+
+    #[test]
+    fn a_press_after_close_video_survives_the_closes_answer() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::ClosePlayer);
+        assert!(!m.video_open && !m.shown);
+        asked(space(&mut m));
+        update(&mut m, Input::Closed(Ok(())), now());
+        assert!(m.video_open && m.held);
+    }
+
+    // Two Spaces sent before the player's first "nothing open": the first answer reopens, and the
+    // second, said of the player before that open, leaves it under way.
+    #[test]
+    fn a_nothing_open_during_the_reopen_leaves_it_under_way() {
+        let mut m = sample();
+        shown(&mut m);
+        space(&mut m);
+        space(&mut m);
+        let moment = asked(update(
+            &mut m,
+            Input::Played(Err(PlayerError::NotOpen)),
+            now(),
+        ));
+        assert_eq!(m.status, Some(will_play("E01", 165_060)));
+        assert_eq!(
+            update(&mut m, Input::Played(Err(PlayerError::NotOpen)), now()),
+            []
+        );
+        assert!(m.video_open);
+        assert_eq!(m.status, Some(will_play("E01", 165_060)));
+        assert_eq!(m.stamping, Some(moment));
+    }
+
+    #[test]
+    fn a_nothing_open_after_the_reopens_open_went_out_leaves_it_under_way() {
+        let mut m = sample();
+        shown(&mut m);
+        space(&mut m);
+        space(&mut m);
+        let moment = asked(update(
+            &mut m,
+            Input::Played(Err(PlayerError::NotOpen)),
+            now(),
+        ));
+        checked(&mut m, &moment, Some(stamp(1)));
+        assert!(m.loaded.is_some() && !m.shown);
+        assert_eq!(
+            update(&mut m, Input::Played(Err(PlayerError::NotOpen)), now()),
+            []
+        );
+        assert!(m.video_open && m.loaded.is_some());
+        assert_eq!(m.status, Some(will_play("E01", 165_060)));
+    }
+
+    // Close Video ends the open under way, though review forgets its load only at the close's
+    // answer: the player's "nothing open" said after the close is said.
+    #[test]
+    fn a_nothing_open_after_close_video_ended_an_open_is_said() {
+        let mut m = sample();
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        act(&mut m, Action::ClosePlayer);
+        assert!(m.loaded.is_some());
+        update(&mut m, Input::Played(Err(PlayerError::NoFile)), now());
+        assert_eq!(m.status, Some(Status::NoFile));
+    }
+
+    // The failed Open is an older press's: the newer one, waiting for its check, is the video, and
+    // loads, as review forgets the load that failed.
+    #[test]
+    fn a_failed_open_while_a_newer_press_waits_leaves_the_video_open() {
+        for said in [
+            PlayerError::NotOpen,
+            PlayerError::CouldNotOpen { file: path(1) },
+        ] {
+            let mut m = sample();
+            let moment = asked(act(&mut m, Action::Play));
+            checked(&mut m, &moment, Some(stamp(1)));
+            let moment = asked(act(&mut m, Action::Play));
+            update(&mut m, Input::Opened(Err(said.clone())), now());
+            assert!(m.video_open, "{said:?}");
+            assert_eq!(m.status, Some(opening("E01", 165_060)), "{said:?}");
+            assert_eq!(
+                checked(&mut m, &moment, Some(stamp(1))),
+                open(moment, How::Load),
+                "{said:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_player_failing_ends_the_video() {
+        let mut m = sample();
+        shown(&mut m);
+        update(&mut m, Input::PlayerFailed(PlayerError::HungUp), now());
+        assert!(!m.video_open && !m.shown);
+    }
+
+    // The first open fails once a newer press's Open has gone out, and mpv then shows the newer
+    // one: its word that it opened is the video's, so a Space pauses it.
+    #[test]
+    fn an_open_that_lands_after_an_older_ones_failure_opens_the_video() {
+        let mut m = sample();
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(2)));
+        let failed = PlayerError::CouldNotOpen { file: path(1) };
+        update(&mut m, Input::Opened(Err(failed)), now());
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), now());
+        assert!(m.video_open && m.shown);
+        assert_eq!(
+            space(&mut m),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+    }
+
+    // The window's player says a load opened once its settle time ends, and that it failed later:
+    // while a newer press's check waits, or after its Open has gone out. mpv then shows the newer
+    // one, whose word that it opened is the video's, so a Space pauses it.
+    #[test]
+    fn an_open_that_lands_after_the_player_failed_opens_the_video() {
+        for check_waits in [true, false] {
+            let mut m = sample();
+            let moment = asked(act(&mut m, Action::Play));
+            checked(&mut m, &moment, Some(stamp(1)));
+            update(&mut m, Input::Opened(Ok(Opened { paused: true })), now());
+            let moment = asked(act(&mut m, Action::Play));
+            let failed = Input::PlayerFailed(PlayerError::CouldNotOpen { file: path(1) });
+            if check_waits {
+                update(&mut m, failed.clone(), now());
+            }
+            checked(&mut m, &moment, Some(stamp(2)));
+            if !check_waits {
+                update(&mut m, failed, now());
+            }
+            update(&mut m, Input::Opened(Ok(Opened { paused: true })), now());
+            assert!(m.video_open && m.shown, "check waits: {check_waits}");
+            assert_eq!(
+                space(&mut m),
+                [Effect::Player(PlayerCommand::Playback(Playback::Pause))],
+                "check waits: {check_waits}"
+            );
+        }
+    }
+
+    // An Open's word that comes before the player answers Close Video is of an Open sent before
+    // the close, which ends what it opened: it says nothing of the press made since, whose video
+    // has shown nothing yet, so that its file found missing ends it.
+    #[test]
+    fn an_opens_word_from_before_close_video_counts_for_nothing() {
+        let mut m = sample();
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        act(&mut m, Action::ClosePlayer);
+        let moment = asked(act(&mut m, Action::Play));
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), now());
+        assert!(m.video_open && !m.shown);
+        assert_eq!(m.status, Some(opening("E01", 165_060)));
+        update(&mut m, Input::Closed(Ok(())), now());
+        assert!(m.video_open && !m.shown);
+        checked(&mut m, &moment, None);
+        assert!(!m.video_open);
+    }
+
+    // Until the player answers Close Video, mpv may still have the file review loaded, but a Space
+    // sent now would run after the close: so it is held for the open of a press made since, which
+    // lands as the line says. The close's answer, which comes before that open's, leaves the open
+    // and its line.
+    #[test]
+    fn a_space_before_close_videos_answer_is_held_for_the_open_after_it() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::ClosePlayer);
+        let moment = asked(act(&mut m, Action::Play));
+        assert_eq!(space(&mut m), []);
+        assert!(m.held);
+        assert_eq!(m.status, Some(will_play("E01", 165_060)));
+        assert!(matches!(
+            checked(&mut m, &moment, Some(stamp(1)))[..],
+            [Effect::Player(PlayerCommand::Open { play: true, .. })]
+        ));
+        update(&mut m, Input::Closed(Ok(())), now());
+        assert!(m.video_open);
+        assert_eq!(m.status, Some(will_play("E01", 165_060)));
+        update(&mut m, Input::Opened(Ok(Opened { paused: false })), now());
+        assert!(m.video_open && m.shown);
+        assert_eq!(m.status, Some(Status::Opened { paused: false }));
+        // A Space with no video open opens it to play, and a second one, before the close's
+        // answer, takes the play back, as the line says.
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::ClosePlayer);
+        let moment = asked(space(&mut m));
+        assert_eq!(space(&mut m), []);
+        assert_eq!(m.status, Some(opening("E01", 165_060)));
+        assert!(matches!(
+            checked(&mut m, &moment, Some(stamp(1)))[..],
+            [Effect::Player(PlayerCommand::Open { play: false, .. })]
+        ));
+    }
+
+    // The window's player says a load it had said opened failed, while a newer press's check
+    // waits, or once that press's Open has gone out. The failure is said, but the newer open is the
+    // video: a Space before it lands goes to the player, which turns how it lands, rather than open
+    // the finding again.
+    #[test]
+    fn the_player_failing_during_a_newer_open_leaves_a_space_to_turn_it() {
+        for check_waits in [true, false] {
+            let mut m = sample();
+            let moment = asked(act(&mut m, Action::Play));
+            checked(&mut m, &moment, Some(stamp(1)));
+            update(&mut m, Input::Opened(Ok(Opened { paused: true })), now());
+            let moment = asked(act(&mut m, Action::Play));
+            let failed = Input::PlayerFailed(PlayerError::CouldNotOpen { file: path(1) });
+            if check_waits {
+                update(&mut m, failed.clone(), now());
+            }
+            checked(&mut m, &moment, Some(stamp(2)));
+            if !check_waits {
+                update(&mut m, failed, now());
+            }
+            assert!(m.video_open, "check waits: {check_waits}");
+            let said = Status::CouldNotOpen {
+                label: "E01".into(),
+            };
+            assert_eq!(m.status, Some(said), "check waits: {check_waits}");
+            assert_eq!(
+                space(&mut m),
+                [Effect::Player(PlayerCommand::Playback(Playback::Pause))],
+                "check waits: {check_waits}"
+            );
+        }
+    }
+
+    // The player failing on a load it had said opened leaves mpv showing nothing, so a newer
+    // press's file found missing then ends the video.
+    #[test]
+    fn after_the_player_failed_a_newer_press_finding_its_file_missing_ends_the_video() {
+        let mut m = sample();
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), now());
+        let moment = asked(act(&mut m, Action::Play));
+        let failed = PlayerError::CouldNotOpen { file: path(1) };
+        update(&mut m, Input::PlayerFailed(failed), now());
+        assert!(m.video_open);
+        checked(&mut m, &moment, None);
+        assert!(!m.video_open);
+    }
+
+    // The player fails on a load it had said opened while a newer press's check waits, and a press
+    // that opens nothing then ends that wait: mpv shows nothing and no open is to come, so no
+    // video is open, and a Space opens the finding.
+    #[test]
+    fn a_press_that_opens_nothing_after_the_player_failed_ends_the_video() {
+        let mut m = nothing_to_open();
+        m.selected = 0;
+        shown(&mut m);
+        asked(act(&mut m, Action::Play));
+        let failed = PlayerError::CouldNotOpen { file: path(1) };
+        update(&mut m, Input::PlayerFailed(failed), now());
+        m.selected = 1;
+        assert_eq!(act(&mut m, Action::Play), []);
+        assert!(!m.video_open);
+        m.selected = 0;
+        asked(space(&mut m));
+    }
+
+    // A press that opens nothing ends a newer press's wait, but a video has shown: mpv still shows
+    // it, so it stays open, and a Space goes to the player.
+    #[test]
+    fn a_press_that_opens_nothing_leaves_a_shown_video_open() {
+        let mut m = nothing_to_open();
+        m.selected = 0;
+        shown(&mut m);
+        asked(act(&mut m, Action::Play));
+        m.selected = 1;
+        assert_eq!(act(&mut m, Action::Play), []);
+        assert!(m.video_open);
+        m.selected = 0;
+        assert_eq!(
+            space(&mut m),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+    }
+
+    // A press that opens nothing ends a newer press's wait while the first open's Open is out:
+    // that Open has its own word to come, so the video stays open, and a Space goes to the player.
+    #[test]
+    fn a_press_that_opens_nothing_leaves_an_open_whose_open_is_out() {
+        let mut m = nothing_to_open();
+        m.selected = 0;
+        let moment = asked(act(&mut m, Action::Play));
+        assert!(matches!(
+            checked(&mut m, &moment, Some(stamp(1)))[..],
+            [Effect::Player(PlayerCommand::Open { .. })]
+        ));
+        assert!(m.open_pending && !m.shown);
+        asked(act(&mut m, Action::Play));
+        m.selected = 1;
+        assert_eq!(act(&mut m, Action::Play), []);
+        assert!(m.video_open);
+        m.selected = 0;
+        assert_eq!(
+            space(&mut m),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+    }
+
+    // A video shows, a Space goes to the player, then `o` in the same file, whose Open goes out
+    // before the player answers the Space: the player's "nothing open" to the Space is said of mpv
+    // before that Open, which has its own answer to come, so the finding does not open twice.
+    #[test]
+    fn a_nothing_open_to_a_space_before_a_newer_open_leaves_that_open() {
+        let mut m = sample();
+        shown(&mut m);
+        space(&mut m);
+        let moment = asked(act(&mut m, Action::Play));
+        assert!(matches!(
+            checked(&mut m, &moment, Some(stamp(1)))[..],
+            [Effect::Player(PlayerCommand::Open { how: How::Seek, .. })]
+        ));
+        assert_eq!(
+            update(&mut m, Input::Played(Err(PlayerError::NoFile)), now()),
+            []
+        );
+        assert!(m.video_open && m.loaded.is_some());
+    }
+
+    // An Open's word that comes while Close Video is unanswered is of an Open sent before the
+    // close: the Open of a press since is still out, so the player's "nothing open" to a seek sent
+    // before that Open is said of mpv before it.
+    #[test]
+    fn an_opens_word_from_before_close_video_leaves_the_newer_open_out() {
+        let mut m = sample();
+        shown(&mut m);
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        act(&mut m, Action::ClosePlayer);
+        let moment = asked(act(&mut m, Action::Play));
+        act(&mut m, Action::Playback(Playback::Seek(5)));
+        checked(&mut m, &moment, Some(stamp(1)));
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), now());
+        update(&mut m, Input::Closed(Ok(())), now());
+        assert_eq!(
+            update(&mut m, Input::Played(Err(PlayerError::NotOpen)), now()),
+            []
+        );
+        assert!(m.video_open);
+    }
+
+    // A failed Open's word that comes while Close Video is unanswered is of an Open sent before
+    // the close: a press since has its own Open out, which is the video.
+    #[test]
+    fn a_failed_opens_word_from_before_close_video_leaves_the_newer_open() {
+        let mut m = sample();
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        act(&mut m, Action::ClosePlayer);
+        let moment = asked(act(&mut m, Action::Play));
+        checked(&mut m, &moment, Some(stamp(1)));
+        let failed = PlayerError::CouldNotOpen { file: path(1) };
+        update(&mut m, Input::Opened(Err(failed)), now());
+        assert!(m.video_open);
+        assert_eq!(
+            space(&mut m),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+    }
+
+    // The player's "nothing open" to a Space comes once a question or an edit has opened: the
+    // press opens nothing under it, as no press does there, and the line says what the player said,
+    // as for a seek.
+    #[test]
+    fn a_nothing_open_to_a_space_under_a_question_or_an_edit_opens_nothing() {
+        for question in [true, false] {
+            let mut m = sample();
+            shown(&mut m);
+            space(&mut m);
+            if question {
+                m.confirm = Some(Confirm::Quit);
+            } else {
+                act(&mut m, Action::Edit);
+                assert!(m.editing.is_some());
+            }
+            assert_eq!(
+                update(&mut m, Input::Played(Err(PlayerError::NotOpen)), now()),
+                [],
+                "question: {question}"
+            );
+            assert!(!m.video_open && !m.held, "question: {question}");
+            let said = Status::NotOpen {
+                asked: Asked::Playback,
+            };
+            assert_eq!(m.status, Some(said), "question: {question}");
+        }
+    }
+
+    // A close the player could not make is said, though a press after it has opened again: only
+    // its answer that it closed, or found nothing to close, leaves the line to the press.
+    #[test]
+    fn a_close_that_failed_is_said_though_a_press_since_opened_again() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::ClosePlayer);
+        asked(space(&mut m));
+        update(&mut m, Input::Closed(Err(PlayerError::NoAnswer)), now());
+        assert_eq!(m.status, Some(Status::NoAnswer));
+        assert!(m.video_open);
+    }
+
     #[test]
     fn the_open_at_the_answer_carries_the_held_space() {
         let mut m = sample();
@@ -3773,7 +4413,7 @@ mod tests {
             Playback::PreviousFrame,
         ] {
             let mut m = sample();
-            m.status = Some(Status::Opened { paused: true });
+            shown(&mut m);
             act(&mut m, Action::Playback(playback));
             assert_eq!(m.status, Some(Status::Opened { paused: true }));
             let at = PlayState {
@@ -3788,6 +4428,7 @@ mod tests {
     #[test]
     fn playback_keys_ask_mpv_and_show_where_it_is() {
         let mut m = sample();
+        shown(&mut m);
         let playback = |p| vec![Effect::Player(PlayerCommand::Playback(p))];
         assert_eq!(
             act(&mut m, Action::Playback(Playback::Pause)),

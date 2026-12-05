@@ -51,6 +51,15 @@ bool isClose(const PlayerCommand &command) {
     return std::holds_alternative<PlayerCommand::kClose>(command.get_variant());
 }
 
+bool isPause(const PlayerCommand &command) {
+    const auto *playback = std::get_if<PlayerCommand::kPlayback>(&command.get_variant());
+    return playback && std::holds_alternative<Playback::kPause>(playback->v1.get_variant());
+}
+
+bool playOf(const PlayerCommand &open) {
+    return std::get<PlayerCommand::kOpen>(open.get_variant()).play;
+}
+
 } // namespace
 
 PlayerPort::PlayerPort(std::chrono::milliseconds settle, std::chrono::milliseconds answer,
@@ -72,6 +81,7 @@ PlayerPort::PlayerPort(std::chrono::milliseconds settle, std::chrono::millisecon
         if (loading) {
             late = loadingFile;
             lateHeld = heldBefore && std::ranges::none_of(queue, isClose);
+            lateResumes = resumes.value_or(false);
         }
         landed();
     });
@@ -312,6 +322,30 @@ bool PlayerPort::opening() const {
     return waiting || late || (busy && isOpen(*busy)) || std::ranges::any_of(queue, isOpen);
 }
 
+bool PlayerPort::landsPlaying() const {
+    if (waiting) {
+        return playOf(*waiting) != flipPlay;
+    }
+    // Whether mpv plays as the commands handed over leave it, from the first Open among them on:
+    // before that, mpv's own state, which the video item says.
+    std::optional<bool> plays;
+    if (busy && isOpen(*busy)) {
+        plays = resumes.value_or(playOf(*busy) || (late && lateResumes));
+    } else if (late) {
+        plays = lateResumes != (busy && isPause(*busy));
+    }
+    for (const PlayerCommand &command : queue) {
+        if (isClose(command)) {
+            plays.reset();
+        } else if (isOpen(command)) {
+            plays = playOf(command) || plays.value_or(false);
+        } else if (plays && isPause(command)) {
+            plays = !*plays;
+        }
+    }
+    return plays.value_or(false);
+}
+
 bool PlayerPort::hasVideo() const {
     // The newest command decides: an Open queued after the last Close is still to come, and a Close
     // queued after every Open ends whatever they open.
@@ -338,6 +372,14 @@ void PlayerPort::noteOpening() {
     if (opening() != saidOpening) {
         saidOpening = !saidOpening;
         emit openingChanged();
+    }
+    noteLanding();
+}
+
+void PlayerPort::noteLanding() {
+    if (landsPlaying() != saidLanding) {
+        saidLanding = !saidLanding;
+        emit landsPlayingChanged();
     }
 }
 
@@ -392,8 +434,11 @@ void PlayerPort::next() {
 // opened in the pane since by other means is loaded again), else the load.
 void PlayerPort::open(const PlayerCommand::kOpen &command) {
     heldBefore = holds;
+    resumes.reset();
     const auto go = [this, command](bool seek, bool playing) {
         const bool resume = playing || command.play;
+        resumes = resume;
+        noteLanding();
         askAll({setPause(true)}, [this, command, seek, resume] {
             if (seek) {
                 seekTo(command, resume);
@@ -698,6 +743,18 @@ void PlayerPort::finish(const PlayerReport &report) {
     if (busy && isOpen(*busy) &&
         std::holds_alternative<PlayerReport::kOpened>(report.get_variant())) {
         holds = std::ranges::none_of(queue, isClose);
+    }
+    // A Space mpv has run on a late load is in mpv's pause now, which the file lands as: the pause
+    // mpv said after it, in the Space's report, takes the Space's place in landsPlaying, or the
+    // value would turn back as the Space leaves `busy`. One that failed toggled nothing.
+    if (late && busy && isPause(*busy)) {
+        std::visit(
+            Overloaded{
+                [this](const PlayerReport::kOpened &opened) { lateResumes = !opened.paused; },
+                [this](const PlayerReport::kPlayed &played) { lateResumes = !played.state.paused; },
+                [](const auto &) {},
+            },
+            report.get_variant());
     }
     busy.reset();
     emit reported(report);

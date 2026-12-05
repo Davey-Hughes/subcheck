@@ -5,9 +5,14 @@
 // spacing and its shortcut's text laid end to end, and the menu takes the widest: an end-to-end
 // sum, so that a style that already counts the shortcut gets a menu a little wider than it needs.
 //
-// An item that is one choice of several, its action in an exclusive ActionGroup, draws a radio, as
-// KDE's style does: Basic and Fusion draw a check box on every checkable item, which reads as a
-// choice that can be turned off.
+// An item that is one choice of several, its action in an exclusive ActionGroup, draws a radio: a
+// check box reads as a choice that can be turned off. KDE's styles draw a radio of their own: the
+// desktop style for any such item, and Breeze, which loads one into the item's indicator, only for
+// an autoExclusive item, so each such item is made autoExclusive. For a style with none, the menu
+// draws its own radio in the box's place: Fusion draws a check box on every checkable item, and
+// Basic only a check mark while the item is checked. autoExclusive joins every such item of one
+// menu into one group, whatever their actions' groups, so a menu holds at most one exclusive
+// ActionGroup.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -41,34 +46,48 @@ Menu {
         text: keys.nativeText
     }
 
-    // The radio in place of the style's check box on the item at `index` of `of`, where that item is
-    // one choice of several. The style's box stays, hidden, so that the item's words keep their
-    // place and the item the width Need measures; the radio takes the box's place, as wide as the
-    // box's narrower side. Drawn in the palette roles Basic's radio button takes, the base, light
-    // while the item is pressed, as Basic's check box turns too, ringed in mid with a dot in text,
-    // from the item's palette, which greys as the item does.
+    // The radio in place of the style's box on the item at `index` of `of`, where that item is one
+    // choice of several and the style draws no radio of its own for it; never where the style's box
+    // is a Loader, as Breeze's is, whatever it holds (the comment on `shown` says why). The style's
+    // box stays, hidden, so that the item's words keep their place and the item the width Need
+    // measures; the radio takes the box's place, as wide as the box's narrower side. Drawn in the
+    // palette roles Basic's radio button takes, the base, light while the item is pressed, as
+    // Basic's check box turns too, ringed in mid with a dot in text, from the item's palette, which
+    // greys as the item does. Wherever the item is one choice of several, whether this radio is
+    // drawn or not, the Choice makes the item autoExclusive.
     component Choice: Rectangle {
         id: choice
 
         required property T.Menu of
         required property int index
-        // Set as its Instantiator drops it, at each change of the menu's items, so that it gives the
-        // box back at once. A Binding gives back what it held as it is deleted, and the
-        // Instantiator deletes it only later, after the Choice made in its place has hidden the
-        // box: the box would show again beside the new radio.
+        // Set as its Instantiator drops it, at each change of the menu's items, so that its
+        // Bindings give back what they hold at once. A Binding gives back what it held as it is
+        // deleted, and the Instantiator deletes it only later, after the Choice made in its place
+        // has taken the same item: the box would show again beside the new radio, and the item
+        // would lose its autoExclusive.
         property bool dropped: false
 
         readonly property T.MenuItem item: of.itemAt(index) as T.MenuItem
         readonly property Item box: item?.indicator ?? null
-        // The box untyped, so that what a style adds to its own box can be read: KDE's style's
-        // says by elementType whether it draws a radio, as it does on such an item already, where
-        // this one would hide it. The property and its "radiobutton" are qqc2-desktop-style's
-        // private CheckIndicator's, which no test here loads: should KDE rename either, or decide
-        // a radio another way, this radio is drawn over KDE's own and hides it.
+        // The box untyped, so that what a style adds to its own box can be read: KDE's desktop
+        // style's says by elementType whether it draws a radio, as it does on such an item already,
+        // where this one would hide it. The property and its "radiobutton" are qqc2-desktop-style's
+        // private CheckIndicator's, which no test here loads: should KDE rename either, or decide a
+        // radio another way, this radio is drawn over KDE's own and hides it.
         readonly property var styleBox: box
-        readonly property bool shown: !dropped && box !== null && item.checkable
+        readonly property bool oneOfSeveral: {
+            const group = item?.action?.T.ActionGroup.group;
+            return item !== null && item.checkable && (group?.exclusive ?? false);
+        }
+        // Breeze's box is a Loader, which loads Breeze's own radio for an autoExclusive item. The
+        // Loader sits at the item's corner while what it loads places itself, so a radio drawn in
+        // the Loader's place would sit over the item's words; and hidden, the Loader would unload
+        // Breeze's radio and give up the room Breeze's menu keeps for it. Should Breeze's box stop
+        // being a Loader, this radio is drawn at the box's x and y, and should it stop choosing by
+        // autoExclusive, Breeze draws a check box on each choice.
+        readonly property bool shown: !dropped && box !== null && oneOfSeveral
                                       && styleBox.elementType !== "radiobutton"
-                                      && (item.action?.T.ActionGroup.group?.exclusive ?? false)
+                                      && (box as Loader) === null
 
         objectName: "radioIndicator"
         parent: shown ? item : null
@@ -80,6 +99,16 @@ Menu {
         radius: width / 2
         color: !item ? "transparent" : item.down ? item.palette.light : item.palette.base
         border.color: item?.palette.mid ?? "transparent"
+
+        // Breeze loads its own radio into the item's indicator only for an autoExclusive item, and
+        // a check box for any other checkable item: without this, each choice under Breeze shows a
+        // check box.
+        Binding {
+            target: choice.item
+            property: "autoExclusive"
+            value: true
+            when: choice.oneOfSeveral && !choice.dropped
+        }
 
         Binding {
             target: choice.box

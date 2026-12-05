@@ -109,10 +109,11 @@ never smaller than at the window's least size; the two lines are 6 pt larger tha
 panel's size of text; and the row under them holds ‹ Previous, where the line is in the list
 (`2 of 6`, an open row's episodes counted) and Next ›, ‹ Previous greyed on the list's first line
 and Next › on its last, and both while an edit is open; a double-click on Next › moves twice. The
-rest of the details is below that row. Once the video has been opened (by O, Show in Video or a
-double-click on a row), each move of the selection in One by One opens the new finding's moment, and
-so does the switch to One by One unless an edit is open; Close Video (Shift+O) stops that until the
-video is opened again. In List the video stays where it was opened. While the video follows, the
+rest of the details is below that row. Once the video has been opened (by O, Show in Video, a
+double-click on a row, or Play/Pause or Space with no video open), each move of the selection in One
+by One opens the new finding's moment, and so does the switch to One by One unless an edit is open;
+Close Video (Shift+O) stops that until the video is opened again. In List the video stays where it
+was opened. While the video follows, the
 status line keeps the message of the decision or undo that moved it. A move onto a timing finding
 that has no moment to open opens nothing, and the status line says nothing of it. Return opens and
 closes a row of several in both views. The switch keeps the selection, the filter, the Find box's
@@ -120,23 +121,25 @@ words and the decisions. An episode the check found nothing in is greyed in the 
 `No findings`. A click on one shows what its check said, alone under the video; the finding you were
 on stays greyed in the list, as the episode has none to go to, and Accept, Reject, Back to
 Undecided, Edit Wording…, Show in Video, Copy Subtitle Line and Show Each Episode wait until you
-move to a finding again, by a move, a click or Undo. Reject and Accept under the video, and Accept,
-Reject, Edit Wording… and Back to Undecided in the Finding menu and by A, R, E and X, wait too while
-no finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last lists those
-episodes after the rest, while N and P still go to the next and previous episode in review's order.
-File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the window's
-colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
-tritanomaly/tritanopia, or little or no colour vision, with a sample, and the size of the text of
-the window, the findings list and the details panel, each the platform's until set; each choice
-applies at once, Esc or Ctrl+W (⌘W on macOS) closes Settings, and while Settings is open no key of
-the main window's reaches review. The menus hold the rest and show their keys as this paragraph
-writes the window's: a letter alone is that key without Shift, and Shift is written out, so the
-menu's O is the terminal's `o`, and its Shift+O (⇧O on macOS) is the terminal's `O`. A, R and X
-accept, reject and put back to undecided, E edits the wording, N and P go to the next and previous
-episode, V switches between a check and its folders, O (Show in Video) opens the selected finding in
-the video pane as the terminal's `o` does in mpv, playing on if the pane plays and paused if not,
-and Shift+O (Close Video) closes the video, leaving the pane black and review open; Space plays and
-pauses, Left and Right (← and → on macOS) seek 5 s, `,` and `.` 1 s, and `[` and `]` step a frame;
+move to a finding again, by a move, a click or Undo, and so does Play/Pause while no video is open,
+as it would open that finding; with a video open, it plays and pauses it. Reject and Accept under
+the video, and Accept, Reject, Edit Wording… and Back to Undecided in the Finding menu and by A, R,
+E and X, wait too while no finding shows, as under a filter with no rows. View ▸ Episodes Without
+Findings Last lists those episodes after the rest, while N and P still go to the next and previous
+episode in review's order. File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that
+chooses the window's colours, the default or a palette for deuteranomaly/deuteranopia,
+protanomaly/protanopia, tritanomaly/tritanopia, or little or no colour vision, with a sample, and
+the size of the text of the window, the findings list and the details panel, each the platform's
+until set; each choice applies at once, Esc or Ctrl+W (⌘W on macOS) closes Settings, and while
+Settings is open no key of the main window's reaches review. The menus hold the rest and show their
+keys as this paragraph writes the window's: a letter alone is that key without Shift, and Shift is
+written out, so the menu's O is the terminal's `o`, and its Shift+O (⇧O on macOS) is the terminal's
+`O`. A, R and X accept, reject and put back to undecided, E edits the wording, N and P go to the
+next and previous episode, V switches between a check and its folders, O (Show in Video) opens the
+selected finding in the video pane as the terminal's `o` does in mpv, playing on if the pane plays
+and paused if not, and Shift+O (Close Video) closes the video, leaving the pane black and review
+open; Space plays and pauses (with no video open, it opens the selected finding as O does and plays
+it), Left and Right (← and → on macOS) seek 5 s, `,` and `.` 1 s, and `[` and `]` step a frame;
 Ctrl+Z undoes, Ctrl+1 and Ctrl+2 choose List and One by One, and Ctrl+W and Ctrl+Q quit (⌘Z, ⌘1, ⌘2,
 ⌘W and ⌘Q on macOS), but Ctrl+W typed in the popped-out video (below) puts the video back. No menu
 shows the others: J and K (or Down and Up) move, Home or G goes to the first finding, End or Shift+G
@@ -220,33 +223,36 @@ scrolls to the open review and the episodes' list keeps the marked episode in vi
 moves and when a new list comes in.
 
 The video's control bar holds Play/Pause, which shows what a click does (the triangle and the word
-Play while the video is paused, two bars and the word Pause while it plays) and plays or pauses the
-video at a click, as Space does; the time the video is at, to the millisecond (`0:02:45.060`); −5 s
-and +5 s, which seek 5 s as Left and Right do; ‹ Frame and Frame ›, which step a frame as `[` and
-`]` do; and Pop Out. While the video is in the window, the bar is in the row under it: on one line
-with Reject, Accept and Undo, set apart from them by a gap, wherever the details panel is wide
-enough for that line with the wider of the two pairs, Reject and Accept or the edit's Cancel and
-Accept, in it, so that an edit never changes the row's lines, and above them elsewhere. The bar is
-in the window's size of text. Where it has too little room for one line of its own, above Reject,
-Accept and Undo or in the popped-out video's window, it wraps between its groups, Play/Pause and the
-time, the four seeks, and Pop Out, never inside one; the details panel is never narrower than the
-widest group, nor than Undo and the wider pair, nor than One by One's row under the line, so at a
-large size of the window's text the window's least width grows; it is the same in both views. Its
-least height grows with the text too: under the video, at the details panel's least width, the
-window keeps room for the row with the bar and Reject, Accept and Undo and for the finding down to
-the first line of its subtitle as it is now, larger in One by One, and while the video is out, for
-the row without the bar and that much of the finding alone. While the video is black and the busy
-animation is not showing, a line at its foot says `Show in Video, or press O`. View ▸ Pop Out Video,
-or the bar's Pop Out, takes the video out of the details panel into a window of its own, above the
-main window and tied to it, where the main window's keys work too. While the video is out, the bar
-is under it in that window, and the main window's row holds Reject, Accept and Undo alone, at the
-top of the details panel. The video plays on as it goes out and comes back, and a video still
-opening opens where it has gone. Pop In, which the bar shows there in Pop Out's place, that window's
-close button, or Ctrl+W (⌘W on macOS) typed in it puts the video back, and so does View ▸ Pop Out
-Video, which is checked while the video is out. The popped-out video's title names its episode (`E03
-· subcheck`), or is `subcheck` while it shows none. It opens at 960×540 the first time, in the
-middle of the main window's screen, and after that at the size it was left, and where it was left;
-on Wayland, which lets no window place itself, the compositor places it each time.
+Play while the video is paused, two bars and the word Pause while it plays, and while a video is
+still opening, what a click does to how it lands: Pause while it will land playing, Play while it
+will land paused) and plays or pauses the video at a click, as Space does, or, with no video open,
+opens the selected finding's moment as Show in Video opens it and plays it; the time the video is
+at, to the millisecond (`0:02:45.060`), or dimmed dashes in its room while there is none, with no
+video open or while one opens; −5 s and +5 s, which seek 5 s as Left and Right do; ‹ Frame and Frame
+›, which step a frame as `[` and `]` do; and Pop Out. While the video is in the window, the bar is
+in the row under it: on one line with Reject, Accept and Undo, set apart from them by a gap,
+wherever the details panel is wide enough for that line with the wider of the two pairs, Reject and
+Accept or the edit's Cancel and Accept, in it, so that an edit never changes the row's lines, and
+above them elsewhere. The bar is in the window's size of text. Where it has too little room for one
+line of its own, above Reject, Accept and Undo or in the popped-out video's window, it wraps between
+its groups, Play/Pause and the time, the four seeks, and Pop Out, never inside one; the details
+panel is never narrower than the widest group, nor than Undo and the wider pair, nor than One by
+One's row under the line, so at a large size of the window's text the window's least width grows; it
+is the same in both views. Its least height grows with the text too: under the video, at the details
+panel's least width, the window keeps room for the row with the bar and Reject, Accept and Undo and
+for the finding down to the first line of its subtitle as it is now, larger in One by One, and while
+the video is out, for the row without the bar and that much of the finding alone. While the video is
+black and the busy animation is not showing, a line at its foot says `Show in Video, or press O`.
+View ▸ Pop Out Video, or the bar's Pop Out, takes the video out of the details panel into a window
+of its own, above the main window and tied to it, where the main window's keys work too. While the
+video is out, the bar is under it in that window, and the main window's row holds Reject, Accept and
+Undo alone, at the top of the details panel. The video plays on as it goes out and comes back, and a
+video still opening opens where it has gone. Pop In, which the bar shows there in Pop Out's place,
+that window's close button, or Ctrl+W (⌘W on macOS) typed in it puts the video back, and so does
+View ▸ Pop Out Video, which is checked while the video is out. The popped-out video's title names
+its episode (`E03 · subcheck`), or is `subcheck` while it shows none. It opens at 960×540 the first
+time, in the middle of the main window's screen, and after that at the size it was left, and where
+it was left; on Wayland, which lets no window place itself, the compositor places it each time.
 
 The video pane is mpv, inside the window through MpvQt. It reads its options from
 `$XDG_CONFIG_HOME/mpvqt/mpvqt.conf` on Linux (by default `~/.config/mpvqt/mpvqt.conf`) and
@@ -509,7 +515,7 @@ filter, to the next row).
 | `D` | dry run: what apply would do, writing nothing |
 | `o` | open the finding in mpv with its subtitle track: a line on its first frame, a timing finding on the frame that shows the error, or with none, its first moved line's first frame; paused if mpv is paused or has no file open, playing on if it plays, as the status line then says; again on the same row goes back there |
 | `O` | close mpv and end any wait of `o`'s for its file's check, and stay in review; the next `o` opens it again |
-| Space | pause or resume mpv; pressed while `o` is still opening a video, it decides whether the video lands playing or paused, and a second Space undoes the first; pressed while `o`'s check waits and mpv has no file open, it adds `, will play` to the status line (`opening E05 at 0:02:45.060, will play`) |
+| Space | pause or resume mpv; with no video of review's open (as review starts, after `O`, or once mpv's window is closed), open the finding as `o` does and play it (`opening E05 at 0:02:45.060, will play`); pressed while `o` is still opening a video, it decides whether the video lands playing or paused, and a second Space undoes the first; pressed while `o`'s check waits and mpv has no file open, it adds `, will play` to the status line |
 | ← → | mpv back or forward 5 s |
 | `,` `.` | mpv back or forward 1 s |
 | `[` `]` | mpv back or forward one frame (it stays paused) |

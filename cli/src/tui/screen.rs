@@ -958,6 +958,19 @@ pub(crate) mod tests {
         assert_eq!(click(&mut m, &mut s, 5, 2, 7000), []);
     }
 
+    // Space with no video of review's open opens the finding as o does, and it will play.
+    #[test]
+    fn space_with_no_video_opens_the_finding_to_play() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        let effects = press(&mut m, &mut s, ' ');
+        assert!(
+            matches!(effects[..], [Effect::Task(Task::Stamp(_))]),
+            "{effects:?}"
+        );
+        assert!(matches!(m.status, Some(Status::Opening { play: true, .. })));
+    }
+
     #[test]
     fn a_double_click_survives_the_scans_messages_between_its_clicks() {
         let opens = |effects: Vec<Effect>| matches!(effects[..], [Effect::Task(Task::Stamp(_))]);

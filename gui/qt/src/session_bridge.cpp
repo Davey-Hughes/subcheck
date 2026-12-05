@@ -67,7 +67,8 @@ SessionBridge::SessionBridge(std::vector<std::string> selector, PlayerPort &play
     : QObject(parent), selector(std::move(selector)), port(player), out(out), err(err) {
     connect(&port, &PlayerPort::reported, this, &SessionBridge::report);
     // The end's release ends any Open, and with it the animation.
-    connect(&port, &PlayerPort::openingChanged, this, [this] { loading.set(waitingForVideo()); });
+    connect(&port, &PlayerPort::openingChanged, this, &SessionBridge::noteWait);
+    connect(&port, &PlayerPort::landsPlayingChanged, this, &SessionBridge::noteWait);
     connect(&port, &PlayerPort::shows, this, [this](const std::string &file) {
         if (!videoClosed) {
             nameVideo(QString::fromStdString(files.labelOf(file).value_or(std::string())));
@@ -258,6 +259,21 @@ QString SessionBridge::fatal() const { return fatalText; }
 
 bool SessionBridge::videoLoading() const { return loading.shown(); }
 
+bool SessionBridge::videoWaits() const { return waitingForVideo(); }
+
+bool SessionBridge::opensPlaying() const {
+    if (!waitingForVideo()) {
+        return false;
+    }
+    // The port knows nothing of the Open review sends once its check answers until it is handed
+    // over; that Open reads whether mpv plays as the Opens the port still runs leave mpv, so it
+    // lands playing if they do, whatever review held for it.
+    const bool held = summary.stamping ? summary.held : openFollows && heldForOpen;
+    return held || port.landsPlaying();
+}
+
+bool SessionBridge::canPlayPause() const { return !showsQuietEpisode() || summary.video_open; }
+
 QString SessionBridge::videoLabel() const { return videoName; }
 
 bool SessionBridge::following() const { return follows; }
@@ -377,7 +393,11 @@ bool SessionBridge::videoOn() const {
     return (session && (summary.stamping || openFollows)) || port.hasVideo();
 }
 
-void SessionBridge::pause() { playback(Playback(Playback::kPause{})); }
+void SessionBridge::pause() {
+    if (canPlayPause()) {
+        playback(Playback(Playback::kPause{}));
+    }
+}
 
 void SessionBridge::seek(int seconds) { playback(Playback(Playback::kSeek{seconds})); }
 
@@ -510,7 +530,10 @@ void SessionBridge::changed(const Event::kChanged &change) {
     summary = change.summary;
     const bool editAnswer = answersEdit();
     openFollows = summary.open_follows;
-    loading.set(waitingForVideo());
+    if (summary.stamping) {
+        heldForOpen = summary.held;
+    }
+    noteWait();
     shows.show(summary);
     opened = true;
     const std::optional<EntryKey> entry =
@@ -656,6 +679,7 @@ void SessionBridge::handOver(const PlayerCommand &command) {
     // late, can show its file after the hand-over, until the Close's stop ends it.
     if (std::holds_alternative<PlayerCommand::kOpen>(command.get_variant())) {
         openFollows = false;
+        heldForOpen = false;
         videoClosed = false;
     } else if (std::holds_alternative<PlayerCommand::kClose>(command.get_variant())) {
         videoClosed = true;
@@ -664,7 +688,7 @@ void SessionBridge::handOver(const PlayerCommand &command) {
         nameVideo(QString());
     }
     port.run(command);
-    loading.set(waitingForVideo());
+    noteWait();
 }
 
 void SessionBridge::nameVideo(const QString &name) {
@@ -676,6 +700,18 @@ void SessionBridge::nameVideo(const QString &name) {
 
 bool SessionBridge::waitingForVideo() const {
     return (session && (summary.stamping || openFollows)) || port.opening();
+}
+
+void SessionBridge::noteWait() {
+    loading.set(waitingForVideo());
+    if (videoWaits() != saidWaits) {
+        saidWaits = !saidWaits;
+        emit videoWaitsChanged();
+    }
+    if (opensPlaying() != saidOpensPlaying) {
+        saidOpensPlaying = !saidOpensPlaying;
+        emit opensPlayingChanged();
+    }
 }
 
 void SessionBridge::ended(const Event::kEnded &end) {
@@ -769,7 +805,7 @@ std::optional<Event::kEnded> SessionBridge::letGo() {
     session.reset();
     // No check of review's is answered once review is let go, so the arc ends with it, even under
     // the fatal end's dialog.
-    loading.set(waitingForVideo());
+    noteWait();
     return end;
 }
 

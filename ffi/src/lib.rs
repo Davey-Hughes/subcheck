@@ -324,6 +324,11 @@ pub struct Summary {
     /// player Open event uses it up: read it as false from that event on, until a change says true
     /// again, which is sent even when the last change sent also said true.
     pub open_follows: bool,
+    /// A video is open: Play/Pause toggles it, where with none it opens the focused finding to
+    /// play. An open waiting for its file's check, or in the player, counts.
+    pub video_open: bool,
+    /// A Space is held for the open under way: the video lands playing.
+    pub held: bool,
     pub filter: Filter,
     pub pane: Pane,
     /// The edit under way; none once it ends, or when what it edits has gone.
@@ -1444,6 +1449,8 @@ impl From<session::Summary> for Summary {
             busy,
             stamping,
             open_follows,
+            video_open,
+            held,
             filter,
             pane,
             edit,
@@ -1464,6 +1471,8 @@ impl From<session::Summary> for Summary {
             busy,
             stamping,
             open_follows,
+            video_open,
+            held,
             filter: filter.into(),
             pane: pane.into(),
             edit: edit.map(Editing::from),
@@ -2427,6 +2436,8 @@ mod tests {
                 busy: true,
                 stamping: true,
                 open_follows: true,
+                video_open: true,
+                held: true,
                 filter: list::Filter::Only(store::State::Accepted),
                 pane: model::Pane::Files,
                 edit: Some(session::Editing {
@@ -2514,6 +2525,8 @@ mod tests {
                 busy: true,
                 stamping: true,
                 open_follows: true,
+                video_open: true,
+                held: true,
                 filter: Filter::Accepted,
                 pane: Pane::Files,
                 edit: Some(Editing {
@@ -3156,6 +3169,8 @@ mod tests {
             busy: false,
             stamping: false,
             open_follows: false,
+            video_open: false,
+            held: false,
             filter: list::Filter::All,
             pane: model::Pane::Findings,
             edit: None,
@@ -4244,19 +4259,20 @@ mod tests {
         ui.until(&s, "Select", |ui| {
             ui.selected().key == EntryKey::Row(vec![5])
         });
+        // The Space goes before the close: with no video open, it would open the finding again.
         s.send(Action::Play);
         ui.until(&s, "Play", |ui| !ui.played.is_empty());
-        s.send(Action::ClosePlayer);
         s.send(Action::Playback {
             playback: Playback::Pause,
         });
-        ui.until(&s, "ClosePlayer and Playback", |ui| ui.played.len() == 3);
+        s.send(Action::ClosePlayer);
+        ui.until(&s, "Playback and ClosePlayer", |ui| ui.played.len() == 3);
         assert!(matches!(
             ui.played.as_slice(),
             [
                 PlayerCommand::Open { how: How::Load, .. },
-                PlayerCommand::Close,
-                PlayerCommand::Playback(Playback::Pause)
+                PlayerCommand::Playback(Playback::Pause),
+                PlayerCommand::Close
             ]
         ));
         s.report(PlayerReport::Played {

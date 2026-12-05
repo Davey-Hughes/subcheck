@@ -333,9 +333,10 @@ pub struct Review {
     /// `refresh` carries what pointed at it.
     replaced_by: HashMap<u64, u64>,
     /// The file review last asked the player to load, and its size and mtime then, until the
-    /// player closes, an open fails, or `Play`'s stat cannot read the size and mtime of the file it
-    /// opens: the same file, unchanged since, is sought, not loaded again (slow for a big file
-    /// over NFS). A remux in place keeps the path, and after a fix of one letter even the size.
+    /// player closes or says it has nothing open, an open fails, or `Play`'s stat cannot read the
+    /// size and mtime of the file it opens: the same file, unchanged since, is sought, not loaded
+    /// again (slow for a big file over NFS). A remux in place keeps the path, and after a fix of
+    /// one letter even the size.
     pub loaded: Option<(String, (u64, Timestamp))>,
     /// The moment of the newest `Play` still waiting for its file's check, until the check
     /// answers ([`Input::Stamped`]) or `ClosePlayer` ends the wait. Only this moment's answer
@@ -346,22 +347,82 @@ pub struct Review {
     /// [`Input::Stamped`]: crate::review::update::Input::Stamped
     pub stamping: Option<Moment>,
     /// A Space (`Playback::Pause`) pressed while `Play` waits for its file's check, with no file
-    /// of review's in the player ([`Review::loaded`]) for it to toggle, kept for the video that
-    /// arrives: the Open the check's answer sends lands it playing ([`PlayerCommand::Open`]'s
-    /// `play`). A second Space undoes the first. Set only while [`Review::stamping`] is: the
-    /// check's answer takes it, and a file found missing, `ClosePlayer` and a `Play` that opens
-    /// nothing drop it, so that no Space acts after the wait it was pressed in. A newer `Play` that
-    /// waits keeps it: the Space was for whichever video arrives. With a file loaded, a Space goes
-    /// to the player at once, as before `Play`.
+    /// of review's in the player ([`Review::loaded`]) for it to toggle, or only one that a close
+    /// not yet answered stops ([`Review::closes_unanswered`]), kept for the video that arrives:
+    /// the Open the check's answer sends lands it playing ([`PlayerCommand::Open`]'s `play`). A
+    /// second Space undoes the first. Set only while [`Review::stamping`] is: the check's answer
+    /// takes it, and a file found missing, `ClosePlayer` and a `Play` that opens nothing drop it,
+    /// so that no Space acts after the wait it was pressed in. A newer `Play` that waits keeps it:
+    /// the Space was for whichever video arrives. With a file loaded that no close stops, a Space
+    /// goes to the player at once, as before `Play`. A Space with no video open
+    /// ([`Review::video_open`]) starts `Play`'s open with it set, so that the video lands playing.
     ///
     /// [`PlayerCommand::Open`]: crate::player::PlayerCommand::Open
     pub held: bool,
+    /// Whether a video is open, the one meaning Play/Pause goes by: with none, a Space opens the
+    /// focused finding to play rather than asking a player that has nothing to toggle. Not
+    /// [`Review::loaded`], which a file found missing clears while mpv goes on showing the video
+    /// before. An open sets it as it starts waiting for its file's check (`Play`, `Follow`, a Space
+    /// with none open): from the press on, so that a second press during the open decides how it
+    /// lands rather than opening again. So does the player's word that a file opened, but for an
+    /// Open sent before a close ([`Review::closes_unanswered`]): mpv has a file review opened,
+    /// though an older Open's failure, or the player failing on a load it had said opened, ended
+    /// the video meanwhile. `ClosePlayer`, the player failing, and the player's "nothing open" to
+    /// an Open or a playback (its window closed by hand) clear it: mpv shows nothing then. So do a
+    /// file found missing and an Open that fails, while nothing has shown ([`Review::shown`]): once
+    /// a video has shown, mpv still shows it. So does a press that opens nothing, as it ends a wait
+    /// with nothing shown and no Open out as far as [`Review::open_pending`] can tell. A "nothing
+    /// open" to a playback, the player failing, or another Open's failure, while an open review
+    /// sent is under way (its check waiting, or its Open out, as far as [`Review::open_pending`]
+    /// can tell), leaves it: said of the player before that open, which has its own answer to come.
+    /// The close's answer leaves it too: a press after the close may have opened again.
+    pub video_open: bool,
+    /// Whether the player has said a file opened since the video was opened
+    /// ([`Review::video_open`]): a missing file or a failed Open after that leaves mpv showing
+    /// that video, which stays open. Cleared wherever `video_open` is, by an open that sets
+    /// `video_open` again, and by the player failing on a load it had said opened while an open is
+    /// under way, as mpv then shows nothing until that open lands. An Open's word that comes while
+    /// a close is unanswered is of an Open sent before that close, and sets it not
+    /// ([`Review::closes_unanswered`]), so that it counts for nothing after the close.
+    pub shown: bool,
+    /// Whether the newest playback command sent to the player is a Space (`Playback::Pause`) it
+    /// has not answered. The player's "nothing open" to that Space is the person's press finding no
+    /// video, so it opens the focused finding to play, as a Space with none open does. Cleared by
+    /// the player's answer to a playback, once read; by its word on an Open, after which a "nothing
+    /// open" is that Open's failure, which opening again would repeat; and by `ClosePlayer`, as
+    /// the press it was for is then of a closed video.
+    pub pause_sent: bool,
     /// Whether the newest `ClosePlayer` ended a `Play`'s wait ([`Review::stamping`]). The player's
     /// "nothing open" for a close that did is kept off the status line, even when other news came
     /// first: it would read as if the press had done nothing. Each press sets it and no answer
     /// clears it, as the player answers closes in order: an older press's answer that comes after
     /// a newer press ended a wait is kept off too.
     pub close_ended_wait: bool,
+    /// How many `ClosePlayer`s the player has yet to answer ([`Input::Closed`]). The player
+    /// answers its commands in order, so an Open's word that comes meanwhile is of an Open sent
+    /// before the close, which stops what it opened: it opens nothing ([`Review::video_open`],
+    /// [`Review::shown`]). And the file mpv may still have is one the close stops before a Space
+    /// sent now would run, so a Space is held as with no file loaded ([`Review::held`]). It is
+    /// back to 0 only once every close is answered, which each player does for every close it is
+    /// handed: the terminal's answers each at once, and the window's reports each, one under way
+    /// as its mpv goes run again, and drops them only as review ends.
+    ///
+    /// [`Input::Closed`]: crate::review::update::Input::Closed
+    pub closes_unanswered: usize,
+    /// Whether an Open review sent as its file's check answered still awaits the player's word:
+    /// cleared by the player's next word on an Open and by `ClosePlayer`, but not by a word that
+    /// comes while a close is unanswered ([`Review::closes_unanswered`]), which is of an Open sent
+    /// before the close: the close put it down, and only an Open sent since set it again. While it
+    /// is set, the player's "nothing open" to a playback, its failing on a load it had said opened,
+    /// and the failure of an Open sent before that close are said of mpv before the Open still
+    /// out, which has its own answer to come: they end no video and open nothing. The player's
+    /// words do not name the command they answer, so the first word on an Open puts it down. With
+    /// two Opens out, or a Space that the window's player answers as an Open while a load is late,
+    /// it goes down while the newer Open is still out: a "nothing open" or a failure then ends the
+    /// video before that Open lands, and one Space may open the finding again. A flag, not a
+    /// count: the window's player drops an Open still waiting for its pane when a newer one takes
+    /// its place, with no word, which would keep a count up for good.
+    pub open_pending: bool,
     /// The message on the line as the newest `Follow` came, which that follow's open leaves in
     /// place: `open` writes no `Opening` over it, and the player's word that a file opened leaves
     /// the line while it still shows this message. None when the line held nothing, or only the
@@ -451,7 +512,12 @@ impl Review {
             loaded: None,
             stamping: None,
             held: false,
+            video_open: false,
+            shown: false,
+            pause_sent: false,
             close_ended_wait: false,
+            closes_unanswered: 0,
+            open_pending: false,
             follow_keeps: None,
             view_number: 0,
             switching: None,

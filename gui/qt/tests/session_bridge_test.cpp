@@ -180,19 +180,29 @@ struct StandIn {
     }
 
     // Review's change as it last sent it, but for whether Show in Video waits for its file's check,
-    // and whether the player's Open follows the change.
-    void stamping(bool waiting, bool openFollows = false) {
+    // whether the player's Open follows the change, and whether a Space is held for the video.
+    void stamping(bool waiting, bool openFollows = false, bool held = false) {
         Summary summary = last->summary;
         summary.stamping = waiting;
         summary.open_follows = openFollows;
+        summary.held = held;
         emit bridge.eventArrived(Event(Event::kChanged{std::nullopt, summary, std::nullopt,
                                                        std::nullopt, std::nullopt, std::nullopt}));
     }
 
-    // Review's Open of a made-up moment, which the player runs on the test's mpv.
-    void open() {
+    // Review's change as it last sent it, but for whether a video of review's is open.
+    void videoOpen(bool open) {
+        Summary summary = last->summary;
+        summary.video_open = open;
+        emit bridge.eventArrived(Event(Event::kChanged{std::nullopt, summary, std::nullopt,
+                                                       std::nullopt, std::nullopt, std::nullopt}));
+    }
+
+    // Review's Open of a made-up moment, which the player runs on the test's mpv, to land playing
+    // with `play`.
+    void open(bool play = false) {
         emit bridge.eventArrived(Event(Event::kPlayer{PlayerCommand(
-            PlayerCommand::kOpen{Moment{"/m/a.mkv", 0, std::nullopt}, How::kLoad, {}, false})}));
+            PlayerCommand::kOpen{Moment{"/m/a.mkv", 0, std::nullopt}, How::kLoad, {}, play})}));
     }
 
     // Review's Close, which the player runs at once with no mpv ready, or after what it has under
@@ -937,6 +947,38 @@ private slots:
         QTRY_COMPARE(o.bridge.statusLine(), "Video closed");
     }
 
+    // Play/Pause with no video open opens the selected line's moment to play: from the press, the
+    // video waits and will land playing, said at once, while review checks the file and then while
+    // the player opens it, which loads it playing; once it plays, nothing waits.
+    void aPlayPausePressWithNoVideoOpensTheSelectedMomentPlaying() {
+        // Before the bridge, which stops it as it goes.
+        FakeMpv mpv;
+        Opened o({media()});
+        o.player.attach(&mpv);
+        o.player.ready();
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        QVERIFY(!o.bridge.videoWaits());
+        QVERIFY(!o.bridge.opensPlaying());
+        o.bridge.pause();
+        QTRY_VERIFY(o.bridge.videoWaits() && o.bridge.opensPlaying());
+        QTRY_COMPARE(mpv.last(), "get path");
+        QVERIFY(o.bridge.videoWaits() && o.bridge.opensPlaying());
+        mpv.answer(o.player, {}, "property unavailable");
+        QCOMPARE(mpv.last(), "set pause yes");
+        mpv.answer(o.player);
+        QCOMPARE(mpv.last(), QString("loadfile %1/typos - E01.mkv replace -1 "
+                                     "start=0:00:01.004500,sid=1,sub-visibility=yes,hr-seek=yes,"
+                                     "rebase-start-time=no,pause=no")
+                                 .arg(QString::fromStdString(media())));
+        mpv.answer(o.player);
+        QVERIFY(o.bridge.videoWaits() && o.bridge.opensPlaying());
+        o.player.restarted();
+        QVERIFY(!o.bridge.videoWaits());
+        QVERIFY(!o.bridge.opensPlaying());
+        QTRY_COMPARE(o.bridge.statusLine(), "Showing it, playing");
+    }
+
     // Review's end stops the video, as the terminal's quit closes its mpv; what the player says
     // after goes nowhere.
     void theEndStopsThePlayer() {
@@ -1526,6 +1568,88 @@ private slots:
         QCOMPARE(changed.count(), 2);
     }
 
+    // The change that ends review's check of the file says no Space is held, as the Open it says
+    // follows carries the Space as its play: until the player has that Open, the video still waits
+    // and will land as the Space held while the check waited, with no change said between. Review
+    // is held back, and its changes stood in for, once it has gone quiet.
+    void opensPlayingKeepsTheHeldSpaceUntilThePlayerHasTheOpen_data() {
+        QTest::addColumn<bool>("held");
+        QTest::newRow("a Space held") << true;
+        QTest::newRow("none held") << false;
+    }
+    void opensPlayingKeepsTheHeldSpaceUntilThePlayerHasTheOpen() {
+        QFETCH(bool, held);
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QSignalSpy summaries(&s.bridge, &SessionBridge::summaryChanged);
+        QSignalSpy changed(&s.bridge, &SessionBridge::opensPlayingChanged);
+        QVERIFY(!s.bridge.opensPlaying());
+        const qsizetype said = held ? 1 : 0;
+
+        s.stamping(true, false, held);
+        QTRY_COMPARE(summaries.count(), 1);
+        QVERIFY(s.bridge.videoWaits());
+        QCOMPARE(s.bridge.opensPlaying(), held);
+        QCOMPARE(changed.count(), said);
+
+        s.stamping(false, true, false);
+        QTRY_COMPARE(summaries.count(), 2);
+        QVERIFY(s.bridge.videoWaits());
+        QCOMPARE(s.bridge.opensPlaying(), held);
+        QCOMPARE(changed.count(), said);
+
+        s.open(held);
+        QTRY_VERIFY(s.player.opening());
+        QVERIFY(s.bridge.videoWaits());
+        QCOMPARE(s.bridge.opensPlaying(), held);
+        QCOMPARE(changed.count(), said);
+    }
+
+    // The Open that review's check sends reads whether mpv plays as the Open the player still runs
+    // leaves it: while that one will land playing, so will the video, with no Space held, from the
+    // check's wait through to the player's having the Open, with no change said between. Review is
+    // held back, and its changes stood in for, once it has gone quiet.
+    void opensPlayingCountsTheOpenThePlayerStillRuns() {
+        // Before the stand-in, whose bridge stops it as it goes.
+        FakeMpv mpv;
+        StandIn s;
+        s.player.attach(&mpv);
+        s.player.ready();
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        s.keepReports();
+        QSignalSpy summaries(&s.bridge, &SessionBridge::summaryChanged);
+        QSignalSpy changed(&s.bridge, &SessionBridge::opensPlayingChanged);
+        QVERIFY(!s.bridge.opensPlaying());
+
+        s.open();
+        QTRY_COMPARE(mpv.last(), "get path");
+        mpv.answer(s.player, QStringLiteral("/m/a.mkv"));
+        QCOMPARE(mpv.last(), "get pause");
+        mpv.answer(s.player, false);
+        QVERIFY(s.player.landsPlaying());
+        QVERIFY(s.bridge.opensPlaying());
+        QCOMPARE(changed.count(), 1);
+
+        s.stamping(true);
+        QTRY_COMPARE(summaries.count(), 1);
+        QVERIFY(s.bridge.videoWaits());
+        QVERIFY(s.bridge.opensPlaying());
+        QCOMPARE(changed.count(), 1);
+
+        s.stamping(false, true);
+        QTRY_COMPARE(summaries.count(), 2);
+        QVERIFY(s.bridge.opensPlaying());
+        QCOMPARE(changed.count(), 1);
+
+        s.open();
+        QVERIFY(s.bridge.opensPlaying());
+        QCOMPARE(changed.count(), 1);
+    }
+
     // Review's end ends the arc, though its last change had a check of the file waiting: nothing is
     // left to answer the check, and no arc spins under the fatal end's dialog. The end is made up,
     // with review held back once it has gone quiet.
@@ -1821,6 +1945,47 @@ private slots:
         QCOMPARE(shown.count(), 2);
         QCOMPARE(o.bridge.sent,
                  (QStringList{"SelectFile " + file, "SelectFile " + file, "Move 1"}));
+    }
+
+    // On a greyed episode's view, here the selected episode's, clicked, Play/Pause waits while no
+    // video is open, and sends nothing: a press would open the finding review still has selected,
+    // which is not in view, as Show in Video would. With a video open it pauses and plays it. Off
+    // the view it acts with no video open, which opens one. Review is held back, and its changes
+    // stood in for, once the view shows.
+    void playPauseWaitsOnAGreyedEpisodeWithNoVideo() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        QVERIFY(s.bridge.canPlayPause());
+        s.bridge.openEpisode(0);
+        QTRY_VERIFY(s.bridge.showingEpisode());
+        QVERIFY(!s.bridge.canPlayPause());
+        QVERIFY(!s.bridge.property("canPlayPause").toBool());
+        const qsizetype from = s.bridge.sent.size();
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.size(), from);
+
+        s.holdOnceQuiet();
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+        s.videoOpen(true);
+        QTRY_COMPARE(changed.count(), 1);
+        QVERIFY(s.bridge.showingEpisode());
+        QVERIFY(s.bridge.canPlayPause());
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.mid(from), QStringList{"Playback Pause"});
+
+        // The answer to it, with another file selected, as a move away leaves it, and no video
+        // open: the view ends.
+        QVERIFY(s.last && s.last->summary.file_selected && s.last->summary.selected);
+        QVERIFY(!s.last->summary.video_open);
+        const uint64_t other = *s.last->summary.file_selected == 0 ? 1 : 0;
+        s.answer(count + 1, other, *s.last->summary.selected);
+        QTRY_COMPARE(changed.count(), 2);
+        QVERIFY(!s.bridge.showingEpisode());
+        QVERIFY(s.bridge.canPlayPause());
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.mid(from), (QStringList{"Playback Pause", "Playback Pause"}));
     }
 
     // A click on an episode the check found nothing in, here from another episode's file, shows its

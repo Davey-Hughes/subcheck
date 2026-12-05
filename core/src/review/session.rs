@@ -113,6 +113,11 @@ pub struct Summary {
     /// clearing it, and a later change that says true is published even when nothing else in it
     /// differs from the last.
     pub open_follows: bool,
+    /// A video is open ([`Review::video_open`]): Play/Pause toggles it, where with none it opens
+    /// the focused finding to play.
+    pub video_open: bool,
+    /// A Space is held for the open under way ([`Review::held`]): the video lands playing.
+    pub held: bool,
     /// The findings the list shows.
     pub filter: Filter,
     /// Which list the UI shows.
@@ -350,6 +355,8 @@ fn summary(m: &Review, rows: usize, files: usize, answered: u64, open_follows: b
         busy: m.progress.busy(),
         stamping: m.stamping.is_some(),
         open_follows,
+        video_open: m.video_open,
+        held: m.held,
         filter: m.filter,
         pane: m.pane,
         edit: m.editing.as_ref().and_then(|edit| {
@@ -1069,6 +1076,8 @@ mod tests {
                 answered: 0,
                 stamping: false,
                 open_follows: false,
+                video_open: false,
+                held: false,
             }
         );
     }
@@ -2939,6 +2948,25 @@ mod tests {
         s.send(Action::ClosePlayer);
         assert_eq!(waits(next_change(&s)), (false, false));
         assert_eq!(next(&s), Some(Event::Player(PlayerCommand::Close)));
+    }
+
+    #[test]
+    fn the_summary_says_whether_a_video_is_open_and_a_press_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), |_| {});
+        let says = |(_, summary): (Option<Splice>, Summary)| (summary.video_open, summary.held);
+        assert_eq!(says(next_change(&s)), (false, false));
+        s.send(Action::Playback(Playback::Pause));
+        assert_eq!(says(next_change(&s)), (true, true));
+        assert_eq!(says(next_change(&s)), (true, false));
+        assert!(matches!(
+            next(&s),
+            Some(Event::Player(PlayerCommand::Open { play: true, .. }))
+        ));
+        s.report(PlayerReport::Opened(Ok(player::Opened { paused: false })));
+        assert_eq!(says(next_change(&s)), (true, false));
+        s.send(Action::ClosePlayer);
+        assert_eq!(says(next_change(&s)), (false, false));
     }
 
     // Two presses on files whose checks answer, the second after the first's Open went out: the UI

@@ -41,6 +41,9 @@ class PlayerPort : public QObject {
     // reported opened as its settle time ended (`late`). From review's Open until the video shows
     // what it opened, cannot, or is closed.
     Q_PROPERTY(bool opening READ opening NOTIFY openingChanged)
+    // While an Open is under way, whether it will leave mpv playing, as landsPlaying() says; false
+    // while none is.
+    Q_PROPERTY(bool landsPlaying READ landsPlaying NOTIFY landsPlayingChanged)
 
 public:
     // How mpv says a file ended: stopped, as a file replaced by a load or by a stop is; at the
@@ -86,6 +89,18 @@ public:
     void ended(End end);
 
     bool opening() const;
+    // While an Open is under way, whether it will leave mpv playing, as far as the port can tell:
+    // the newest Open's, which lands last. One waiting for the pane, as its play says, turned by a
+    // Space made while it waits (`flipPlay`). Any other plays if its play says so or if mpv plays
+    // as it reads whether mpv does (`open`), which is as the Open ahead of it leaves mpv: an Open
+    // queued before it, the one running, or the late load, each turned by every Space queued
+    // between, as the Space toggles the video as it lands; a Close between leaves nothing playing.
+    // The one running lands so until it has read whether mpv plays, then as it says (`resumes`);
+    // the late load, as it was loaded, or as mpv said a Space sent to it since left it
+    // (`lateResumes`). With no Open ahead, an Open lands as its play says here: whether mpv plays
+    // then is mpv's own state, which the video item says. Each Space queued behind the newest turns
+    // it again, and a Close queued behind it stops the video. False while no Open is under way.
+    bool landsPlaying() const;
     // Whether the person's video is on, as far as the port can tell: an Open handed over since the
     // last Close is under way (waiting for the pane, queued, running, or late), or mpv still has
     // the file one opened. A Close counts from its hand-over, before it runs: what it closes is
@@ -97,6 +112,7 @@ public:
 signals:
     void reported(const subcheck_ffi::PlayerReport &report);
     void openingChanged();
+    void landsPlayingChanged();
     // mpv shows `file`, an Open's, as far as the port can tell: the Open's load has started to
     // play, or reached the file's end as it settled, or its seek in the file mpv had open has
     // landed. Not at the load's answer, nor at the end of its settle time with mpv having said
@@ -121,8 +137,11 @@ private:
     // failure between the two, so does both itself; load, attach and release clear `late` inside a
     // larger change that says it once at its end.
     void stopWaitingForLate();
-    // Says whether an Open is under way, should that have changed since it last said.
+    // Says whether an Open is under way, and how it will land, should either have changed since it
+    // last said.
     void noteOpening();
+    // Says how the Open under way will land, should that have changed since it last said.
+    void noteLanding();
     void drop();
     void next();
     void open(const subcheck_ffi::PlayerCommand::kOpen &command);
@@ -186,8 +205,15 @@ private:
     // plays, reaches its file's end, the port loads or stops, mpv ends it on an error, which is
     // reported then, another mpv takes its place, or review ends.
     std::optional<std::string> late;
-    // What openingChanged last said.
+    // What openingChanged and landsPlayingChanged last said.
     bool saidOpening = false;
+    bool saidLanding = false;
+    // The running Open's: whether it leaves mpv playing, once it has read whether mpv plays
+    // (landsPlaying). Cleared as each Open starts.
+    std::optional<bool> resumes;
+    // Whether the late load will leave mpv playing: as it was loaded, then as mpv says a Space sent
+    // to it meanwhile, which mpv keeps while the file opens, left it.
+    bool lateResumes = false;
     // Whether the person's video is on by the file of an Open handed over since the last Close
     // (hasVideo): from that Open's report that it opened, unless a Close is queued behind it, until
     // a Close is handed over, another mpv takes this one's place, or review ends. What it was as

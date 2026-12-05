@@ -555,7 +555,7 @@ ApplicationWindow {
 
             Action {
                 objectName: "pause"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.canPlayPause
                 text: qsTr("&Play/Pause")
                 shortcut: "Space"
                 onTriggered: window.bridge.pause()

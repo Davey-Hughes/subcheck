@@ -79,7 +79,7 @@ const KEY_GROUPS: [(&str, &[(&str, &str)]); 4] = [
         &[
             ("o", "open the finding"),
             ("O", "close mpv"),
-            ("Space", "pause"),
+            ("Space", "pause; no video: play"),
             ("← →", "5 s back, forward"),
             (", .", "1 s back, forward"),
             ("[ ]", "a frame back, forward"),
@@ -1523,7 +1523,7 @@ mod tests {
             "⏎             expand, to findings",
             "Tab           findings, files",
             "o      open the finding",
-            "Space  pause",
+            "Space  pause; no video: play",
             "[ ]    a frame back, forward",
             "O      close mpv",
             "decide, quit",

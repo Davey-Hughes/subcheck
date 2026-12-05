@@ -1,14 +1,15 @@
 // The video's control bar, in three groups: Play/Pause, with a mark and a word for what a click
-// does (the mark in the video's corner keeps the state), beside the time mpv last said; the seeks,
-// back and forward 5 s and a frame each way; and Pop Out, Pop In while the video is out. It has two
-// places, each with a bar of its own: the details panel's row under the video while the video is
-// in, and under the video in the video's own window while it is out; one shows at a time, and the
-// hidden one's parts are kept from a screen reader. Each button sends what the Video menu's item of
-// its name sends. The bar wraps between its groups and never inside one, as a group split across
-// lines reads as two controls; so its least width, which the details panel keeps, is its widest
-// group's. Its buttons are ToolButtons, as Fusion's Button has a floor of 80 px that would make the
-// bar wider than the panel at every size of text. None takes the keys, so that a click leaves them
-// where they were.
+// does, to how the video will land while an open is under way (the mark in the video's corner keeps
+// the state), beside the time mpv last said, or dimmed dashes in its room while mpv has none; the
+// seeks, back and forward 5 s and a frame each way; and Pop Out, Pop In while the video is out. It
+// has two places, each with a bar of its own: the details panel's row under the video while the
+// video is in, and under the video in the video's own window while it is out; one shows at a time,
+// and the hidden one's parts are kept from a screen reader. Each button sends what the Video menu's
+// item of its name sends, and waits while that item does. The bar wraps between its groups and
+// never inside one, as a group split across lines reads as two controls; so its least width, which
+// the details panel keeps, is its widest group's. Its buttons are ToolButtons, as Fusion's Button
+// has a floor of 80 px that would make the bar wider than the panel at every size of text. None
+// takes the keys, so that a click leaves them where they were.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -20,6 +21,10 @@ Control {
     required property SessionBridge bridge
     // Whether the video is paused, or shows nothing that could play.
     required property bool paused
+    // Whether a click plays, which the button's mark and word say: while the video is paused, but
+    // for an open under way that will land playing, which a click lands paused.
+    readonly property bool showsPlay: bar.bridge.videoWaits ? bar.paused && !bar.bridge.opensPlaying
+                                                            : bar.paused
     // Where the video is, as mpv last said it; empty while it has no place to say.
     required property string clock
     // Whether the video's window is out of the details panel, where Pop In puts it back.
@@ -97,12 +102,20 @@ Control {
         font: playWord.font
         text: qsTr("Pause")
     }
-    // Room for any time under ten hours, so that the bar does not move as the time does.
+    // Room for any time under ten hours, and for the dashes in its place while there is none, so
+    // that the bar moves neither as the time does nor as the first comes. A font's figure dash is
+    // as wide as its figures; a font with none borrows another's, which can be wider.
     TextMetrics {
         id: clockRoom
 
         font: clockLabel.font
         text: "0:00:00.000"
+    }
+    TextMetrics {
+        id: dashesRoom
+
+        font: clockLabel.font
+        text: clockLabel.dashes
     }
 
     // Each part is kept from a screen reader while hidden: a hidden item is still told, and of the
@@ -122,7 +135,8 @@ Control {
                 id: playButton
 
                 objectName: "playButton"
-                text: bar.paused ? qsTr("Play") : qsTr("Pause")
+                enabled: bar.bridge.canPlayPause
+                text: bar.showsPlay ? qsTr("Play") : qsTr("Pause")
                 focusPolicy: Qt.NoFocus
                 Accessible.name: qsTr("Play/Pause")
                 Accessible.ignored: !visible
@@ -130,12 +144,13 @@ Control {
 
                 // The mark and the word say what a click does, as a player's button does: the
                 // triangle and Play while the video is paused, the two bars and Pause while it
-                // plays. The mark in the video's corner shows the state.
+                // plays, or while an open under way will land playing. The mark in the video's
+                // corner shows the state.
                 contentItem: RowLayout {
                     spacing: playButton.spacing
 
                     PlayGlyph {
-                        bars: !bar.paused
+                        bars: !bar.showsPlay
                         colour: playButton.palette.buttonText
                         size: wordFont.ascent
                     }
@@ -155,8 +170,15 @@ Control {
             Label {
                 id: clockLabel
 
+                // Shaped like a time, for while mpv has none to say: dimmed, as the rows dim their
+                // reason line, and heard by a screen reader as words: that the video opens while
+                // Show in Video waits, as nothing shows yet, and else that there is none.
+                readonly property string dashes: "‒:‒‒:‒‒.‒‒‒"
+                readonly property bool saysTime: bar.clock !== ""
+
                 objectName: "clockLabel"
-                text: bar.clock
+                text: saysTime ? bar.clock : dashes
+                opacity: saysTime ? 1 : 0.7
                 textFormat: Text.PlainText
                 // Figures of one width, where the font has them, so that every time takes the
                 // room measured for one: a font whose figures differ in width would draw some
@@ -164,8 +186,12 @@ Control {
                 font.features: {
                     "tnum": 1
                 }
+                Accessible.name: saysTime ? bar.clock
+                                          : bar.bridge.videoWaits ? qsTr("Opening video")
+                                                                  : qsTr("No video")
                 Accessible.ignored: !visible
-                Layout.preferredWidth: Math.ceil(clockRoom.advanceWidth)
+                Layout.preferredWidth: Math.ceil(Math.max(clockRoom.advanceWidth,
+                                                          dashesRoom.advanceWidth))
             }
         }
         RowLayout {
