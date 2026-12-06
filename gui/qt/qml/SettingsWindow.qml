@@ -1,10 +1,11 @@
 // Settings, in a window of its own: the palette the window draws in, with a sample of a change
-// drawn in it as the details panel draws one, and the size of each part's text, each section's
-// labels beside its controls in one grid, so that the controls line up from one section to the
-// next. Each choice applies, and is kept, at once: there is nothing to confirm or cancel, so it has
-// no button to do either, and closes as a window does, by Escape, Ctrl+W or the title bar's close
-// button. It opens on the palette chosen, whose radio button has the keys, the arrows choosing the
-// one before or after it.
+// drawn in it as the details panel draws one, the size of each part's text, and whether switching
+// rows switches the video, each section's labels beside its controls in one grid, so that the
+// controls line up from one section to the next. Each choice applies, and is kept, at once: there
+// is nothing to confirm or cancel, so it has no button to do either, and closes as a window does,
+// by Escape, Ctrl+W or the title bar's close button. It opens on the palette chosen, whose radio
+// button has the keys, the arrows choosing the one before or after it; Video's two choices take
+// the arrows the same way.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -283,6 +284,74 @@ ApplicationWindow {
                 objectName: "systemSize"
                 text: qsTr("Use the System Size")
                 onClicked: settingsWindow.settings.useSystemTextSizes()
+            }
+
+            Rectangle {
+                objectName: "videoSeparator"
+                color: settingsWindow.separator
+                implicitHeight: 1
+                Layout.columnSpan: 2
+                Layout.fillWidth: true
+                Layout.topMargin: 8
+                Layout.bottomMargin: 8
+            }
+
+            Label {
+                objectName: "videoHeading"
+                text: qsTr("Video")
+                font.bold: true
+                font.pointSize: settingsWindow.font.pointSize + 2
+                Layout.columnSpan: 2
+            }
+
+            Label {
+                objectName: "switchingLabel"
+                text: qsTr("Switching rows:")
+                Layout.alignment: Qt.AlignRight | Qt.AlignTop
+                // Level with the first choice's words.
+                Layout.topMargin: followsOn.baselineOffset - baselineOffset
+            }
+            ColumnLayout {
+                spacing: 2
+                Layout.alignment: Qt.AlignTop
+                // Qt Quick's radio buttons leave the arrows to whoever has them, so they reach
+                // this: as among the palettes, Up and Left choose the first, Down and Right the
+                // second, stopping at the ends.
+                Keys.onPressed: event => {
+                    const on = {
+                        [Qt.Key_Up]: true,
+                        [Qt.Key_Left]: true,
+                        [Qt.Key_Down]: false,
+                        [Qt.Key_Right]: false
+                    }[event.key];
+                    if (on !== undefined) {
+                        settingsWindow.settings.videoFollows = on;
+                        event.accepted = true;
+                    }
+                }
+
+                ButtonGroup {
+                    id: videoChoices
+                }
+                RadioButton {
+                    id: followsOn
+
+                    objectName: "followsOn"
+                    text: qsTr("Switches the video")
+                    checked: settingsWindow.settings.videoFollows
+                    // The keys follow the choice, as the arrows choose by moving them.
+                    focus: checked
+                    ButtonGroup.group: videoChoices
+                    onClicked: settingsWindow.settings.videoFollows = true
+                }
+                RadioButton {
+                    objectName: "followsOff"
+                    text: qsTr("Leaves it; double-click a row to show it there")
+                    checked: !settingsWindow.settings.videoFollows
+                    focus: checked
+                    ButtonGroup.group: videoChoices
+                    onClicked: settingsWindow.settings.videoFollows = false
+                }
             }
         }
     }

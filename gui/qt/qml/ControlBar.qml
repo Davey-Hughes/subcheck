@@ -1,15 +1,16 @@
 // The video's control bar, in three groups: Play/Pause, with a mark and a word for what a click
-// does, to how the video will land while an open is under way (the mark in the video's corner keeps
-// the state), beside the time mpv last said, or dimmed dashes in its room while mpv has none; the
-// seeks, back and forward 5 s and a frame each way; and Pop Out, Pop In while the video is out. It
-// has two places, each with a bar of its own: the details panel's row under the video while the
-// video is in, and under the video in the video's own window while it is out; one shows at a time,
-// and the hidden one's parts are kept from a screen reader. Each button sends what the Video menu's
-// item of its name sends, and waits while that item does. The bar wraps between its groups and
-// never inside one, as a group split across lines reads as two controls; so its least width, which
-// the details panel keeps, is its widest group's. Its buttons are ToolButtons, as Fusion's Button
-// has a floor of 80 px that would make the bar wider than the panel at every size of text. None
-// takes the keys, so that a click leaves them where they were.
+// does, to how the video will land while an open is under way, which the bridge works out and a
+// press tells review (the mark in the video's corner keeps the state), beside the time mpv last
+// said, or dimmed dashes in its room while mpv has none; the seeks, back and forward 5 s and a
+// frame each way; and Pop Out, Pop In while the video is out. It has two places, each with a bar of
+// its own: the details panel's row under the video while the video is in, and under the video in
+// the video's own window while it is out; one shows at a time, and the hidden one's parts are kept
+// from a screen reader. Each button sends what the Video menu's item of its name sends, and waits
+// while that item does. The bar wraps between its groups and never inside one, as a group split
+// across lines reads as two controls; so its least width, which the details panel keeps, is its
+// widest group's. Its buttons are ToolButtons, as Fusion's Button has a floor of 80 px that would
+// make the bar wider than the panel at every size of text. None takes the keys, so that a click
+// leaves them where they were.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -19,12 +20,9 @@ Control {
     id: bar
 
     required property SessionBridge bridge
-    // Whether the video is paused, or shows nothing that could play.
-    required property bool paused
-    // Whether a click plays, which the button's mark and word say: while the video is paused, but
-    // for an open under way that will land playing, which a click lands paused.
-    readonly property bool showsPlay: bar.bridge.videoWaits ? bar.paused && !bar.bridge.opensPlaying
-                                                            : bar.paused
+    // Whether a click plays, which the button's mark and word say: the bridge's word, the same in
+    // both of the bar's places, which a press tells review.
+    readonly property bool showsPlay: bar.bridge.showsPlay
     // Where the video is, as mpv last said it; empty while it has no place to say.
     required property string clock
     // Whether the video's window is out of the details panel, where Pop In puts it back.

@@ -1590,8 +1590,8 @@ void untilReviewQuiet(Shown &w) {
 const QString clockDashes = QStringLiteral("‒:‒‒:‒‒.‒‒‒");
 
 // What keeps the window from having sent `actions` since `from`, in order, and nothing more a
-// moment later, said; nothing once it has. The Follow after a move comes with review's answer to
-// the move, after the window has sent the move itself.
+// moment later, said; nothing once it has. The Wake after a move goes once the selection has
+// rested, after review's answer to the move.
 QString notSentAlone(const Shown &w, qsizetype from, const QStringList &actions) {
     static_cast<void>(QTest::qWaitFor([&w, from, &actions] { return w.since(from) == actions; }));
     QTest::qWait(300);
@@ -1600,6 +1600,54 @@ QString notSentAlone(const Shown &w, qsizetype from, const QStringList &actions)
                ? QString()
                : QStringLiteral("sent %1, not %2")
                      .arg(sent.join(QStringLiteral(" | ")), actions.join(QStringLiteral(" | ")));
+}
+
+// `sent` but for its Wakes. Besides the Wake that opens, one review takes as nothing can go out
+// when review is slow between two inputs: one for a time that a later input has since put off.
+QStringList withoutWakes(QStringList sent) {
+    sent.removeAll(QStringLiteral("Wake"));
+    return sent;
+}
+
+// Each moment review hands the window's player an Open of, in order, kept in `opens` from the
+// window's events, from now on.
+void recordOpens(Shown &w, std::vector<subcheck_ffi::Moment> &opens) {
+    QObject::connect(
+        &w.bridge, &SessionBridge::eventArrived, &w.bridge,
+        [&opens](const subcheck_ffi::Event &event) {
+            const auto *player = std::get_if<subcheck_ffi::Event::kPlayer>(&event.get_variant());
+            const auto *open =
+                player ? std::get_if<subcheck_ffi::PlayerCommand::kOpen>(&player->v1.get_variant())
+                       : nullptr;
+            if (open) {
+                opens.push_back(open->moment);
+            }
+        });
+}
+
+// What keeps the last Open handed to the player, once review has gone quiet, from being the moment
+// O opens on the finding selected, said; nothing once it is. O's own Open is waited for, and
+// compared.
+QString notOnTheSelected(Shown &w, const std::vector<subcheck_ffi::Moment> &opens) {
+    untilReviewQuiet(w);
+    if (opens.empty()) {
+        return QStringLiteral("no Open was handed over");
+    }
+    const subcheck_ffi::Moment shown = opens.back();
+    const std::size_t before = opens.size();
+    QTest::keyClick(w.window, Qt::Key_O);
+    if (!QTest::qWaitFor([&opens, before] { return opens.size() > before; })) {
+        return QStringLiteral("O opened nothing");
+    }
+    const subcheck_ffi::Moment &own = opens.back();
+    if (shown.file == own.file && shown.start_us == own.start_us) {
+        return QString();
+    }
+    return QStringLiteral("the video is at %1 µs of %2; O opens %3 µs of %4")
+        .arg(shown.start_us)
+        .arg(QString::fromStdString(shown.file))
+        .arg(own.start_us)
+        .arg(QString::fromStdString(own.file));
 }
 
 // The item called `name` of the right-click menu, open or not.
@@ -1637,7 +1685,8 @@ void clickE01AtTheLeastSize(Shown &w) {
              noFindingsFile());
     w.click(w.item("episode1"));
     QCOMPARE(w.bridge.sent,
-             (QStringList{"SelectFile " + QString::fromStdString(media()) + "/typos - E01.mkv",
+             (QStringList{"SetFollowing on",
+                          "SelectFile " + QString::fromStdString(media()) + "/typos - E01.mkv",
                           "ShowFileFindings"}));
     QTRY_COMPARE(w.bridge.episodeName(), "E01");
     QQuickItem *heading = w.item("episodeLogHeading");
@@ -1869,7 +1918,7 @@ private slots:
         QGuiApplication::clipboard()->clear();
         QCOMPARE(w.bridge.selected(), 0);
         QTest::keyClick(w.window, Qt::Key_C, Qt::ControlModifier);
-        QCOMPARE(w.bridge.sent, QStringList());
+        QCOMPARE(w.bridge.sent, QStringList{"SetFollowing on"});
         QCOMPARE(QGuiApplication::clipboard()->text(),
                  QString::fromStdString(w.bridge.findings()->at(0)->original));
         const int page = w.item("findings")->property("pageRows").toInt();
@@ -1895,7 +1944,7 @@ private slots:
             {Qt::Key_N, {}, "NextFile"},
             {Qt::Key_P, {}, "PreviousFile"},
             {Qt::Key_O, {}, "Play"},
-            {Qt::Key_Space, {}, "Playback Pause"},
+            {Qt::Key_Space, {}, "PlayPause Play"},
             {Qt::Key_Left, {}, "Playback Seek -5"},
             {Qt::Key_Right, {}, "Playback Seek 5"},
             {Qt::Key_Comma, {}, "Playback Seek -1"},
@@ -1969,7 +2018,7 @@ private slots:
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
             QTest::keyClick(w.window, Qt::Key(key), modifiers);
-            QVERIFY2(w.bridge.sent == (QStringList{"Interrupt", "Interrupt"}),
+            QVERIFY2(w.bridge.sent == (QStringList{"SetFollowing on", "Interrupt", "Interrupt"}),
                      qPrintable(QKeySequence(key | modifiers).toString() + ": " +
                                 w.bridge.sent.join(" | ")));
             QTRY_COMPARE(finished.count(), 1);
@@ -1985,7 +2034,7 @@ private slots:
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         w.window->close();
-        QCOMPARE(w.bridge.sent, (QStringList{"Interrupt", "Interrupt"}));
+        QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "Interrupt", "Interrupt"}));
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(finished[0][0].toInt(), 0);
         QVERIFY(w.window->isVisible());
@@ -2004,7 +2053,7 @@ private slots:
         QObject *copyLine = w.find("copyLine");
         QVERIFY(copyLine);
         QVERIFY(QMetaObject::invokeMethod(copyLine, "trigger"));
-        QCOMPARE(w.bridge.sent, QStringList());
+        QCOMPARE(w.bridge.sent, QStringList{"SetFollowing on"});
         QCOMPARE(QGuiApplication::clipboard()->text(),
                  QString::fromStdString(w.bridge.findings()->at(0)->original));
         const std::vector<std::pair<const char *, QStringList>> items = {
@@ -2018,7 +2067,7 @@ private slots:
             {"previousEpisode", {"PreviousFile"}},
             {"play", {"Play"}},
             {"showEachEpisode", {"Toggle"}},
-            {"pause", {"Playback Pause"}},
+            {"pause", {"PlayPause Play"}},
             {"back5", {"Playback Seek -5"}},
             {"forward5", {"Playback Seek 5"}},
             {"back1", {"Playback Seek -1"}},
@@ -2165,7 +2214,7 @@ private slots:
 #endif
         const std::vector<Case> cases = {
             {4, Qt::Key_X, chosen("Playback NextFrame"), -1},
-            {4, Qt::Key_P, chosen("Playback Pause"), -1},
+            {4, Qt::Key_P, chosen("PlayPause Play"), -1},
             {4, Qt::Key_V, chosen("Playback PreviousFrame"), -1},
             {3, Qt::Key_V, chosen("Play"), -1},
             {0, Qt::Key_Right, {}, 1},
@@ -3542,7 +3591,7 @@ Window {
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
             QVERIFY(QMetaObject::invokeMethod(w.find(name), "trigger"));
-            QCOMPARE(w.bridge.sent, (QStringList{"Interrupt", "Interrupt"}));
+            QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "Interrupt", "Interrupt"}));
             QTRY_COMPARE(finished.count(), 1);
         }
     }
@@ -3566,11 +3615,12 @@ Window {
         QCOMPARE(review->property("text").toString(), "clean");
         QVERIFY(!check->isEnabled());
         w.click(check);
-        QCOMPARE(w.bridge.sent, QStringList());
+        QCOMPARE(w.bridge.sent, QStringList{"SetFollowing on"});
 
         w.click(episode);
         QCOMPARE(w.bridge.sent,
-                 (QStringList{"SelectFile " + folder + "/typos - E02.mkv", "ShowFileFindings"}));
+                 (QStringList{"SetFollowing on", "SelectFile " + folder + "/typos - E02.mkv",
+                              "ShowFileFindings"}));
         QTRY_COMPARE(w.bridge.episodeName(), "E02");
         QTest::keyClick(w.window, Qt::Key_J);
         QCOMPARE(w.last(), "Move 1");
@@ -3908,7 +3958,7 @@ Window {
         QTRY_VERIFY(detailsView(w)->property("contentHeight").toReal() > detailsView(w)->height());
 
         w.click(w.item("episode0"));
-        QCOMPARE(w.bridge.sent, QStringList{"SelectFile " + noFindingsFile()});
+        QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "SelectFile " + noFindingsFile()}));
         QTRY_VERIFY(heading->isVisible());
         // In the finding's place, at the top of what the panel scrolls; and in view.
         QTRY_VERIFY(!w.item("nowBlock")->isVisible());
@@ -4199,7 +4249,7 @@ Window {
         QVERIFY(w.bridge.showingEpisode());
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_Space);
-        QCOMPARE(w.since(from), QStringList{"Playback Pause"});
+        QCOMPARE(w.since(from), QStringList{"PlayPause Play, may not open"});
     }
 
     // A click on the grey row, the row already selected, moves nothing in review, and still ends a
@@ -5076,7 +5126,8 @@ Window {
         QTRY_COMPARE(w.decision(0), "Rejected");
         w.click(undo);
         QTRY_COMPARE(w.decision(0), "To review");
-        QCOMPARE(w.bridge.sent, (QStringList{"Accept", "Undo", "Reject", "Undo"}));
+        QCOMPARE(w.bridge.sent,
+                 (QStringList{"SetFollowing on", "Accept", "Undo", "Reject", "Undo"}));
         QQuickItem *cancel = w.item("cancelButton");
         QQuickItem *line = inEdit(w, "blockLine");
         QVERIFY(cancel && line);
@@ -5084,7 +5135,7 @@ Window {
         w.click(line);
         QTRY_VERIFY(cancel->isVisible());
         w.click(cancel);
-        QCOMPARE(w.bridge.sent.mid(4), (QStringList{"Edit", "CancelEdit"}));
+        QCOMPARE(w.bridge.sent.mid(5), (QStringList{"Edit", "CancelEdit"}));
         QTRY_VERIFY(!cancel->isVisible());
 
         QQuickItem *particulars = w.item("technicalLines");
@@ -5862,7 +5913,7 @@ Window {
         QTest::keyClick(w.window, Qt::Key_E);
         QTRY_VERIFY(field->hasActiveFocus());
         QTest::keyClick(w.window, Qt::Key_Escape);
-        QCOMPARE(w.bridge.sent, (QStringList{"Edit", "CancelEdit"}));
+        QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "Edit", "CancelEdit"}));
         QTRY_VERIFY(!field->isVisible());
 
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
@@ -5870,7 +5921,7 @@ Window {
         QTRY_VERIFY(field->hasActiveFocus());
         QVERIFY(cancel->isVisible());
         w.click(cancel);
-        QCOMPARE(w.bridge.sent.mid(2), (QStringList{"Edit", "CancelEdit"}));
+        QCOMPARE(w.bridge.sent.mid(3), (QStringList{"Edit", "CancelEdit"}));
         QTRY_VERIFY(!field->isVisible());
 
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
@@ -6779,7 +6830,7 @@ Window {
                      tones(Colours::Deuteran, dark()).added);
         QVERIFY(kept());
 
-        QVERIFY(last && last->summary.edit);
+        QTRY_VERIFY(last && last->summary.edit);
         subcheck_ffi::Summary renamed = last->summary;
         renamed.edit->entry = subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{{9001, 9002}});
         QSignalSpy changed(&w.bridge, &SessionBridge::summaryChanged);
@@ -8340,7 +8391,7 @@ Window {
         QTest::newRow("Reject") << "rejectButton" << QStringList{"Reject"} << "Rejected";
         QTest::newRow("Accept") << "acceptButton" << QStringList{"Accept"} << "Accepted";
         QTest::newRow("the bar's Play/Pause")
-            << "playButton" << QStringList{"Playback Pause"} << "To review";
+            << "playButton" << QStringList{"PlayPause Play"} << "To review";
         QTest::newRow("the video") << "video" << QStringList() << "To review";
         QTest::newRow("the Rows button") << "rowStyleButton" << QStringList() << "To review";
     }
@@ -8505,6 +8556,8 @@ Window {
                      "The video has no file open; Show in Video opens one");
         QTest::keyClick(w.window, Qt::Key_O);
         QTRY_COMPARE(status->property("text").toString(), "Opening E01 at 0:00:01.000");
+        // The Open comes after the file check, on its own thread; a seek before it finds no Open.
+        QTRY_VERIFY(w.player.opening());
         QTest::keyClick(w.window, Qt::Key_Right);
         QTRY_COMPARE(status->property("text").toString(), "The video is still opening the file");
         QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
@@ -8607,8 +8660,10 @@ Window {
         QObject *container = w.find("videoContainer");
         QObject *popOut = w.find("popOutVideo");
         QVERIFY(video && container && popOut);
+        // Space's Play/Pause carries the word the bar shows as it is pressed: Play in the first
+        // round, with nothing open; in the second, what a click does to the open that Space began.
         const std::vector<std::pair<Qt::Key, QStringList>> keys = {
-            {Qt::Key_J, {"Move 1"}}, {Qt::Key_K, {"Move -1"}}, {Qt::Key_Space, {"Playback Pause"}}};
+            {Qt::Key_J, {"Move 1"}}, {Qt::Key_K, {"Move -1"}}, {Qt::Key_Space, {}}};
         for (int round = 1; round <= 2; ++round) {
             qsizetype from = w.bridge.sent.size();
             QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
@@ -8621,7 +8676,11 @@ Window {
             QVERIFY(popOut->property("checked").toBool());
             video->requestActivate();
             QVERIFY(QTest::qWaitForWindowActive(video));
-            for (const auto &[key, actions] : keys) {
+            for (const auto &[key, listed] : keys) {
+                const QStringList actions =
+                    key == Qt::Key_Space
+                        ? QStringList{"PlayPause " + Shown::text(w.shownBar(), "playWord")}
+                        : listed;
                 from = w.bridge.sent.size();
                 QTest::keyClick(video, key);
                 QVERIFY2(w.since(from) == actions,
@@ -8777,14 +8836,14 @@ Window {
         QCOMPARE(field->property("text").toString(), wording + "q");
         QVERIFY(w.item("rowBar"));
         w.click(Shown::item(w.item("rowBar"), "playButton"));
-        QCOMPARE(w.since(clicked), QStringList{"Playback Pause"});
+        QCOMPARE(w.since(clicked), QStringList{"PlayPause Play"});
         QVERIFY(field->hasActiveFocus());
         QTest::keyClick(w.window, 'q');
-        QCOMPARE(w.since(clicked), QStringList{"Playback Pause"});
+        QCOMPARE(w.since(clicked), QStringList{"PlayPause Play"});
         QCOMPARE(field->property("text").toString(), wording + "qq");
         // Ended unsaved, so that the run is left as found.
         QTest::keyClick(w.window, Qt::Key_Escape);
-        QCOMPARE(w.since(from), (QStringList{"Edit", "Playback Pause", "CancelEdit"}));
+        QCOMPARE(w.since(from), (QStringList{"Edit", "PlayPause Play", "CancelEdit"}));
         QTRY_VERIFY(!w.bridge.editing());
     }
 
@@ -9177,13 +9236,13 @@ Window {
         QVERIFY(field->property("text").toString().endsWith('q'));
         const qsizetype played = w.bridge.sent.size();
         w.click(w.videoItem("playButton"));
-        QCOMPARE(w.since(played), QStringList{"Playback Pause"});
+        QCOMPARE(w.since(played), QStringList{"PlayPause Play"});
         QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
         QVERIFY(field->hasActiveFocus());
         // Ended unsaved, so that the run is left as found.
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!w.bridge.editing());
-        QCOMPARE(w.since(from), (QStringList{"Edit", "Playback Pause", "CancelEdit"}));
+        QCOMPARE(w.since(from), (QStringList{"Edit", "PlayPause Play", "CancelEdit"}));
 
         video->requestActivate();
         QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(video));
@@ -9511,7 +9570,7 @@ Window {
         // The row's button, by its bar: the main window's scene holds the pane's too here.
         qsizetype from = w.bridge.sent.size();
         w.click(Shown::item(bar, "playButton"));
-        QCOMPARE(w.since(from), QStringList{"Playback Pause"});
+        QCOMPARE(w.since(from), QStringList{"PlayPause Play"});
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_W, Qt::ControlModifier);
         QCOMPARE(w.since(from), (QStringList{"Interrupt", "Interrupt"}));
@@ -9588,7 +9647,7 @@ Window {
         QQuickItem *rowClock = Shown::item(w.item("rowBar"), "clockLabel");
         QVERIFY(rowClock);
         w.bridge.holding = true;
-        QVERIFY(last);
+        QTRY_VERIFY(last);
         // Review's last change, but for whether Show in Video waits on its file's check.
         const auto stamping = [&w, &last](bool waits) {
             subcheck_ffi::Summary summary = last->summary;
@@ -9685,7 +9744,7 @@ Window {
             QStringList sends;
         };
         const std::vector<Part> parts = {
-            {"playButton", "Play", "Play/Pause", {"Playback Pause"}},
+            {"playButton", "Play", "Play/Pause", {"PlayPause Play"}},
             {"back5Button", "−5 s", "Back 5 s", {"Playback Seek -5"}},
             {"previousFrameButton", "‹ Frame", "Previous Frame", {"Playback PreviousFrame"}},
             {"nextFrameButton", "Frame ›", "Next Frame", {"Playback NextFrame"}},
@@ -9882,7 +9941,7 @@ Window {
         QQuickItem *triangle = Shown::item(play, "triangleMark");
         QVERIFY(bars && triangle);
         w.bridge.holding = true;
-        QVERIFY(last);
+        QTRY_VERIFY(last);
         // Review's last change, but for whether Show in Video waits on its file's check, and
         // whether a Space is held for the video it opens.
         const auto stamping = [&w, &last](bool waits, bool held) {
@@ -10550,7 +10609,7 @@ Window {
         QVERIFY(!sidebarDrawn);
         QVERIFY(w.window->property("oneByOne").toBool());
         QVERIFY(!w.bridge.sent.contains("Play"));
-        QVERIFY(!w.bridge.sent.contains("Follow"));
+        QVERIFY(!w.bridge.sent.contains("Wake"));
         QVERIFY(w.videoItem("quietLine")->isVisible());
         // Nor does a move: the video follows only once Show in Video has opened it.
         const qsizetype from = w.bridge.sent.size();
@@ -10867,13 +10926,12 @@ Window {
     }
 
     // A switch between List and One by One, either way, moves neither the video nor the keys, and
-    // asks review nothing, but for the video's own Follow: the video's window and its video are the
-    // same ones, held or out as they were; an open edit keeps its field, its words and the keys;
-    // the Find box keeps its words; the filter and the selection stay; a greyed episode's log stays
-    // in the finding's place; and under the fatal end's dialog the video's window stays let go and
-    // hidden. With the video opened, the switch to One by One opens the selected finding there, and
-    // the switch to List opens nothing; but not while a greyed episode's log shows, until a move
-    // ends it.
+    // asks review nothing: the video's window and its video are the same ones, held or out as they
+    // were; an open edit keeps its field, its words and the keys; the Find box keeps its words; the
+    // filter and the selection stay; a greyed episode's log stays in the finding's place; and under
+    // the fatal end's dialog the video's window stays let go and hidden. An open under way goes on
+    // through the switch, its arc showing; and with the video open under a greyed episode's log, a
+    // move ends the log, and the video follows to the finding the move lands on.
     void aViewSwitchLeavesTheVideoAndTheKeysWhereTheyAre_data() {
         QTest::addColumn<QString>("before");
         for (const char *before : {"held", "out", "editing", "find words", "filtered", "greyed log",
@@ -11002,13 +11060,10 @@ Window {
                 QCOMPARE(container->property("window").value<QWindow *>(), nullptr);
                 QVERIFY(!video->isVisible());
             } else if (before == "opening") {
+                QCOMPARE(w.since(from), sent);
                 if (toOneByOne) {
-                    sent << "Follow";
-                    QCOMPARE(w.since(from), sent);
                     QCOMPARE(container->property("window").value<QWindow *>(), video.data());
                     QTRY_VERIFY(w.bridge.videoLoading());
-                } else {
-                    QCOMPARE(w.since(from), sent);
                 }
             } else if (before == "greyed log, video open" && toOneByOne) {
                 QTest::qWait(300);
@@ -11018,7 +11073,7 @@ Window {
                 QVERIFY(log && log->isVisible() && details->isAncestorOf(log));
                 // A move ends the log, and the finding it lands on opens.
                 QTest::keyClick(w.window, Qt::Key_J);
-                sent << "Move 1" << "Follow";
+                sent << "Move 1" << "Wake";
                 QTRY_COMPARE(w.since(from), sent);
                 QTRY_VERIFY(!w.bridge.showingEpisode());
             } else if (before == "greyed log, video open") {
@@ -11276,14 +11331,20 @@ Window {
         QTRY_VERIFY(steps->isVisible());
     }
 
-    // In One by One, once Show in Video has opened the video, every move of the selection opens
-    // the finding it lands on: J and K, ‹ Previous, a click on a row, a decision or an undo that
-    // moves review on, and a filter that hides the selected row each send their action, then,
-    // with review's answer, review's Follow. Nothing follows before the video is opened, nor
-    // once it is closed, nor in List, where the video stays where O left it; the switch to One by
-    // One with the video open opens the selected finding. Every decision is taken back, so that
-    // the run is left as found.
-    void inOneByOneTheVideoFollowsEveryMoveOnceOpened() {
+    // Once Show in Video has opened the video, every move of the selection opens the finding it
+    // lands on, in List as in One by One: J and K, ‹ Previous where it shows, a click on a row, a
+    // decision or an undo that moves review on, and a filter that hides the selected row each send
+    // their action, nothing more by review's answer that moves the selection, and then, once the
+    // selection has rested, the Wake that review asks for. Before the video is opened, and once it
+    // is closed, a move is a move alone. Every decision is taken back, so that the run is left as
+    // found.
+    void theVideoFollowsEveryMoveOnceOpenedInEitherView_data() {
+        QTest::addColumn<bool>("oneByOne");
+        QTest::newRow("List") << false;
+        QTest::newRow("One by One") << true;
+    }
+    void theVideoFollowsEveryMoveOnceOpenedInEitherView() {
+        QFETCH(bool, oneByOne);
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
@@ -11291,8 +11352,10 @@ Window {
         QObject *accept = w.find("accept");
         QQuickItem *previous = w.item("previousButton");
         QVERIFY(heading && accept && previous);
-        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
-        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        if (oneByOne) {
+            QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+            QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+        }
 
         // Before the video is opened, a move is a move alone.
         qsizetype from = w.bridge.sent.size();
@@ -11309,47 +11372,68 @@ Window {
         QTest::keyClick(w.window, Qt::Key_O);
         QCOMPARE(w.since(from), QStringList{"Play"});
 
-        // What keeps `step` from sending `actions` alone, the Follow with review's answer among
-        // them, said; nothing once it does.
-        const auto follows = [&w](const std::function<void()> &step, const QStringList &actions) {
+        // What keeps `step` from sending `action` alone by review's answer that moves the
+        // selection, then the Wake and nothing more, said; nothing once it does.
+        const auto follows = [&w](const std::function<void()> &step, const QString &action) {
             const qsizetype before = w.bridge.sent.size();
+            std::optional<QStringList> answered;
+            QObject watching;
+            QObject::connect(&w.bridge, &SessionBridge::selectionMoved, &watching,
+                             [&w, &answered, before] {
+                                 if (!answered) {
+                                     answered = w.since(before);
+                                 }
+                             });
             step();
-            return notSentAlone(w, before, actions);
+            if (const QString sent = notSentAlone(w, before, {action, "Wake"}); !sent.isEmpty()) {
+                return sent;
+            }
+            if (answered != QStringList{action}) {
+                return QStringLiteral("by review's answer that moved the selection, sent %1")
+                    .arg(answered ? answered->join(QStringLiteral(" | "))
+                                  : QStringLiteral("(no move)"));
+            }
+            return QString();
         };
         const auto key = [&w](Qt::Key pressed) {
             return [&w, pressed] { QTest::keyClick(w.window, pressed); };
         };
-        off = follows(key(Qt::Key_J), {"Move 1", "Follow"});
+        off = follows(key(Qt::Key_J), "Move 1");
         QVERIFY2(off.isEmpty(), qPrintable("J: " + off));
         QCOMPARE(w.bridge.selected(), 1);
-        QTRY_VERIFY(previous->isEnabled());
-        off = follows([&w, previous] { w.click(previous); }, {"Move -1", "Follow"});
-        QVERIFY2(off.isEmpty(), qPrintable("‹ Previous: " + off));
+        if (oneByOne) {
+            QTRY_VERIFY(previous->isEnabled());
+            off = follows([&w, previous] { w.click(previous); }, "Move -1");
+            QVERIFY2(off.isEmpty(), qPrintable("‹ Previous: " + off));
+        } else {
+            off = follows(key(Qt::Key_K), "Move -1");
+            QVERIFY2(off.isEmpty(), qPrintable("K: " + off));
+        }
         QCOMPARE(w.bridge.selected(), 0);
         QTRY_VERIFY(w.delegate(1));
-        off = follows([&w] { w.click(w.delegate(1)); }, {selecting(w, 1), "Follow"});
+        off = follows([&w] { w.click(w.delegate(1)); }, selecting(w, 1));
         QVERIFY2(off.isEmpty(), qPrintable("a click on the second row: " + off));
         QCOMPARE(w.bridge.selected(), 1);
-        off = follows(key(Qt::Key_K), {"Move -1", "Follow"});
+        off = follows(key(Qt::Key_K), "Move -1");
         QVERIFY2(off.isEmpty(), qPrintable("K: " + off));
         QCOMPARE(w.bridge.selected(), 0);
         // Review moves on from the decided row, and an undo goes back to it.
         QTRY_VERIFY(accept->property("enabled").toBool());
-        off = follows(key(Qt::Key_A), {"Accept", "Follow"});
+        off = follows(key(Qt::Key_A), "Accept");
         QVERIFY2(off.isEmpty(), qPrintable("A: " + off));
         QCOMPARE(w.bridge.selected(), 1);
-        off = follows(key(Qt::Key_U), {"Undo", "Follow"});
+        off = follows(key(Qt::Key_U), "Undo");
         QVERIFY2(off.isEmpty(), qPrintable("U: " + off));
         QCOMPARE(w.bridge.selected(), 0);
         QCOMPARE(w.decision(0), "To review");
         QTRY_VERIFY(accept->property("enabled").toBool());
-        off = follows(key(Qt::Key_A), {"Accept", "Follow"});
+        off = follows(key(Qt::Key_A), "Accept");
         QVERIFY2(off.isEmpty(), qPrintable("A again: " + off));
-        off = follows(key(Qt::Key_K), {"Move -1", "Follow"});
+        off = follows(key(Qt::Key_K), "Move -1");
         QVERIFY2(off.isEmpty(), qPrintable("K to the accepted row: " + off));
         QCOMPARE(w.decision(0), "Accepted");
         // To Review hides the accepted row, and review selects the other.
-        off = follows(key(Qt::Key_F), {"SetFilter Pending", "Follow"});
+        off = follows(key(Qt::Key_F), "SetFilter Pending");
         QVERIFY2(off.isEmpty(), qPrintable("F: " + off));
         QCOMPARE(w.rows(), 1);
         // Back to All, and the decision taken back; what follows on the way is not checked.
@@ -11360,6 +11444,7 @@ Window {
         QTest::keyClick(w.window, Qt::Key_U);
         QTRY_COMPARE(w.decision(0), "To review");
         QTRY_COMPARE(w.bridge.selected(), 0);
+        untilReviewQuiet(w);
 
         // Closed, a move is a move alone again.
         from = w.bridge.sent.size();
@@ -11370,26 +11455,111 @@ Window {
         QTRY_COMPARE(w.bridge.selected(), 1);
         off = notSentAlone(w, from, {"Move 1"});
         QVERIFY2(off.isEmpty(), qPrintable(off));
-
-        // In List the video stays where O left it; the switch back opens the selected finding.
-        from = w.bridge.sent.size();
-        QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
-        QCOMPARE(w.since(from), QStringList());
-        QTest::keyClick(w.window, Qt::Key_O);
-        QCOMPARE(w.since(from), QStringList{"Play"});
-        from = w.bridge.sent.size();
-        QTest::keyClick(w.window, Qt::Key_K);
-        QTRY_COMPARE(w.bridge.selected(), 0);
-        off = notSentAlone(w, from, {"Move -1"});
-        QVERIFY2(off.isEmpty(), qPrintable(off));
-        from = w.bridge.sent.size();
-        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
-        QCOMPARE(w.since(from), QStringList{"Follow"});
-        QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
-        QCOMPARE(w.since(from), (QStringList{"Follow", "ClosePlayer"}));
-        QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
         QCOMPARE(w.decision(0), "To review");
         QCOMPARE(w.decision(1), "To review");
+    }
+
+    // A switch between List and One by One asks review nothing, whichever way Settings has the
+    // video go as rows switch: left where it is, on another row than the selected one, the switch
+    // does not bring it to the selection; following, on the selected row, the switch opens nothing
+    // again.
+    void aViewSwitchLeavesTheVideoWhereItIs() {
+        for (const bool follows : {false, true}) {
+            const QString choice =
+                follows ? QStringLiteral("following") : QStringLiteral("left where it is");
+            Shown w({media()});
+            w.settings.setVideoFollows(follows);
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            const qsizetype opened = w.bridge.sent.size();
+            QTest::keyClick(w.window, Qt::Key_O);
+            QTest::keyClick(w.window, Qt::Key_J);
+            QTRY_COMPARE(w.bridge.selected(), 1);
+            const QStringList moved =
+                follows ? QStringList{"Play", "Move 1", "Wake"} : QStringList{"Play", "Move 1"};
+            QString off = notSentAlone(w, opened, moved);
+            QVERIFY2(off.isEmpty(), qPrintable(choice + ": " + off));
+            const qsizetype from = w.bridge.sent.size();
+            QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+            QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
+            QTest::keyClick(w.window, Qt::Key_1, Qt::ControlModifier);
+            QVERIFY(!w.window->property("oneByOne").toBool());
+            off = notSentAlone(w, from, {});
+            QVERIFY2(off.isEmpty(), qPrintable(choice + ": " + off));
+        }
+    }
+
+    // With the video left where it is as rows switch (Settings), a move switches nothing, and
+    // Play/Pause goes by the word it shows, which its press tells review: Play, on a video paused
+    // on another row's moment, opens the selected row's moment to play; Pause, on one that plays,
+    // only pauses it. Offscreen nothing shows, so the bar reads Play until the pane says the video
+    // plays. A double-click on a row shows it there, under this choice as under the other.
+    void withTheVideoLeftWhereItIsPlaySwitchesAndPauseOnlyPauses() {
+        // Each Open review hands the player, in order; declared before the window, whose bridge's
+        // handler writes it, so that it outlives it.
+        std::vector<subcheck_ffi::PlayerCommand::kOpen> opens;
+        Shown w({media()});
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                         [&opens](const subcheck_ffi::Event &event) {
+                             const auto *player =
+                                 std::get_if<subcheck_ffi::Event::kPlayer>(&event.get_variant());
+                             const auto *open =
+                                 player ? std::get_if<subcheck_ffi::PlayerCommand::kOpen>(
+                                              &player->v1.get_variant())
+                                        : nullptr;
+                             if (open) {
+                                 opens.push_back(*open);
+                             }
+                         });
+        w.settings.setVideoFollows(false);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QQuickItem *bar = w.item("rowBar");
+        QVERIFY(mpv && bar);
+        QQuickItem *play = Shown::item(bar, "playButton");
+        QQuickItem *word = Shown::item(bar, "playWord");
+        QVERIFY(play && word);
+        const subcheck_ffi::EntryView first = *w.bridge.findings()->at(0);
+        const subcheck_ffi::EntryView second = *w.bridge.findings()->at(1);
+
+        QTest::keyClick(w.window, Qt::Key_O);
+        QTRY_COMPARE(opens.size(), std::size_t(1));
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTest::qWait(600);
+        QCOMPARE(w.since(from), QStringList{"Move 1"});
+        QCOMPARE(opens.size(), std::size_t(1));
+        QCOMPARE(word->property("text").toString(), "Play");
+        from = w.bridge.sent.size();
+        w.click(play);
+        QCOMPARE(w.since(from), QStringList{"PlayPause Play"});
+        QTRY_COMPARE(opens.size(), std::size_t(2));
+        // The second row's line, placed as O placed the first's.
+        QVERIFY(opens[1].play);
+        QCOMPARE(opens[1].moment.file, second.file);
+        QCOMPARE(opens[1].moment.start_us - opens[0].moment.start_us,
+                 (second.at_ms - first.at_ms) * 1000);
+
+        mpv->heard(QStringLiteral("vo-configured"), true);
+        mpv->heard(QStringLiteral("pause"), false);
+        QCOMPARE(word->property("text").toString(), "Pause");
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        from = w.bridge.sent.size();
+        w.click(play);
+        QCOMPARE(w.since(from), QStringList{"PlayPause Pause"});
+        QTest::qWait(600);
+        QCOMPARE(opens.size(), std::size_t(2));
+
+        QTRY_VERIFY(w.delegate(0));
+        const QString select = selecting(w, 0);
+        from = w.bridge.sent.size();
+        QTest::mouseDClick(w.window, Qt::LeftButton, {}, w.middle(w.delegate(0)));
+        const QStringList sent = w.since(from);
+        QVERIFY2(sent.size() >= 2 && sent.first() == select && sent.last() == "Play",
+                 qPrintable(sent.join(" | ")));
     }
 
     // In One by One, a move with the video open onto a finding of another episode loads that
@@ -11425,7 +11595,7 @@ Window {
         const QString select = selecting(w, 2);
         const qsizetype from = w.bridge.sent.size();
         w.click(w.delegate(2));
-        QTRY_COMPARE(w.since(from), (QStringList{select, "Follow"}));
+        QTRY_COMPARE(w.since(from), (QStringList{select, "Wake"}));
         QTRY_COMPARE(fake.last(), "get path");
         QCOMPARE(answeredUpToTheLoad(fake, w.player, e02, e01), QString());
         QTRY_VERIFY(w.bridge.videoLoading() && loading->property("running").toBool());
@@ -11440,53 +11610,94 @@ Window {
         QTRY_COMPARE(w.rows(), 2);
     }
 
-    // The switch to One by One while an edit is open opens nothing, though the video is open: the
-    // field keeps its keys and the words typed in it, and the status line review's message. Once
-    // the edit ends, a move opens the finding it lands on.
-    void theSwitchToOneByOneDuringAnEditOpensNothing() {
+    // Keys faster than the settle open only the finding they stop on: with the video open on a
+    // fake mpv in the pane's place, J, K and J at once send their moves, then a Wake, and the
+    // player is handed one more Open, the moment O opens on the second row. The fake is made first,
+    // as the window's end stops it.
+    void quickKeysOpenOnlyTheFindingTheyStopOn() {
+        FakeMpv fake;
+        // Declared before the window, whose bridge's handler writes it, so that it outlives it.
+        std::vector<subcheck_ffi::Moment> opens;
         Shown w({media()});
+        recordOpens(w, opens);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QVERIFY(mpv);
+        w.player.attach(&fake);
+        w.player.ready();
+        const QString e01 = QString::fromStdString(w.bridge.findings()->at(0)->file);
+        QTest::keyClick(w.window, Qt::Key_O);
+        QTRY_COMPARE(fake.last(), "get path");
+        QCOMPARE(answeredUpToTheLoad(fake, w.player, e01), QString());
+        w.player.restarted();
+        mpv->heard(QStringLiteral("vo-configured"), true);
+        QTRY_VERIFY(!w.bridge.videoLoading());
+        QCOMPARE(opens.size(), std::size_t(1));
+
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTest::keyClick(w.window, Qt::Key_K);
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(opens.size(), std::size_t(2));
+        untilReviewQuiet(w);
+        // More than one Wake is allowed: review takes one for a time a later key put off as
+        // nothing.
+        QCOMPARE(withoutWakes(w.since(from)), (QStringList{"Move 1", "Move -1", "Move 1"}));
+        QCOMPARE(w.last(), "Wake");
+        QCOMPARE(opens.size(), std::size_t(2));
+        QCOMPARE(w.bridge.selected(), 1);
+        QCOMPARE(notOnTheSelected(w, opens), QString());
+    }
+
+    // A move, and then an edit opened before the selection has rested, hold the video while the
+    // edit is open, its field with the keys and the words typed in it: the player is handed no
+    // Open. Once the edit ends, the video catches up: review asks to be woken, and the player is
+    // handed the moment O opens on the row the move landed on.
+    void aMoveThenAnEditHoldsTheVideoUntilTheEditEnds() {
+        // Declared before the window, whose bridge's handler writes it, so that it outlives it.
+        std::vector<subcheck_ffi::Moment> opens;
+        Shown w({media()});
+        recordOpens(w, opens);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *field = inEdit(w, "editField");
-        QQuickItem *save = w.item("saveButton");
-        QVERIFY(field && save);
+        QVERIFY(field);
         QTest::keyClick(w.window, Qt::Key_O);
         QCOMPARE(w.last(), "Play");
+        QTRY_COMPARE(opens.size(), std::size_t(1));
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_J);
         QTest::keyClick(w.window, Qt::Key_E);
         QTRY_VERIFY(field->hasActiveFocus());
-        field->setProperty("text", QString());
-        w.click(save);
-        QTRY_COMPARE(w.bridge.statusLine(), "The wording cannot be empty");
-        for (const char key : {'k', 'e', 'p', 't'}) {
-            QTest::keyClick(w.window, key);
-        }
-        QCOMPARE(field->property("text").toString(), "kept");
-
-        qsizetype from = w.bridge.sent.size();
-        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
-        QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
-        QTest::qWait(300);
-        QCOMPARE(w.since(from), QStringList());
+        typeIn(w, "kept");
+        QTest::qWait(600);
+        // A Wake that went out before review had the Edit is taken as nothing under the edit.
+        QCOMPARE(withoutWakes(w.since(from)), (QStringList{"Move 1", "Edit"}));
+        QCOMPARE(opens.size(), std::size_t(1));
         QVERIFY(w.bridge.editing());
+        QCOMPARE(w.bridge.selected(), 1);
         QVERIFY(field->isVisible());
         QVERIFY(field->hasActiveFocus());
-        QCOMPARE(field->property("text").toString(), "kept");
-        QCOMPARE(w.bridge.statusLine(), "The wording cannot be empty");
+        QVERIFY2(field->property("text").toString().endsWith("kept"),
+                 qPrintable(field->property("text").toString()));
 
         QTest::keyClick(w.window, Qt::Key_Escape);
-        QTRY_VERIFY(!w.bridge.editing());
-        from = w.bridge.sent.size();
-        QTest::keyClick(w.window, Qt::Key_J);
-        const QString off = notSentAlone(w, from, {"Move 1", "Follow"});
-        QVERIFY2(off.isEmpty(), qPrintable(off));
-        QCOMPARE(w.bridge.selected(), 1);
+        QCOMPARE(withoutWakes(w.since(from)), (QStringList{"Move 1", "Edit", "CancelEdit"}));
+        QTRY_COMPARE(w.last(), "Wake");
+        QTRY_COMPARE(opens.size(), std::size_t(2));
+        untilReviewQuiet(w);
+        QCOMPARE(opens.size(), std::size_t(2));
+        QVERIFY(!w.bridge.editing());
+        QCOMPARE(notOnTheSelected(w, opens), QString());
     }
 
     // In One by One, keys pressed faster than review answers them leave the video on the finding
     // selected, or closed: A then O, where review takes the Play as the A's write is under way and
     // moves on as it lands, follows that move, or opens where the write has moved it; O, J and E,
-    // the J's Follow sent with review's answer to the J, opens J's finding though the edit opens
+    // the J's Wake sent once the selection has rested, opens J's finding though the edit opens
     // after it; and O, then Close Video before the O's Open, then O with nothing in the list,
     // which opens nothing, leave the video closed, a move a move alone. The decision is taken
     // back, so that the run is left as found.
@@ -11501,46 +11712,12 @@ Window {
         QObject *heading = w.find("heading");
         QQuickItem *field = inEdit(w, "editField");
         QVERIFY(accept && heading && field);
-        connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
-                [&opens](const subcheck_ffi::Event &event) {
-                    const auto *player =
-                        std::get_if<subcheck_ffi::Event::kPlayer>(&event.get_variant());
-                    const auto *open = player ? std::get_if<subcheck_ffi::PlayerCommand::kOpen>(
-                                                    &player->v1.get_variant())
-                                              : nullptr;
-                    if (open) {
-                        opens.push_back(open->moment);
-                    }
-                });
-        // What keeps the last Open handed to the player, once review has gone quiet, from being the
-        // moment O opens on the finding selected, said; nothing once it is. O's own Open is waited
-        // for, and compared.
-        const auto onTheSelected = [&w, &opens] {
-            untilReviewQuiet(w);
-            if (opens.empty()) {
-                return QStringLiteral("no Open was handed over");
-            }
-            const subcheck_ffi::Moment shown = opens.back();
-            const std::size_t before = opens.size();
-            QTest::keyClick(w.window, Qt::Key_O);
-            if (!QTest::qWaitFor([&opens, before] { return opens.size() > before; })) {
-                return QStringLiteral("O opened nothing");
-            }
-            const subcheck_ffi::Moment &own = opens.back();
-            if (shown.file == own.file && shown.start_us == own.start_us) {
-                return QString();
-            }
-            return QStringLiteral("the video is at %1 µs of %2; O opens %3 µs of %4")
-                .arg(shown.start_us)
-                .arg(QString::fromStdString(shown.file))
-                .arg(own.start_us)
-                .arg(QString::fromStdString(own.file));
-        };
+        recordOpens(w, opens);
         QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
         QTRY_VERIFY2(notInOneByOne(w).isEmpty(), qPrintable(notInOneByOne(w)));
 
-        // Review's Follow goes out once review has moved on, should it take the Play first; or the
-        // Play opens the finding the write has moved to.
+        // Review's Wake goes out once the selection the write moved on to has rested, should it
+        // take the Play first; or the Play opens the finding the write has moved to.
         QTRY_VERIFY(accept->property("enabled").toBool());
         qsizetype from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_A);
@@ -11548,10 +11725,10 @@ Window {
         untilReviewQuiet(w);
         QCOMPARE(w.bridge.selected(), 1);
         const QStringList quick = w.since(from);
-        QVERIFY2(quick == (QStringList{"Accept", "Play", "Follow"}) ||
+        QVERIFY2(quick == (QStringList{"Accept", "Play", "Wake"}) ||
                      quick == (QStringList{"Accept", "Play"}),
                  qPrintable(quick.join(" | ")));
-        QCOMPARE(onTheSelected(), QString());
+        QCOMPARE(notOnTheSelected(w, opens), QString());
         QTest::keyClick(w.window, Qt::Key_U);
         QTRY_COMPARE(w.decision(0), "To review");
         QTRY_COMPARE(w.bridge.selected(), 0);
@@ -11561,14 +11738,14 @@ Window {
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_O);
         QTest::keyClick(w.window, Qt::Key_J);
-        QString off = notSentAlone(w, from, {"Play", "Move 1", "Follow"});
+        QString off = notSentAlone(w, from, {"Play", "Move 1", "Wake"});
         QVERIFY2(off.isEmpty(), qPrintable(off));
         QTest::keyClick(w.window, Qt::Key_E);
         QTRY_VERIFY(field->hasActiveFocus());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!w.bridge.editing());
         QCOMPARE(w.bridge.selected(), 1);
-        QCOMPARE(onTheSelected(), QString());
+        QCOMPARE(notOnTheSelected(w, opens), QString());
 
         QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
         untilReviewQuiet(w);
@@ -11649,7 +11826,7 @@ Window {
         const QString decided = w.bridge.statusLine();
         QCOMPARE(lands(), QString());
         QCOMPARE(w.bridge.statusLine(), decided);
-        QCOMPARE(w.since(from), (QStringList{"Accept", "Follow"}));
+        QCOMPARE(w.since(from), (QStringList{"Accept", "Wake"}));
         QCOMPARE(w.bridge.selected(), 1);
 
         from = w.bridge.sent.size();
@@ -11659,7 +11836,7 @@ Window {
         const QString undone = w.bridge.statusLine();
         QCOMPARE(lands(), QString());
         QCOMPARE(w.bridge.statusLine(), undone);
-        QCOMPARE(w.since(from), (QStringList{"Undo", "Follow"}));
+        QCOMPARE(w.since(from), (QStringList{"Undo", "Wake"}));
         QCOMPARE(w.bridge.selected(), 0);
         QCOMPARE(w.decision(0), "To review");
 
@@ -11672,10 +11849,14 @@ Window {
     }
 
     // In One by One under To Review, the last decision empties the list: review selects nothing,
-    // the row under the line hides with the finding, and nothing is opened. Both decisions are
-    // taken back, so that the run is left as found.
+    // the row under the line hides with the finding, and nothing is opened, though review asks to
+    // be woken as the selection's moment goes. Both decisions are taken back, so that the run is
+    // left as found.
     void theLastDecisionUnderToReviewOpensNothing() {
+        // Declared before the window, whose bridge's handler writes it, so that it outlives it.
+        std::vector<subcheck_ffi::Moment> opens;
         Shown w({media()});
+        recordOpens(w, opens);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QObject *heading = w.find("heading");
@@ -11691,18 +11872,21 @@ Window {
         QTRY_VERIFY(accept->property("enabled").toBool());
         qsizetype from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_A);
-        const QString off = notSentAlone(w, from, {"Accept", "Follow"});
+        const QString off = notSentAlone(w, from, {"Accept", "Wake"});
         QVERIFY2(off.isEmpty(), qPrintable(off));
         QCOMPARE(w.rows(), 1);
         QTRY_VERIFY(accept->property("enabled").toBool());
+        untilReviewQuiet(w);
+        const std::size_t opened = opens.size();
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_A);
         QTRY_COMPARE(w.rows(), 0);
         QTRY_VERIFY(!steps->isVisible());
         QCOMPARE(w.bridge.selected(), -1);
-        QTest::qWait(300);
-        QCOMPARE(w.since(from), QStringList{"Accept"});
-        QCOMPARE(w.last(), "Accept");
+        QTRY_COMPARE(w.since(from), (QStringList{"Accept", "Wake"}));
+        untilReviewQuiet(w);
+        QCOMPARE(w.since(from), (QStringList{"Accept", "Wake"}));
+        QCOMPARE(opens.size(), opened);
 
         QTest::keyClick(w.window, Qt::Key_U);
         QTRY_COMPARE(w.rows(), 1);
@@ -11712,6 +11896,7 @@ Window {
             QTest::keyClick(w.window, Qt::Key_F);
             QTRY_COMPARE(heading->property("text").toString(), after);
         }
+        untilReviewQuiet(w);
         QTest::keyClick(w.window, Qt::Key_O, Qt::ShiftModifier);
         QCOMPARE(w.last(), "ClosePlayer");
         QTRY_COMPARE(w.decision(0), "To review");
@@ -13625,8 +13810,8 @@ Window {
         QCOMPARE(sw->transientParent(), w.window);
         QCOMPARE(sw->modality(), Qt::ApplicationModal);
         QVERIFY(!sw->isVisible());
-        // No footer, and no button shown but the palettes' and Use the System Size: its sample's
-        // blocks, which never edit, keep their edit's buttons hidden.
+        // No footer, and no button shown but the radio buttons and Use the System Size: its
+        // sample's blocks, which never edit, keep their edit's buttons hidden.
         QVERIFY(!sw->property("footer").value<QQuickItem *>());
         QStringList buttons;
         const std::function<void(QQuickItem *)> gather = [&buttons, &gather](QQuickItem *in) {
@@ -13979,12 +14164,205 @@ Window {
         QVERIFY(says(list, 40));
     }
 
+    // Settings' last section, Video, sits under Use the System Size: a line between it and Text
+    // Size, as between Colours and Text Size; its heading, bold and as large as the others; and
+    // the label Switching Rows beside its two choices, which each say what they do.
+    void theVideoSectionSitsUnderTextSizeWithItsTwoChoices() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickWindow *sw = w.settingsWindow();
+        QVERIFY(sw);
+        QVERIFY(QMetaObject::invokeMethod(w.find("settings"), "trigger"));
+        QTRY_VERIFY(sw->isVisible());
+        QList<QQuickItem *> column;
+        for (const char *name :
+             {"systemSize", "videoSeparator", "videoHeading", "followsOn", "followsOff"}) {
+            QQuickItem *each = w.settingsItem(name);
+            QVERIFY2(each, name);
+            column << each;
+        }
+        QQuickItem *heading = w.settingsItem("videoHeading");
+        QQuickItem *label = w.settingsItem("switchingLabel");
+        QQuickItem *on = w.settingsItem("followsOn");
+        QQuickItem *off = w.settingsItem("followsOff");
+        QVERIFY(label);
+        // Each item that starts above the bottom of the one before it, by its name.
+        const auto outOfOrder = [&column] {
+            QStringList over;
+            for (qsizetype at = 1; at < column.size(); ++at) {
+                const QQuickItem *upper = column[at - 1];
+                const QQuickItem *lower = column[at];
+                if (lower->mapToScene(QPointF(0, 0)).y() <
+                    upper->mapToScene(QPointF(0, upper->height())).y() - 0.5) {
+                    over << lower->objectName();
+                }
+            }
+            return over;
+        };
+        QTRY_COMPARE(outOfOrder(), QStringList());
+        QCOMPARE(heading->property("text").toString(), "Video");
+        const QFont headingFont = heading->property("font").value<QFont>();
+        QVERIFY(headingFont.bold());
+        QCOMPARE(headingFont.pointSizeF(), sw->property("font").value<QFont>().pointSizeF() + 2);
+        QCOMPARE(label->property("text").toString(), "Switching rows:");
+        QCOMPARE(on->property("text").toString(), "Switches the video");
+        QCOMPARE(off->property("text").toString(),
+                 "Leaves it; double-click a row to show it there");
+        const qreal labelEnd = label->mapToScene(QPointF(label->width(), 0)).x();
+        for (QQuickItem *choice : {on, off}) {
+            QVERIFY2(labelEnd <= choice->mapToScene(QPointF(0, 0)).x() + 0.5,
+                     qPrintable(choice->objectName()));
+        }
+    }
+
+    // A Video choice applies at once and is kept, as each of Settings' choices is: kept off,
+    // Settings opens on Leaves It; a click on Switches the Video sets it on, the palette as it
+    // was, and opened again Settings shows it on.
+    void theVideoChoiceAppliesAtOnceAndIsKept() {
+        QTemporaryDir kept;
+        QVERIFY(kept.isValid());
+        const QString file = kept.filePath("subcheck-qt.conf");
+        QSettings(file, QSettings::IniFormat).setValue("video/follows", false);
+        Shown w({media()}, kept.path());
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QObject *open = w.find("settings");
+        QVERIFY(open);
+        QQuickWindow *sw = w.settingsWindow();
+        QVERIFY(sw);
+        QVERIFY(QMetaObject::invokeMethod(open, "trigger"));
+        QTRY_VERIFY(sw->isVisible());
+        QQuickItem *on = w.settingsItem("followsOn");
+        QQuickItem *off = w.settingsItem("followsOff");
+        QVERIFY(on && off);
+        QVERIFY(off->property("checked").toBool());
+        QVERIFY(!on->property("checked").toBool());
+        w.click(sw, on);
+        QVERIFY(w.settings.videoFollows());
+        QCOMPARE(QSettings(file, QSettings::IniFormat).value("video/follows").toString(), "true");
+        QVERIFY(on->property("checked").toBool());
+        QVERIFY(!off->property("checked").toBool());
+        QVERIFY(w.settingsItem("colours0")->property("checked").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), sw);
+        QTest::keyClick(sw, Qt::Key_Escape);
+        QTRY_VERIFY(!sw->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(open, "trigger"));
+        QTRY_VERIFY(sw->isVisible());
+        QVERIFY(on->property("checked").toBool());
+        QVERIFY(!off->property("checked").toBool());
+    }
+
+    // The Video choices take the keys as the palettes do. Settings still opens with the palette's
+    // radio button holding them; Tab from Use the System Size gives them to a choice; and there
+    // the arrows choose, Up and Left the first and Down and Right the second, stopping at the
+    // ends, each choice kept at once and the keys following it.
+    void theVideoChoicesTakeTheKeysAndTheArrows() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickWindow *sw = w.settingsWindow();
+        QVERIFY(sw);
+        QVERIFY(QMetaObject::invokeMethod(w.find("settings"), "trigger"));
+        QTRY_VERIFY(sw->isVisible());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), sw);
+        QTRY_COMPARE(sw->activeFocusItem(), w.settingsItem("colours0"));
+        QQuickItem *system = w.settingsItem("systemSize");
+        QQuickItem *on = w.settingsItem("followsOn");
+        QQuickItem *off = w.settingsItem("followsOff");
+        QVERIFY(system && on && off);
+        QVERIFY(QMetaObject::invokeMethod(system, "forceActiveFocus"));
+        QTRY_COMPARE(sw->activeFocusItem(), system);
+        QTest::keyClick(sw, Qt::Key_Tab);
+        QTRY_VERIFY(sw->activeFocusItem() == on || sw->activeFocusItem() == off);
+        QVERIFY(w.settings.videoFollows());
+        const QString file = w.own.filePath("subcheck-qt.conf");
+        for (const auto &[key, follows] :
+             {std::pair(Qt::Key_Down, false), std::pair(Qt::Key_Down, false),
+              std::pair(Qt::Key_Up, true), std::pair(Qt::Key_Right, false),
+              std::pair(Qt::Key_Right, false), std::pair(Qt::Key_Left, true),
+              std::pair(Qt::Key_Left, true)}) {
+            const QString pressed = QKeySequence(key).toString();
+            QTest::keyClick(sw, key);
+            QQuickItem *chosen = follows ? on : off;
+            QVERIFY2(w.settings.videoFollows() == follows, qPrintable(pressed));
+            QCOMPARE(QSettings(file, QSettings::IniFormat).value("video/follows").toString(),
+                     follows ? "true" : "false");
+            QVERIFY2(chosen->property("checked").toBool(), qPrintable(pressed));
+            QCOMPARE(sw->activeFocusItem(), chosen);
+        }
+        QCOMPARE(w.settings.colours(), "default");
+    }
+
+    // Settings' Video choice reaches review as it is made: a click on either choice, and each arrow
+    // that changes it, is sent at once, alone. Turned on while the video is open on another row
+    // than the selection, the video comes to the selection: review asks to be woken at once, and
+    // the player is handed the moment O opens on the selected row.
+    void aVideoChoiceInSettingsReachesReviewAtOnce() {
+        // Declared before the window, whose bridge's handler writes it, so that it outlives it.
+        std::vector<subcheck_ffi::Moment> opens;
+        Shown w({media()});
+        recordOpens(w, opens);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QObject *open = w.find("settings");
+        QQuickWindow *sw = w.settingsWindow();
+        QVERIFY(open && sw);
+        QVERIFY(QMetaObject::invokeMethod(open, "trigger"));
+        QTRY_VERIFY(sw->isVisible());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), sw);
+        QQuickItem *on = w.settingsItem("followsOn");
+        QQuickItem *off = w.settingsItem("followsOff");
+        QVERIFY(on && off);
+        qsizetype from = w.bridge.sent.size();
+        w.click(sw, off);
+        QCOMPARE(w.since(from), QStringList{"SetFollowing off"});
+        w.click(sw, on);
+        QCOMPARE(w.since(from), (QStringList{"SetFollowing off", "SetFollowing on"}));
+        QVERIFY(QMetaObject::invokeMethod(on, "forceActiveFocus"));
+        QTRY_COMPARE(sw->activeFocusItem(), on);
+        from = w.bridge.sent.size();
+        QTest::keyClick(sw, Qt::Key_Down);
+        QCOMPARE(w.since(from), QStringList{"SetFollowing off"});
+        QTest::keyClick(sw, Qt::Key_Up);
+        QCOMPARE(w.since(from), (QStringList{"SetFollowing off", "SetFollowing on"}));
+
+        // Chosen off, the video stays on the first row as the selection moves on.
+        w.click(sw, off);
+        QTest::keyClick(sw, Qt::Key_Escape);
+        QTRY_VERIFY(!sw->isVisible());
+        // The window manager gives the keys back to the window Settings was over, which offscreen
+        // has none to do.
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O);
+        QTRY_COMPARE(opens.size(), std::size_t(1));
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        const QString left = notSentAlone(w, from, {"Play", "Move 1"});
+        QVERIFY2(left.isEmpty(), qPrintable(left));
+
+        QVERIFY(QMetaObject::invokeMethod(open, "trigger"));
+        QTRY_VERIFY(sw->isVisible());
+        from = w.bridge.sent.size();
+        w.click(sw, on);
+        QTRY_COMPARE(w.since(from), (QStringList{"SetFollowing on", "Wake"}));
+        QTRY_COMPARE(opens.size(), std::size_t(2));
+        QTRY_COMPARE(QGuiApplication::focusWindow(), sw);
+        QTest::keyClick(sw, Qt::Key_Escape);
+        QTRY_VERIFY(!sw->isVisible());
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QCOMPARE(notOnTheSelected(w, opens), QString());
+    }
+
     // Every setting is in reach at the largest sizes, on a screen shorter than Settings at 24 pt.
     // Raised to 24 pt while Settings is open, its window grows at once, so that no palette's name,
     // size or button is cut short or reaches past its edge, but grows no taller than four fifths
-    // of the screen: what that has no room for scrolls into view, Use the System Size the last of
-    // it. Closed and opened again, it opens at that size. At each size all of it shows, or its
-    // window is as tall as it is allowed.
+    // of the screen: what that has no room for scrolls into view, the Video section's last choice
+    // the last of it. Closed and opened again, it opens at that size. At each size all of it
+    // shows, or its window is as tall as it is allowed.
     void everySettingIsInReachAtTheLargestSizes() {
         Shown w({media()});
         const auto restore = qScopeGuard([&w] { w.settings.useSystemTextSizes(); });
@@ -14012,8 +14390,9 @@ Window {
         // The settings cut short or reaching past the window's right edge, each by its name.
         const auto cut = [&w, sw] {
             QStringList off;
-            for (const char *name : {"colours0", "colours1", "colours2", "colours3", "colours4",
-                                     "windowSize", "listSize", "detailsSize", "systemSize"}) {
+            for (const char *name :
+                 {"colours0", "colours1", "colours2", "colours3", "colours4", "windowSize",
+                  "listSize", "detailsSize", "systemSize", "followsOn", "followsOff"}) {
                 QQuickItem *setting = w.settingsItem(name);
                 if (!setting) {
                     off << QStringLiteral("no %1").arg(name);
@@ -14059,7 +14438,7 @@ Window {
         auto *view = scroll->property("contentItem").value<QQuickItem *>();
         QVERIFY(view);
         view->setProperty("contentY", contentHeight - scroll->height());
-        QTRY_VERIFY(inView(w.settingsItem("systemSize")));
+        QTRY_VERIFY(inView(w.settingsItem("followsOff")));
         QTRY_COMPARE(QGuiApplication::focusWindow(), sw);
         QTest::keyClick(sw, Qt::Key_Escape);
         QTRY_VERIFY(!sw->isVisible());
@@ -14096,7 +14475,8 @@ Window {
     }
 
     // Settings' labels sit level with the first line of what they name, whatever the sizes of the
-    // two: Palette with the first palette's name, Sample with the sample's first line.
+    // two: Palette with the first palette's name, Sample with the sample's first line, Switching
+    // Rows with the first choice's words.
     void settingsLabelsAreLevelWithWhatTheyName() {
         Shown w({media()});
         const auto restore = qScopeGuard([&w] { w.settings.useSystemTextSizes(); });
@@ -14110,13 +14490,15 @@ Window {
             return of->mapToScene(QPointF(0, of->baselineOffset())).y();
         };
         // How far each label's baseline is from that of the first line of what it names, by the
-        // label's name: the first palette's, and the sample's label, the first line in it.
+        // label's name: the first palette's, the sample's label, the first line in it, and the
+        // first choice's.
         const auto off = [&w, &baseline] {
             QStringList apart;
             QQuickItem *sample = w.settingsItem("sampleNow");
             const std::vector<std::pair<const char *, QQuickItem *>> pairs = {
                 {"paletteLabel", w.settingsItem("colours0")},
-                {"sampleLabel", sample ? Shown::item(sample, "blockLabel") : nullptr}};
+                {"sampleLabel", sample ? Shown::item(sample, "blockLabel") : nullptr},
+                {"switchingLabel", w.settingsItem("followsOn")}};
             for (const auto &[label, named] : pairs) {
                 QQuickItem *beside = w.settingsItem(label);
                 if (!beside || !named) {
@@ -14174,7 +14556,8 @@ Window {
     }
 
     // What Settings chooses is there when the next window over the same settings starts: its rows
-    // are drawn in the kept palette and at the kept list size.
+    // are drawn in the kept palette and at the kept list size, Settings shows the Video choice
+    // kept, and review is told it as it starts, before anything else.
     void whatSettingsChoosesIsThereAtTheNextStart() {
         const auto restore = qScopeGuard([] { useColours(Colours::Default); });
         QTemporaryDir kept;
@@ -14185,6 +14568,7 @@ Window {
             QTRY_COMPARE(w.rows(), 2);
             w.settings.setColours(QStringLiteral("protan"));
             w.settings.setListTextSize(14);
+            w.settings.setVideoFollows(false);
         }
         // The palette drawn with is the process's, and outlives the window: put back to the
         // default, only the kept file can bring Protan back.
@@ -14198,6 +14582,11 @@ Window {
         QCOMPARE(Shown::item(row, "rowState")->property("color").value<QColor>(),
                  tones(Colours::Protan, dark()).pending);
         QCOMPARE(Shown::item(row, "rowLine")->property("font").value<QFont>().pointSizeF(), 14.0);
+        QVERIFY(!w.settings.videoFollows());
+        QQuickItem *off = w.settingsItem("followsOff");
+        QVERIFY(off);
+        QVERIFY(off->property("checked").toBool());
+        QCOMPARE(w.bridge.sent.value(0), "SetFollowing off");
     }
 
     // Unset, a part's size is the platform's, which follows the desktop's font as it changes.

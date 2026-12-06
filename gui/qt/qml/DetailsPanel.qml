@@ -35,11 +35,9 @@ Control {
     // The video's place, which nothing here fills: the window puts the video there, in a window of
     // its own or in its own scene, so that the video can leave the panel.
     property alias videoSlot: slot
-    // For the row's control bar, from the window. As mpv says, by way of the video's pane: whether
-    // a file shows, whether it is paused, and where the video is. And as the window decides:
-    // whether the video can go out and come back, and whether the window's keys reach review.
-    property bool videoShowing
-    property bool videoPaused
+    // For the row's control bar, from the window. As mpv says, by way of the video's pane: where
+    // the video is. And as the window decides: whether the video can go out and come back, and
+    // whether the window's keys reach review.
     property string videoClock
     property bool canPopOut
     property bool keysToReview
@@ -400,8 +398,6 @@ Control {
                     bottomPadding: 0
                     visible: decisions.barShown
                     bridge: panel.bridge
-                    // Nothing plays while nothing shows.
-                    paused: !panel.videoShowing || panel.videoPaused
                     clock: panel.videoClock
                     // Never whether the video is out: the bar shows only while the video is in, and
                     // hidden, a Pop Out that read Pop In would change the bar's widths, which the

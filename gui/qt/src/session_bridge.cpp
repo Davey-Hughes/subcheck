@@ -6,10 +6,13 @@
 #include "words.h"
 
 #include <QClipboard>
+#include <QDateTime>
 #include <QGuiApplication>
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
+#include <limits>
 #include <utility>
 #include <variant>
 
@@ -33,6 +36,13 @@ bool sameEntry(const std::optional<EntryKey> &a, const std::optional<EntryKey> &
     }
     return std::get<EntryKey::kMember>(a->get_variant()).v1 ==
            std::get<EntryKey::kMember>(b->get_variant()).v1;
+}
+
+// What is left until `at`, in whole ms since the Unix epoch, on the clock review reads: none once
+// it has passed, and at most what a timer can wait, as a clock set back can put `at` far off.
+int msUntil(int64_t at) {
+    const qint64 left = at - QDateTime::currentMSecsSinceEpoch();
+    return static_cast<int>(std::clamp<qint64>(left, 0, std::numeric_limits<int>::max()));
 }
 
 // The Settings window's sample: a word taken out and a longer one put in, as a typo's fix is.
@@ -82,6 +92,10 @@ SessionBridge::SessionBridge(std::vector<std::string> selector, PlayerPort &play
     quitWait.setSingleShot(true);
     quitWait.setInterval(wait);
     connect(&quitWait, &QTimer::timeout, this, &SessionBridge::giveUp);
+    // Precise, as a coarse timer may end early, which only sets it again for the rest.
+    wake.setTimerType(Qt::PreciseTimer);
+    wake.setSingleShot(true);
+    connect(&wake, &QTimer::timeout, this, &SessionBridge::wakeReview);
     example.show(sampleFinding());
 }
 
@@ -108,6 +122,7 @@ void SessionBridge::start() {
     if (!session) {
         return;
     }
+    wokeFor.reset();
     relay = std::make_shared<Relay>();
     relay->to = this;
     // The pump reads a session it holds itself, never the bridge's, which letGo lets go of, and
@@ -132,6 +147,8 @@ void SessionBridge::start() {
         }
     }));
     pump->start();
+    // Review's first action: whether the video follows, which review has not been told.
+    send(Action(Action::kSetFollowing{follows}));
 }
 
 void SessionBridge::setLaunchNote(const QString &note) { launchNote = note; }
@@ -272,6 +289,21 @@ bool SessionBridge::opensPlaying() const {
     return held || port.landsPlaying();
 }
 
+bool SessionBridge::videoPaused() const { return videoIsPaused; }
+
+void SessionBridge::setVideoPaused(bool paused) {
+    if (paused == videoIsPaused) {
+        return;
+    }
+    videoIsPaused = paused;
+    emit videoPausedChanged();
+    noteWait();
+}
+
+bool SessionBridge::showsPlay() const {
+    return videoWaits() ? videoIsPaused && !opensPlaying() : videoIsPaused;
+}
+
 bool SessionBridge::canPlayPause() const { return !showsQuietEpisode() || summary.video_open; }
 
 QString SessionBridge::videoLabel() const { return videoName; }
@@ -284,7 +316,10 @@ void SessionBridge::setFollowing(bool on) {
     }
     follows = on;
     emit followingChanged();
-    follow();
+    // Before the session opens, start() tells review.
+    if (session) {
+        sendOwn(Action(Action::kSetFollowing{on}));
+    }
 }
 
 void SessionBridge::select(int row) {
@@ -357,12 +392,12 @@ bool SessionBridge::findNext(const QString &words, bool back) {
         return false;
     }
     select(row);
-    found = Found{*key, asked};
+    found = Found{*key, asked, asked};
     return true;
 }
 
 int SessionBridge::findFrom() const {
-    if (found && found->at == asked && summary.answered < found->at) {
+    if (found && found->at == asked && summary.answered < found->selectAt) {
         for (int row = 0; row < list.rowCount(); ++row) {
             if (sameEntry(list.keyAt(row), found->key)) {
                 return row;
@@ -374,28 +409,11 @@ int SessionBridge::findFrom() const {
 
 void SessionBridge::play() { send(Action(Action::kPlay{})); }
 
-void SessionBridge::closePlayer() {
-    send(Action(Action::kClosePlayer{}));
-    closeAt = asked;
-}
-
-void SessionBridge::follow() {
-    if (follows && videoOn() && summary.selected && !summary.question && !summary.edit &&
-        !showsQuietEpisode() && !quitting) {
-        send(Action(Action::kFollow{}));
-    }
-}
-
-bool SessionBridge::videoOn() const {
-    if (summary.answered < closeAt || (summary.answered == closeAt && closedAt < closeAt)) {
-        return false;
-    }
-    return (session && (summary.stamping || openFollows)) || port.hasVideo();
-}
+void SessionBridge::closePlayer() { send(Action(Action::kClosePlayer{})); }
 
 void SessionBridge::pause() {
     if (canPlayPause()) {
-        playback(Playback(Playback::kPause{}));
+        send(Action(Action::kPlayPause{showsPlay(), !showsQuietEpisode()}));
     }
 }
 
@@ -532,6 +550,8 @@ void SessionBridge::changed(const Event::kChanged &change) {
     openFollows = summary.open_follows;
     if (summary.stamping) {
         heldForOpen = summary.held;
+    } else if (!openFollows) {
+        heldForOpen = false;
     }
     noteWait();
     shows.show(summary);
@@ -555,11 +575,7 @@ void SessionBridge::changed(const Event::kChanged &change) {
     if (shown) {
         emit episodeShown();
     }
-    // Last, once the change has settled a greyed episode's view, so that a move that ends the
-    // view's log opens the finding it lands on, and once the window has heard all of the change.
-    if (moved) {
-        follow();
-    }
+    setWake();
 }
 
 void SessionBridge::answered(uint64_t count) {
@@ -573,6 +589,8 @@ void SessionBridge::answered(uint64_t count) {
         if (view.shown) {
             emit episodeShown();
         }
+        // The wake waits out a greyed episode's view, so the view's end sets it again.
+        setWake();
     }
     if (answersEdit()) {
         emit editAnswered();
@@ -683,8 +701,6 @@ void SessionBridge::handOver(const PlayerCommand &command) {
         videoClosed = false;
     } else if (std::holds_alternative<PlayerCommand::kClose>(command.get_variant())) {
         videoClosed = true;
-        // Review hands a command over straight after its answer to the action it came of.
-        closedAt = summary.answered;
         nameVideo(QString());
     }
     port.run(command);
@@ -696,6 +712,26 @@ void SessionBridge::nameVideo(const QString &name) {
         videoName = name;
         emit videoLabelChanged();
     }
+}
+
+void SessionBridge::setWake() {
+    if (summary.wake_ms && summary.wake_ms != wokeFor) {
+        wake.start(msUntil(*summary.wake_ms));
+    } else {
+        wake.stop();
+    }
+}
+
+void SessionBridge::wakeReview() {
+    if (!summary.wake_ms || quitting || showsQuietEpisode()) {
+        return;
+    }
+    if (const int left = msUntil(*summary.wake_ms); left > 0) {
+        wake.start(left);
+        return;
+    }
+    wokeFor = summary.wake_ms;
+    sendOwn(Action(Action::kWake{}));
 }
 
 bool SessionBridge::waitingForVideo() const {
@@ -711,6 +747,10 @@ void SessionBridge::noteWait() {
     if (opensPlaying() != saidOpensPlaying) {
         saidOpensPlaying = !saidOpensPlaying;
         emit opensPlayingChanged();
+    }
+    if (showsPlay() != saidShowsPlay) {
+        saidShowsPlay = !saidShowsPlay;
+        emit showsPlayChanged();
     }
 }
 
@@ -733,6 +773,14 @@ void SessionBridge::send(Action action) {
     if (session) {
         ++asked;
         guarded([&] { session->send(std::move(action)); });
+    }
+}
+
+void SessionBridge::sendOwn(Action action) {
+    const bool findIsLast = found && found->at == asked;
+    send(std::move(action));
+    if (findIsLast) {
+        found->at = asked;
     }
 }
 
@@ -779,6 +827,8 @@ void SessionBridge::reveal(const QString &file) { revealFile(file, platformRevea
 // a close that threw.
 std::optional<Event::kEnded> SessionBridge::letGo() {
     quitWait.stop();
+    wake.stop();
+    wokeFor.reset();
     port.release();
     if (!session) {
         return std::nullopt;

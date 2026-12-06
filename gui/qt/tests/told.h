@@ -78,8 +78,22 @@ inline QString told(const subcheck_ffi::Action &action) {
                 return a.dry_run ? QStringLiteral("Apply dry") : QStringLiteral("Apply");
             },
             [](const Action::kPlay &) { return QStringLiteral("Play"); },
-            [](const Action::kFollow &) { return QStringLiteral("Follow"); },
+            [](const Action::kSetFollowing &a) {
+                return a.on ? QStringLiteral("SetFollowing on")
+                            : QStringLiteral("SetFollowing off");
+            },
+            [](const Action::kWake &) { return QStringLiteral("Wake"); },
             [](const Action::kClosePlayer &) { return QStringLiteral("ClosePlayer"); },
+            [](const Action::kPlayPause &a) {
+                QString words = QStringLiteral("PlayPause");
+                if (a.shows_play) {
+                    words += *a.shows_play ? QStringLiteral(" Play") : QStringLiteral(" Pause");
+                }
+                if (!a.may_open) {
+                    words += QStringLiteral(", may not open");
+                }
+                return words;
+            },
             [](const Action::kPlayback &a) {
                 return std::visit(
                     Overloaded{

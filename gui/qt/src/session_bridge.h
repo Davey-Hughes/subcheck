@@ -90,10 +90,18 @@ class SessionBridge : public QObject {
     // the arc's delay; and while it does, whether the video will land playing: playing if review
     // holds a Space for it while its file's check waits, and so on until the player has the Open
     // that follows the check, or if the Opens the player still runs leave mpv playing, as that Open
-    // reads mpv after them; then as the player says (PlayerPort::landsPlaying). Play/Pause says
+    // reads mpv after them; then as the player says (PlayerPort::landsPlaying). showsPlay says
     // from these what a click does to how the video lands.
     Q_PROPERTY(bool videoWaits READ videoWaits NOTIFY videoWaitsChanged)
     Q_PROPERTY(bool opensPlaying READ opensPlaying NOTIFY opensPlayingChanged)
+    // Whether the video is paused, or shows nothing that could play, as the window has it from
+    // mpv: true until set. And Play/Pause's word, which the button shows and a press tells review:
+    // Play while the video is paused, but for an open under way that will land playing, which a
+    // click lands paused. With the video left where it is (following off), review decides by the
+    // word whether a press opens the selected row's moment: the word is what the person pressed,
+    // where what review last heard of mpv can be older.
+    Q_PROPERTY(bool videoPaused READ videoPaused WRITE setVideoPaused NOTIFY videoPausedChanged)
+    Q_PROPERTY(bool showsPlay READ showsPlay NOTIFY showsPlayChanged)
     // Whether Play/Pause acts. On a greyed episode's view, as showingEpisode says, a press would
     // open a finding not in view, as Show in Video would, so it waits there unless a video of
     // review's is open, which it pauses and plays.
@@ -103,17 +111,11 @@ class SessionBridge : public QObject {
     // until an Open handed over after it shows, and should the list not name the file, as it names
     // every file an Open can come from, a finding of the view.
     Q_PROPERTY(QString videoLabel READ videoLabel NOTIFY videoLabelChanged)
-    // Whether the video follows the selection, as the window has it while One by One shows: while
-    // the person's video is on (videoOn), each change of review's that selects another entry opens
-    // that entry's moment, once review has moved there; and turned on, it opens the selected
-    // entry's. Each is review's Follow, which opens as Show in Video does but, as the person did
-    // not ask for it, leaves review's message on the status line. Not while review asks a
-    // question, under which a Follow opens nothing; not while an edit is open, which a switch to
-    // One by One leaves as it is, its field with the keys and the words typed in it; not while a
-    // greyed episode's log shows in the finding's place, as Show in Video waits there, since it
-    // would open a finding not in view, though a move that ends the log opens the finding it lands
-    // on; not with nothing selected, which has no moment to open; and not once the window is
-    // quitting, when there is nothing left to show it in. Turned off, it opens nothing.
+    // Whether the video follows the selection, as Settings chooses for both views: on until set.
+    // The rules are review's, which is told the setting as it starts and at each change: while a
+    // video is open, review asks to be woken once the selection has rested on another entry, or at
+    // once as following is turned on with the video on another entry than the selected one, and
+    // the bridge wakes it then (wakeReview).
     Q_PROPERTY(bool following READ following WRITE setFollowing NOTIFY followingChanged)
 
 public:
@@ -161,6 +163,9 @@ public:
     bool videoLoading() const;
     bool videoWaits() const;
     bool opensPlaying() const;
+    bool videoPaused() const;
+    void setVideoPaused(bool paused);
+    bool showsPlay() const;
     bool canPlayPause() const;
     QString videoLabel() const;
     bool following() const;
@@ -201,7 +206,8 @@ public:
     Q_INVOKABLE bool findNext(const QString &words, bool back);
     // The selected entry's moment in the video pane, after which the video follows the selection as
     // following says, until it is closed; closing it; and the video's own. Play/Pause sends nothing
-    // while it waits, as canPlayPause says.
+    // while it waits, as canPlayPause says, and tells review the word it shows (showsPlay) and
+    // whether it may open a finding: not on a greyed episode's view, whose finding is not in view.
     Q_INVOKABLE void play();
     Q_INVOKABLE void closePlayer();
     Q_INVOKABLE void pause();
@@ -266,6 +272,8 @@ signals:
     void videoLoadingChanged();
     void videoWaitsChanged();
     void opensPlayingChanged();
+    void videoPausedChanged();
+    void showsPlayChanged();
     void videoLabelChanged();
     void followingChanged();
     // The window is done, and the process exits with `status`.
@@ -313,9 +321,14 @@ private:
         bool moved = false;
     };
 
-    // The entry the last find selected, and the count of its Select (findFrom).
+    // The entry the last find selected; `selectAt`, the count of its Select, which findFrom
+    // compares review's answered count with; and `at`, the count of the last action sent while the
+    // find stands, its Select or a Wake or a SetFollowing after it (sendOwn), which says that no
+    // other action has been sent since. Two counts, as a Wake sent before review answers the Select
+    // moves `at` on, while the Select's answer still says where the next find goes on from.
     struct Found {
         subcheck_ffi::EntryKey key;
+        uint64_t selectAt;
         uint64_t at;
     };
 
@@ -353,11 +366,13 @@ private:
     // Marks in the sidebar the episode the details panel shows.
     void markEpisode();
     // The row a find goes on from: the one the last find selected, while it is in the list, its
-    // Select is the last action sent and review has yet to answer it; else review's selection.
-    // Until review answers, its selection is still the row before the find, from which a quick
-    // next find would select the same row again. Any other action lets the row go, as where
-    // review's selection then lands is review's to say: a click, a move, a decision that moves
-    // review on.
+    // Select is the last action sent, but for a Wake or a SetFollowing (sendOwn), and review has
+    // yet to answer the Select; else review's selection. Until review answers, its selection is
+    // still the row before the find, from which a quick next find would select the same row again.
+    // Once it has answered the Select, its selection is where the next find goes on from, a Wake or
+    // a SetFollowing still unanswered or not: it can be another row than the find's, as when the
+    // Select only let a question go. Any other action lets the row go, as where review's selection
+    // then lands is review's to say: a click, a move, a decision that moves review on.
     int findFrom() const;
     // Whether a greyed episode's view shows: one is held, its episode is still in the list, and
     // review has that episode's file selected, or any file while an answer that changes the view is
@@ -380,30 +395,28 @@ private:
     // hand-over from the check to the Open nor at a change review sends while the Open runs, whose
     // summary has no check waiting and no Open to follow.
     bool waitingForVideo() const;
-    // The arc's flag, and what videoWaits and opensPlaying say, brought up to review's summary and
-    // the player's state, each said should it have changed.
+    // The arc's flag, and what videoWaits, opensPlaying and showsPlay say, brought up to review's
+    // summary, the player's state and the video's pause, each said should it have changed.
     void noteWait();
     // The player's command from review, handed to the port; an Open uses up `openFollows`, and a
     // Close leaves the video nameless until the next Open.
     void handOver(const subcheck_ffi::PlayerCommand &command);
     // The video's name, as videoLabel says, said if it changes.
     void nameVideo(const QString &name);
-    // Review's Follow of the selected entry, while the video follows it, as following says.
-    void follow();
-    // Whether the person's video is on: from Show in Video until Close Video, or until a first open
-    // shows nothing. The player holds it (PlayerPort::hasVideo: an Open handed over since the last
-    // Close, or the file one opened, which an Open that fails leaves as it was), or review waits
-    // on the check of a file for an open, or its last change says an Open follows. Review hands its
-    // player commands over in order with its changes, each before its next change, so at a change
-    // the player has the command of every action review has taken: a move after Show in Video's
-    // Play is followed however late the Play's Open comes, and one after a Close, or after a first
-    // open that showed nothing, is not. A Follow already sent opens all the same should the Open
-    // before it fail, as review takes every Follow outside a question or an edit: the video is on
-    // again while that Follow's Open runs, and after it as the Open leaves it. A Close Video counts
-    // from its press until the player has its Close, or review has answered an action after it
-    // (under a question it closes nothing), so that a Follow sent meanwhile, which review would
-    // take after it, cannot open the video again.
-    bool videoOn() const;
+    // The wake timer set for what is left until the time review's summary asks to be woken, on the
+    // clock review reads, or stopped when it asks for none or for the time a Wake has gone for.
+    void setWake();
+    // At the wake timer's end: review's Wake, once the clock has reached that time, else the timer
+    // set again for the rest. None while a greyed episode's log shows in the finding's place, as
+    // the follow would open a finding not in view, which Show in Video waits there for too: the
+    // view's end sets the timer again. None once the window is quitting, with nothing left to show
+    // the video in.
+    void wakeReview();
+    // A Wake or a SetFollowing, sent as `send` sends any action. Neither moves review's selection,
+    // so a find's Select sent before it still counts as the last action sent (findFrom), whatever
+    // review has answered: whether review has answered the Select is findFrom's to read, from the
+    // Select's own count.
+    void sendOwn(subcheck_ffi::Action action);
     void ended(const subcheck_ffi::Event::kEnded &end);
     template <typename Call> void guarded(Call call);
     void report(subcheck_ffi::PlayerReport report);
@@ -436,13 +449,17 @@ private:
     // the next do. Review's check of a file and the Open it sends as the check ends come to it as
     // one wait (waitingForVideo).
     LoadingFlag loading{std::chrono::milliseconds(500), std::chrono::milliseconds(100)};
-    // What videoWaitsChanged and opensPlayingChanged last said.
+    // What videoWaitsChanged, opensPlayingChanged and showsPlayChanged last said.
     bool saidWaits = false;
     bool saidOpensPlaying = false;
+    bool saidShowsPlay = true;
+    // Whether the video is paused, or shows nothing that could play (videoPaused).
+    bool videoIsPaused = true;
     // The Space review last held while it waited on a file's check (summary.held then), which the
     // Open said to follow the check carries as its play: opensPlaying reads it until the player
     // has that Open, as the change that ends the check says no Space is held. An Open's hand-over
-    // clears it.
+    // clears it, and so does a change with neither a check waiting nor an Open to follow: no Open
+    // is coming that would carry it.
     bool heldForOpen = false;
     subcheck_ffi::Summary summary{};
     // Whether an Open is still to come that review's last change said follows: the change sets it
@@ -466,11 +483,17 @@ private:
     // been handed over since the last Open, which leaves the video nameless whatever shows.
     QString videoName;
     bool videoClosed = false;
-    // Whether the video follows the selection (following); the count of the last Close Video sent;
-    // and the count of the action whose Close the player was last handed (videoOn).
-    bool follows = false;
-    uint64_t closeAt = 0;
-    uint64_t closedAt = 0;
+    // Whether the video follows the selection (following).
+    bool follows = true;
+    // Single-shot, set at each change from the time review asks to be woken (setWake).
+    QTimer wake;
+    // The time the last Wake went for. Review may send a change that asks for it again before it
+    // has taken that Wake, and a second Wake for one rest would open nothing. Sending none again
+    // for that time leans on review giving a new time whenever it took a Wake as nothing under an
+    // edit or a question (core's settle): if that changed, a held follow would never come. A clock
+    // set back between the bridge's read and review's makes review take the Wake as early, and
+    // leaves the follow waiting for the next input.
+    std::optional<int64_t> wokeFor;
     bool opened = false;
     bool quitting = false;
     bool done = false;

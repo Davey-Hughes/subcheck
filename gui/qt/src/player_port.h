@@ -101,13 +101,6 @@ public:
     // then is mpv's own state, which the video item says. Each Space queued behind the newest turns
     // it again, and a Close queued behind it stops the video. False while no Open is under way.
     bool landsPlaying() const;
-    // Whether the person's video is on, as far as the port can tell: an Open handed over since the
-    // last Close is under way (waiting for the pane, queued, running, or late), or mpv still has
-    // the file one opened. A Close counts from its hand-over, before it runs: what it closes is
-    // closed for the person from then on. An Open that fails, its load or a late load's after its
-    // report, leaves the video as it was before that Open: on through a move onto a file mpv could
-    // not open, so that the next move opens again, and off after a first open that showed nothing.
-    bool hasVideo() const;
 
 signals:
     void reported(const subcheck_ffi::PlayerReport &report);
@@ -214,14 +207,6 @@ private:
     // Whether the late load will leave mpv playing: as it was loaded, then as mpv says a Space sent
     // to it meanwhile, which mpv keeps while the file opens, left it.
     bool lateResumes = false;
-    // Whether the person's video is on by the file of an Open handed over since the last Close
-    // (hasVideo): from that Open's report that it opened, unless a Close is queued behind it, until
-    // a Close is handed over, another mpv takes this one's place, or review ends. What it was as
-    // the Open under way started, which that Open's failure leaves it as; and as the late load's
-    // Open started, unless a Close was queued behind that Open, which its failure puts back.
-    bool holds = false;
-    bool heldBefore = false;
-    bool lateHeld = false;
     // whenFileEnds's: its read of the path, until mpv answers it; whether mpv then had a file, or
     // may have, whose end the wait is for; the wait's whole time; and what it calls.
     std::uint64_t pathAsked = 0;

@@ -2,10 +2,10 @@
 // a window place itself; the view it shows, List or One by One; List's widths of its sidebar and
 // details panel, the list taking what is left, and One by One's width of its slim list, the details
 // panel taking what is left; the popped-out video's size and place, kept apart from the window's;
-// what the Settings window chooses, the palette and the size of each part's text; the style the
-// list draws its rows in; and whether the View menu lists the episodes without findings last. The
-// frame's place is what is kept and what is restored, so that a window comes back to one place
-// however many times it starts.
+// what the Settings window chooses, the palette, the size of each part's text and whether the video
+// follows the selection; the style the list draws its rows in; and whether the View menu lists the
+// episodes without findings last. The frame's place is what is kept and what is restored, so that a
+// window comes back to one place however many times it starts.
 #pragma once
 
 #include <QFont>
@@ -66,6 +66,10 @@ class WindowSettings : public QObject {
     // list beside the details panel. List until another is chosen: unset, or a name no view has,
     // reads as it.
     Q_PROPERTY(QString layout READ layout WRITE setLayout NOTIFY layoutChanged)
+    // Whether the video follows the selection, switching to each row the selection rests on, or
+    // stays on the row it was opened for. On until set off: a kept value is off only if it is
+    // false.
+    Q_PROPERTY(bool videoFollows READ videoFollows WRITE setVideoFollows NOTIFY videoFollowsChanged)
 
 public:
     // `store` is where they stick: the app's own settings (appStore), or a test's file. `platform`
@@ -190,6 +194,10 @@ public:
     // Kept at once; a name no view has keeps List.
     void setLayout(const QString &name);
 
+    bool videoFollows() const;
+    // Kept at once.
+    void setVideoFollows(bool on);
+
 signals:
     void columnsChanged();
     void coloursChanged();
@@ -197,6 +205,7 @@ signals:
     void noFindingsLastChanged();
     void rowStyleChanged();
     void layoutChanged();
+    void videoFollowsChanged();
 
 private:
     // The window as it last said it was, read whole at each thing it says: a platform can report a

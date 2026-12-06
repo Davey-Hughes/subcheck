@@ -146,7 +146,8 @@ Menu {
     width: Math.ceil(Math.max(implicitWidth, leftPadding + rightPadding + widest))
     // Gone at once as it closes, whatever fade the style gives it, and KDE's styles give one: the
     // bar opens the next menu as it closes one, and on Wayland a menu in a window of its own that
-    // opens while another still shows is placed under that one, and goes when that one does.
+    // opens while another still shows is placed under that one, and goes when that one does, a
+    // fault in Qt (QTBUG-153040).
     exit: null
 
     Instantiator {

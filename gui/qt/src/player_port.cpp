@@ -80,7 +80,6 @@ PlayerPort::PlayerPort(std::chrono::milliseconds settle, std::chrono::millisecon
     connect(&this->settle, &QTimer::timeout, this, [this] {
         if (loading) {
             late = loadingFile;
-            lateHeld = heldBefore && std::ranges::none_of(queue, isClose);
             lateResumes = resumes.value_or(false);
         }
         landed();
@@ -108,7 +107,6 @@ void PlayerPort::attach(Mpv *mpv) {
     }
     drop();
     late.reset();
-    holds = false;
     this->mpv = mpv;
     isReady = false;
     for (const PlayerCommand &command : again) {
@@ -135,11 +133,10 @@ void PlayerPort::run(const PlayerCommand &command) {
 }
 
 void PlayerPort::take(const PlayerCommand &command) {
-    // What a Close closes is closed for the person from its hand-over (hasVideo), though it runs
-    // once the commands before it have: a late load with it, which the Close's stop would end only
-    // once mpv had answered its read of the path, and might never.
+    // What a Close closes is closed for the person from its hand-over, though it runs once the
+    // commands before it have: a late load with it, which the Close's stop would end only once mpv
+    // had answered its read of the path, and might never.
     if (isClose(command)) {
-        holds = false;
         late.reset();
     }
     if (!isReady) {
@@ -196,7 +193,6 @@ void PlayerPort::release() {
     queue.clear();
     drop();
     late.reset();
-    holds = false;
     // Its answer goes nowhere: nothing more is reported.
     if (mpv && isReady) {
         mpv->command(nextId++, {QStringLiteral("stop")});
@@ -311,7 +307,6 @@ void PlayerPort::ended(End end) {
     } else if (late) {
         const std::string file = *std::exchange(late, std::nullopt);
         if (end == End::Failed) {
-            holds = lateHeld;
             emit reported(PlayerReport(PlayerReport::kFailed{couldNotOpen(file)}));
         }
         noteOpening();
@@ -344,23 +339,6 @@ bool PlayerPort::landsPlaying() const {
         }
     }
     return plays.value_or(false);
-}
-
-bool PlayerPort::hasVideo() const {
-    // The newest command decides: an Open queued after the last Close is still to come, and a Close
-    // queued after every Open ends whatever they open.
-    for (auto command = queue.rbegin(); command != queue.rend(); ++command) {
-        if (isClose(*command)) {
-            return false;
-        }
-        if (isOpen(*command)) {
-            return true;
-        }
-    }
-    if (busy && isClose(*busy)) {
-        return false;
-    }
-    return waiting || late || (busy && isOpen(*busy)) || holds;
 }
 
 void PlayerPort::stopWaitingForLate() {
@@ -433,7 +411,6 @@ void PlayerPort::next() {
 // fails the Open; then the seek, when review says seek and mpv still has the file open (a file
 // opened in the pane since by other means is loaded again), else the load.
 void PlayerPort::open(const PlayerCommand::kOpen &command) {
-    heldBefore = holds;
     resumes.reset();
     const auto go = [this, command](bool seek, bool playing) {
         const bool resume = playing || command.play;
@@ -738,12 +715,6 @@ void PlayerPort::fail(const PlayerError &why) {
 }
 
 void PlayerPort::finish(const PlayerReport &report) {
-    // An Open that opened has its file in mpv, unless a Close handed over since will stop it. One
-    // that failed leaves the video as it was (hasVideo).
-    if (busy && isOpen(*busy) &&
-        std::holds_alternative<PlayerReport::kOpened>(report.get_variant())) {
-        holds = std::ranges::none_of(queue, isClose);
-    }
     // A Space mpv has run on a late load is in mpv's pause now, which the file lands as: the pause
     // mpv said after it, in the Space's report, takes the Space's place in landsPlaying, or the
     // value would turn back as the Space leaves `busy`. One that failed toggled nothing.

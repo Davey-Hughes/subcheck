@@ -216,12 +216,21 @@ ApplicationWindow {
         value: window.settings.noFindingsLast
     }
 
-    // The video follows the selection in One by One alone. In List it stays where Show in Video
-    // left it: opening each finding passed there would load file after file, slow over a share.
+    // Whether the video follows the selection is Settings' choice, the same in List and in One by
+    // One: review opens only the row the selection rests on, so following loads no file per row
+    // passed in either.
     Binding {
         target: window.bridge
         property: "following"
-        value: window.oneByOne
+        value: window.settings.videoFollows
+    }
+
+    // Whether the video is paused, as the video's pane has it from mpv, for the word Play/Pause
+    // shows, which the bridge works out: nothing plays while nothing shows.
+    Binding {
+        target: window.bridge
+        property: "videoPaused"
+        value: !videoPane.showing || videoPane.paused
     }
 
     menuBar: MenuBar {
@@ -1016,8 +1025,6 @@ ApplicationWindow {
             separator: window.separator
             canDecide: window.canDecide
             windowFont: window.font
-            videoShowing: videoPane.showing
-            videoPaused: videoPane.paused
             videoClock: videoPane.clock
             canPopOut: window.canPopOut
             keysToReview: window.keysToReview

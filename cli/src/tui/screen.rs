@@ -544,7 +544,7 @@ pub(crate) mod tests {
     use super::*;
     use subcheck_core::apply::Stage;
     use subcheck_core::list::Filter;
-    use subcheck_core::player::PlayerError;
+    use subcheck_core::player::{Opened, Playback, PlayerCommand, PlayerError};
     use subcheck_core::review::model::tests_support::{self, finding, path, sample};
     use subcheck_core::review::model::{Confirm, Entry};
     use subcheck_core::review::status::Status;
@@ -969,6 +969,37 @@ pub(crate) mod tests {
             "{effects:?}"
         );
         assert!(matches!(m.status, Some(Status::Opening { play: true, .. })));
+    }
+
+    // The terminal sets no following: a move opens nothing, review asks for no wake, and Space on
+    // another row than the video's toggles that video.
+    #[test]
+    fn with_nothing_set_the_terminal_neither_follows_nor_switches() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        let effects = press(&mut m, &mut s, 'o');
+        let [Effect::Task(Task::Stamp(moment))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        let checked = Input::Stamped {
+            moment: moment.clone(),
+            stamp: Some((1, now())),
+        };
+        send(&mut m, &mut s, checked, now());
+        let opened = Input::Opened(Ok(Opened { paused: true }));
+        send(&mut m, &mut s, opened, now());
+        let effects = press(&mut m, &mut s, 'j');
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Task(Task::Stamp(_)))),
+            "{effects:?}"
+        );
+        assert_eq!(m.wake(), None);
+        assert_eq!(
+            press(&mut m, &mut s, ' '),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
     }
 
     #[test]

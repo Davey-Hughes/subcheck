@@ -329,6 +329,11 @@ pub struct Summary {
     pub video_open: bool,
     /// A Space is held for the open under way: the video lands playing.
     pub held: bool,
+    /// When review asks the UI to send `Wake`, in whole milliseconds since the Unix epoch on the
+    /// clock review reads its `now` from (the system's), rounded up: a wake that comes before
+    /// review's time does nothing, so a UI that wakes it at this millisecond is never early by the
+    /// rounding. None while nothing is due, or while a question or an edit holds a due follow back.
+    pub wake_ms: Option<i64>,
     pub filter: Filter,
     pub pane: Pane,
     /// The edit under way; none once it ends, or when what it edits has gone.
@@ -988,7 +993,8 @@ pub struct FolderView {
 }
 
 /// What a UI asks of review ([`update::Action`]): each of core's actions. While a question is
-/// open, every action but `Answer` and `Interrupt` lets it go and does nothing else.
+/// open, every action but `Answer`, `Interrupt` and the UI's own (`SetFollowing`, `Wake`) lets
+/// it go and does nothing else.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Quit; while a job runs, ask first (the summary's `question`).
@@ -1053,13 +1059,33 @@ pub enum Action {
     },
     /// Open the selected entry's moment in the player.
     Play,
-    /// The window's own open of the selected entry's moment as the selection moves, which a UI
-    /// sends only while its video is on: as `Play`, but not the person's press, so a message on
-    /// the status line stays through the open's own words, and a finding with nothing to open says
-    /// nothing. It does nothing while an edit is open, and nothing under a question, which it
-    /// leaves open.
-    Follow,
+    /// The UI's setting of whether its video follows the selection, sent as review starts and at
+    /// each change. On, each change that selects another row while a video is open switches the
+    /// video to that row's moment once the selection has rested, and turning it on with the video
+    /// on another row switches it at once. It lets no question or message go.
+    SetFollowing {
+        on: bool,
+    },
+    /// What a UI sends at the time review asks to be woken: a follow of the selection come due
+    /// opens the selected entry's moment as `Play` does, unless the video was last opened for it;
+    /// but not as the person's press, so a message on the status line stays through the open's own
+    /// words, and a finding with nothing to open says nothing. Before that time, or under a
+    /// question or an edit, it does nothing, and it lets no question or message go.
+    Wake,
     ClosePlayer,
+    /// The person's press of Play/Pause. `shows_play`: the UI's button reads Play (`Some(true)`)
+    /// or Pause (`Some(false)`); none where the UI has no word of its own, and review goes by what
+    /// it last heard of mpv's pause. `may_open`: false where a press must not open a finding (the
+    /// window's greyed episode view). With no video open, it opens the selected entry to play.
+    /// With the video left where it is as the selection moves (`SetFollowing` off), a press on a
+    /// paused video opened for another moment than the selected entry's opens that entry's moment
+    /// to play. Any other press goes to the player.
+    PlayPause {
+        shows_play: Option<bool>,
+        may_open: bool,
+    },
+    /// A playback key. `Playback::Pause` is the press of Play/Pause with no word of the UI's own,
+    /// which may open: `PlayPause` with `shows_play` none and `may_open` true.
     Playback {
         playback: Playback,
     },
@@ -1451,6 +1477,7 @@ impl From<session::Summary> for Summary {
             open_follows,
             video_open,
             held,
+            wake,
             filter,
             pane,
             edit,
@@ -1473,6 +1500,11 @@ impl From<session::Summary> for Summary {
             open_follows,
             video_open,
             held,
+            wake_ms: wake.map(|at| {
+                // Rounded up. `as_millisecond` truncates toward zero: up before the epoch, where
+                // the fraction is negative and adds nothing, and down after it, where it adds one.
+                at.as_millisecond() + i64::from(at.subsec_nanosecond() % 1_000_000 > 0)
+            }),
             filter: filter.into(),
             pane: pane.into(),
             edit: edit.map(Editing::from),
@@ -2197,8 +2229,16 @@ impl From<Action> for update::Action {
             Action::OpenFolder { folder } => update::Action::OpenFolder(folder),
             Action::Apply { dry_run } => update::Action::Apply { dry_run },
             Action::Play => update::Action::Play,
-            Action::Follow => update::Action::Follow,
+            Action::SetFollowing { on } => update::Action::SetFollowing(on),
+            Action::Wake => update::Action::Wake,
             Action::ClosePlayer => update::Action::ClosePlayer,
+            Action::PlayPause {
+                shows_play,
+                may_open,
+            } => update::Action::PlayPause {
+                shows_play,
+                may_open,
+            },
             Action::Playback { playback } => update::Action::Playback(playback.into()),
             Action::Answer { yes } => update::Action::Answer(yes),
             Action::SelectFile { path } => update::Action::SelectFile(path),
@@ -2237,8 +2277,16 @@ impl From<update::Action> for Action {
             update::Action::OpenFolder(folder) => Action::OpenFolder { folder },
             update::Action::Apply { dry_run } => Action::Apply { dry_run },
             update::Action::Play => Action::Play,
-            update::Action::Follow => Action::Follow,
+            update::Action::SetFollowing(on) => Action::SetFollowing { on },
+            update::Action::Wake => Action::Wake,
             update::Action::ClosePlayer => Action::ClosePlayer,
+            update::Action::PlayPause {
+                shows_play,
+                may_open,
+            } => Action::PlayPause {
+                shows_play,
+                may_open,
+            },
             update::Action::Playback(playback) => Action::Playback {
                 playback: playback.into(),
             },
@@ -2409,6 +2457,33 @@ mod tests {
         }
     }
 
+    /// A summary with nothing set: each field none, zero, false or its default.
+    fn core_summary_with_nothing_set() -> session::Summary {
+        session::Summary {
+            title: String::new(),
+            selected: None,
+            status: None,
+            pending: 0,
+            accepted: 0,
+            rejected: 0,
+            busy: false,
+            stamping: false,
+            open_follows: false,
+            video_open: false,
+            held: false,
+            wake: None,
+            filter: list::Filter::All,
+            pane: model::Pane::Findings,
+            edit: None,
+            question: None,
+            job: None,
+            file_selected: None,
+            spent: llm::Spent::default(),
+            of_paths: false,
+            answered: 0,
+        }
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)] // every part of a change, each with values of its own
     fn a_change_crosses_field_for_field() {
@@ -2438,6 +2513,7 @@ mod tests {
                 open_follows: true,
                 video_open: true,
                 held: true,
+                wake: Some(jiff::Timestamp::from_millisecond(1_764_950_400_250).unwrap()),
                 filter: list::Filter::Only(store::State::Accepted),
                 pane: model::Pane::Files,
                 edit: Some(session::Editing {
@@ -2527,6 +2603,7 @@ mod tests {
                 open_follows: true,
                 video_open: true,
                 held: true,
+                wake_ms: Some(1_764_950_400_250),
                 filter: Filter::Accepted,
                 pane: Pane::Files,
                 edit: Some(Editing {
@@ -3159,28 +3236,7 @@ mod tests {
         core.wording_changed = 0..0;
         core.reason = String::new();
         core.file = String::new();
-        let summary = session::Summary {
-            title: String::new(),
-            selected: None,
-            status: None,
-            pending: 0,
-            accepted: 0,
-            rejected: 0,
-            busy: false,
-            stamping: false,
-            open_follows: false,
-            video_open: false,
-            held: false,
-            filter: list::Filter::All,
-            pane: model::Pane::Findings,
-            edit: None,
-            question: None,
-            job: None,
-            file_selected: None,
-            spent: llm::Spent::default(),
-            of_paths: false,
-            answered: 0,
-        };
+        let summary = core_summary_with_nothing_set();
         // Unchanged, and now none: the detail unchanged and the logs none, then the other way;
         // the folders unchanged, then none now.
         let change = |detail, logs, folders| {
@@ -3271,6 +3327,22 @@ mod tests {
             (crossed.reason, crossed.file),
             (String::new(), String::new())
         );
+    }
+
+    #[test]
+    fn the_wake_crosses_in_whole_milliseconds_rounded_up() {
+        let at = jiff::Timestamp::from_millisecond(1_764_950_400_250).unwrap();
+        let wake_ms = |wake| {
+            Summary::from(session::Summary {
+                wake,
+                ..core_summary_with_nothing_set()
+            })
+            .wake_ms
+        };
+        assert_eq!(wake_ms(Some(at)), Some(1_764_950_400_250));
+        let past = at + jiff::SignedDuration::from_nanos(1);
+        assert_eq!(wake_ms(Some(past)), Some(1_764_950_400_251));
+        assert_eq!(wake_ms(None), None);
     }
 
     #[test]
@@ -3450,8 +3522,22 @@ mod tests {
                 update::Action::Apply { dry_run: true },
             ),
             (Action::Play, update::Action::Play),
-            (Action::Follow, update::Action::Follow),
+            (
+                Action::SetFollowing { on: true },
+                update::Action::SetFollowing(true),
+            ),
+            (Action::Wake, update::Action::Wake),
             (Action::ClosePlayer, update::Action::ClosePlayer),
+            (
+                Action::PlayPause {
+                    shows_play: Some(true),
+                    may_open: true,
+                },
+                update::Action::PlayPause {
+                    shows_play: Some(true),
+                    may_open: true,
+                },
+            ),
             (
                 Action::Playback {
                     playback: Playback::Seek(5),
@@ -3474,18 +3560,42 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 29, "core's actions");
+        assert_eq!(cases.len(), 31, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);
         }
-        // The other value of each action that takes a flag or a pane.
+        // The other values of each action that takes a flag or a pane.
         for (ffi, core) in [
             (
                 Action::Apply { dry_run: false },
                 update::Action::Apply { dry_run: false },
             ),
             (Action::Answer { yes: false }, update::Action::Answer(false)),
+            (
+                Action::SetFollowing { on: false },
+                update::Action::SetFollowing(false),
+            ),
+            (
+                Action::PlayPause {
+                    shows_play: Some(false),
+                    may_open: false,
+                },
+                update::Action::PlayPause {
+                    shows_play: Some(false),
+                    may_open: false,
+                },
+            ),
+            (
+                Action::PlayPause {
+                    shows_play: None,
+                    may_open: true,
+                },
+                update::Action::PlayPause {
+                    shows_play: None,
+                    may_open: true,
+                },
+            ),
             (
                 Action::ShowPane {
                     pane: Pane::Findings,

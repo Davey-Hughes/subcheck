@@ -37,6 +37,7 @@ const QString layoutKey = QStringLiteral("view/layout");
 const QString defaultLayout = QStringLiteral("list");
 const QString videoSizeKey = QStringLiteral("video/size");
 const QString videoPlaceKey = QStringLiteral("video/place");
+const QString videoFollowsKey = QStringLiteral("video/follows");
 const QString rowStyleKey = QStringLiteral("rows/style");
 const QString defaultRowStyle = QStringLiteral("twoLines");
 const QSize defaultSize(1280, 800);
@@ -448,4 +449,18 @@ void WindowSettings::setLayout(const QString &name) {
     }
     store->setValue(layoutKey, chosen);
     emit layoutChanged();
+}
+
+bool WindowSettings::videoFollows() const {
+    // Not QVariant's toBool, which reads "" and "0" as false too: only the false this keeps turns
+    // it off, so that a value set by hand to anything else leaves it on.
+    return store->value(videoFollowsKey).toString() != QLatin1String("false");
+}
+
+void WindowSettings::setVideoFollows(bool on) {
+    if (on == videoFollows()) {
+        return;
+    }
+    store->setValue(videoFollowsKey, on);
+    emit videoFollowsChanged();
 }

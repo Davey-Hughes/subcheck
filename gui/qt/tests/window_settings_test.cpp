@@ -819,6 +819,32 @@ private slots:
         QCOMPARE(WindowSettings(in(dir), "offscreen").layout(), "list");
     }
 
+    // The video follows the selection until it is set off, which is kept at once; only a kept
+    // false is off, so that a value set by hand to anything else leaves it on.
+    void theVideoFollowsUntilSetOffAndTheChoiceIsKept() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        WindowSettings settings(in(dir), "offscreen");
+        QVERIFY(settings.videoFollows());
+        QSignalSpy changed(&settings, &WindowSettings::videoFollowsChanged);
+        settings.setVideoFollows(false);
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(!settings.videoFollows());
+        QCOMPARE(in(dir)->value("video/follows").toString(), "false");
+        QVERIFY(!WindowSettings(in(dir), "offscreen").videoFollows());
+        // The same again changes nothing.
+        settings.setVideoFollows(false);
+        QCOMPARE(changed.count(), 1);
+
+        for (const QString &kept :
+             {QStringLiteral("no"), QStringLiteral("0"), QStringLiteral("")}) {
+            in(dir)->setValue("video/follows", kept);
+            QVERIFY2(WindowSettings(in(dir), "offscreen").videoFollows(), qPrintable(kept));
+        }
+        in(dir)->setValue("video/follows", "false");
+        QVERIFY(!WindowSettings(in(dir), "offscreen").videoFollows());
+    }
+
     // One by One's slim list is at the list's least width until the person leaves it at another,
     // which is kept apart from List's columns: theirs stay as they were.
     void theSlimListsWidthIsKeptAndItsLeastTheFirstTime() {

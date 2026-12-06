@@ -333,9 +333,9 @@ pub struct Review {
     /// `refresh` carries what pointed at it.
     replaced_by: HashMap<u64, u64>,
     /// The file review last asked the player to load, and its size and mtime then, until the
-    /// player closes or says it has nothing open, an open fails, or `Play`'s stat cannot read the
-    /// size and mtime of the file it opens: the same file, unchanged since, is sought, not loaded
-    /// again (slow for a big file over NFS). A remux in place keeps the path, and after a fix of
+    /// player closes or says it has nothing open, an open fails, or `Play`'s stat cannot read
+    /// this file's size and mtime: the same file, unchanged since, is sought, not loaded again
+    /// (slow for a big file over NFS). A remux in place keeps the path, and after a fix of
     /// one letter even the size.
     pub loaded: Option<(String, (u64, Timestamp))>,
     /// The moment of the newest `Play` still waiting for its file's check, until the check
@@ -346,23 +346,27 @@ pub struct Review {
     ///
     /// [`Input::Stamped`]: crate::review::update::Input::Stamped
     pub stamping: Option<Moment>,
-    /// A Space (`Playback::Pause`) pressed while `Play` waits for its file's check, with no file
-    /// of review's in the player ([`Review::loaded`]) for it to toggle, or only one that a close
-    /// not yet answered stops ([`Review::closes_unanswered`]), kept for the video that arrives:
-    /// the Open the check's answer sends lands it playing ([`PlayerCommand::Open`]'s `play`). A
-    /// second Space undoes the first. Set only while [`Review::stamping`] is: the check's answer
-    /// takes it, and a file found missing, `ClosePlayer` and a `Play` that opens nothing drop it,
-    /// so that no Space acts after the wait it was pressed in. A newer `Play` that waits keeps it:
-    /// the Space was for whichever video arrives. With a file loaded that no close stops, a Space
-    /// goes to the player at once, as before `Play`. A Space with no video open
-    /// ([`Review::video_open`]) starts `Play`'s open with it set, so that the video lands playing.
+    /// A Space (a press of Play/Pause: `PlayPause`, or `Playback::Pause`) pressed while `Play`
+    /// waits for its file's check, with no file of review's in the player ([`Review::loaded`]) for
+    /// it to toggle, or only one that a close not yet answered stops
+    /// ([`Review::closes_unanswered`]), kept for the video that arrives: the Open the check's
+    /// answer sends lands it playing ([`PlayerCommand::Open`]'s `play`). A second Space undoes the
+    /// first, whatever the player has loaded: while one is held the button says the video will land
+    /// playing, so the next press is about that landing, not about the video being left. Set only
+    /// while [`Review::stamping`] is: the check's answer takes it, and a file found missing,
+    /// `ClosePlayer` and a `Play` that opens nothing drop it, so that no Space acts after the wait
+    /// it was pressed in. A newer `Play` that waits keeps it: the Space was for whichever video
+    /// arrives. With a file loaded that no close stops, and no Space held, a Space goes to the
+    /// player at once, as before `Play`. A Space with no video open ([`Review::video_open`]) starts
+    /// `Play`'s open with it set, so that the video lands playing, as does one that opens the
+    /// selection's moment with following off ([`Review::heard_paused`]).
     ///
     /// [`PlayerCommand::Open`]: crate::player::PlayerCommand::Open
     pub held: bool,
     /// Whether a video is open, the one meaning Play/Pause goes by: with none, a Space opens the
     /// focused finding to play rather than asking a player that has nothing to toggle. Not
     /// [`Review::loaded`], which a file found missing clears while mpv goes on showing the video
-    /// before. An open sets it as it starts waiting for its file's check (`Play`, `Follow`, a Space
+    /// before. An open sets it as it starts waiting for its file's check (`Play`, `Wake`, a Space
     /// with none open): from the press on, so that a second press during the open decides how it
     /// lands rather than opening again. So does the player's word that a file opened, but for an
     /// Open sent before a close ([`Review::closes_unanswered`]): mpv has a file review opened,
@@ -385,13 +389,23 @@ pub struct Review {
     /// a close is unanswered is of an Open sent before that close, and sets it not
     /// ([`Review::closes_unanswered`]), so that it counts for nothing after the close.
     pub shown: bool,
-    /// Whether the newest playback command sent to the player is a Space (`Playback::Pause`) it
-    /// has not answered. The player's "nothing open" to that Space is the person's press finding no
-    /// video, so it opens the focused finding to play, as a Space with none open does. Cleared by
-    /// the player's answer to a playback, once read; by its word on an Open, after which a "nothing
+    /// Whether the newest playback command sent to the player is a press of Play/Pause that may
+    /// open a finding, which it has not answered. The player's "nothing open" to that press is the
+    /// person's press finding no video, so it opens the focused finding to play, as a press with
+    /// none open does. A press that may not open (the window's greyed episode view) leaves it
+    /// false: the player's "nothing open" to it then ends the video and is said. Cleared by the
+    /// player's answer to a playback, once read; by its word on an Open, after which a "nothing
     /// open" is that Open's failure, which opening again would repeat; and by `ClosePlayer`, as
     /// the press it was for is then of a closed video.
     pub pause_sent: bool,
+    /// Whether mpv's video is paused, as review last heard: from the player's word on an Open,
+    /// but for one that comes while a close is unanswered ([`Review::closes_unanswered`]), of a
+    /// file the close stops; and from its word on a playback. True until it says otherwise, as an
+    /// Open lands paused unless a press was held for it. A press of Play/Pause that carries no
+    /// word of the UI's own (the terminal's Space) goes by it, as the window's goes by its button:
+    /// with following off ([`Review::following`]), only a press on a paused video opens the
+    /// selection's moment, and one on a playing video only pauses it.
+    pub heard_paused: bool,
     /// Whether the newest `ClosePlayer` ended a `Play`'s wait ([`Review::stamping`]). The player's
     /// "nothing open" for a close that did is kept off the status line, even when other news came
     /// first: it would read as if the press had done nothing. Each press sets it and no answer
@@ -423,12 +437,29 @@ pub struct Review {
     /// count: the window's player drops an Open still waiting for its pane when a newer one takes
     /// its place, with no word, which would keep a count up for good.
     pub open_pending: bool,
-    /// The message on the line as the newest `Follow` came, which that follow's open leaves in
+    /// The message on the line as the newest follow came, which that follow's open leaves in
     /// place: `open` writes no `Opening` over it, and the player's word that a file opened leaves
     /// the line while it still shows this message. None when the line held nothing, or only the
     /// video's own words, and from the person's next action on: the line then says what their
     /// action, and the opens after it, say.
     pub follow_keeps: Option<Status>,
+    /// Whether the video follows the selection, as the UI's setting says (`SetFollowing`). None
+    /// until a UI sets it, as the terminal does not: no follow is then ever due
+    /// ([`Review::follow_due`]), and Play/Pause never switches rows.
+    pub following: Option<bool>,
+    /// The moment the newest open asked for, the person's or a follow's, set as it starts
+    /// ([`Review::stamping`]): the row the video shows, which a follow does not open again. Never
+    /// cleared: it is read only while a video is open ([`Review::video_open`]).
+    pub opened_for: Option<Moment>,
+    /// When the follow of the selection comes due, while the video follows it and a video is open:
+    /// a settle ([`FOLLOW_SETTLE`]) after the newest change of the selection's moment, so that
+    /// arrowing through rows opens the row the selection rests on, not a file per row passed. A
+    /// question or an edit holds it ([`Review::wake`]), and one that ends with it set puts it a
+    /// settle after its end: the video never moves while the person types or is asked, and still
+    /// catches up. None while the video does not follow or none is open.
+    ///
+    /// [`FOLLOW_SETTLE`]: crate::review::update::FOLLOW_SETTLE
+    pub follow_due: Option<Timestamp>,
     /// Which view review shows: 0 as it opens, one more at each view switch (`switch`). A view's
     /// file notes come after its rows ([`Input::Noted`]), and a switch can come in between: notes
     /// asked for another view than this one are of another view's files.
@@ -515,10 +546,14 @@ impl Review {
             video_open: false,
             shown: false,
             pause_sent: false,
+            heard_paused: true,
             close_ended_wait: false,
             closes_unanswered: 0,
             open_pending: false,
             follow_keeps: None,
+            following: None,
+            opened_for: None,
+            follow_due: None,
             view_number: 0,
             switching: None,
             switches: 0,
@@ -1038,6 +1073,27 @@ impl Review {
     pub fn focus(&self) -> Option<usize> {
         self.selected_entry()
             .and_then(|e| self.targets(e).first().copied())
+    }
+
+    /// Whether a question or an edit is open, which holds the follow of the selection: [`wake`]
+    /// asks for none while it is, and update's `settle` puts a follow it held a settle after it
+    /// ends. The two go by this one test so that they agree: a hold that `wake` kept and `settle`
+    /// did not see end would leave the follow due at a time already woken for, which the UI does
+    /// not wake again, so it would never come; one that `settle` saw and `wake` did not would let
+    /// the follow come during it.
+    ///
+    /// [`wake`]: Review::wake
+    pub fn question_or_edit_open(&self) -> bool {
+        self.confirm.is_some() || self.editing.is_some()
+    }
+
+    /// When review asks its UI to wake it (`Wake`): the follow due ([`Review::follow_due`]), but
+    /// none while a question or an edit is open, which holds the follow until it ends.
+    pub fn wake(&self) -> Option<Timestamp> {
+        if self.question_or_edit_open() {
+            return None;
+        }
+        self.follow_due
     }
 
     /// The state of the members the filter shows, when they agree; `None` when they do not.

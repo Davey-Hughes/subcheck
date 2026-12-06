@@ -118,6 +118,10 @@ pub struct Summary {
     pub video_open: bool,
     /// A Space is held for the open under way ([`Review::held`]): the video lands playing.
     pub held: bool,
+    /// When review wants the UI to send `Wake` ([`Review::wake`]), on the clock review reads its
+    /// `now` from: the follow of the selection comes due then. None while nothing is due, or while
+    /// a question or an edit holds a due follow back.
+    pub wake: Option<Timestamp>,
     /// The findings the list shows.
     pub filter: Filter,
     /// Which list the UI shows.
@@ -357,6 +361,7 @@ fn summary(m: &Review, rows: usize, files: usize, answered: u64, open_follows: b
         open_follows,
         video_open: m.video_open,
         held: m.held,
+        wake: m.wake(),
         filter: m.filter,
         pane: m.pane,
         edit: m.editing.as_ref().and_then(|edit| {
@@ -1078,6 +1083,7 @@ mod tests {
                 open_follows: false,
                 video_open: false,
                 held: false,
+                wake: None,
             }
         );
     }
@@ -2969,6 +2975,57 @@ mod tests {
         assert_eq!(says(next_change(&s)), (false, false));
     }
 
+    // A move while the video follows asks the UI to wake review a settle later, on the clock review
+    // reads its `now` from. A wake before then is answered alone, with nothing opened: the next
+    // event is the later wake's change, which drops the wake and starts the check of the row the
+    // move landed on.
+    #[test]
+    fn the_summary_says_when_review_wants_its_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), |_| {});
+        next(&s);
+        s.send(Action::SetFollowing(true));
+        assert_eq!(next(&s), Some(Event::Answered { answered: 1 }));
+        s.send(Action::Play);
+        assert!(next_change(&s).1.stamping);
+        assert!(next_change(&s).1.open_follows);
+        assert!(matches!(
+            next(&s),
+            Some(Event::Player(PlayerCommand::Open { .. }))
+        ));
+        s.report(PlayerReport::Opened(Ok(player::Opened { paused: true })));
+        next_change(&s);
+        let before = Timestamp::now();
+        s.send(Action::Move(1));
+        let (_, summary) = next_change(&s);
+        let after = Timestamp::now();
+        let wake = summary.wake.expect("the move asks for a wake");
+        assert!(
+            before + update::FOLLOW_SETTLE <= wake && wake <= after + update::FOLLOW_SETTLE,
+            "{before} {wake} {after}"
+        );
+        s.send(Action::Wake);
+        let answer = next(&s);
+        // Only an answer seen before `wake` was decided before it: a slow machine checks nothing
+        // here.
+        if Timestamp::now() < wake {
+            assert_eq!(answer, Some(Event::Answered { answered: 4 }));
+        }
+        let summary = match answer {
+            Some(Event::Answered { .. }) => {
+                while Timestamp::now() <= wake {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                s.send(Action::Wake);
+                next_change(&s).1
+            }
+            // A core thread that took the first Wake at `wake` or after followed with it.
+            Some(Event::Changed { summary, .. }) => summary,
+            other => panic!("expected the wake's answer: {other:?}"),
+        };
+        assert_eq!((summary.wake, summary.stamping), (None, true));
+    }
+
     // Two presses on files whose checks answer, the second after the first's Open went out: the UI
     // is told twice that an Open follows. A press publishes a change of its own between the two, so
     // the reset itself is pinned by `an_open_follows_is_sent_again_after_an_open_went_out`, which
@@ -3237,7 +3294,7 @@ mod tests {
             Action::Toggle,
             Action::SwitchView,
             Action::Play,
-            Action::Follow,
+            Action::Wake,
             Action::ClosePlayer,
             Action::ShowPane(Pane::Files),
             Action::SelectFile(tests_support::path(3)),

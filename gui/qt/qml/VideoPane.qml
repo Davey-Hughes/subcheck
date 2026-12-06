@@ -27,8 +27,8 @@ Control {
     property bool canPopOut
     property bool keysToReview
     // As mpv says: whether a file shows, whether it is paused, and where the video is. The window
-    // hands all three to the details panel's row, whose control bar shows them while the video is
-    // in.
+    // tells the bridge the first two, from which it works out Play/Pause's word, and hands the time
+    // to the details panel's row, whose control bar shows it while the video is in.
     readonly property bool showing: video.showing
     readonly property bool paused: video.paused
     readonly property string clock: video.clock
@@ -113,8 +113,6 @@ Control {
         anchors.bottom: parent.bottom
         visible: pane.out
         bridge: pane.bridge
-        // Nothing plays while nothing shows.
-        paused: !video.showing || video.paused
         clock: video.clock
         out: pane.out
         canPopOut: pane.canPopOut
