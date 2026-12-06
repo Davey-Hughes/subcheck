@@ -2655,6 +2655,15 @@ Window {
     // along the bar by the same switch. Material, a style of Qt's own, fades its menus, and
     // window_test_material runs this in it; Fusion fades none, and its run skips this.
     void aMenuOfTheBarClosesBeforeTheNextOpens() {
+        // On macOS, even offscreen where the platform has no native menu bar, Qt's MenuBar still
+        // resolves its menus as Popup.Native unless AA_DontUseNativeMenuBar is set; native menu
+        // creation then fails and each menu falls back to Popup.Item in the main window rather
+        // than opening in a popup window of its own.
+        const bool hadNoNative = QCoreApplication::testAttribute(Qt::AA_DontUseNativeMenuBar);
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeMenuBar, true);
+        const auto restored = qScopeGuard([hadNoNative] {
+            QCoreApplication::setAttribute(Qt::AA_DontUseNativeMenuBar, hadNoNative);
+        });
         Shown w({media()});
         QVERIFY(w.show());
         QQmlComponent plain(&w.engine);
@@ -2674,6 +2683,12 @@ Window {
         QVERIFY(bar);
         const int entries = bar->property("count").toInt();
         QVERIFY(entries > 1);
+        const auto openPopup = [&w]() -> QWindow * {
+            QWindow *focus = QGuiApplication::focusWindow();
+            return focus && focus != w.window && focus->type() == Qt::Popup && focus->isVisible()
+                       ? focus
+                       : nullptr;
+        };
         QQuickItem *entry = w.barEntry(0);
         QVERIFY(entry);
         w.click(entry);
@@ -2685,15 +2700,15 @@ Window {
             entry = w.barEntry(next);
             QVERIFY(entry);
             // To the open menu's window, which has the keys.
-            QWindow *open = QGuiApplication::focusWindow();
-            QVERIFY(open && open != w.window);
-            QTest::keyClick(open, Qt::Key_Right);
+            QTRY_VERIFY2(openPopup(), qPrintable(menusMet(w)));
+            QTest::keyClick(openPopup(), Qt::Key_Right);
         }
         auto *last = entry->property("menu").value<QObject *>();
         QVERIFY(last);
         QTRY_VERIFY(last->property("opened").toBool());
         QCOMPARE(over.met, QStringList());
-        QTest::keyClick(QGuiApplication::focusWindow(), Qt::Key_Escape);
+        QTRY_VERIFY2(openPopup(), qPrintable(menusMet(w)));
+        QTest::keyClick(openPopup(), Qt::Key_Escape);
         QTRY_COMPARE(popupWindowsOpen(), QString());
     }
 
