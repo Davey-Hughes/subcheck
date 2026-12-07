@@ -154,6 +154,9 @@ QString statusWords(const Status &status) {
                 return QStringLiteral("%1 will be checked again when the check under way ends")
                     .arg(text(q.label));
             },
+            [](const Status::kCheckingAgain &c) {
+                return QStringLiteral("Checking %1 again…").arg(text(c.label));
+            },
             [](const Status::kNoSuchFile &n) {
                 return QStringLiteral("%1 is not on disk, so it was not checked again")
                     .arg(text(n.label));
@@ -172,8 +175,7 @@ QString statusWords(const Status &status) {
                 return QStringLiteral("Stopped waiting for %1").arg(text(s.label));
             },
             [](const Status::kOpened &o) {
-                return o.paused ? QStringLiteral("Showing it, paused")
-                                : QStringLiteral("Showing it, playing");
+                return o.paused ? QStringLiteral("Showing it, paused") : QStringLiteral("Playing");
             },
             [](const Status::kPlayed &p) {
                 return QStringLiteral("%1 at %2")

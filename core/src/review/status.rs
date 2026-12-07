@@ -45,6 +45,9 @@ pub enum Status {
     Refused(Refusal),
     /// File `label` is queued to be checked again once the scan ends.
     QueuedAgain { label: String },
+    /// `y` to `Recheck`'s question started checking file `label` again; the scan's line takes its
+    /// place once the scan starts.
+    CheckingAgain { label: String },
     /// A check again left out file `label`, the first of those no longer on disk.
     NoSuchFile { label: String },
     /// A view switch (`SwitchView`, `OpenView`, `OpenFolder`) is reading the view it opens. The

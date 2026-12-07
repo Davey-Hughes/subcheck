@@ -102,6 +102,9 @@ pub enum WriteFor {
     Decide {
         entry: Entry,
         before: UndoStep,
+        /// The write is the edit's `Reword`, whose answer ends the edit once saved and leaves it
+        /// open should the save fail.
+        from_edit: bool,
     },
     Undo,
     /// New findings taking their rows' decisions (see [`inherit`]).
@@ -197,14 +200,15 @@ pub enum Action {
     /// review on a time it asked for before they opened.
     Wake,
     ClosePlayer,
-    /// The person's press of Play/Pause. `shows_play`: the UI's button reads Play (`Some(true)`)
-    /// or Pause (`Some(false)`); none where the UI has no word of its own, and review goes by what
-    /// it last heard of mpv's pause ([`Review::heard_paused`]). `may_open`: false where a press
-    /// must not open a finding (the window's greyed episode view). With no video open, it opens
-    /// the focused finding to play. With following off ([`Review::following`]), a press on a
-    /// paused video opened for another moment than the selection's opens the selection's moment
-    /// to play: moves left the video where it was, and Play is asked of the row selected. Any
-    /// other press goes to the player.
+    /// The person's press of Play/Pause. `shows_play`: the UI's button reads Play (`Some(true)`) or
+    /// Pause (`Some(false)`); none where the UI has no word of its own, and review goes by what it
+    /// last heard of mpv's pause ([`Review::heard_paused`]). `may_open`: false where a press must
+    /// not open a finding (the window's greyed episode view); with a video open, such a press also
+    /// selects the row the video was opened for, where the list shows it ([`video_row`]). With no
+    /// video open, it opens the focused finding to play. With following off
+    /// ([`Review::following`]), a press on a paused video opened for another moment than the
+    /// selection's opens the selection's moment to play: moves left the video where it was, and
+    /// Play is asked of the row selected. Any other press goes to the player.
     PlayPause {
         shows_play: Option<bool>,
         may_open: bool,
@@ -307,26 +311,33 @@ pub enum Task {
 
 /// What `input` does to `m`, and the effects to run for it; then when the follow of the
 /// selection comes due (`settle`).
+#[allow(clippy::too_many_lines)] // one arm per input, each its rule or the call that has it
 pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
     m.kept_from = None;
     let before = Before::of(m);
     let effects = match input {
-        // After `perform`, so that none of its early returns skips the check.
+        // After `perform`, so that none of its early returns skips the check. `Reword` moves
+        // nothing and decides its edit wherever it is, so it leaves no edit behind: the edit of a
+        // row a re-check hid waits for its write's answer too, and keeps its words should it fail.
         Input::Action(action) => {
+            let rewords = matches!(action, Action::Reword(_));
             let effects = perform(m, action, now);
-            end_edit_left_behind(m);
+            if !rewords {
+                end_edit_left_behind(m);
+            }
             effects
         }
         // A decision or an undo written moves the selection, to the next entry or to the one it
-        // took back, and can leave an edit behind. A decision a scan's new finding inherits moves
-        // nothing of the user's: a re-check that hides the edited row leaves the edit open, and
-        // `Reword` decides it there.
+        // took back, and can leave an edit behind. One that failed moved nothing, so the edit it
+        // was sent from stays open with its words, wherever it is. A decision a scan's new finding
+        // inherits moves nothing of the user's: a re-check that hides the edited row leaves the
+        // edit open, and `Reword` decides it there.
         Input::Written {
             purpose,
             decisions,
             result,
         } => {
-            let moved = purpose.moves_selection();
+            let moved = result.is_ok() && purpose.moves_selection();
             let effects = written(m, purpose, &decisions, result);
             if moved {
                 end_edit_left_behind(m);
@@ -469,7 +480,12 @@ fn noted(m: &mut Review, view: u64, stamps: Vec<(String, Option<(u64, Timestamp)
     }
 }
 
-/// What `action` does to `m`, and the effects to run for it.
+/// What `action` does to `m`, and the effects to run for it. The UI's own actions, then an open
+/// question, come first. Then the line is taken aside, but for the actions that leave it, and
+/// [`dispatch`] does the action: what it says replaces the message. An action whose answer comes
+/// after this update ([`answers_later`]) gets the message back when it sent something and said
+/// nothing itself, so that the line never goes blank before that answer replaces it. One that sent
+/// nothing has no answer coming, and the line clears as for any other action.
 fn perform(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
     // The UI's own actions are not the person's: they let go neither a question nor a message.
     match action {
@@ -498,7 +514,7 @@ fn perform(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
     // line itself, the player's report takes the place of a command sent on, and a Space the
     // window's player turns onto an Open still waiting for its pane has no report but that Open's
     // own.
-    if !matches!(
+    let aside = if matches!(
         action,
         Action::Answer(_)
             | Action::Interrupt
@@ -507,8 +523,62 @@ fn perform(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
             | Action::PlayPause { .. }
             | Action::Playback(_)
     ) {
-        m.status = None;
+        None
+    } else {
+        m.status.take()
+    };
+    let answer_comes = answers_later(&action);
+    let effects = dispatch(m, action, now);
+    if answer_comes && m.status.is_none() && !effects.is_empty() {
+        m.status = aside;
     }
+    effects
+}
+
+/// Whether the answer to `action` comes as an input after this update and always says something,
+/// done or why not: a write's, the player's to a close, or the run found for `Recheck`, which asks
+/// its question or says why there is none. The others are done, or say why not, in this update;
+/// or they move, and a move's blank is meant; or they leave the line as it is. Each action is
+/// named, so that a new one has to say.
+fn answers_later(action: &Action) -> bool {
+    match action {
+        Action::Accept
+        | Action::Reject
+        | Action::Clear
+        | Action::Undo
+        | Action::ClosePlayer
+        | Action::Recheck => true,
+        Action::Quit
+        | Action::Interrupt
+        | Action::Select(_)
+        | Action::Move(_)
+        | Action::Toggle
+        | Action::SetFilter(_)
+        | Action::NextFile
+        | Action::PreviousFile
+        | Action::Edit
+        | Action::Reword(_)
+        | Action::CancelEdit
+        | Action::ShowPane(_)
+        | Action::SwitchView
+        | Action::OpenView(_)
+        | Action::OpenFolder(_)
+        | Action::Apply { .. }
+        | Action::Play
+        | Action::SetFollowing(_)
+        | Action::Wake
+        | Action::PlayPause { .. }
+        | Action::Playback(_)
+        | Action::Answer(_)
+        | Action::SelectFile(_)
+        | Action::ShowFileFindings
+        | Action::Dismiss => false,
+    }
+}
+
+/// What `action` does to `m`, and the effects to run for it, once [`perform`] has let it past
+/// the question and taken the line aside.
+fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
     match action {
         Action::Quit => quit_or_ask(m),
         // `Interrupt` asks first while a job runs, as `Quit` does; a second one, with the
@@ -529,13 +599,13 @@ fn perform(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::Accept => {
             if let Some(entry) = m.selected_entry() {
                 let findings = m.to_decide(entry);
-                return decide(m, entry, findings, State::Accepted, None, now);
+                return decide(m, entry, findings, State::Accepted, None, false, now);
             }
         }
         Action::Reject => {
             if let Some(entry) = m.selected_entry() {
                 let findings = m.to_decide(entry);
-                return decide(m, entry, findings, State::Rejected, None, now);
+                return decide(m, entry, findings, State::Rejected, None, false, now);
             }
         }
         Action::Clear => {
@@ -553,7 +623,7 @@ fn perform(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::OpenFolder(folder) => return open_folder(m, folder),
         Action::Apply { dry_run } => return apply_key(m, dry_run),
         Action::Play => return open(m),
-        // Performed above, before a question or the line is touched.
+        // Performed by `perform`, before a question or the line is touched.
         Action::SetFollowing(_) | Action::Wake => {
             unreachable!("the UI's own actions are performed before any other")
         }
@@ -583,20 +653,25 @@ fn end_edit_left_behind(m: &mut Review) {
     }
 }
 
-/// The entry `key` names, where the list shows it; for a member of a collapsed row, that row. One
-/// whose findings all went, or that the list no longer shows, is not selected, and the status line
-/// says so: the UI that named it saw the list before a scan remade it.
+/// The entry `key` names, where the list shows it ([`shown_at`]). One whose findings all went, or
+/// that the list no longer shows, is not selected, and the status line says so: the UI that named
+/// it saw the list before a scan remade it.
 fn select(m: &mut Review, key: &EntryKey) {
-    let entries = m.entries();
-    let shown = |e: Entry| entries.iter().position(|&n| n == e);
-    // A member whose row no longer expands is found by its row, as the selection is on a refresh.
-    match m
-        .resolve(key)
-        .and_then(|e| shown(e).or_else(|| shown(Entry::Row(e.row()))))
-    {
-        Some(at) => m.selected = at,
+    match shown_at(m, key) {
+        Some((at, _)) => m.selected = at,
         None => m.status = Some(Status::Refused(Refusal::SelectionStays)),
     }
+}
+
+/// Where the list shows `key`'s entry: its index among the entries and the entry there; for a
+/// member of a collapsed row, that row's. None when its findings all went, or the list does not
+/// show it.
+fn shown_at(m: &Review, key: &EntryKey) -> Option<(usize, Entry)> {
+    let entries = m.entries();
+    let shown = |e: Entry| entries.iter().position(|&n| n == e).map(|at| (at, e));
+    // A member whose row no longer expands is found by its row, as the selection is on a refresh.
+    m.resolve(key)
+        .and_then(|e| shown(e).or_else(|| shown(Entry::Row(e.row()))))
 }
 
 /// The entry `by` places from the selected one, clamped to the list's first and last; an empty
@@ -663,8 +738,10 @@ fn open_editor(m: &mut Review) {
     drop_switch(m);
 }
 
-/// The edit's end: its findings accepted with `text`, or plainly when that is the suggestion,
-/// wherever the filter shows them now. Empty text is refused, and the edit goes on.
+/// The edit's findings accepted with `text`, or plainly when that is the suggestion, wherever the
+/// filter shows them now. Empty text is refused, and the edit goes on. Otherwise the edit stays
+/// open while the write is out, as the UI keeps the words typed until the save says they are kept
+/// ([`written`]); with no write to send, no answer is coming, and the edit ends here.
 fn reword(m: &mut Review, text: &str, now: Timestamp) -> Vec<Effect> {
     if m.editing.is_none() {
         return Vec::new();
@@ -673,16 +750,19 @@ fn reword(m: &mut Review, text: &str, now: Timestamp) -> Vec<Effect> {
         m.status = Some(Status::Refused(Refusal::EmptyWording));
         return Vec::new();
     }
-    let target = m.edit_target();
-    m.editing = None;
     // `refresh` keeps an edit's findings in step with the rows and ends one left with none, so
     // only a UI that set `editing` itself finds nothing here.
-    let Some((entry, findings)) = target else {
+    let Some((entry, findings)) = m.edit_target() else {
+        m.editing = None;
         m.status = Some(Status::Refused(Refusal::EditOutOfDate));
         return Vec::new();
     };
     let edited = (text != m.finding(findings[0]).suggestion).then_some(text);
-    decide(m, entry, findings, State::Accepted, edited, now)
+    let effects = decide(m, entry, findings, State::Accepted, edited, true, now);
+    if effects.is_empty() {
+        m.editing = None;
+    }
+    effects
 }
 
 /// Decisions putting each of `findings` at `state` with that wording, but those that already are;
@@ -715,13 +795,14 @@ fn changes(
 
 /// `Accept`, `Reject` or `Reword` on `entry`: `findings` at `state`, with that wording. For
 /// `Accept` and `Reject` they are what the entry decides ([`Review::to_decide`]), for `Reword`
-/// the edit's.
+/// the edit's, with `from_edit` set ([`WriteFor::Decide`]).
 fn decide(
     m: &mut Review,
     entry: Entry,
     findings: Vec<usize>,
     state: State,
     edited: Option<&str>,
+    from_edit: bool,
     now: Timestamp,
 ) -> Vec<Effect> {
     let (before, decisions) = changes(m, findings, state, edited, now);
@@ -730,7 +811,11 @@ fn decide(
         return Vec::new();
     }
     vec![Effect::Task(Task::Write {
-        purpose: WriteFor::Decide { entry, before },
+        purpose: WriteFor::Decide {
+            entry,
+            before,
+            from_edit,
+        },
         decisions,
     })]
 }
@@ -748,7 +833,11 @@ fn clear(m: &mut Review, entry: Entry, now: Timestamp) -> Vec<Effect> {
         return Vec::new();
     }
     vec![Effect::Task(Task::Write {
-        purpose: WriteFor::Decide { entry, before },
+        purpose: WriteFor::Decide {
+            entry,
+            before,
+            from_edit: false,
+        },
         decisions,
     })]
 }
@@ -775,8 +864,9 @@ fn undo(m: &mut Review, now: Timestamp) -> Vec<Effect> {
 }
 
 /// A write's result: on success the decisions take effect, and after `Accept`, `Reject`, `Reword`
-/// or `Clear` the selection moves on. A decision the store found on a replaced finding went to its
-/// new one, or nowhere: its file is read back.
+/// or `Clear` the selection moves on, `Reword`'s edit ended. A failure says so on the line and
+/// leaves the rest as it was, `Reword`'s edit open with the words its UI holds. A decision the
+/// store found on a replaced finding went to its new one, or nowhere: its file is read back.
 #[allow(clippy::too_many_lines)] // the write's every consequence for the view, in order
 fn written(
     m: &mut Review,
@@ -805,7 +895,14 @@ fn written(
     }
     let n = decisions.len();
     match purpose {
-        WriteFor::Decide { entry, before } => {
+        WriteFor::Decide {
+            entry,
+            before,
+            from_edit,
+        } => {
+            if from_edit {
+                m.editing = None;
+            }
             let state = decisions[0].state;
             m.status = Some(if state == State::Pending {
                 Status::Cleared { findings: n }
@@ -1066,6 +1163,7 @@ fn open(m: &mut Review) -> Vec<Effect> {
         });
     }
     m.opened_for = Some(moment.clone());
+    m.opened_entry = m.selected_key();
     m.stamping = Some(moment.clone());
     vec![Effect::Task(Task::Stamp(moment))]
 }
@@ -1108,6 +1206,23 @@ fn selection_moment(m: &Review) -> Option<Moment> {
     m.focus()
         .and_then(|i| moment_of(m, i))
         .map(|(moment, _)| moment)
+}
+
+/// Where the list shows the row the video was opened for ([`Review::opened_entry`]), while a
+/// video is open: its index among the entries, or for a member of a collapsed row, its row's, as
+/// `select` finds a key. Only an entry whose focused finding opens the moment the video was opened
+/// for counts: a collapsed row opens its first shown member's moment, and selected while the video
+/// plays another member's episode, it would have the video follow there. None with no video open,
+/// or where the list does not show it.
+pub fn video_row(m: &Review) -> Option<usize> {
+    if !m.video_open {
+        return None;
+    }
+    let (at, entry) = shown_at(m, m.opened_entry.as_ref()?)?;
+    let focus = m.targets(entry).first().copied()?;
+    moment_of(m, focus)
+        .is_some_and(|(moment, _)| m.opened_for.as_ref() == Some(&moment))
+        .then_some(at)
 }
 
 /// The player's word on an Open: where it left mpv, or why it did not open. A follow's open leaves
@@ -1349,6 +1464,7 @@ fn of_the_video(status: &Status) -> bool {
         | Status::Replaced { .. }
         | Status::EditEnded { .. }
         | Status::QueuedAgain { .. }
+        | Status::CheckingAgain { .. }
         | Status::NoSuchFile { .. }
         | Status::OpeningView
         | Status::Warned { .. } => false,
@@ -1374,7 +1490,19 @@ fn of_the_video(status: &Status) -> bool {
 /// nothing and says nothing. Any other press goes to the player. One sent while the line says the
 /// video will play, after the Open has gone out with `play`, toggles the video as it lands, so the
 /// line stops promising it.
+///
+/// A press that may not open, the window's press on its greyed episode view, is on the video that
+/// plays: before any of that, with a video open, it selects the row the video was opened for, where
+/// the list shows it ([`video_row`]). Not during an edit, which a move would end, dropping the
+/// words typed. The move is the person's own: `settle` takes it as any move, so a follow it makes
+/// due finds the video on the row selected.
 fn play_pause(m: &mut Review, shows_play: Option<bool>, may_open: bool) -> Vec<Effect> {
+    if !may_open
+        && !m.question_or_edit_open()
+        && let Some(row) = video_row(m)
+    {
+        m.selected = row;
+    }
     if m.following == Some(false)
         && m.video_open
         && may_open
@@ -1776,8 +1904,13 @@ fn recheck(m: &mut Review) -> Vec<Effect> {
 }
 
 /// A yes to checking `path` again into `run`: at once with no scan running, else once it ends.
+/// At once, the line says so until the scan starts ([`started`]): the scan's own line comes only
+/// then, and a blank meanwhile would read as if the yes had done nothing.
 fn again(m: &mut Review, path: String, run: String) -> Vec<Effect> {
     if !m.progress.running() {
+        m.status = Some(Status::CheckingAgain {
+            label: m.label(&path),
+        });
         return vec![Effect::Task(Task::Recheck {
             run,
             paths: vec![path],
@@ -1791,12 +1924,15 @@ fn again(m: &mut Review, path: String, run: String) -> Vec<Effect> {
 }
 
 /// The run `Recheck` checks a file again into, and its LLM, for the question; or why there is none.
+/// The question is `Recheck`'s answer, and clears the line `Recheck` kept, so that a no leaves it
+/// blank, not with the message from before `Recheck`.
 fn run_found(m: &mut Review, path: String, found: Result<(String, String), String>) -> Vec<Effect> {
     match found {
         Ok((run, backend)) => {
             // A yes checks the file of the files view shown, into the run it names.
             drop_switch(m);
             m.confirm = Some(Confirm::Recheck { path, run, backend });
+            m.status = None;
         }
         Err(error) => {
             m.status = Some(Status::Failed {
@@ -1820,7 +1956,9 @@ fn next_again(m: &mut Review) -> Vec<Effect> {
 
 /// A scan `Recheck` started, or why none did: then the files asked for that are still on disk fail
 /// with the reason (so `Recheck` works on them again), and the next run's queued files go. A file
-/// left out is no longer on disk.
+/// left out is no longer on disk. The start lets the line's `CheckingAgain` go, so that the
+/// scan's line shows, and leaves any other message; a failure, or a file left out, says so in its
+/// place.
 fn started(
     m: &mut Review,
     job: Result<Job, String>,
@@ -1831,6 +1969,9 @@ fn started(
         Ok(job) => {
             m.progress.start(&job.run, job.resume, true);
             drop_switch(m);
+            if matches!(m.status, Some(Status::CheckingAgain { .. })) {
+                m.status = None;
+            }
             Vec::new()
         }
         Err(e) => {
@@ -1987,7 +2128,7 @@ pub mod tests_support {
 
     use jiff::Timestamp;
 
-    use super::{Effect, Input, Task, update};
+    use super::{Effect, Input, Task, WriteFor, update};
     use crate::review::model::Review;
     use crate::review::model::tests_support::{self, path, sample};
     use crate::scan::Event;
@@ -1997,18 +2138,34 @@ pub mod tests_support {
         "2026-10-17T12:00:00Z".parse().unwrap()
     }
 
-    /// What the store says to a [`Task::Write`] when it takes every decision.
-    pub fn taken(effects: Vec<Effect>) -> Input {
+    /// The one [`Task::Write`] `effects` holds.
+    fn the_write(effects: Vec<Effect>) -> (WriteFor, Vec<Decision>) {
         let [Effect::Task(Task::Write { purpose, decisions })] =
             <[Effect; 1]>::try_from(effects).unwrap()
         else {
             panic!("expected one write");
         };
+        (purpose, decisions)
+    }
+
+    /// What the store says to a [`Task::Write`] when it takes every decision.
+    pub fn taken(effects: Vec<Effect>) -> Input {
+        let (purpose, decisions) = the_write(effects);
         let n = decisions.len();
         Input::Written {
             purpose,
             decisions,
             result: Ok(vec![Decided::Written; n]),
+        }
+    }
+
+    /// What the store says to a [`Task::Write`] it could not save: `error`.
+    pub fn not_saved(effects: Vec<Effect>, error: &str) -> Input {
+        let (purpose, decisions) = the_write(effects);
+        Input::Written {
+            purpose,
+            decisions,
+            result: Err(error.into()),
         }
     }
 
@@ -2075,7 +2232,7 @@ mod tests {
     use crate::review::progress::{ApplyAt, Stopping};
 
     use super::tests_support::{
-        FIXED, TYPO, decide_as, decided, now, saved, scanning, states, taken,
+        FIXED, TYPO, decide_as, decided, not_saved, now, saved, scanning, states, taken,
     };
     use crate::review::model::tests_support::{self, finding, path, sample};
     use crate::scan::Event;
@@ -3011,6 +3168,88 @@ mod tests {
         assert_eq!(states(&m), [State::Pending; 4]);
     }
 
+    /// `sample()` with E02's snacks row edited and `Reword("Snacks!")` sent: the write it asks for.
+    fn snacks_reworded(m: &mut Review) -> Vec<Effect> {
+        m.selected = 1;
+        act(m, Action::Edit);
+        act(m, Action::Reword("Snacks!".into()))
+    }
+
+    /// The message once a save failed with `error`.
+    fn not_saved_as(error: &str) -> Status {
+        Status::Failed {
+            what: Failure::Save,
+            error: error.into(),
+        }
+    }
+
+    // The UI keeps the words typed while the edit is open, so the edit ends only once the save
+    // says they are kept: a write that is still out may yet fail.
+    #[test]
+    fn an_edit_stays_open_until_its_save_answers() {
+        let mut m = sample();
+        let effects = snacks_reworded(&mut m);
+        assert_eq!(decided(&effects), [(3, State::Accepted, Some("Snacks!"))]);
+        assert!(m.editing.is_some());
+        written(&mut m, effects);
+        assert_eq!(m.editing, None);
+        assert_eq!(m.status, Some(was_decided(State::Accepted, 1, 0, None)));
+    }
+
+    // Nothing was kept, so the words typed stay for another try, and the edit decides what it
+    // decided when it opened.
+    #[test]
+    fn a_failed_save_leaves_the_edit_open_with_its_findings() {
+        let mut m = sample();
+        let effects = snacks_reworded(&mut m);
+        let sent = effects.clone();
+        update(&mut m, not_saved(effects, "disk full"), now());
+        assert_eq!(
+            m.editing,
+            Some(Edit {
+                entry: EntryKey::Row(vec![3]),
+                findings: vec![3],
+            })
+        );
+        assert_eq!(m.status, Some(not_saved_as("disk full")));
+        assert_eq!(states(&m), [State::Pending; 4]);
+        assert_eq!(act(&mut m, Action::Reword("Snacks!".into())), sent);
+    }
+
+    // Review takes the save's answer before any key sent while it was out: a second Return finds
+    // the edit ended and the decision on the line; an Esc after a failure ends the edit and leaves
+    // the failure on the line.
+    #[test]
+    fn a_reword_or_a_cancel_after_the_save_acts_on_the_edit_as_it_left_it() {
+        let mut m = sample();
+        let effects = snacks_reworded(&mut m);
+        written(&mut m, effects);
+        assert_eq!(act(&mut m, Action::Reword("Snacks again".into())), []);
+        assert_eq!(m.status, Some(was_decided(State::Accepted, 1, 0, None)));
+        let mut m = sample();
+        let effects = snacks_reworded(&mut m);
+        update(&mut m, not_saved(effects, "disk full"), now());
+        assert!(m.editing.is_some());
+        act(&mut m, Action::CancelEdit);
+        assert_eq!(m.editing, None);
+        assert_eq!(m.status, Some(not_saved_as("disk full")));
+    }
+
+    // A Reword that would change nothing sends no write, so no answer is coming to end the edit.
+    #[test]
+    fn a_reword_already_decided_so_ends_the_edit_at_once() {
+        let mut m = sample();
+        decide_as(&mut m, &[3], State::Accepted, Some("Snacks!"));
+        assert_eq!(snacks_reworded(&mut m), []);
+        assert_eq!(m.editing, None);
+        assert_eq!(
+            m.status,
+            Some(Status::Refused(Refusal::Already {
+                state: State::Accepted
+            }))
+        );
+    }
+
     // An edit none of whose findings is left, which only a UI that set it itself can hold:
     // nothing is decided, and the edit ends.
     #[test]
@@ -3111,15 +3350,14 @@ mod tests {
         assert_eq!(m.editing, None);
     }
 
-    // A decision a re-checked finding inherits is the scan's, not a move of the user's.
-    #[test]
-    fn an_edit_goes_on_when_an_inherited_decision_hides_its_row() {
+    /// `sample()` with the lyric row edited under the pending filter, then E02 checked again: 2
+    /// comes back as 9, which takes the row's decision, so the filter shows none of the row's
+    /// members and the edit is off the list.
+    fn an_edit_a_recheck_hid() -> Review {
         let mut m = sample();
         decide_as(&mut m, &[1, 4], State::Accepted, None);
         m.filter = Filter::Only(State::Pending);
         act(&mut m, Action::Edit);
-        // E02 checked again: 2 comes back as 9, which takes the row's decision, so the filter
-        // shows none of the row's members.
         let back = Input::ReadBack {
             path: path(2),
             view: Ok(Run {
@@ -3140,11 +3378,35 @@ mod tests {
         let effects = update(&mut m, back, now());
         written(&mut m, effects);
         assert_eq!(m.entries(), [Entry::Row(1)]);
+        m
+    }
+
+    // A decision a re-checked finding inherits is the scan's, not a move of the user's.
+    #[test]
+    fn an_edit_goes_on_when_an_inherited_decision_hides_its_row() {
+        let mut m = an_edit_a_recheck_hid();
         assert!(m.editing.is_some());
-        assert_eq!(
-            decided(&act(&mut m, Action::Reword("Mine.".into()))),
-            [(9, State::Accepted, Some("Mine."))]
-        );
+        let effects = act(&mut m, Action::Reword("Mine.".into()));
+        assert_eq!(decided(&effects), [(9, State::Accepted, Some("Mine."))]);
+        // Off the selection as it is, the edit still waits for its save's answer.
+        assert!(m.editing.is_some());
+        written(&mut m, effects);
+        assert_eq!(m.editing, None);
+    }
+
+    // A failed save moved nothing, so the edit off the list stays open with its words, as any
+    // failed save leaves its edit, and the next Return tries the same save again.
+    #[test]
+    fn a_failed_save_keeps_an_edit_a_recheck_hid() {
+        let mut m = an_edit_a_recheck_hid();
+        let editing = m.editing.clone();
+        assert!(editing.is_some());
+        let effects = act(&mut m, Action::Reword("Mine.".into()));
+        let sent = effects.clone();
+        update(&mut m, not_saved(effects, "disk full"), now());
+        assert_eq!(m.editing, editing);
+        assert_eq!(m.status, Some(not_saved_as("disk full")));
+        assert_eq!(act(&mut m, Action::Reword("Mine.".into())), sent);
     }
 
     #[test]
@@ -3640,11 +3902,14 @@ mod tests {
                 asked: Asked::Close
             })
         );
-        // A wait that has ended is no wait.
+        // A wait that has ended is no wait: the line keeps the open's words until the close's
+        // answer.
         let effects = act(&mut m, Action::Play);
         stat(&mut m, effects, Some(stamp(1)));
         act(&mut m, Action::ClosePlayer);
-        assert_eq!(m.status, None);
+        assert_eq!(m.status, Some(opening("E01", 165_060)));
+        update(&mut m, Input::Closed(Ok(())), now());
+        assert_eq!(m.status, Some(Status::Closed));
     }
 
     #[test]
@@ -4059,6 +4324,125 @@ mod tests {
         );
         assert!(!m.video_open);
         assert_eq!(m.status, Some(Status::NoFile));
+    }
+
+    // On the window's greyed episode view a press is on the video that plays: the list goes back
+    // to the row it was opened for.
+    #[test]
+    fn a_press_that_may_not_open_selects_the_row_the_video_was_opened_for() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::Move(1));
+        assert_eq!(press(&mut m, Some(true), false), to_the_player());
+        assert_eq!(m.selected, 0);
+    }
+
+    // A row the filter hides is not in the list to go back to: the press only plays or pauses.
+    #[test]
+    fn a_press_whose_video_row_the_filter_hides_selects_nothing() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::Move(1));
+        decide_as(&mut m, &[1, 2, 4], State::Accepted, None);
+        act(&mut m, Action::SetFilter(Filter::Only(State::Pending)));
+        assert_eq!(video_row(&m), None);
+        assert_eq!(press(&mut m, Some(true), false), to_the_player());
+        assert_eq!(m.selected_key(), Some(EntryKey::Row(vec![3])));
+    }
+
+    // A collapsed row opens its first shown member's moment: selected while the video plays
+    // another member's episode, it would have the video follow there.
+    #[test]
+    fn a_collapsed_row_is_the_videos_row_only_when_it_opens_the_videos_moment() {
+        let mut m = sample();
+        act(&mut m, Action::Toggle);
+        act(&mut m, Action::Move(2));
+        assert_eq!(m.selected_key(), Some(EntryKey::Member(2)));
+        shown(&mut m);
+        act(&mut m, Action::Toggle);
+        assert_eq!(m.selected_key(), Some(EntryKey::Row(vec![1, 2, 4])));
+        assert_eq!(video_row(&m), None);
+        act(&mut m, Action::Move(1));
+        assert_eq!(press(&mut m, Some(true), false), to_the_player());
+        assert_eq!(m.selected, 1);
+
+        let mut m = sample();
+        act(&mut m, Action::Toggle);
+        act(&mut m, Action::Move(1));
+        assert_eq!(m.selected_key(), Some(EntryKey::Member(1)));
+        shown(&mut m);
+        act(&mut m, Action::Toggle);
+        assert_eq!(video_row(&m), Some(0));
+    }
+
+    // A move would end the edit and drop the words typed. A press under a question only lets the
+    // question go, as any action does.
+    #[test]
+    fn under_an_edit_or_a_question_a_press_that_may_not_open_selects_nothing() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::Move(1));
+        act(&mut m, Action::Edit);
+        assert_eq!(press(&mut m, Some(true), false), to_the_player());
+        assert_eq!(m.selected, 1);
+        assert!(m.editing.is_some());
+
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::Move(1));
+        m.confirm = Some(Confirm::Quit);
+        assert_eq!(press(&mut m, Some(true), false), []);
+        assert_eq!(m.selected, 1);
+    }
+
+    #[test]
+    fn a_press_that_may_open_never_selects_the_videos_row() {
+        let mut m = sample();
+        shown(&mut m);
+        act(&mut m, Action::Move(1));
+        assert_eq!(space(&mut m), to_the_player());
+        assert_eq!(m.selected, 1);
+    }
+
+    // The press's move is the person's own: the follow it makes due finds the video on the row
+    // selected, where the move before it would have opened the row it left.
+    #[test]
+    fn the_press_back_to_the_videos_row_opens_nothing_once_the_selection_rests() {
+        let mut m = sample();
+        following(&mut m);
+        act_at(&mut m, Action::Move(1), 0);
+        let press = Action::PlayPause {
+            shows_play: Some(false),
+            may_open: false,
+        };
+        act_at(&mut m, press, 100);
+        assert_eq!(m.selected, 0);
+        assert_eq!(wake_at(&mut m, 350), []);
+        assert_eq!(m.stamping, None);
+    }
+
+    #[test]
+    fn the_videos_row_goes_with_the_video() {
+        let mut m = sample();
+        shown(&mut m);
+        assert_eq!(video_row(&m), Some(0));
+        act(&mut m, Action::ClosePlayer);
+        assert_eq!(video_row(&m), None);
+    }
+
+    #[test]
+    fn the_videos_row_is_found_by_its_findings_in_another_view() {
+        let mut m = sample();
+        shown(&mut m);
+        let view = other_view(&m);
+        act(&mut m, Action::SwitchView);
+        let switched = Input::Switched {
+            asked: 1,
+            result: Ok(view),
+        };
+        update(&mut m, switched, now());
+        assert!(m.run.of_paths);
+        assert_eq!(video_row(&m), Some(0));
     }
 
     #[test]
@@ -5668,6 +6052,108 @@ mod tests {
     }
 
     #[test]
+    fn an_action_whose_answer_comes_later_leaves_the_line_until_it_comes() {
+        let said = || Some(Status::Opened { paused: true });
+        // The message on the line, then the action: the line as it was, until the answer.
+        let acted = |m: &mut Review, action: Action| {
+            m.status = said();
+            let effects = act(m, action.clone());
+            assert_eq!(m.status, said(), "{action:?}");
+            effects
+        };
+        for (action, state) in [
+            (Action::Accept, State::Accepted),
+            (Action::Reject, State::Rejected),
+        ] {
+            let mut m = sample();
+            let effects = acted(&mut m, action);
+            update(&mut m, taken(effects), now());
+            assert_eq!(m.status, Some(was_decided(state, 3, 0, None)));
+        }
+        let mut m = sample();
+        decide_as(&mut m, &[1, 2, 4], State::Accepted, None);
+        let effects = acted(&mut m, Action::Clear);
+        update(&mut m, taken(effects), now());
+        assert_eq!(m.status, Some(Status::Cleared { findings: 3 }));
+        let mut m = sample();
+        let accepted = act(&mut m, Action::Accept);
+        written(&mut m, accepted);
+        let effects = acted(&mut m, Action::Undo);
+        update(&mut m, taken(effects), now());
+        assert_eq!(
+            m.status,
+            Some(Status::Undone {
+                findings: 3,
+                labels: vec!["E01".into(), "E02".into(), "E03".into()],
+            })
+        );
+        // Not saved is an answer too.
+        let mut m = sample();
+        let Some(Effect::Task(Task::Write { purpose, decisions })) =
+            acted(&mut m, Action::Accept).pop()
+        else {
+            panic!("expected a write");
+        };
+        let failed = Input::Written {
+            purpose,
+            decisions,
+            result: Err("disk full".into()),
+        };
+        update(&mut m, failed, now());
+        assert_eq!(
+            m.status,
+            Some(Status::Failed {
+                what: Failure::Save,
+                error: "disk full".into(),
+            })
+        );
+        let mut m = sample();
+        shown(&mut m);
+        assert_eq!(
+            acted(&mut m, Action::ClosePlayer),
+            [Effect::Player(PlayerCommand::Close)]
+        );
+        update(&mut m, Input::Closed(Ok(())), now());
+        assert_eq!(m.status, Some(Status::Closed));
+        let mut m = on_e02_in_files();
+        assert!(matches!(
+            acted(&mut m, Action::Recheck)[..],
+            [Effect::Task(Task::FindRun { .. })]
+        ));
+        let none = Input::RunFound {
+            path: path(2),
+            found: Err("E02: no run named it".into()),
+        };
+        update(&mut m, none, now());
+        assert!(matches!(
+            m.status,
+            Some(Status::Failed {
+                what: Failure::Recheck,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_action_with_nothing_to_act_on_still_lets_the_message_go() {
+        let said = || Some(Status::Opened { paused: true });
+        // No answer comes to replace the line, so the action clears it, as any other does.
+        let mut m = sample();
+        act(&mut m, Action::SetFilter(Filter::Only(State::Rejected)));
+        assert_eq!(m.selected_entry(), None);
+        for action in [Action::Accept, Action::Reject, Action::Clear] {
+            m.status = said();
+            assert_eq!(act(&mut m, action.clone()), [], "{action:?}");
+            assert_eq!(m.status, None, "{action:?}");
+        }
+        let mut m = on_e02_in_files();
+        m.file_selected = 9;
+        m.status = said();
+        assert_eq!(act(&mut m, Action::Recheck), []);
+        assert_eq!(m.status, None, "Recheck");
+    }
+
+    #[test]
     fn a_move_steps_through_the_list_as_shown_and_stops_at_its_ends() {
         let mut m = tests_support::many(30);
         m.selected = 15;
@@ -5915,6 +6401,22 @@ mod tests {
     }
 
     #[test]
+    fn a_no_to_cs_question_leaves_the_line_blank() {
+        let mut m = on_e02_in_files();
+        m.status = Some(Status::Opened { paused: true });
+        act(&mut m, Action::Recheck);
+        let found = Input::RunFound {
+            path: path(2),
+            found: Ok(("r".into(), "claude".into())),
+        };
+        update(&mut m, found, now());
+        assert!(m.question().is_some());
+        assert_eq!(m.status, None);
+        act(&mut m, Action::Answer(false));
+        assert_eq!(m.status, None);
+    }
+
+    #[test]
     fn y_with_no_scan_running_checks_the_file_again_at_once() {
         let mut m = on_e02_in_files();
         m.confirm = Some(Confirm::Recheck {
@@ -5944,6 +6446,62 @@ mod tests {
         );
         assert!(m.progress.running());
         assert_eq!(m.progress.run, "r");
+    }
+
+    #[test]
+    fn y_says_it_checks_again_until_the_scan_starts() {
+        let asked = || {
+            let mut m = on_e02_in_files();
+            m.confirm = Some(Confirm::Recheck {
+                path: path(2),
+                run: "r".into(),
+                backend: "claude".into(),
+            });
+            act(&mut m, Action::Answer(true));
+            m
+        };
+        let job = || Job {
+            run: "r".into(),
+            resume: "subcheck scan --run r --force /m/E02.mkv".into(),
+        };
+        let started = |job, missing| Input::Started {
+            job,
+            missing,
+            paths: vec![path(2)],
+        };
+        let mut m = asked();
+        assert_eq!(
+            m.status,
+            Some(Status::CheckingAgain {
+                label: "E02".into()
+            })
+        );
+        update(&mut m, started(Ok(job()), vec![]), now());
+        assert_eq!(m.status, None);
+        assert!(m.progress.line().is_some());
+        // A scan that did not start, or a file left out, says so in its place.
+        let mut m = asked();
+        update(&mut m, started(Err("no LLM".into()), vec![]), now());
+        assert_eq!(
+            m.status,
+            Some(Status::Failed {
+                what: Failure::Recheck,
+                error: "no LLM".into(),
+            })
+        );
+        let mut m = asked();
+        update(&mut m, started(Ok(job()), vec![path(2)]), now());
+        assert_eq!(
+            m.status,
+            Some(Status::NoSuchFile {
+                label: "E02".into()
+            })
+        );
+        // A message said since is newer than the start, and stays.
+        let mut m = asked();
+        m.status = Some(Status::Opened { paused: true });
+        update(&mut m, started(Ok(job()), vec![]), now());
+        assert_eq!(m.status, Some(Status::Opened { paused: true }));
     }
 
     #[test]

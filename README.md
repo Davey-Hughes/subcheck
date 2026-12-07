@@ -125,12 +125,14 @@ one shows what its check said, alone under the video; the finding you were on st
 list, as the episode has none to go to, and Accept, Reject, Back to Undecided, Edit Wording…, Show
 in Video, Copy Subtitle Line and Show Each Episode wait until you move to a finding again, by a
 move, a click or Undo, and so does Play/Pause while no video is open, as it would open that finding;
-with a video open, it plays and pauses it. Reject and Accept under the video, and Accept, Reject,
-Edit Wording… and Back to Undecided in the Finding menu and by A, R, E and X, wait too while no
-finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last lists those
-episodes after the rest, while N and P still go to the next and previous episode in review's order.
-File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the window's
-colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
+with a video open, it plays and pauses it, and the finding the video was opened for comes back
+selected in the log's place; the log stays when the list does not show that finding (a filter can
+hide it), and while an edit is open, which a move would end. Reject and Accept under the video, and
+Accept, Reject, Edit Wording… and Back to Undecided in the Finding menu and by A, R, E and X, wait
+too while no finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last
+lists those episodes after the rest, while N and P still go to the next and previous episode in
+review's order. File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the
+window's colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
 tritanomaly/tritanopia, or little or no colour vision, with a sample; the size of the text of the
 window, the findings list and the details panel, each the platform's until set; and, under Video,
 what switching rows does: Switches the video, as above, until set, or Leaves it; double-click a row
@@ -151,18 +153,19 @@ popped-out video (below) puts the video back. No menu shows the others: J and K 
 move, Home or G goes to the first finding, End or Shift+G to the last, PgUp and PgDn move by the
 rows the list shows at once (the terminal's page is 10), F steps through the filters, U undoes and Q
 quits; none of these acts while a text field has the keys. No key in the window does what the
-terminal's `c`, `A`, `D`, Tab or `?` does. A view shows its rows at once: the details panel's word
-on an episode's file (`This episode's file is missing`, or
-`This episode changed since it was checked`) comes once that file's check answers, so a share that
-is slow or does not answer holds up no row. Another view, by V or a review in the sidebar, takes the
-place of the one shown once it has been read (`Opening the view…`), and until then the view shown
-stays and works. Show in Video (O) checks its file each time, so a file that has come back opens,
-and the word on it comes up to date. From the press, while Show in Video waits for that check and
-then for mpv to open the file, a busy animation shows over the video once the wait has lasted
-500 ms; it goes once the video shows, or once Close Video (Shift+O) has closed the video. A check
-that has not answered in 3 s says so on the status line
-(`E05: the share isn't answering, still waiting`), and the wait and the animation go on; Close Video
-ends them (`Stopped waiting for E05`, or `Video closed` when a video was open or opening), and
+terminal's `c`, `A`, `D`, Tab or `?` does. Accept, Reject, Back to Undecided, Undo and Close Video
+leave the status line's message until their own takes its place, saying what they did or why not
+(`Not saved: …`). A view shows its rows at once: the details panel's word on an episode's file
+(`This episode's file is missing`, or `This episode changed since it was checked`) comes once that
+file's check answers, so a share that is slow or does not answer holds up no row. Another view, by V
+or a review in the sidebar, takes the place of the one shown once it has been read
+(`Opening the view…`), and until then the view shown stays and works. Show in Video (O) checks its
+file each time, so a file that has come back opens, and the word on it comes up to date. From the
+press, while Show in Video waits for that check and then for mpv to open the file, a busy animation
+shows over the video once the wait has lasted 500 ms; it goes once the video shows, or once Close
+Video (Shift+O) has closed the video. A check that has not answered in 3 s says so on the status
+line (`E05: the share isn't answering, still waiting`), and the wait and the animation go on; Close
+Video ends them (`Stopped waiting for E05`, or `Video closed` when a video was open or opening), and
 nothing opens when the check answers, as nothing does for any press but the newest. Space, pressed
 while Show in Video is still opening a video, decides whether the video lands playing or paused, and
 a second Space undoes the first; pressed while the check waits and no video is open, it adds
@@ -209,24 +212,25 @@ field holding the wording, its cursor at the character nearest the click (at the
 click does nothing on a timing fix. While the edit is open, the row under the video holds Cancel and
 Accept in Reject's and Accept's places, against Undo, which does not move, and nothing below the
 line moves; a double-click on Reject, Accept, Undo, Cancel or the edit's Accept counts as one click.
-Return or the edit's Accept saves the wording typed and accepts the finding; Esc or Cancel ends the
-edit and decides nothing; an empty wording is refused. While the field has the keys it takes the
-letters, Space, Return, Enter, Up, Down, PgUp, PgDn, Home, End, Esc and Ctrl+Z, which undoes the
-typing, never a decision. A click on the video or its control bar, in the window or popped out,
-leaves the keys with the field, and so does View ▸ Pop Out Video. Moving to another finding ends the
-edit, deciding nothing and dropping the wording typed. While an edit is open Accept, Reject, Back to
-Undecided, Edit Wording… and Undo wait; the edit's Accept and Cancel end it. Edit ▸ Copy Subtitle
-Line (Ctrl+C, ⌘C on macOS) copies the selected finding's line as the subtitles have it now, and
-waits for a timing row, which has no line of its own. The Find box at the toolbar's right finds a
-row: Return in it selects the next row, among the rows the list shows, whose line, wording, episode,
-as the row names it, or reason holds the words typed, Shift+Return the previous one, going round
-past the last row to the first; with none, the box says `No match`. Its ‹ and › buttons do the same.
-Edit ▸ Find… (Ctrl+F, ⌘F on macOS) gives the box the keys with its words selected; Esc gives them
-back to the window, keeping the words, and so does a press of the pointer anywhere in the window
-outside the box while no menu is open; a press that closes an open menu leaves the keys where that
-menu gives them back. The box is greyed while an edit is open. In the sidebar, the reviews' list
-scrolls to the open review and the episodes' list keeps the marked episode in view, when the mark
-moves and when a new list comes in.
+Return or the edit's Accept saves the wording typed and accepts the finding, the field keeping the
+words typed until the save is done; should the save fail, the field stays open with them and the
+status line says why (`Not saved: …`); Esc or Cancel ends the edit and decides nothing; an empty
+wording is refused. While the field has the keys it takes the letters, Space, Return, Enter, Up,
+Down, PgUp, PgDn, Home, End, Esc and Ctrl+Z, which undoes the typing, never a decision. A click on
+the video or its control bar, in the window or popped out, leaves the keys with the field, and so
+does View ▸ Pop Out Video. Moving to another finding ends the edit, deciding nothing and dropping
+the wording typed. While an edit is open Accept, Reject, Back to Undecided, Edit Wording… and Undo
+wait; the edit's Accept and Cancel end it. Edit ▸ Copy Subtitle Line (Ctrl+C, ⌘C on macOS) copies
+the selected finding's line as the subtitles have it now, and waits for a timing row, which has no
+line of its own. The Find box at the toolbar's right finds a row: Return in it selects the next row,
+among the rows the list shows, whose line, wording, episode, as the row names it, or reason holds
+the words typed, Shift+Return the previous one, going round past the last row to the first; with
+none, the box says `No match`. Its ‹ and › buttons do the same. Edit ▸ Find… (Ctrl+F, ⌘F on macOS)
+gives the box the keys with its words selected; Esc gives them back to the window, keeping the
+words, and so does a press of the pointer anywhere in the window outside the box while no menu is
+open; a press that closes an open menu leaves the keys where that menu gives them back. The box is
+greyed while an edit is open. In the sidebar, the reviews' list scrolls to the open review and the
+episodes' list keeps the marked episode in view, when the mark moves and when a new list comes in.
 
 The video's control bar holds Play/Pause, which shows what a click does (the triangle and the word
 Play while the video is paused, two bars and the word Pause while it plays, and while a video is
@@ -451,12 +455,13 @@ what the scan said of it. `⏎` on a file goes to its first finding, and `u` und
 in the list. `c` checks the file again, as `subcheck scan --run <run> --force <file>` does: into
 the run you are reviewing, or in a view of files and folders, the newest run that named it, with
 that run's LLM and languages. It asks first, since it spends money, and while a scan runs it waits
-for that to end. While the scan runs, the list's title and the status line say how far it is, and
-while it waits on something before its LLM can answer, such as a key command, the status line says
-on what ([LLM settings](#llm-settings)); once it ends, the status line gives its summary. What the
-scan warns of as it starts (a folder it cannot read, a server that did not say its context size)
-stays on the terminal above the screen, and the first of it is on the status line as the screen
-opens. Files the scan skips as unchanged are in the list from the start.
+for that to end. After `y`, when no scan runs, the status line says `checking E04 again…` until the
+scan's line takes its place. While the scan runs, the list's title and the status line say how far
+it is, and while it waits on something before its LLM can answer, such as a key command, the status
+line says on what ([LLM settings](#llm-settings)); once it ends, the status line gives its summary.
+What the scan warns of as it starts (a folder it cannot read, a server that did not say its context
+size) stays on the terminal above the screen, and the first of it is on the status line as the
+screen opens. Files the scan skips as unchanged are in the list from the start.
 
 When a scan checks a file again, its earlier findings stay in the list until the new ones are saved,
 and you can decide them meanwhile: a decision carries over to each finding that comes back as the
@@ -534,14 +539,16 @@ The mouse works too. Click a row to select it, and double-click to open it in mp
 the selection over the list and scrolls the detail pane. `? help` at the end of the status line, and
 the editor's `⏎ accept · Esc cancel` there, are clickable. `e` opens the editor on the status line:
 ← and → move the cursor, Home and End take it to the start and the end, Backspace takes out the
-character before it and Delete the one after, and Ctrl+U all of the wording before it. Since review
-takes the mouse, select text in the terminal with Shift+drag. A question on the status line
-(`… y/n`) takes the next key: `y` answers it; Ctrl+C or Ctrl+D quits, but while a scan or apply runs
-asks to quit in the question's place, unless it asks that already; Ctrl+U and the other Ctrl and Alt
-keys leave it open; and any other key only lets it go. So do a click on a row, a file or `? help`,
-and a turn of the wheel over the list; other clicks, and the wheel over the detail pane, leave it
-open. While the editor is open, the mouse lets it go only by a click on `? help`; while the box of
-keys is open, a click only closes the box.
+character before it and Delete the one after, and Ctrl+U all of the wording before it. `⏎` keeps the
+editor and its words until the save is done; should it fail they stay, and Esc then shows why
+(`not saved: …`). `a`, `r`, `x`, `u`, `O` and `c` leave the status line's message until their own
+takes its place. Since review takes the mouse, select text in the terminal with Shift+drag. A
+question on the status line (`… y/n`) takes the next key: `y` answers it; Ctrl+C or Ctrl+D quits,
+but while a scan or apply runs asks to quit in the question's place, unless it asks that already;
+Ctrl+U and the other Ctrl and Alt keys leave it open; and any other key only lets it go. So do a
+click on a row, a file or `? help`, and a turn of the wheel over the list; other clicks, and the
+wheel over the detail pane, leave it open. While the editor is open, the mouse lets it go only by a
+click on `? help`; while the box of keys is open, a click only closes the box.
 
 Whatever `mpv.conf` says (or, for the window, `mpvqt.conf`), a file `o` loads gets, beside its
 start, `sub-visibility=yes` and, when the finding names one, its subtitle track, three more options
@@ -558,10 +565,11 @@ no row. A recheck asks whether each of its files exists as it starts (after `c`,
 one that waited for a scan, once that scan ends), and until such a share answers, the terminal takes
 no key, `q` and Ctrl+C included. `v`'s view takes the place of the one shown once it has been read
 (`opening the view…`). While that read or `o`'s check waits, a spinner turns at the end of the
-status line; a check that has not answered in 3 s says so
-(`E05: the share isn't answering, still waiting`), and the wait goes on until the check answers,
-when only the newest `o` opens, or until `O` ends it (`stopped waiting for E05`, or `closed mpv`
-when mpv was running too). A check that waits does not make `q` ask first.
+status line, and it stays there until mpv has opened the file `o` asked for; a check that has not
+answered in 3 s says so (`E05: the share isn't answering, still waiting`), and the wait goes on
+until the check answers, when only the newest `o` opens, or until `O` ends it
+(`stopped waiting for E05`, or `closed mpv` when mpv was running too). A check that waits does not
+make `q` ask first.
 
 ## LLM settings
 

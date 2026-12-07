@@ -296,9 +296,12 @@ pub struct Review {
     pub filter: Filter,
     /// Index into `entries()`.
     pub selected: usize,
-    /// The edit under way, from `Edit` to its end. The UI holds the text, which `Reword` brings.
-    /// The user's moving the selection off its entry ends it; a re-check that hides the entry does
-    /// not.
+    /// The edit under way, from `Edit` to its end: `CancelEdit`; a move off its entry; a view
+    /// switch, as the rows are another view's; a `Reword` refused as `Already` or `EditOutOfDate`,
+    /// at once, as no write will answer it; the answer to its `Reword`'s write, which ends it once
+    /// saved and leaves it open, with the words the UI holds, should the save fail; and a re-check
+    /// that leaves it no findings, as nothing is left to reword. `Reword` brings the text; a
+    /// re-check that only hides the entry does not end the edit.
     pub editing: Option<Edit>,
     /// Decisions made in this session, oldest first.
     pub undo: Vec<UndoStep>,
@@ -451,6 +454,12 @@ pub struct Review {
     /// ([`Review::stamping`]): the row the video shows, which a follow does not open again. Never
     /// cleared: it is read only while a video is open ([`Review::video_open`]).
     pub opened_for: Option<Moment>,
+    /// The entry selected as the newest open started, set with [`Review::opened_for`]: the row
+    /// the video plays, which a press on the window's greyed episode view selects again
+    /// ([`video_row`]). Never cleared: it is read only while a video is open, as `opened_for` is.
+    ///
+    /// [`video_row`]: crate::review::update::video_row
+    pub opened_entry: Option<EntryKey>,
     /// When the follow of the selection comes due, while the video follows it and a video is open:
     /// a settle ([`FOLLOW_SETTLE`]) after the newest change of the selection's moment, so that
     /// arrowing through rows opens the row the selection rests on, not a file per row passed. A
@@ -553,6 +562,7 @@ impl Review {
             follow_keeps: None,
             following: None,
             opened_for: None,
+            opened_entry: None,
             follow_due: None,
             view_number: 0,
             switching: None,

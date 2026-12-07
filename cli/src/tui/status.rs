@@ -58,6 +58,7 @@ pub fn words(status: &Status) -> String {
         Status::QueuedAgain { label } => {
             format!("{label} will be checked again when the scan is done")
         }
+        Status::CheckingAgain { label } => format!("checking {label} again…"),
         Status::NoSuchFile { label } => format!("{label}: no such file"),
         Status::OpeningView => "opening the view…".into(),
         Status::Opening { label, at_ms, play } => {
@@ -311,6 +312,12 @@ mod tests {
                     label: label("E12"),
                 },
                 "E12 will be checked again when the scan is done",
+            ),
+            (
+                Status::CheckingAgain {
+                    label: label("E10"),
+                },
+                "checking E10 again…",
             ),
             (
                 Status::NoSuchFile {

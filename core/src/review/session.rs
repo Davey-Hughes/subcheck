@@ -113,9 +113,16 @@ pub struct Summary {
     /// clearing it, and a later change that says true is published even when nothing else in it
     /// differs from the last.
     pub open_follows: bool,
+    /// Review saves decisions right after this change: a [`Task::Write`] is among the effects
+    /// still to run as it is published. The write's answer is the next change: a UI waits for that
+    /// one before it ends what it shows for the action.
+    pub saving: bool,
     /// A video is open ([`Review::video_open`]): Play/Pause toggles it, where with none it opens
     /// the focused finding to play.
     pub video_open: bool,
+    /// An index into the rows the UI holds: the row the video was opened for, while a video is
+    /// open and the list shows it ([`update::video_row`]).
+    pub video_row: Option<usize>,
     /// A Space is held for the open under way ([`Review::held`]): the video lands playing.
     pub held: bool,
     /// When review wants the UI to send `Wake` ([`Review::wake`]), on the clock review reads its
@@ -346,8 +353,15 @@ fn file_logs(m: &Review) -> Option<FileLogs> {
 }
 
 /// What `m` shows beside a list of `rows` rows and `files` files, once review has taken `answered`
-/// of the UI's actions, with an Open to follow or not.
-fn summary(m: &Review, rows: usize, files: usize, answered: u64, open_follows: bool) -> Summary {
+/// of the UI's actions, with an Open to follow or not, and a save.
+fn summary(
+    m: &Review,
+    rows: usize,
+    files: usize,
+    answered: u64,
+    open_follows: bool,
+    saving: bool,
+) -> Summary {
     let (pending, accepted, rejected) = m.counts();
     Summary {
         title: m.run.shown_name(),
@@ -359,7 +373,9 @@ fn summary(m: &Review, rows: usize, files: usize, answered: u64, open_follows: b
         busy: m.progress.busy(),
         stamping: m.stamping.is_some(),
         open_follows,
+        saving,
         video_open: m.video_open,
+        video_row: update::video_row(m),
         held: m.held,
         wake: m.wake(),
         filter: m.filter,
@@ -416,6 +432,9 @@ struct Sent {
     /// Whether an Open is among the effects still to run, which the next summary says
     /// ([`Summary::open_follows`]); each publish sets it.
     open_follows: bool,
+    /// Whether a write is among the effects still to run, which the next summary says
+    /// ([`Summary::saving`]); each publish sets it.
+    saving: bool,
 }
 
 impl Sent {
@@ -426,7 +445,14 @@ impl Sent {
     fn change(&mut self, m: &Review) -> Option<Event> {
         let rows = entry_views(m);
         let files = file_views(m);
-        let summary = summary(m, rows.len(), files.len(), self.answered, self.open_follows);
+        let summary = summary(
+            m,
+            rows.len(),
+            files.len(),
+            self.answered,
+            self.open_follows,
+            self.saving,
+        );
         let detail = m.detail();
         let logs = file_logs(m);
         let folders: Vec<FolderView> = self
@@ -483,19 +509,25 @@ impl Sent {
     }
 
     /// Tell `emit` what [`Sent::change`] finds, if it finds anything, `next` being the effects
-    /// still to run after it: the summary says whether a player's Open is among them. A seek in the
-    /// open file or a close is no Open: it waits on no file to open. A change that differs from the
-    /// last in that alone is a change all the same, so the one after says that none follows. So is
-    /// a true after a player's Open went out (`emitted`), as a UI reads the Open as clearing it.
+    /// still to run after it: the summary says whether a player's Open is among them, and whether a
+    /// write is. A seek in the open file or a close is no Open: it waits on no file to open. A
+    /// change that differs from the last in either alone is a change all the same, so the one after
+    /// says that none follows. So is a true `open_follows` after a player's Open went out
+    /// (`emitted`), as a UI reads the Open as clearing it.
     fn publish<'a>(
         &mut self,
         m: &Review,
         next: impl IntoIterator<Item = &'a Effect>,
         emit: &mut dyn FnMut(Event),
     ) {
-        self.open_follows = next
-            .into_iter()
-            .any(|effect| matches!(effect, Effect::Player(PlayerCommand::Open { .. })));
+        (self.open_follows, self.saving) = (false, false);
+        for effect in next {
+            match effect {
+                Effect::Player(PlayerCommand::Open { .. }) => self.open_follows = true,
+                Effect::Task(Task::Write { .. }) => self.saving = true,
+                _ => {}
+            }
+        }
         if let Some(event) = self.change(m) {
             emit(event);
         }
@@ -1081,7 +1113,9 @@ mod tests {
                 answered: 0,
                 stamping: false,
                 open_follows: false,
+                saving: false,
                 video_open: false,
+                video_row: None,
                 held: false,
                 wake: None,
             }
@@ -1808,6 +1842,30 @@ mod tests {
         assert_eq!(sent.change(&m), None, "nothing since");
     }
 
+    // A UI keeps the words typed while the edit crosses, so the edit crosses until its save says
+    // they are kept: the change that ends it is the one that says the decision.
+    #[test]
+    fn the_edit_stays_in_the_summary_until_its_save_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), |_| {});
+        next_change(&s);
+        s.send(Action::Move(1));
+        next_change(&s);
+        s.send(Action::Edit);
+        let edit = next_change(&s).1.edit.expect("the edit opens");
+        s.send(Action::Reword(format!("{}!", edit.wording)));
+        // The Reword's answer: its save follows, and the edit is still under way.
+        let (_, summary) = next_change(&s);
+        assert!(summary.saving);
+        assert!(summary.edit.is_some());
+        let (_, summary) = next_change(&s);
+        assert!(!summary.saving);
+        assert_eq!((summary.edit, summary.status), (None, Some(accepted(1))));
+        s.send(Action::Undo);
+        assert!(next_change(&s).1.saving);
+        assert_eq!(next_change(&s).1.accepted, 0);
+    }
+
     // The job crosses as data, for each UI to word: the summary leaves it out of the message, as it
     // runs and once it has ended.
     #[test]
@@ -2133,8 +2191,9 @@ mod tests {
         assert_eq!(first.unwrap().inserted.len(), 2);
         assert_eq!(summary.accepted, 0, "the first shows the run as it opened");
         assert_eq!(summary.answered, 0);
-        // The accept's answer, then its write's.
-        assert_eq!(next(&s), Some(Event::Answered { answered: 1 }));
+        // The accept's answer, which says its save follows, then its write's.
+        let (rows, summary) = next_change(&s);
+        assert_eq!((rows, summary.saving, summary.answered), (None, true, 1));
         let (rows, summary) = next_change(&s);
         assert_eq!(rows.unwrap().at, 0);
         assert_eq!(summary.accepted, 3);
@@ -2197,13 +2256,15 @@ mod tests {
         let (rows, summary) = next_change(&s);
         assert_eq!(rows, None);
         assert_eq!(summary.status, Some(Status::Opened { paused: true }));
-        // A task whose result changes the rows: the status line cleared first, on its own, while
-        // the write is still to run; then the rows, once the store has said.
+        // A task whose result changes the rows: the action's answer says the write is still to run,
+        // the line kept for the write's own message; then the rows once the store has said.
         s.send(Action::Accept);
         let (rows, summary) = next_change(&s);
         assert_eq!(rows, None);
-        assert_eq!(summary.status, None);
-        assert_eq!(summary.accepted, 0);
+        assert_eq!(
+            (summary.saving, summary.status, summary.answered),
+            (true, Some(Status::Opened { paused: true }), 2)
+        );
         let (rows, summary) = next_change(&s);
         assert_eq!(rows.unwrap().inserted[0].state, Some(State::Accepted));
         assert_eq!(summary.status, Some(accepted(3)));
@@ -2327,7 +2388,8 @@ mod tests {
         assert_eq!(changed(&s).1, Some(vec![k_on(4, false)]));
         s.send(Action::Accept);
         // Its answer, before the write, which the store's count is read after.
-        assert_eq!(next(&s), Some(Event::Answered { answered: 1 }));
+        let (summary, folders) = changed(&s);
+        assert_eq!((summary.saving, summary.answered, folders), (true, 1, None));
         let (summary, folders) = changed(&s);
         assert_eq!(summary.accepted, 3);
         assert_eq!(folders, Some(vec![k_on(1, false)]));
@@ -2434,9 +2496,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), |_| {});
         next(&s);
-        // The accept's answer, then its write's result.
+        // The accept's answer, which says its save follows, then its write's result.
         s.send(Action::Accept);
-        assert_eq!(next(&s), Some(Event::Answered { answered: 1 }));
+        let (_, summary) = next_change(&s);
+        assert_eq!((summary.saving, summary.answered), (true, 1));
         let (rows, summary) = next_change(&s);
         assert!(rows.is_some());
         assert_eq!((summary.accepted, summary.answered), (3, 1));
@@ -2548,7 +2611,13 @@ mod tests {
             2,
             "the undo's answer, then the end: {events:?}"
         );
-        assert_eq!(events[0], Event::Answered { answered: 1 });
+        assert!(
+            matches!(
+                &events[0],
+                Event::Changed { summary, .. } if summary.saving && summary.answered == 1
+            ),
+            "{events:?}"
+        );
         assert_eq!(panicked_end(&events), Vec::<String>::new());
         assert_eq!(next(&s), None);
     }
@@ -2954,6 +3023,52 @@ mod tests {
         s.send(Action::ClosePlayer);
         assert_eq!(waits(next_change(&s)), (false, false));
         assert_eq!(next(&s), Some(Event::Player(PlayerCommand::Close)));
+    }
+
+    // A decision's change says that its save follows, keeping the line as it was; the save's
+    // answer is the next change, which says what the action did. Undo saves too.
+    #[test]
+    fn a_change_says_a_save_follows_while_a_write_is_still_to_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), |_| {});
+        assert!(!next_change(&s).1.saving);
+        s.send(Action::Undo);
+        let nothing_to_undo = Some(Status::Refused(Refusal::NothingToUndo));
+        assert_eq!(next_change(&s).1.status, nothing_to_undo);
+        s.send(Action::Accept);
+        let (_, summary) = next_change(&s);
+        assert_eq!((summary.saving, summary.status), (true, nothing_to_undo));
+        let (_, summary) = next_change(&s);
+        assert_eq!((summary.saving, summary.status), (false, Some(accepted(3))));
+        s.send(Action::Move(1));
+        assert!(!next_change(&s).1.saving);
+        s.send(Action::Undo);
+        assert!(next_change(&s).1.saving);
+        let (_, summary) = next_change(&s);
+        assert!(!summary.saving);
+        assert!(matches!(summary.status, Some(Status::Undone { .. })));
+    }
+
+    // The row the video was opened for crosses while a video is open, wherever the selection goes.
+    #[test]
+    fn the_summary_says_the_row_the_video_was_opened_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), |_| {});
+        assert_eq!(next_change(&s).1.video_row, None);
+        s.send(Action::Play);
+        assert!(next_change(&s).1.stamping);
+        assert!(next_change(&s).1.open_follows);
+        assert!(matches!(
+            next(&s),
+            Some(Event::Player(PlayerCommand::Open { .. }))
+        ));
+        s.report(PlayerReport::Opened(Ok(player::Opened { paused: true })));
+        assert_eq!(next_change(&s).1.video_row, Some(0));
+        s.send(Action::Move(1));
+        let (_, summary) = next_change(&s);
+        assert_eq!((summary.video_row, summary.selected), (Some(0), Some(1)));
+        s.send(Action::ClosePlayer);
+        assert_eq!(next_change(&s).1.video_row, None);
     }
 
     #[test]
@@ -3598,15 +3713,19 @@ mod tests {
         match how.to_str().unwrap() {
             "close" => {
                 let (s, name) = during_a_job(dir, |_| {});
-                // The core thread stuck in a write, on a store another process holds: a message
-                // first, so that the write's step shows by letting it go. The dry run's own steps
-                // change what shows too, and leave the message.
-                let undone = Some(Status::Refused(Refusal::NothingToUndo));
-                s.send(Action::Undo);
-                while next_change(&s).1.status != undone {}
+                // The core thread stuck in a write, on a store another process holds: Reject's
+                // answer comes before its write runs, the change that says its save follows, or an
+                // answer alone. The dry run's steps change what shows, and answer nothing.
                 let held = hold_the_store(dir);
                 s.send(Action::Reject);
-                while next_change(&s).1.status == undone {}
+                loop {
+                    match next(&s) {
+                        Some(Event::Answered { .. }) => break,
+                        Some(Event::Changed { summary, .. }) if summary.saving => break,
+                        Some(Event::Changed { .. }) => {}
+                        other => panic!("expected Reject's answer: {other:?}"),
+                    }
+                }
                 let mut group = a_group();
                 let closing = Arc::clone(&s);
                 within(move || closing.close());

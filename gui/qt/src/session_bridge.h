@@ -72,13 +72,16 @@ class SessionBridge : public QObject {
     // Whether that episode is one the check found nothing in, clicked: the details panel shows its
     // log alone, and the keys that act on the finding review still has selected wait. The view
     // changes only with review's answer to the action that changes it, the first change or answer
-    // alone (an `Event::Answered`) whose count reaches that action's: a click on a greyed episode
-    // shows it, unless review was asking as it took the click; a select, a move, Next or Previous
-    // Episode, an undo or a click on an episode with findings, at the answer to the last of its two
-    // actions, ends it, each of which can leave review's selection where it is. Any other change
-    // that selects another finding ends it too, unless it answers an action sent before the last
-    // greyed click; so does one with another file selected while no answer that changes the view
-    // is awaited.
+    // alone (an `Event::Answered`) whose count reaches that action's and that no save follows: an
+    // undo's is the change that carries its message, with the row it took back selected. A click
+    // on a greyed episode shows it, unless review was asking as it took the click; a select, a
+    // move, Next or Previous Episode, an undo or a click on an episode with findings, at the answer
+    // to the last of its two actions, ends it, each of which can leave review's selection where it
+    // is; so does a Play/Pause press, with the video open and no other answer that changes the view
+    // awaited, whose answer has the video's row selected, the row review goes back to on that press
+    // where it can. Any other change that selects another finding ends it too, unless it answers an
+    // action sent before the last greyed click; so does one with another file selected while no
+    // answer that changes the view is awaited.
     Q_PROPERTY(bool showingEpisode READ showingEpisode NOTIFY summaryChanged)
     Q_PROPERTY(QString fatal READ fatal NOTIFY fatalChanged)
     // The player, which the video pane is the mpv of; and whether the video shows that it
@@ -208,6 +211,8 @@ public:
     // following says, until it is closed; closing it; and the video's own. Play/Pause sends nothing
     // while it waits, as canPlayPause says, and tells review the word it shows (showsPlay) and
     // whether it may open a finding: not on a greyed episode's view, whose finding is not in view.
+    // There, the video open, the view ends should review's answer select the video's row, as
+    // showingEpisode says.
     Q_INVOKABLE void play();
     Q_INVOKABLE void closePlayer();
     Q_INVOKABLE void pause();
@@ -304,11 +309,15 @@ private:
     };
 
     // What an action does to a greyed episode's view once review has taken it: at the first change
-    // or answer alone (an `Event::Answered`) whose count reaches `at`, the episode at `path`
-    // shows, or with none the view ends.
+    // or answer alone (an `Event::Answered`) whose count reaches `at` and that no save follows,
+    // the episode at `path` shows, or with none the view ends. `toVideoRow`: a Play/Pause press's
+    // on the greyed view, which ends it at its answer only when review then has the video's row
+    // selected (summary.video_row set and equal to summary.selected); otherwise the change is
+    // dropped, and that answer settles the view as with none awaited.
     struct ViewChange {
         uint64_t at;
         std::optional<std::string> path;
+        bool toVideoRow = false;
     };
 
     // What a greyed click puts aside until review answers it: the count of the click whose view
@@ -356,8 +365,9 @@ private:
     // Whether review's count now reaches the last Edit sent, which is then no longer awaited.
     bool answersEdit();
     // Brings a greyed episode's view up to review's summary, whose count says which actions review
-    // has taken: `moved`, whether its change selected another entry; `asking`, whether review
-    // asked as it took the action the change answers.
+    // has taken and whose `saving` that a save's answer is still to come: `moved`, whether its
+    // change selected another entry; `asking`, whether review asked as it took the action the
+    // change answers.
     Settled settleView(bool moved, bool asking);
     // Shows the episode at `path`, or with none ends the view, as review's answer to the action
     // that names it has it: the episode only while review has `file`, its file, selected. Whether a
@@ -382,10 +392,12 @@ private:
     // The path of review's selected file; none while it has none.
     std::optional<std::string> selectedFile() const;
     // Ends what a click on an episode with no findings shows, with review's answer to the action
-    // just sent, for each ask showingEpisode names: said before it, the finding review still had
-    // selected would show first, for as long as review took to answer. It takes the place of a
-    // click still to be answered, which the ask came after. Whatever the bridge last heard of a
-    // question: under one, review only lets it go and keeps the finding selected, which then shows.
+    // just sent, for each ask showingEpisode names but the Play/Pause press, whose end pause() sets
+    // to the video's row, and only with no other awaited: said before the answer, the finding
+    // review still had selected would show first, for as long as review took to answer. It takes
+    // the place of a click still to be answered, which the ask came after. Whatever the bridge last
+    // heard of a question: under one, review only lets it go and keeps the finding selected, which
+    // then shows.
     void leaveQuietEpisode();
     // Whether Show in Video waits: on review's check of its file, or on the player's Open from
     // review's change that says it follows, as the change that ends the check does, until the

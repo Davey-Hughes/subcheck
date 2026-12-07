@@ -4267,6 +4267,148 @@ Window {
         QCOMPARE(w.since(from), QStringList{"PlayPause Play, may not open"});
     }
 
+    // U on a greyed episode's view, the run's first row accepted and the second selected, goes
+    // from the log straight to the first row, which the undo took back, with Undo's message: no
+    // change between ends the view on the second.
+    void uOnAGreyedEpisodesLogShowsTheRowItTookBackNext() {
+        // At each change: whether the view shows, and the row selected. Declared before the
+        // window, whose bridge the handler below writes it from, so that it outlives it.
+        QList<std::pair<bool, int>> seen;
+        Shown w({clean(), media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0"));
+        QTRY_VERIFY(w.find("accept")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(0), "Accepted");
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+        QObject::connect(&w.bridge, &SessionBridge::summaryChanged, &w.bridge, [&] {
+            seen << std::pair{w.bridge.showingEpisode(), w.bridge.selected()};
+        });
+
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_VERIFY(!w.bridge.showingEpisode());
+        QVERIFY(!seen.contains(std::pair{false, 1}));
+        QCOMPARE(seen.last(), (std::pair{false, 0}));
+        QVERIFY2(w.find("statusLine")->property("text").toString().startsWith("Undone: "),
+                 qPrintable(w.find("statusLine")->property("text").toString()));
+        QCOMPARE(w.decision(0), "To review");
+    }
+
+    // Each way to press Play/Pause on a greyed episode's view, with a video open.
+    void aPlayPausePressOnAGreyedEpisodesLogGoesToTheVideosRow_data() {
+        QTest::addColumn<QString>("press");
+        QTest::newRow("Space") << QStringLiteral("Space");
+        QTest::newRow("control bar") << QStringLiteral("control bar");
+        QTest::newRow("Video menu") << QStringLiteral("Video menu");
+    }
+
+    // A press on a greyed episode's view, with the video open for the second row and review
+    // keeping the first, ends the view at review's answer, which selects the second: its finding
+    // shows, and Accept acts on it. With no row of the video's in the list, the answer leaves the
+    // log. Review is held once it has gone quiet, and its changes stood in for, as no video opens
+    // here.
+    void aPlayPausePressOnAGreyedEpisodesLogGoesToTheVideosRow() {
+        QFETCH(QString, press);
+        // Review's last change, with the count of any answer alone after it; and the details of
+        // the second row, as review sends them once it is selected. Declared before the window,
+        // whose bridge's handler below writes them, so that they outlive the handler.
+        std::optional<subcheck_ffi::Event::kChanged> last;
+        std::optional<subcheck_ffi::DetailNow> second;
+        Shown w({clean(), media()});
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                         [&w, &last, &second](const subcheck_ffi::Event &e) {
+                             if (w.bridge.holding) {
+                                 return;
+                             }
+                             if (const auto *answer =
+                                     std::get_if<subcheck_ffi::Event::kAnswered>(&e.get_variant());
+                                 answer && last) {
+                                 last->summary.answered = answer->answered;
+                             }
+                             if (const auto *change =
+                                     std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
+                                 last = *change;
+                                 if (change->detail && change->summary.selected == 1) {
+                                     second = change->detail;
+                                 }
+                             }
+                         });
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0"));
+        QQuickItem *details = w.item("details");
+        QQuickItem *play = Shown::item(w.item("rowBar"), "playButton");
+        QObject *pause = w.find("pause");
+        QVERIFY(details && play && pause);
+        QTest::keyClick(w.window, Qt::Key_Down);
+        QTRY_VERIFY(second);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        const QString place = Shown::text(details, "place");
+        QTest::keyClick(w.window, Qt::Key_Up);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTRY_VERIFY(Shown::text(details, "place") != place);
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+
+        untilReviewQuiet(w);
+        w.bridge.holding = true;
+        QVERIFY(last);
+        const uint64_t count = last->summary.answered;
+        // Review's change with the video open for `videoRow`, answering the action counted `at`
+        // with the entry at `row` selected and `detail`.
+        const auto standIn = [&w, &last](uint64_t at, uint64_t row,
+                                         std::optional<uint64_t> videoRow,
+                                         std::optional<subcheck_ffi::DetailNow> detail = {}) {
+            subcheck_ffi::Summary summary = last->summary;
+            summary.answered = at;
+            summary.selected = row;
+            summary.video_open = true;
+            summary.video_row = videoRow;
+            emit w.bridge.eventArrived(subcheck_ffi::Event(
+                subcheck_ffi::Event::kChanged{std::nullopt, summary, std::move(detail),
+                                              std::nullopt, std::nullopt, std::nullopt}));
+        };
+        const auto pressed = [&] {
+            if (press == "Space") {
+                QTest::keyClick(w.window, Qt::Key_Space);
+            } else if (press == "control bar") {
+                w.click(play);
+            } else {
+                QMetaObject::invokeMethod(pause, "trigger");
+            }
+        };
+        QSignalSpy changed(&w.bridge, &SessionBridge::summaryChanged);
+
+        // No row of the video's in the list: the press's answer leaves the log.
+        standIn(count, 0, std::nullopt);
+        QTRY_VERIFY(play->property("enabled").toBool());
+        QVERIFY(pause->property("enabled").toBool());
+        qsizetype from = w.bridge.sent.size();
+        pressed();
+        QCOMPARE(w.since(from), QStringList{"PlayPause Play, may not open"});
+        standIn(count + 1, 0, std::nullopt);
+        QTRY_COMPARE(changed.count(), 2);
+        QVERIFY(w.bridge.showingEpisode());
+        QVERIFY(!w.item("nowBlock")->isVisible());
+
+        // The video's row the second: the press's answer selects it, and the view ends there.
+        standIn(count + 1, 0, 1);
+        QTRY_COMPARE(changed.count(), 3);
+        QVERIFY(w.bridge.showingEpisode());
+        from = w.bridge.sent.size();
+        pressed();
+        QCOMPARE(w.since(from), QStringList{"PlayPause Play, may not open"});
+        standIn(count + 2, 1, 1, second);
+        QTRY_VERIFY(!w.bridge.showingEpisode());
+        QCOMPARE(w.bridge.selected(), 1);
+        QTRY_VERIFY(w.item("nowBlock")->isVisible());
+        QCOMPARE(Shown::text(details, "place"), place);
+        QTRY_VERIFY(w.item("acceptButton")->property("enabled").toBool());
+    }
+
     // A click on the grey row, the row already selected, moves nothing in review, and still ends a
     // greyed episode's view with review's answer: its finding shows again, Accept with it, and the
     // sidebar marks the finding's episode.
@@ -5906,6 +6048,92 @@ Window {
         QTRY_COMPARE(w.decision(0), "To review");
     }
 
+    // The edit's Accept leaves the field open with the words typed, and Cancel beside it, until
+    // review's answer to the save moves on to the next row: no change before it shows the field
+    // gone or its words other than those typed. The accept is undone, so that the run is left as
+    // found.
+    void theEditsFieldKeepsTheWordsTypedUntilTheSaveMovesOn() {
+        // At each change: whether the field shows, its words, whether Cancel shows, and the row
+        // selected. Declared before the window, whose bridge the handler below writes it from, so
+        // that it outlives it.
+        QList<std::tuple<bool, QString, bool, int>> seen;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *cancel = w.item("cancelButton");
+        QVERIFY(field && cancel);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        const QString typed = w.bridge.editWording() + "!";
+        typeIn(w, "!");
+        QCOMPARE(field->property("text").toString(), typed);
+        QObject::connect(&w.bridge, &SessionBridge::summaryChanged, &w.bridge, [&] {
+            seen << std::tuple{field->isVisible(), field->property("text").toString(),
+                               cancel->isVisible(), w.bridge.selected()};
+        });
+
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.decision(0), "Accepted");
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        for (const auto &[shown, text, cancelShown, selected] : seen) {
+            if (selected == 1) {
+                break;
+            }
+            QVERIFY(shown);
+            QCOMPARE(text, typed);
+            QVERIFY(cancelShown);
+        }
+
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(0), "To review");
+    }
+
+    // A change of review's that keeps the edit open, as a failed save's answer does, leaves the
+    // field as it was, open, with the keys and the words typed, and the status bar says why it is
+    // still open. Review is held back once it has gone quiet, and its last change stood in for
+    // with the save's failure.
+    void aChangeThatKeepsTheEditOpenKeepsTheWordsTyped() {
+        // Review's last change. Declared before the window, whose bridge's handler below writes
+        // it, so that it outlives the handler.
+        std::optional<subcheck_ffi::Event::kChanged> last;
+        Shown w({media()});
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                         [&w, &last](const subcheck_ffi::Event &e) {
+                             const auto *change =
+                                 std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant());
+                             if (change && !w.bridge.holding) {
+                                 last = *change;
+                             }
+                         });
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(field);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        typeIn(w, "abc");
+        const QString typed = field->property("text").toString();
+        QVERIFY(typed.endsWith("abc"));
+
+        untilReviewQuiet(w);
+        w.bridge.holding = true;
+        QVERIFY(last && last->summary.edit);
+        subcheck_ffi::Summary failed = last->summary;
+        failed.status = subcheck_ffi::Status(subcheck_ffi::Status::kFailed{
+            subcheck_ffi::Failure(subcheck_ffi::Failure::kSave{}), "disk full"});
+        QSignalSpy changed(&w.bridge, &SessionBridge::summaryChanged);
+        emit w.bridge.eventArrived(subcheck_ffi::Event(subcheck_ffi::Event::kChanged{
+            std::nullopt, failed, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(w.find("statusLine")->property("text").toString(), "Not saved: disk full");
+        QVERIFY(field->isVisible());
+        QVERIFY(field->hasActiveFocus());
+        QCOMPARE(field->property("text").toString(), typed);
+    }
+
     // Esc in the field, or Cancel, ends the edit, as review is asked to. The edit's Accept with no
     // wording is refused by review, on the status bar, and the edit goes on, the field with the
     // keys.
@@ -6739,6 +6967,77 @@ Window {
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.last(), "CancelEdit");
         QTRY_VERIFY(!w.bridge.editing());
+    }
+
+    // A Play/Pause press on a greyed episode's view over an open edit moves no selection, which
+    // would end the edit and lose the words typed: review's answer keeps the finding selected, the
+    // log stays, and the edit with it, whose field comes back with the words typed and the keys
+    // once a click on the row ends the view. Review is held once it has gone quiet, and its changes
+    // stood in for, as no video opens here.
+    void aPressOnAGreyedEpisodesLogOverAnOpenEditKeepsTheEdit() {
+        // Review's last change. Declared before the window, whose bridge's handler below writes
+        // it, so that it outlives the handler.
+        std::optional<subcheck_ffi::Event::kChanged> last;
+        Shown w({clean(), media()});
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
+                         [&w, &last](const subcheck_ffi::Event &e) {
+                             const auto *change =
+                                 std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant());
+                             if (change && !w.bridge.holding) {
+                                 last = *change;
+                             }
+                         });
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0") && w.delegate(0));
+        QQuickItem *field = inEdit(w, "editField");
+        QObject *pause = w.find("pause");
+        QVERIFY(field && pause);
+        QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        typeIn(w, "abc");
+        const QString typed = field->property("text").toString();
+        QVERIFY(typed.endsWith("abc"));
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+        QTRY_VERIFY(!field->isVisible());
+        QVERIFY(w.bridge.editing());
+
+        untilReviewQuiet(w);
+        w.bridge.holding = true;
+        QVERIFY(last && last->summary.selected == std::optional<uint64_t>(0));
+        const auto count = static_cast<uint64_t>(w.bridge.sent.size());
+        QSignalSpy changed(&w.bridge, &SessionBridge::summaryChanged);
+        // The video open for the other row, and review's answers with the selection unmoved, as
+        // review gives them under an edit.
+        subcheck_ffi::Summary open = last->summary;
+        open.video_open = true;
+        open.video_row = 1;
+        emit w.bridge.eventArrived(subcheck_ffi::Event(subcheck_ffi::Event::kChanged{
+            std::nullopt, open, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        QTRY_VERIFY(pause->property("enabled").toBool());
+        qsizetype from = w.bridge.sent.size();
+        QMetaObject::invokeMethod(pause, "trigger");
+        QCOMPARE(w.since(from), QStringList{"PlayPause Play, may not open"});
+        open.answered = count + 1;
+        emit w.bridge.eventArrived(subcheck_ffi::Event(subcheck_ffi::Event::kChanged{
+            std::nullopt, open, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        QTRY_COMPARE(changed.count(), 2);
+        QVERIFY(w.bridge.showingEpisode());
+        QVERIFY(w.bridge.editing());
+        QVERIFY(!field->isVisible());
+
+        from = w.bridge.sent.size();
+        w.click(w.delegate(w.bridge.selected()));
+        QVERIFY2(w.since(from).size() == 1 && w.since(from).first().startsWith("Select row "),
+                 qPrintable(w.since(from).join(" | ")));
+        open.answered = count + 2;
+        emit w.bridge.eventArrived(subcheck_ffi::Event(subcheck_ffi::Event::kChanged{
+            std::nullopt, open, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        QTRY_VERIFY(!w.bridge.showingEpisode());
+        QTRY_VERIFY(field->isVisible() && field->hasActiveFocus());
+        QCOMPARE(field->property("text").toString(), typed);
     }
 
     // While the field has the keys, those it types, moves through or has no use for in one line are

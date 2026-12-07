@@ -177,6 +177,20 @@ class EndToEndTest : public QObject {
         QVERIFY2(!err.contains(".qml:"), qPrintable(err));
     }
 
+    // What `subcheck list --accepted` prints of the test's run, as the store has it now; empty
+    // should the list fail.
+    QString listedAccepted() {
+        QProcess list;
+        diesWithTheTest(list);
+        list.setProcessEnvironment(isolated(dir));
+        list.start(env("SUBCHECK_CLI"), {"list", "--accepted", env("SUBCHECK_TEST_MEDIA")});
+        if (!list.waitForFinished(15000) || list.exitStatus() != QProcess::NormalExit ||
+            list.exitCode() != 0) {
+            return {};
+        }
+        return QString::fromUtf8(list.readAllStandardOutput());
+    }
+
 private slots:
     void initTestCase() {
         // The app decides findings in whatever store it opens: without CTest's environment, that
@@ -347,22 +361,18 @@ private slots:
         // through its event loop after the key, and nothing on the display says when it has.
         QVERIFY(xdotool({"type", "!q"}));
         QVERIFY(!app.waitForFinished(1000));
-        // Saved and accepted.
+        // Saved and accepted: the wording as it was typed, as the store keeps it, waited for before
+        // the quit. The edit, and with it the field that has the keys, ends with review's answer to
+        // the save, which comes once the save has landed: a q typed before then goes into the
+        // field.
         QVERIFY(xdotool({"key", "Return"}));
+        QString listed;
+        const auto saved = [this, &listed] {
+            listed = listedAccepted();
+            return listed.split('\n').contains("      + We should leave before it rains.!q");
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(saved(), qPrintable(listed), 15000);
         quit(app);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        // The wording as it was typed, accepted, as the store kept it.
-        QProcess list;
-        diesWithTheTest(list);
-        list.setProcessEnvironment(isolated(dir));
-        list.start(env("SUBCHECK_CLI"), {"list", "--accepted", env("SUBCHECK_TEST_MEDIA")});
-        QVERIFY(list.waitForFinished(15000) && list.exitStatus() == QProcess::NormalExit &&
-                list.exitCode() == 0);
-        const QString listed = QString::fromUtf8(list.readAllStandardOutput());
-        QVERIFY2(listed.split('\n').contains("      + We should leave before it rains.!q"),
-                 qPrintable(listed));
     }
 };
 

@@ -1105,6 +1105,77 @@ private slots:
         QTRY_COMPARE(o.bridge.statusLine(), "Video closed");
     }
 
+    // Accept, Reject, Back to Undecided, Undo and Close Video each leave the status line as it was
+    // until their own answer says what they did, so that nothing blank or older shows between:
+    // every line said before an action's message is the line as the action went out. Following is
+    // off, so that no follow of the selection comes between. The decisions left are undone, so that
+    // the run is left as found.
+    void theStatusLineKeepsItsMessageUntilEachActionsOwnComes() {
+        // Before the bridge, which stops it as it goes.
+        FakeMpv mpv;
+        // The line at each change. Declared before the bridge, which the handler below writes it
+        // from, so that it outlives it.
+        QStringList said;
+        Opened o({media()});
+        o.player.attach(&mpv);
+        o.player.ready();
+        o.bridge.setFollowing(false);
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        o.bridge.play();
+        QTRY_COMPARE(mpv.last(), "get path");
+        mpv.answer(o.player, {}, "property unavailable");
+        QCOMPARE(mpv.last(), "set pause yes");
+        mpv.answer(o.player);
+        QVERIFY2(mpv.last().startsWith("loadfile "), qPrintable(mpv.last()));
+        mpv.answer(o.player);
+        o.player.restarted();
+        QTRY_COMPARE(o.bridge.statusLine(), "Showing it, paused");
+        connect(&o.bridge, &SessionBridge::summaryChanged, &o.bridge,
+                [&] { said << o.bridge.statusLine(); });
+        // A line said before the first `message` that is not `before`, the line as its action went
+        // out, or is blank; nothing once there is none.
+        const auto notKept = [&said](const QString &before, const QString &message) {
+            for (qsizetype at = 0; at < said.indexOf(message); ++at) {
+                if (said[at] != before || said[at].isEmpty()) {
+                    return QStringLiteral("\"%1\" before \"%2\", which went out over \"%3\"")
+                        .arg(said[at], message, before);
+                }
+            }
+            return QString();
+        };
+
+        const std::vector<std::pair<std::function<void()>, QString>> decisions = {
+            {[&o] { o.bridge.accept(); }, "Accepted 2 findings"},
+            {[&o] { o.bridge.reject(); }, "Rejected 2 findings"},
+            {[&o] { o.bridge.clear(); }, "2 findings back to undecided"},
+            {[&o] { o.bridge.undo(); }, "Undone: 2 findings in E01, E02"},
+        };
+        for (const auto &[decide, message] : decisions) {
+            const QString before = o.bridge.statusLine();
+            said.clear();
+            decide();
+            QTRY_VERIFY2(said.contains(message), qPrintable(said.join(" | ")));
+            QVERIFY2(notKept(before, message).isEmpty(), qPrintable(notKept(before, message)));
+        }
+        // Close Video, which mpv answers as it does with a file open.
+        const QString before = o.bridge.statusLine();
+        said.clear();
+        o.bridge.closePlayer();
+        QTRY_COMPARE(mpv.last(), "get path");
+        mpv.answer(o.player, QString::fromStdString(media()) + "/typos - E01.mkv");
+        QCOMPARE(mpv.last(), "stop");
+        mpv.answer(o.player);
+        QTRY_VERIFY2(said.contains("Video closed"), qPrintable(said.join(" | ")));
+        QVERIFY2(notKept(before, "Video closed").isEmpty(),
+                 qPrintable(notKept(before, "Video closed")));
+
+        o.bridge.undo();
+        QTRY_COMPARE(decision(o.bridge, 1), "To review");
+        o.bridge.undo();
+        QTRY_COMPARE(decision(o.bridge, 0), "To review");
+    }
+
     // Play/Pause with no video open opens the selected line's moment to play: from the press, the
     // video waits and will land playing, said at once, while review checks the file and then while
     // the player opens it, which loads it playing; once it plays, nothing waits.
@@ -1134,7 +1205,7 @@ private slots:
         o.player.restarted();
         QVERIFY(!o.bridge.videoWaits());
         QVERIFY(!o.bridge.opensPlaying());
-        QTRY_COMPARE(o.bridge.statusLine(), "Showing it, playing");
+        QTRY_COMPARE(o.bridge.statusLine(), "Playing");
     }
 
     // Review's end stops the video, as the terminal's quit closes its mpv; what the player says
@@ -1910,6 +1981,172 @@ private slots:
                                                        "PlayPause Play", "PlayPause Pause"}));
     }
 
+    // A Play/Pause press on a greyed episode's view, with a video open, ends the view at review's
+    // answer when review then has the video's row selected: the row the press moved to, or with no
+    // move the row review kept. With no row of the video's in the list, the answer leaves the view,
+    // and the next action that ends it still ends it. Review is held back, and its changes stood
+    // in for, once the view shows.
+    void aPressOnAGreyedEpisodesLogEndsItOnTheVideosRow() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.bridge.openEpisode(0);
+        QTRY_VERIFY(s.bridge.showingEpisode());
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected == std::optional<uint64_t>(0));
+        QCOMPARE(s.bridge.selected(), 0);
+        auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+        // Review's change that answers the action counted `at`, the greyed episode's file and the
+        // entry at `row` selected, once the bridge has taken it.
+        const auto answer = [&s, &changed](uint64_t at, uint64_t row) {
+            const qsizetype before = changed.count();
+            s.answer(at, 0, row);
+            return QTest::qWaitFor([&changed, before] { return changed.count() > before; });
+        };
+        const QString press = "PlayPause Play, may not open";
+
+        // The video opened for the row review did not keep: the press's answer selects that row.
+        s.last->summary.video_open = true;
+        s.last->summary.video_row = 1;
+        QVERIFY(answer(count, 0));
+        QVERIFY(s.bridge.showingEpisode());
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.last(), press);
+        QVERIFY(answer(++count, 1));
+        QVERIFY(!s.bridge.showingEpisode());
+
+        // The video's row the one review kept: the answer moves nothing, and ends the view.
+        s.bridge.openEpisode(0);
+        QVERIFY(answer(++count, 1));
+        QVERIFY(s.bridge.showingEpisode());
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.last(), press);
+        QVERIFY(answer(++count, 1));
+        QVERIFY(!s.bridge.showingEpisode());
+
+        // No row of the video's in the list: the answer leaves the view, which a move then ends.
+        s.last->summary.video_row.reset();
+        s.bridge.openEpisode(0);
+        QVERIFY(answer(++count, 1));
+        QVERIFY(s.bridge.showingEpisode());
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.last(), press);
+        QVERIFY(answer(++count, 1));
+        QVERIFY(s.bridge.showingEpisode());
+        s.bridge.move(1);
+        QVERIFY(answer(++count, 1));
+        QVERIFY(!s.bridge.showingEpisode());
+    }
+
+    // A press on a greyed episode's view sent before review has answered a click on another greyed
+    // episode leaves that click's change be: the click's answer shows its episode, and the press's
+    // then leaves it, or, selecting the video's row, another finding than the one review kept, ends
+    // it. Review is held back, and its changes stood in for; the second greyed episode is made up.
+    void aPressBeforeAGreyedClicksAnswerLeavesTheClickItsEpisode() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.first && s.first->files && !s.first->files->inserted.empty());
+        QVERIFY(s.last->summary.file_selected == std::optional<uint64_t>(0));
+        QCOMPARE(s.bridge.selected(), 0);
+        const QString label = QString::fromStdString(s.first->files->inserted[0].label);
+        FileView other = s.first->files->inserted[0];
+        other.path = clean() + "/other.mkv";
+        other.label = "Other";
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+        // Review's change that answers the action counted `at`, with the file at `file` and the
+        // entry at `row` selected, and with `files` and `logs`, once the bridge has taken it.
+        const auto answer = [&s, &changed](uint64_t at, uint64_t file, uint64_t row,
+                                           std::optional<FilesSplice> files = std::nullopt,
+                                           std::optional<LogsNow> logs = std::nullopt) {
+            const qsizetype before = changed.count();
+            s.answer(at, file, row, std::move(files), std::move(logs));
+            return QTest::qWaitFor([&changed, before] { return changed.count() > before; });
+        };
+        const QString press = "PlayPause Play, may not open";
+        // The made-up episode after the first, and a video open, opened for no row the list shows;
+        // then the first greyed episode's view.
+        s.last->summary.video_open = true;
+        QVERIFY(answer(count, 0, 0, FilesSplice{1, 0, {other}}));
+        QCOMPARE(s.bridge.episodes()->rowCount(), 4);
+        s.bridge.openEpisode(0);
+        QVERIFY(answer(count + 1, 0, 0));
+        QVERIFY(s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.episodeName(), label);
+
+        // No row of the video's: the press's answer, which moves nothing, leaves the click's
+        // episode shown.
+        s.bridge.openEpisode(1);
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.last(), press);
+        QVERIFY(answer(count + 2, 1, 0, std::nullopt, LogsNow{FileLogs{{"Other's log"}, {}}}));
+        QVERIFY(s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.episodeName(), "Other");
+        QVERIFY(answer(count + 3, 1, 0));
+        QVERIFY(s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.episodeName(), "Other");
+        QCOMPARE(s.bridge.episodeLog(), QStringList{"Other's log"});
+
+        // The video opened for the second row: the click's answer shows its episode, and the
+        // press's, which selects that row, ends the view there.
+        s.last->summary.video_row = 1;
+        s.bridge.openEpisode(0);
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.last(), press);
+        QVERIFY(answer(count + 4, 0, 0, std::nullopt, LogsNow{FileLogs{{"Its log"}, {}}}));
+        QVERIFY(s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.episodeName(), label);
+        QCOMPARE(s.bridge.episodeLog(), QStringList{"Its log"});
+        QVERIFY(answer(count + 5, 0, 1));
+        QVERIFY(!s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.selected(), 1);
+    }
+
+    // On real review, the video open for the first row and the second selected, a press on a greyed
+    // episode's view selects the first row again, where the view ends, and plays or pauses the
+    // video. Following is off, so that the move to the second row opens nothing.
+    void aPressOnAGreyedEpisodesLogSelectsTheVideosRowAndPlays() {
+        // Before the bridge, which stops it as it goes.
+        FakeMpv mpv;
+        Opened o({clean(), media()});
+        o.player.attach(&mpv);
+        o.player.ready();
+        o.bridge.setFollowing(false);
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        o.bridge.play();
+        QTRY_COMPARE(mpv.last(), "get path");
+        mpv.answer(o.player, {}, "property unavailable");
+        QCOMPARE(mpv.last(), "set pause yes");
+        mpv.answer(o.player);
+        QVERIFY2(mpv.last().startsWith("loadfile "), qPrintable(mpv.last()));
+        mpv.answer(o.player);
+        o.player.restarted();
+        QTRY_COMPARE(o.bridge.statusLine(), "Showing it, paused");
+        o.bridge.move(1);
+        QTRY_COMPARE(o.bridge.selected(), 1);
+        o.bridge.openEpisode(0);
+        QTRY_VERIFY(o.bridge.showingEpisode());
+
+        const std::size_t before = mpv.requests.size();
+        o.bridge.pause();
+        QTRY_VERIFY(mpv.requests.size() > before);
+        QCOMPARE(mpv.last(), "get time-pos");
+        mpv.answer(o.player, 2.0);
+        QCOMPARE(mpv.last(), "cycle pause");
+        mpv.answer(o.player);
+        o.player.restarted();
+        o.player.moved();
+        QCOMPARE(mpv.last(), "get pause");
+        mpv.answer(o.player, true);
+        mpv.answer(o.player, 2.5);
+        QTRY_VERIFY(!o.bridge.showingEpisode());
+        QCOMPARE(o.bridge.selected(), 0);
+    }
+
     // A click on an episode the check found nothing in, here from another episode's file, shows its
     // view with review's answer to the click; a move ends it with its own.
     void showingEpisodeFollowsAClickOnAGreyedEpisode() {
@@ -2048,6 +2285,65 @@ private slots:
         QCOMPARE(o.bridge.episodeName(), QString());
         QCOMPARE(current(o.bridge), QStringList{"E01"});
         QCOMPARE(o.bridge.selected(), 0);
+    }
+
+    // Undo on a greyed episode's view ends it at the change that carries Undo's message, which
+    // selects the row it took back: never at Undo's first answer, which a save follows and which
+    // still has the finding review kept selected, so that finding never shows between the log and
+    // the row.
+    void undoOnAGreyedEpisodesLogEndsItOnTheRowItTookBack() {
+        // Declared before the bridge, which the handler below writes it from, so that it outlives
+        // it.
+        QList<std::tuple<bool, int, QString>> seen;
+        Opened o({clean(), media()});
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        o.bridge.accept();
+        QTRY_COMPARE(o.bridge.statusLine(), "Accepted 2 findings");
+        QCOMPARE(o.bridge.selected(), 1);
+        o.bridge.openEpisode(0);
+        QTRY_VERIFY(o.bridge.showingEpisode());
+        connect(&o.bridge, &SessionBridge::summaryChanged, &o.bridge, [&] {
+            seen << std::tuple{o.bridge.showingEpisode(), o.bridge.selected(),
+                               o.bridge.statusLine()};
+        });
+
+        o.bridge.undo();
+        QTRY_VERIFY(!o.bridge.showingEpisode());
+        for (const auto &[showing, selected, line] : seen) {
+            QVERIFY2(showing || selected != 1,
+                     qPrintable("the view ended on the second row, the line \"" + line + "\""));
+        }
+        QCOMPARE(seen.last(),
+                 (std::tuple<bool, int, QString>{false, 0, "Undone: 2 findings in E01, E02"}));
+        QCOMPARE(decision(o.bridge, 0), "To review");
+    }
+
+    // A change that says a save follows it is not the answer that changes a greyed episode's view,
+    // though its count reaches the action's: the save's answer, the next change, is. Review is held
+    // back, and its changes stood in for, once the view shows.
+    void aViewChangeWaitsOutAChangeThatSaysASaveFollows() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.bridge.openEpisode(0);
+        QTRY_VERIFY(s.bridge.showingEpisode());
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected && s.last->summary.selected);
+        const uint64_t file = *s.last->summary.file_selected;
+        const uint64_t selected = *s.last->summary.selected;
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+
+        s.bridge.undo();
+        s.last->summary.saving = true;
+        s.answer(count + 1, file, selected);
+        QTRY_COMPARE(changed.count(), 1);
+        QVERIFY(s.bridge.showingEpisode());
+        s.last->summary.saving = false;
+        s.answer(count + 1, file, selected);
+        QTRY_COMPARE(changed.count(), 2);
+        QVERIFY(!s.bridge.showingEpisode());
     }
 
     // A move, or a step to another episode, that review cannot make changes nothing there but its
@@ -2364,6 +2660,148 @@ private slots:
         QCOMPARE(s.bridge.episodeName(), "Other");
         QCOMPARE(s.bridge.episodeLog(), QStringList{"Other's log"});
         QCOMPARE(shown.count(), 1);
+    }
+
+    // A greyed click review takes while it asks puts back the press's change it came after, which
+    // ends the view, as at the press's own answer, only with the video's row selected: with no row
+    // of the video's in the list, the press only played or paused, and the log stays. Review is
+    // held back, and its changes stood in for; the second greyed episode is made up.
+    void aPressPutBackByAClickTakenWhileAskingEndsTheViewOnlyOnTheVideosRow() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.first && s.first->files && !s.first->files->inserted.empty());
+        QVERIFY(s.last->summary.file_selected == std::optional<uint64_t>(0));
+        const QString label = QString::fromStdString(s.first->files->inserted[0].label);
+        FileView other = s.first->files->inserted[0];
+        other.path = clean() + "/other.mkv";
+        other.label = "Other";
+        auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+        // Review's change that answers the action counted `at`, the first greyed episode's file
+        // and the first row selected, with `files` and `logs`, once the bridge has taken it.
+        const auto answer = [&s, &changed](uint64_t at,
+                                           std::optional<FilesSplice> files = std::nullopt,
+                                           std::optional<LogsNow> logs = std::nullopt) {
+            const qsizetype before = changed.count();
+            s.answer(at, 0, 0, std::move(files), std::move(logs));
+            return QTest::qWaitFor([&changed, before] { return changed.count() > before; });
+        };
+        // The press, then a job's change that asks before review has taken it, then a click on the
+        // second episode, and the click's answer: review only let the question go.
+        const auto pressThenClickWhileAsking = [&s, &answer, &count] {
+            s.bridge.pause();
+            QCOMPARE(s.bridge.sent.last(), "PlayPause Play, may not open");
+            s.last->summary.question = Question(Question::kRecheck{"Other", "claude"});
+            QVERIFY(answer(count));
+            QVERIFY(s.bridge.showingEpisode());
+            s.bridge.openEpisode(1);
+            s.last->summary.question.reset();
+            count += 2;
+            QVERIFY(answer(count));
+        };
+        // The made-up episode after the first, and a video open; then the first greyed episode's
+        // view.
+        s.last->summary.video_open = true;
+        QVERIFY(answer(count, FilesSplice{1, 0, {other}}));
+        QCOMPARE(s.bridge.episodes()->rowCount(), 4);
+        s.bridge.openEpisode(0);
+        QVERIFY(answer(++count, std::nullopt, LogsNow{FileLogs{{"Its log"}, {}}}));
+        QVERIFY(s.bridge.showingEpisode());
+
+        // No row of the video's in the list: the log stays.
+        pressThenClickWhileAsking();
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.episodeName(), label);
+        QCOMPARE(s.bridge.episodeLog(), QStringList{"Its log"});
+
+        // The video's row selected: the view ends.
+        s.last->summary.video_row = 0;
+        pressThenClickWhileAsking();
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(!s.bridge.showingEpisode());
+    }
+
+    // A greyed click review takes while it asks puts back what it set aside, and its answer then
+    // settles the view as if the click had not been sent: another finding selected in that answer,
+    // as a job's move would, ends the view, whether the press's change put back is dropped, with no
+    // row of the video's in the list, or nothing was put back. Review is held back, and its changes
+    // stood in for; the second greyed episode is made up.
+    void aMoveInTheAnswerToAClickTakenWhileAskingEndsTheView() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.first && s.first->files && !s.first->files->inserted.empty());
+        QVERIFY(s.last->summary.file_selected == std::optional<uint64_t>(0));
+        FileView other = s.first->files->inserted[0];
+        other.path = clean() + "/other.mkv";
+        other.label = "Other";
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+        // Review's change that answers the actions it has been sent, `held` of the last held back,
+        // with the first greyed episode's file and the entry at `row` selected, and with `files`
+        // and `logs`, once the bridge has taken it.
+        const auto answer = [&s, &changed](uint64_t held, uint64_t row,
+                                           std::optional<FilesSplice> files = std::nullopt,
+                                           std::optional<LogsNow> logs = std::nullopt) {
+            const qsizetype before = changed.count();
+            const auto sent = static_cast<uint64_t>(s.bridge.sent.size());
+            s.answer(sent - held, 0, row, std::move(files), std::move(logs));
+            return QTest::qWaitFor([&changed, before] { return changed.count() > before; });
+        };
+        // The first greyed episode's view, the first row selected.
+        const auto showFirst = [&s, &answer] {
+            s.bridge.openEpisode(0);
+            QVERIFY(answer(0, 0, std::nullopt, LogsNow{FileLogs{{"Its log"}, {}}}));
+            QVERIFY(s.bridge.showingEpisode());
+        };
+        // After `held` actions held back, a job's change that asks; then a click on the second
+        // episode, and the click's answer, which has the second row selected: review only let the
+        // question go.
+        const auto clickWhileAskingAndMove = [&s, &answer](uint64_t held) {
+            s.last->summary.question = Question(Question::kRecheck{"Other", "claude"});
+            QVERIFY(answer(held, 0));
+            QVERIFY(s.bridge.showingEpisode());
+            s.bridge.openEpisode(1);
+            s.last->summary.question.reset();
+            QVERIFY(answer(0, 1));
+        };
+        // The made-up episode after the first, and a video open, opened for no row the list shows.
+        s.last->summary.video_open = true;
+        QVERIFY(answer(0, 0, FilesSplice{1, 0, {other}}));
+        QCOMPARE(s.bridge.episodes()->rowCount(), 4);
+
+        // The press's change put back, and dropped.
+        showFirst();
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        s.bridge.pause();
+        QCOMPARE(s.bridge.sent.last(), "PlayPause Play, may not open");
+        clickWhileAskingAndMove(1);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(!s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.selected(), 1);
+
+        // Nothing put back.
+        showFirst();
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        clickWhileAskingAndMove(0);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY(!s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.selected(), 1);
     }
 
     // A playback key's answer changes nothing the window shows, and comes alone: nothing is said

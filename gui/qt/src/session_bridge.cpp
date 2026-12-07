@@ -412,8 +412,18 @@ void SessionBridge::play() { send(Action(Action::kPlay{})); }
 void SessionBridge::closePlayer() { send(Action(Action::kClosePlayer{})); }
 
 void SessionBridge::pause() {
-    if (canPlayPause()) {
-        send(Action(Action::kPlayPause{showsPlay(), !showsQuietEpisode()}));
+    if (!canPlayPause()) {
+        return;
+    }
+    const bool greyed = showsQuietEpisode();
+    send(Action(Action::kPlayPause{showsPlay(), !greyed}));
+    // On the greyed view, where canPlayPause means a video is open, review's answer goes back to
+    // the video's row where it can; the view ends there, and only there (ViewChange::toVideoRow).
+    // A change still awaited, a greyed click's or an end's, stays, as review answers it first: in
+    // its place the press's would lose a click's episode. The press's answer, after it, ends the
+    // view should it select another finding, as any change after the click does.
+    if (greyed && !viewChange) {
+        viewChange = ViewChange{asked, std::nullopt, true};
     }
 }
 
@@ -607,41 +617,64 @@ bool SessionBridge::answersEdit() {
 
 SessionBridge::Settled SessionBridge::settleView(bool moved, bool asking) {
     // Review's answer to the last action that changes a greyed episode's view: the view as that
-    // action leaves it, a click's episode shown and scrolled to, or none. A click's answer that
-    // leaves another file selected shows none. Another finding selected ends the view too, but not
-    // in a change that answers an action sent before the last greyed click: that click's view would
-    // end before it had shown. A click review took while it asked only let the question go: what it
-    // put aside is put back, and another finding selected meanwhile, in a change that would have
-    // ended the view but for the click, ends it now. While the view shows, its logs follow review's
-    // for its file, which a check can add to; once review has another file selected, with no answer
-    // awaited that changes the view, it ends.
+    // action leaves it, a click's episode shown and scrolled to, or none. The answer is the first
+    // change or answer alone that reaches the action's count and that no save follows: a save's
+    // answer, the next change, carries what the action did, as an undo's message and the row it
+    // took back, and the view ended at the first would show the finding review kept until the save
+    // had answered. A press's answer ends the view only with the video's row selected: review goes
+    // there on the press where it can, and where it cannot, with no row of the video's in the list
+    // or an edit or a question open, the press only plays or pauses and the log stays; its change
+    // is dropped then, and its answer settles the view as any other change does. A click's answer
+    // that leaves another file selected shows none. Another finding selected ends the view too, but
+    // not in a change that answers an action sent before the last greyed click: that click's view
+    // would end before it had shown. A click review took while it asked only let the question go:
+    // what it put aside is put back, and the answer settles the view as if the click had not been
+    // sent: a press's change put back by the rule of its own answer, and another finding selected
+    // in the answer ending the view as in any change. Another finding selected meanwhile, in a
+    // change that would have ended the view but for the click, ends it now. While the view shows,
+    // its logs follow review's for its file, which a check can add to; once review has another file
+    // selected, with no answer awaited that changes the view, it ends.
     const std::optional<std::string> file = selectedFile();
     const auto held = [this] {
         return quiet ? std::optional<std::string>(quiet->path) : std::nullopt;
     };
     const std::optional<std::string> before = held();
+    const auto isDue = [this] {
+        return viewChange && summary.answered >= viewChange->at && !summary.saving;
+    };
+    // A click taken while review asked only let the question go: what it put aside takes its
+    // place, and the answer settles below as if the click had not been sent.
+    bool movedAside = false;
+    if (isDue() && viewChange->path && asking) {
+        std::optional<BeforeClick> aside = std::exchange(beforeClick, std::nullopt);
+        if (aside) {
+            lastClick = aside->lastClick;
+            viewChange = std::move(aside->viewChange);
+            movedAside = aside->moved;
+        } else {
+            viewChange.reset();
+        }
+    }
     bool shown = false;
-    if (viewChange && summary.answered >= viewChange->at) {
+    bool due = isDue();
+    if (due && viewChange->toVideoRow &&
+        !(summary.video_row && summary.video_row == summary.selected)) {
+        viewChange.reset();
+        due = false;
+    }
+    if (due) {
         const std::optional<std::string> path = std::move(viewChange->path);
         viewChange.reset();
-        const std::optional<BeforeClick> aside = std::exchange(beforeClick, std::nullopt);
-        if (!path || !asking) {
-            shown = showView(path, file);
-        } else if (aside) {
-            lastClick = aside->lastClick;
-            viewChange = aside->viewChange;
-            if (viewChange && summary.answered >= viewChange->at) {
-                shown = showView(std::exchange(viewChange, std::nullopt)->path, file);
-            }
-            if (aside->moved) {
-                quiet.reset();
-                shown = false;
-            }
-        }
+        beforeClick.reset();
+        shown = showView(path, file);
     } else if (moved && summary.answered >= lastClick) {
         quiet.reset();
     } else if (moved && beforeClick && summary.answered >= beforeClick->lastClick) {
         beforeClick->moved = true;
+    }
+    if (movedAside) {
+        quiet.reset();
+        shown = false;
     }
     if (quiet && logs && file == quiet->path) {
         quiet->logs = *logs;

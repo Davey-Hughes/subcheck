@@ -324,9 +324,15 @@ pub struct Summary {
     /// player Open event uses it up: read it as false from that event on, until a change says true
     /// again, which is sent even when the last change sent also said true.
     pub open_follows: bool,
+    /// Review saves decisions right after this change, whose answer is the next change: a UI
+    /// waits for that one before it ends what it shows for the action.
+    pub saving: bool,
     /// A video is open: Play/Pause toggles it, where with none it opens the focused finding to
     /// play. An open waiting for its file's check, or in the player, counts.
     pub video_open: bool,
+    /// An index into the rows the UI holds: the row the video was opened for, while a video is
+    /// open and the list shows it.
+    pub video_row: Option<u64>,
     /// A Space is held for the open under way: the video lands playing.
     pub held: bool,
     /// When review asks the UI to send `Wake`, in whole milliseconds since the Unix epoch on the
@@ -397,6 +403,9 @@ pub enum Status {
     Refused { why: Refusal },
     /// File `label` is queued to be checked again once the scan ends.
     QueuedAgain { label: String },
+    /// `y` to `Recheck`'s question started checking file `label` again; the scan's line takes its
+    /// place once the scan starts.
+    CheckingAgain { label: String },
     /// A check again left out file `label`, the first of those no longer on disk.
     NoSuchFile { label: String },
     /// A view switch (`SwitchView`, `OpenView`, `OpenFolder`) is reading the view it opens. The
@@ -1475,7 +1484,9 @@ impl From<session::Summary> for Summary {
             busy,
             stamping,
             open_follows,
+            saving,
             video_open,
+            video_row,
             held,
             wake,
             filter,
@@ -1498,7 +1509,9 @@ impl From<session::Summary> for Summary {
             busy,
             stamping,
             open_follows,
+            saving,
             video_open,
+            video_row: video_row.map(wide),
             held,
             wake_ms: wake.map(|at| {
                 // Rounded up. `as_millisecond` truncates toward zero: up before the epoch, where
@@ -1562,6 +1575,7 @@ impl From<status::Status> for Status {
             status::Status::EditEnded { label } => Status::EditEnded { label },
             status::Status::Refused(why) => Status::Refused { why: why.into() },
             status::Status::QueuedAgain { label } => Status::QueuedAgain { label },
+            status::Status::CheckingAgain { label } => Status::CheckingAgain { label },
             status::Status::NoSuchFile { label } => Status::NoSuchFile { label },
             status::Status::OpeningView => Status::OpeningView,
             status::Status::Opening { label, at_ms, play } => {
@@ -2469,7 +2483,9 @@ mod tests {
             busy: false,
             stamping: false,
             open_follows: false,
+            saving: false,
             video_open: false,
+            video_row: None,
             held: false,
             wake: None,
             filter: list::Filter::All,
@@ -2511,7 +2527,9 @@ mod tests {
                 busy: true,
                 stamping: true,
                 open_follows: true,
+                saving: true,
                 video_open: true,
+                video_row: Some(1),
                 held: true,
                 wake: Some(jiff::Timestamp::from_millisecond(1_764_950_400_250).unwrap()),
                 filter: list::Filter::Only(store::State::Accepted),
@@ -2601,7 +2619,9 @@ mod tests {
                 busy: true,
                 stamping: true,
                 open_follows: true,
+                saving: true,
                 video_open: true,
+                video_row: Some(1),
                 held: true,
                 wake_ms: Some(1_764_950_400_250),
                 filter: Filter::Accepted,
@@ -3281,6 +3301,7 @@ mod tests {
         );
         assert_eq!(summary.spent, Spent::from(llm::Spent::default()));
         assert_eq!((summary.selected, summary.status), (None, None));
+        assert_eq!((summary.saving, summary.video_row), (false, None));
         assert_eq!(
             (summary.filter, summary.pane),
             (Filter::All, Pane::Findings)
@@ -3778,6 +3799,14 @@ mod tests {
                 },
                 Status::QueuedAgain {
                     label: label("E06"),
+                },
+            ),
+            (
+                status::Status::CheckingAgain {
+                    label: label("E10"),
+                },
+                Status::CheckingAgain {
+                    label: label("E10"),
                 },
             ),
             (

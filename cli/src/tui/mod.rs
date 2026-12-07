@@ -408,7 +408,9 @@ fn screen_loop(
         let msg = receive(rx, ticking(model));
         let effects = screen::update(model, screen, msg, jiff::Timestamp::now());
         // Show what is about to happen (`opening E02 at …`) before an effect holds the loop:
-        // starting mpv can take seconds.
+        // starting mpv can take seconds. With an Open among the effects the spinner stays in this
+        // frame (`Screen::open_follows`): the file check has answered, but the wait goes on until
+        // mpv has opened, and a line without the spinner would read as an open already done.
         if !effects.is_empty() {
             terminal.draw(|f| view::view(model, screen, f))?;
         }

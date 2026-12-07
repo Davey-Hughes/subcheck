@@ -698,18 +698,19 @@ fn status_line(m: &Review, s: &Screen, f: &mut Frame, area: Rect) {
 mod tests {
     use super::*;
     use crossterm::event::KeyCode;
+    use jiff::Timestamp;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     use crate::tui::screen::tests::send;
     use crate::tui::screen::{self, Editor, Msg};
     use subcheck_core::apply::{self, patch::Outcome};
-    use subcheck_core::player::PlayState;
+    use subcheck_core::player::{Opened, PlayState, PlayerCommand};
     use subcheck_core::review::model::Mark;
     use subcheck_core::review::model::tests_support::{path, sample};
     use subcheck_core::review::status::{Failure, Status};
-    use subcheck_core::review::update::Input;
-    use subcheck_core::review::update::tests_support::now;
+    use subcheck_core::review::update::tests_support::{decide_as, now, taken};
+    use subcheck_core::review::update::{Effect, Input, Job, Task};
 
     #[test]
     fn rows_and_members_carry_their_marks() {
@@ -1156,10 +1157,6 @@ mod tests {
         let mut m = sample();
         let mut s = Screen::default();
         send(&mut m, &mut s, Msg::Resize(160, 20), now());
-        let status_line = |m: &Review, s: &Screen| {
-            let screen = render_on(m, s, 160, 20);
-            screen.lines().nth(19).unwrap().to_string()
-        };
         send(&mut m, &mut s, Msg::Key(KeyCode::Char('v')), now());
         let asked = m.switching.expect("v waits for the view's read");
         assert_eq!(screen::status(&m).as_deref(), Some("opening the view…"));
@@ -1167,7 +1164,7 @@ mod tests {
             s.status_text(&m, Rect::new(0, 19, 160, 1)).as_deref(),
             Some("opening the view… ⠋")
         );
-        let line = status_line(&m, &s);
+        let line = line_drawn(&m, &s);
         assert!(line.starts_with("opening the view… ⠋ "), "{line}");
         let failed = Input::Switched {
             asked,
@@ -1176,7 +1173,7 @@ mod tests {
         send(&mut m, &mut s, failed, now());
         let words = screen::status(&m).unwrap();
         assert!(words.starts_with("could not switch views"), "{words}");
-        let line = status_line(&m, &s);
+        let line = line_drawn(&m, &s);
         assert!(line.starts_with(&format!("{words}  ")), "{line}");
         assert!(!line.contains(s.spinner()), "{line}");
     }
@@ -1189,25 +1186,21 @@ mod tests {
         let mut m = sample();
         let mut s = Screen::default();
         send(&mut m, &mut s, Msg::Resize(160, 20), now());
-        let status_line = |m: &Review, s: &Screen| {
-            let screen = render_on(m, s, 160, 20);
-            screen.lines().nth(19).unwrap().to_string()
-        };
         send(&mut m, &mut s, Msg::Key(KeyCode::Char('o')), now());
         let moment = m.stamping.clone().expect("o waits for its file's check");
         let words = screen::status(&m).unwrap();
         assert!(words.starts_with("opening E01 at "), "{words}");
-        let line = status_line(&m, &s);
+        let line = line_drawn(&m, &s);
         assert!(line.starts_with(&format!("{words} ⠋ ")), "{line}");
         assert!(line.ends_with(" ? help"), "{line}");
         send(&mut m, &mut s, Msg::Tick, now());
-        let line = status_line(&m, &s);
+        let line = line_drawn(&m, &s);
         assert!(line.starts_with(&format!("{words} ⠙ ")), "{line}");
         let slow = Input::StillChecking {
             moment: moment.clone(),
         };
         send(&mut m, &mut s, slow, now());
-        let line = status_line(&m, &s);
+        let line = line_drawn(&m, &s);
         assert!(
             line.starts_with("E01: the share isn't answering, still waiting ⠙ "),
             "{line}"
@@ -1215,7 +1208,7 @@ mod tests {
         // A key ends the message; the wait goes on, and so does the spinner.
         send(&mut m, &mut s, Msg::Key(KeyCode::Char('j')), now());
         assert_eq!(screen::status(&m), None);
-        let line = status_line(&m, &s);
+        let line = line_drawn(&m, &s);
         assert!(line.starts_with("⠙ "), "{line}");
         let answered = Input::Stamped {
             moment,
@@ -1223,9 +1216,142 @@ mod tests {
         };
         send(&mut m, &mut s, answered, now());
         let words = screen::status(&m).unwrap();
-        let line = status_line(&m, &s);
+        let line = line_drawn(&m, &s);
         assert!(line.starts_with(&format!("{words}  ")), "{line}");
         assert!(!line.contains(s.spinner()), "{line}");
+    }
+
+    /// `sample()` on a 160 by 20 screen.
+    fn on_screen() -> (Review, Screen) {
+        let mut m = sample();
+        let mut s = Screen::default();
+        send(&mut m, &mut s, Msg::Resize(160, 20), now());
+        (m, s)
+    }
+
+    /// The files view on a 160 by 20 screen, on E02.
+    fn on_e02_in_files() -> (Review, Screen) {
+        let (mut m, mut s) = on_screen();
+        key_into_files(&mut m, &mut s);
+        send(&mut m, &mut s, Msg::Key(KeyCode::Char('j')), now());
+        assert_eq!(m.file_selected, 1);
+        (m, s)
+    }
+
+    /// What `c`'s look for E02's run finds: the run that scanned it, and its backend.
+    fn e02s_run_found() -> Input {
+        Input::RunFound {
+            path: path(2),
+            found: Ok(("2026-10-17T04-39-18".into(), "claude".into())),
+        }
+    }
+
+    /// The status line of `m` drawn on its 160 by 20 screen `s`.
+    fn line_drawn(m: &Review, s: &Screen) -> String {
+        let screen = render_on(m, s, 160, 20);
+        screen.lines().nth(19).unwrap().to_string()
+    }
+
+    // Once the check answers, the loop draws before it runs the Open, which holds it until mpv has
+    // opened the file: that frame keeps the spinner after the words, as the wait goes on.
+    #[test]
+    fn the_spinner_stays_in_the_frame_drawn_before_mpv_opens() {
+        let (mut m, mut s) = on_screen();
+        send(&mut m, &mut s, Msg::Key(KeyCode::Char('o')), now());
+        let moment = m.stamping.clone().expect("o waits for its file's check");
+        let checked = Input::Stamped {
+            moment,
+            stamp: Some((100, Timestamp::UNIX_EPOCH)),
+        };
+        let effects = send(&mut m, &mut s, checked, now());
+        let opens = effects
+            .iter()
+            .filter(|e| matches!(e, Effect::Player(PlayerCommand::Open { .. })))
+            .count();
+        assert_eq!(opens, 1, "{effects:?}");
+        let words = screen::status(&m).unwrap();
+        assert!(words.starts_with("opening E01 at "), "{words}");
+        let line = line_drawn(&m, &s);
+        assert!(
+            line.starts_with(&format!("{words} {} ", s.spinner())),
+            "{line}"
+        );
+        let opened = Input::Opened(Ok(Opened { paused: true }));
+        send(&mut m, &mut s, opened, now());
+        let line = line_drawn(&m, &s);
+        assert!(line.starts_with("opened in mpv, paused  "), "{line}");
+        assert!(!line.contains(s.spinner()), "{line}");
+    }
+
+    // The loop draws before it runs a key's effects: for a key whose answer says what it did, that
+    // frame keeps the line as it was, and the answer replaces it.
+    #[test]
+    fn each_action_with_its_answer_to_come_keeps_the_line_in_the_frame_before_it() {
+        let acted = |m: &mut Review, s: &mut Screen, key: char| {
+            m.status = Some(Status::Opened { paused: true });
+            let effects = send(m, s, Msg::Key(KeyCode::Char(key)), now());
+            assert!(!effects.is_empty(), "{key}");
+            let line = line_drawn(m, s);
+            assert!(line.starts_with("opened in mpv, paused  "), "{key}: {line}");
+            effects
+        };
+        let answered = |m: &mut Review, s: &mut Screen, answer: Input, said: &str| {
+            send(m, s, answer, now());
+            assert_eq!(screen::status(m).as_deref(), Some(said));
+        };
+        for (key, said) in [('a', "accepted 3 findings"), ('r', "rejected 3 findings")] {
+            let (mut m, mut s) = on_screen();
+            let effects = acted(&mut m, &mut s, key);
+            answered(&mut m, &mut s, taken(effects), said);
+        }
+        let (mut m, mut s) = on_screen();
+        decide_as(&mut m, &[1, 2, 4], State::Accepted, None);
+        let effects = acted(&mut m, &mut s, 'x');
+        answered(&mut m, &mut s, taken(effects), "cleared 3 findings");
+        let (mut m, mut s) = on_screen();
+        let accepted = send(&mut m, &mut s, Msg::Key(KeyCode::Char('a')), now());
+        send(&mut m, &mut s, taken(accepted), now());
+        let effects = acted(&mut m, &mut s, 'u');
+        let undone = "undone: 3 findings · E01, E02, E03";
+        answered(&mut m, &mut s, taken(effects), undone);
+        let (mut m, mut s) = on_screen();
+        acted(&mut m, &mut s, 'O');
+        answered(&mut m, &mut s, Input::Closed(Ok(())), "closed mpv");
+        let (mut m, mut s) = on_e02_in_files();
+        acted(&mut m, &mut s, 'c');
+        let asked = "check E02 again with claude? y/n";
+        answered(&mut m, &mut s, e02s_run_found(), asked);
+    }
+
+    // `y` sends the check, whose start comes later: the frame drawn as it goes out says the file is
+    // checked again, and the scan's own line takes over once it starts.
+    #[test]
+    fn y_says_it_checks_again_in_the_frame_before_the_check_starts() {
+        let (mut m, mut s) = on_e02_in_files();
+        send(&mut m, &mut s, Msg::Key(KeyCode::Char('c')), now());
+        send(&mut m, &mut s, e02s_run_found(), now());
+        assert_eq!(
+            screen::status(&m).as_deref(),
+            Some("check E02 again with claude? y/n")
+        );
+        let effects = send(&mut m, &mut s, Msg::Key(KeyCode::Char('y')), now());
+        let [Effect::Task(Task::Recheck { run, paths })] = &effects[..] else {
+            panic!("expected one check: {effects:?}");
+        };
+        let line = line_drawn(&m, &s);
+        assert!(line.starts_with("checking E02 again…  "), "{line}");
+        let job = Job {
+            run: run.clone(),
+            resume: format!("subcheck scan --run {run} --force {}", path(2)),
+        };
+        let started = Input::Started {
+            job: Ok(job),
+            missing: vec![],
+            paths: paths.clone(),
+        };
+        send(&mut m, &mut s, started, now());
+        assert!(m.progress.line().is_some());
+        assert_eq!(screen::status(&m), m.progress.line());
     }
 
     #[test]

@@ -13,6 +13,7 @@ use super::keymap::{self, Press};
 use super::layout::{self, EDIT_KEYS, HELP, Item};
 use super::view;
 use subcheck_core::llm::Spent;
+use subcheck_core::player::PlayerCommand;
 use subcheck_core::review::model::{EntryKey, Pane, Question, Review};
 use subcheck_core::review::progress::{ApplyAt, Stopping};
 use subcheck_core::review::update::{self, Action, Effect, Input};
@@ -93,6 +94,9 @@ pub struct Screen {
     pub editor: Option<Editor>,
     /// The loop's ticks while a job runs or a check waits (`Msg::Tick`): the spinner's step.
     pub ticks: usize,
+    /// An Open is among the effects the last message gave, which the loop runs after drawing;
+    /// mpv's open can take seconds, and the wait goes on until it answers.
+    pub open_follows: bool,
 }
 
 impl Default for Screen {
@@ -108,6 +112,7 @@ impl Default for Screen {
             show_cost: true,
             editor: None,
             ticks: 0,
+            open_follows: false,
         }
     }
 }
@@ -165,16 +170,17 @@ impl Screen {
 
     /// What the status line `line` says: review's ([`status`]); else what the run's LLM calls
     /// cost while [`Screen::show_cost`] holds, as much of it as fits beside `? help`. While `o`'s
-    /// file check waits ([`Review::stamping`]) or `v`'s view is read ([`Review::switching`]), the
-    /// spinner after it, or alone with nothing said: on a share that does not answer the wait has
-    /// no end in sight, and a line that never moves would read as a screen that hung.
+    /// file check waits ([`Review::stamping`]), then while mpv opens its file
+    /// ([`Screen::open_follows`]), or while `v`'s view is read ([`Review::switching`]), the spinner
+    /// after it, or alone with nothing said: on a share that does not answer the wait has no end in
+    /// sight, and a line that never moves would read as a screen that hung.
     pub fn status_text(&self, m: &Review, line: Rect) -> Option<String> {
         let text = status(m).or_else(|| {
             self.show_cost
                 .then(|| cost_status(&m.run.spent, line))
                 .flatten()
         });
-        if m.stamping.is_none() && m.switching.is_none() {
+        if m.stamping.is_none() && m.switching.is_none() && !self.open_follows {
             return text;
         }
         let spinner = self.spinner();
@@ -330,6 +336,10 @@ pub fn update(m: &mut Review, s: &mut Screen, msg: Msg, now: Timestamp) -> Vec<E
     // The list scrolls no further than it takes to keep the selection in view.
     s.scroll = s.list_scroll(m, s.area);
     s.file_scroll = s.files_scroll(m, s.area);
+    // Set by every message, so it ends with the Open's own answer, which gives no Open.
+    s.open_follows = effects
+        .iter()
+        .any(|e| matches!(e, Effect::Player(PlayerCommand::Open { .. })));
     effects
 }
 
@@ -550,7 +560,7 @@ pub(crate) mod tests {
     use subcheck_core::review::status::Status;
     use subcheck_core::review::update::Task;
     use subcheck_core::review::update::tests_support::{
-        FIXED, TYPO, decide_as, decided, now, saved, scanning, states, taken,
+        FIXED, TYPO, decide_as, decided, not_saved, now, saved, scanning, states, taken,
     };
     use subcheck_core::scan::Event;
     use subcheck_core::store::{Run, State};
@@ -676,7 +686,35 @@ pub(crate) mod tests {
                 Some("let's have snacks together every day.")
             )]
         );
+        // The words stay until the save says they are kept.
+        assert_eq!(
+            s.editor.as_ref().map(|e| e.text.as_str()),
+            Some("let's have snacks together every day.")
+        );
+        send(&mut m, &mut s, taken(effects), now());
         assert!(s.editor.is_none());
+    }
+
+    // Nothing was kept: the words typed stay for another Return, and Esc lets them go with the
+    // failure still on the line.
+    #[test]
+    fn a_failed_save_keeps_the_editor_and_its_words() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        m.selected = 1;
+        press(&mut m, &mut s, 'e');
+        key(&mut m, &mut s, KeyCode::Home);
+        key(&mut m, &mut s, KeyCode::Delete);
+        press(&mut m, &mut s, 'l');
+        let effects = key(&mut m, &mut s, KeyCode::Enter);
+        send(&mut m, &mut s, not_saved(effects, "disk full"), now());
+        assert_eq!(
+            s.editor.as_ref().map(|e| e.text.as_str()),
+            Some("let's have snacks together every day.")
+        );
+        key(&mut m, &mut s, KeyCode::Esc);
+        assert!(s.editor.is_none());
+        assert_eq!(status(&m).as_deref(), Some("not saved: disk full"));
     }
 
     /// E02 as a re-check reads it back: its record, and `findings`.
@@ -823,10 +861,13 @@ pub(crate) mod tests {
         send(&mut m, &mut s, taken(effects), now());
         assert_eq!(m.entries(), [Entry::Row(1)]);
         let reworded = format!("{FIXED}!");
+        let effects = key(&mut m, &mut s, KeyCode::Enter);
         assert_eq!(
-            decided(&key(&mut m, &mut s, KeyCode::Enter)),
+            decided(&effects),
             [(9, State::Accepted, Some(reworded.as_str()))]
         );
+        assert!(s.editor.is_some());
+        send(&mut m, &mut s, taken(effects), now());
         assert_eq!((&m.editing, &s.editor), (&None, &None));
     }
 
