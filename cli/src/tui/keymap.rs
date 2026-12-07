@@ -52,6 +52,9 @@ pub fn press(m: &Review, s: &Screen, key: KeyCode) -> Press {
     if key == KeyCode::Char('?') {
         return Press::OpenHelp;
     }
+    if key == KeyCode::Char('F') {
+        return Press::Act(Action::ToggleFollowing);
+    }
     let action = match m.pane {
         Pane::Findings => findings_key(m, key),
         Pane::Files => files_key(m, key),
@@ -117,9 +120,8 @@ fn findings_key(m: &Review, key: KeyCode) -> Option<Action> {
 }
 
 /// A key in the files view: moving over the files, `⏎` to a file's findings, `Tab` back. The
-/// decision and mpv keys belong to the findings, except `u`: the status line of a late join
-/// says "u undoes" wherever the user is, so it undoes here too. `c` checks the selected file again.
-/// `A` and `D` apply, as in the findings.
+/// status line of a late join says "u undoes" wherever the user is, so it undoes here too.
+/// `c` checks the selected file again. `A` and `D` apply, as in the findings.
 fn files_key(m: &Review, key: KeyCode) -> Option<Action> {
     let files = &m.progress.files;
     let selected = m.file_selected;

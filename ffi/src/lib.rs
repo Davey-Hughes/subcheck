@@ -431,6 +431,8 @@ pub enum Status {
     Played { state: PlayState },
     /// The player closed.
     Closed,
+    /// The person turned following on or off.
+    Following { on: bool },
     /// The player has no mpv to ask, or none open to close; `asked` is what it was asked.
     NotOpen { asked: Asked },
     /// mpv has no file open.
@@ -1075,6 +1077,8 @@ pub enum Action {
     SetFollowing {
         on: bool,
     },
+    /// The person's press to switch whether the video follows the selection.
+    ToggleFollowing,
     /// What a UI sends at the time review asks to be woken: a follow of the selection come due
     /// opens the selected entry's moment as `Play` does, unless the video was last opened for it;
     /// but not as the person's press, so a message on the status line stays through the open's own
@@ -1327,6 +1331,7 @@ impl From<player::PlayerCommand> for PlayerCommand {
                 how,
                 options,
                 play,
+                ..
             } => PlayerCommand::Open {
                 moment: moment.into(),
                 how: how.into(),
@@ -1588,6 +1593,7 @@ impl From<status::Status> for Status {
                 state: state.into(),
             },
             status::Status::Closed => Status::Closed,
+            status::Status::Following { on } => Status::Following { on },
             status::Status::NotOpen { asked } => Status::NotOpen {
                 asked: asked.into(),
             },
@@ -2244,6 +2250,7 @@ impl From<Action> for update::Action {
             Action::Apply { dry_run } => update::Action::Apply { dry_run },
             Action::Play => update::Action::Play,
             Action::SetFollowing { on } => update::Action::SetFollowing(on),
+            Action::ToggleFollowing => update::Action::ToggleFollowing,
             Action::Wake => update::Action::Wake,
             Action::ClosePlayer => update::Action::ClosePlayer,
             Action::PlayPause {
@@ -2292,6 +2299,7 @@ impl From<update::Action> for Action {
             update::Action::Apply { dry_run } => Action::Apply { dry_run },
             update::Action::Play => Action::Play,
             update::Action::SetFollowing(on) => Action::SetFollowing { on },
+            update::Action::ToggleFollowing => Action::ToggleFollowing,
             update::Action::Wake => Action::Wake,
             update::Action::ClosePlayer => Action::ClosePlayer,
             update::Action::PlayPause {
@@ -3387,6 +3395,7 @@ mod tests {
             },
             how,
             play,
+            existing_only: true,
             options: vec![
                 player::FileOption {
                     name: "a".into(),
@@ -3547,6 +3556,7 @@ mod tests {
                 Action::SetFollowing { on: true },
                 update::Action::SetFollowing(true),
             ),
+            (Action::ToggleFollowing, update::Action::ToggleFollowing),
             (Action::Wake, update::Action::Wake),
             (Action::ClosePlayer, update::Action::ClosePlayer),
             (
@@ -3581,7 +3591,7 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 31, "core's actions");
+        assert_eq!(cases.len(), 32, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);
@@ -3891,6 +3901,14 @@ mod tests {
                 },
             ),
             (status::Status::Closed, Status::Closed),
+            (
+                status::Status::Following { on: true },
+                Status::Following { on: true },
+            ),
+            (
+                status::Status::Following { on: false },
+                Status::Following { on: false },
+            ),
             (status::Status::NoFile, Status::NoFile),
             (status::Status::StillOpening, Status::StillOpening),
             (

@@ -530,12 +530,19 @@ filter, to the next row).
 | `D` | dry run: what apply would do, writing nothing |
 | `o` | open the finding in mpv with its subtitle track: a line on its first frame, a timing finding on the frame that shows the error, or with none, its first moved line's first frame; paused if mpv is paused or has no file open, playing on if it plays, as the status line then says; again on the same row goes back there |
 | `O` | close mpv and end any wait of `o`'s for its file's check, and stay in review; the next `o` opens it again |
-| Space | pause or resume mpv; with no video of review's open (as review starts, after `O`, or once mpv's window is closed), open the finding as `o` does and play it (`opening E05 at 0:02:45.060, will play`); pressed while `o` is still opening a video, it decides whether the video lands playing or paused, and a second Space undoes the first; pressed while `o`'s check waits and mpv has no file open, it adds `, will play` to the status line |
+| `F` | toggle whether the video follows the selection |
+| Space | pause or resume mpv; with no video of review's open (as review starts, after `O`, or once mpv's window is closed), open the finding as `o` does and play it (`opening E05 at 0:02:45.060, will play`); with following off and a different row selected, open and play that row if mpv last reported it was paused, or pause the current video if it was playing; pressed while `o` is still opening a video, it decides whether the video lands playing or paused, and a second Space undoes the first; pressed while `o`'s check waits and mpv has no file open, it adds `, will play` to the status line |
 | ← → | mpv back or forward 5 s |
 | `,` `.` | mpv back or forward 1 s |
 | `[` `]` | mpv back or forward one frame (it stays paused) |
 | `?` | show review's keys, and what the run's LLM calls cost, in a box over the panes; `q` quits from it, any other key closes it |
 | `q` Ctrl+C Ctrl+D | quit, closing the mpv window review started; while a scan or apply runs, ask first, and stop it; Ctrl+C and Ctrl+D do so from the editor too, and from a question as below |
+
+Following starts on in each terminal review. With a video open, it switches to the selected
+finding once the selection settles for 250 ms, keeping playback paused or playing as it was.
+Following never launches mpv. Turning following off with `F` cancels a scheduled follow and
+prevents new ones, but a follow whose file check has started can finish. Turning it back on catches
+up to the selected finding if a video is open.
 
 The mouse works too. Click a row to select it, and double-click to open it in mpv. The wheel moves
 the selection over the list and scrolls the detail pane. `? help` at the end of the status line, and

@@ -110,20 +110,42 @@ impl Player {
         options: &[FileOption],
         play: bool,
     ) -> Result<Opened, PlayerError> {
+        self.open_with_policy(m, how, options, play, false)
+    }
+
+    /// Show `m` only in an mpv that already has a file open.
+    pub fn open_existing(
+        &mut self,
+        m: &Moment,
+        how: How,
+        options: &[FileOption],
+        play: bool,
+    ) -> Result<Opened, PlayerError> {
+        self.open_with_policy(m, how, options, play, true)
+    }
+
+    fn open_with_policy(
+        &mut self,
+        m: &Moment,
+        how: How,
+        options: &[FileOption],
+        play: bool,
+        existing_only: bool,
+    ) -> Result<Opened, PlayerError> {
         self.reap();
         // Whether mpv plays, read before the pause below makes every mpv paused: one started here
         // has no file to play, and one with no path has none either, whatever its pause says. It
         // decides only whether mpv plays again once there, so a read that mpv fails counts as
         // paused, which leaves mpv on the frame.
         let (mut conn, open, playing) = match Conn::connect(&self.socket) {
-            // mpv refusing the read of the path, as with no file open, means no file open.
             Ok(mut conn) => {
-                let open = unless_refused(conn.request(&json!(["get_property", "path"])))?;
+                let open = conn.current_path(existing_only)?;
                 let playing = open.is_some()
                     && unless_refused(conn.request(&json!(["get_property", "pause"])))?
                         == Some(Value::Bool(false));
                 (conn, open, playing)
             }
+            Err(err) if existing_only => return Err(err.for_existing_open(&self.socket)),
             Err(_) => (self.start()?, None, false),
         };
         let playing = playing || play;
@@ -142,6 +164,10 @@ impl Player {
                 && unless_refused(conn.request(&json!(["set_property", "pause", false])))?
                     .is_some();
             return Ok(Opened { paused: !resumed });
+        }
+        // The current file can end while mpv answers the pause or seek commands.
+        if existing_only {
+            conn.current_path(true)?;
         }
         conn.request(&loadfile_command(m, options, playing))?;
         Ok(Opened { paused: !playing })
@@ -377,6 +403,33 @@ enum Start {
     Failed(String),
 }
 
+enum ConnectError {
+    Connect(io::Error),
+    Setup(io::Error),
+}
+
+impl ConnectError {
+    fn for_existing_open(self, socket: &Path) -> PlayerError {
+        match self {
+            Self::Connect(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                PlayerError::NotOpen
+            }
+            Self::Connect(e) => {
+                PlayerError::Failed(format!("connecting to mpv at {}: {e}", socket.display()))
+            }
+            Self::Setup(e) => PlayerError::Failed(format!(
+                "setting up the mpv connection at {}: {e}",
+                socket.display()
+            )),
+        }
+    }
+}
+
 /// One connection to mpv: each command is answered before the next is sent.
 struct Conn {
     stream: UnixStream,
@@ -385,15 +438,34 @@ struct Conn {
 }
 
 impl Conn {
-    fn connect(socket: &Path) -> io::Result<Conn> {
-        let stream = UnixStream::connect(socket)?;
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let reader = BufReader::new(stream.try_clone()?);
+    fn connect(socket: &Path) -> Result<Conn, ConnectError> {
+        let stream = UnixStream::connect(socket).map_err(ConnectError::Connect)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .map_err(ConnectError::Setup)?;
+        let reader = BufReader::new(stream.try_clone().map_err(ConnectError::Setup)?);
         Ok(Conn {
             stream,
             reader,
             next_id: 1,
         })
+    }
+
+    fn current_path(&mut self, existing_only: bool) -> Result<Option<Value>, PlayerError> {
+        let path = match self.request(&json!(["get_property", "path"])) {
+            Err(PlayerError::Mpv(e)) if !existing_only || e == UNAVAILABLE => None,
+            result => Some(result?),
+        };
+        if existing_only
+            && path
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            Err(PlayerError::NoFile)
+        } else {
+            Ok(path)
+        }
     }
 
     /// Send `command` and wait for mpv's reply to it: its `data`, or its error. Event lines may
@@ -403,6 +475,7 @@ impl Conn {
     fn request(&mut self, command: &Value) -> Result<Value, PlayerError> {
         let fail = |e: io::Error| match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => PlayerError::NoAnswer,
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => PlayerError::HungUp,
             _ => PlayerError::Failed(format!("talking to mpv: {e}")),
         };
         let id = self.next_id;
@@ -886,6 +959,172 @@ mod tests {
             Err(PlayerError::HungUp)
         );
         assert_eq!(mpv.join().unwrap().last(), Some(&unpause()));
+    }
+
+    #[test]
+    fn an_existing_only_open_never_starts_mpv() {
+        for stale in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("mpv.sock");
+            if stale {
+                drop(UnixListener::bind(&socket).unwrap());
+            }
+            let (program, argv) = fake_program(dir.path());
+            let mut player = Player::new(program, socket);
+            assert_eq!(
+                player.open_existing(&moment(), How::Load, &given(), false),
+                Err(PlayerError::NotOpen),
+                "stale socket: {stale}"
+            );
+            assert!(!argv.exists());
+        }
+    }
+
+    #[test]
+    fn an_existing_only_open_reports_an_invalid_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("x".repeat(256));
+        let error = UnixStream::connect(&socket).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let mut player = Player::new(dir.path().join("no-such-mpv"), socket.clone());
+        let result = player.open_existing(&moment(), How::Load, &given(), false);
+        assert!(
+            matches!(&result, Err(PlayerError::Failed(message))
+                if message.contains(&socket.display().to_string()) && message.contains(&error.to_string())),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn an_existing_only_open_leaves_an_idle_mpv_alone() {
+        for how in [How::Load, How::Seek] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("mpv.sock");
+            let mpv = fake_mpv(UnixListener::bind(&socket).unwrap(), idle);
+            let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
+            let result = player.open_existing(&moment(), how, &given(), true);
+            assert_eq!(mpv.join().unwrap(), [read("path")]);
+            assert_eq!(result, Err(PlayerError::NoFile));
+        }
+    }
+
+    #[test]
+    fn an_existing_only_open_skips_the_load_if_mpv_becomes_idle() {
+        use std::cell::Cell;
+
+        let results = [How::Load, How::Seek].map(|how| {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("mpv.sock");
+            let loaded = has_open(&moment().file, true, error("error running command"));
+            let has_file = Cell::new(true);
+            let mpv = fake_mpv(UnixListener::bind(&socket).unwrap(), move |c| {
+                if *c == read("path") && !has_file.get() {
+                    return idle(c);
+                }
+                if (how == How::Load && *c == pause()) || c[0] == "seek" {
+                    has_file.set(false);
+                }
+                loaded(c)
+            });
+            let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
+            let result = player.open_existing(&moment(), how, &given(), false);
+            (result, mpv.join().unwrap())
+        });
+        let mut seek = sought();
+        seek.push(read("path"));
+        assert_eq!(
+            results,
+            [
+                (
+                    Err(PlayerError::NoFile),
+                    vec![read("path"), read("pause"), pause(), read("path")]
+                ),
+                (Err(PlayerError::NoFile), seek),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_existing_only_open_finds_mpv_gone_if_it_disconnects() {
+        use std::io::Read;
+
+        for read_all in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("mpv.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let mpv = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                if read_all {
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["command"], read("path"));
+                } else {
+                    // Leaving bytes unread at close can reset the connection instead of sending EOF.
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                }
+            });
+            let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
+            let result = player.open_existing(&moment(), How::Seek, &given(), false);
+            mpv.join().unwrap();
+            assert_eq!(result, Err(PlayerError::HungUp), "read all: {read_all}");
+        }
+    }
+
+    #[test]
+    fn an_existing_only_open_loads_or_seeks_and_keeps_playing_or_paused() {
+        for how in [How::Load, How::Seek] {
+            for paused in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let socket = dir.path().join("mpv.sock");
+                let mpv = fake_mpv(
+                    UnixListener::bind(&socket).unwrap(),
+                    has_open(&moment().file, paused, ok(Value::Null)),
+                );
+                let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
+                assert_eq!(
+                    player.open_existing(&moment(), how, &given(), false),
+                    Ok(Opened { paused })
+                );
+                let want = match how {
+                    How::Load => vec![
+                        read("path"),
+                        read("pause"),
+                        pause(),
+                        read("path"),
+                        loadfile_command(&moment(), &given(), !paused),
+                    ],
+                    How::Seek => {
+                        let mut steps = sought();
+                        if !paused {
+                            steps.push(unpause());
+                        }
+                        steps
+                    }
+                };
+                assert_eq!(mpv.join().unwrap(), want);
+            }
+        }
+    }
+
+    #[test]
+    fn an_existing_only_open_reports_a_real_path_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mpv.sock");
+        let mpv = fake_mpv(UnixListener::bind(&socket).unwrap(), |c| {
+            if *c == read("path") {
+                error("property not found")
+            } else {
+                ok(Value::Null)
+            }
+        });
+        let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
+        assert_eq!(
+            player.open_existing(&moment(), How::Load, &given(), false),
+            Err(PlayerError::Mpv("property not found".into()))
+        );
+        assert_eq!(mpv.join().unwrap(), [read("path")]);
     }
 
     #[test]

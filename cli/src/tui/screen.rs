@@ -20,7 +20,7 @@ use subcheck_core::review::update::{self, Action, Effect, Input};
 use subcheck_core::scan;
 
 /// What the screen's loop takes: an input for `update::update`, one of the terminal's events, or
-/// the spinner's tick.
+/// a tick or wake from the wait for messages.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // as `Input`, which it carries: a read-back is rare
 pub enum Msg {
@@ -39,6 +39,8 @@ pub enum Msg {
     /// No message came for a quarter of a second while a job runs, or `o`'s file check waits: the
     /// spinner turns.
     Tick,
+    /// Review's deadline to follow the selection has come due.
+    Wake,
 }
 
 impl From<Input> for Msg {
@@ -287,8 +289,8 @@ pub fn update(m: &mut Review, s: &mut Screen, msg: Msg, now: Timestamp) -> Vec<E
         Msg::Key(_) | Msg::KillLine | Msg::Interrupt | Msg::Mouse(..)
     );
     // A double-click is two clicks with nothing the user did in between: a key or another click
-    // starts over. A job's messages and the spinner's ticks come unasked, so they leave the first
-    // click be (`follow` keeps it on its entry as rows come and go).
+    // starts over. Background messages leave the first click be (`follow` keeps it on its entry
+    // as rows come and go).
     let last_click = if by_user { s.last_click.take() } else { None };
     let effects = match msg {
         Msg::Input(input) => follow(m, s, input, now),
@@ -307,6 +309,7 @@ pub fn update(m: &mut Review, s: &mut Screen, msg: Msg, now: Timestamp) -> Vec<E
             s.ticks += 1;
             Vec::new()
         }
+        Msg::Wake => act(m, Action::Wake, now),
     };
     // The editor shows while the review edits an entry: it opens on the edit's wording
     // (`Review::edit_wording`), the cursor at its end, and closes when the edit ends, however it
@@ -554,7 +557,7 @@ pub(crate) mod tests {
     use super::*;
     use subcheck_core::apply::Stage;
     use subcheck_core::list::Filter;
-    use subcheck_core::player::{Opened, Playback, PlayerCommand, PlayerError};
+    use subcheck_core::player::{Opened, PlayState, Playback, PlayerCommand, PlayerError};
     use subcheck_core::review::model::tests_support::{self, finding, path, sample};
     use subcheck_core::review::model::{Confirm, Entry};
     use subcheck_core::review::status::Status;
@@ -922,16 +925,19 @@ pub(crate) mod tests {
     #[test]
     fn in_the_editor_playback_keys_edit() {
         let mut m = sample();
+        m.following = Some(true);
         let mut s = Screen::default();
         m.selected = 1;
         press(&mut m, &mut s, 'e');
         assert_eq!(key(&mut m, &mut s, KeyCode::Left), []);
         assert_eq!(press(&mut m, &mut s, ' '), []);
         assert_eq!(press(&mut m, &mut s, '.'), []);
+        assert_eq!(press(&mut m, &mut s, 'F'), []);
         assert_eq!(
             s.editor.as_ref().map(|e| e.text.as_str()),
-            Some("Let's have snacks together every day ..")
+            Some("Let's have snacks together every day .F.")
         );
+        assert_eq!(m.following, Some(true));
     }
 
     #[test]
@@ -1012,45 +1018,243 @@ pub(crate) mod tests {
         assert!(matches!(m.status, Some(Status::Opening { play: true, .. })));
     }
 
-    // The terminal sets no following: a move opens nothing, review asks for no wake, and Space on
-    // another row than the video's toggles that video.
-    #[test]
-    fn with_nothing_set_the_terminal_neither_follows_nor_switches() {
-        let mut m = sample();
-        let mut s = Screen::default();
-        let effects = press(&mut m, &mut s, 'o');
+    fn open_video(m: &mut Review, s: &mut Screen, paused: bool) {
+        let effects = press(m, s, 'o');
         let [Effect::Task(Task::Stamp(moment))] = &effects[..] else {
             panic!("{effects:?}");
         };
-        let checked = Input::Stamped {
-            moment: moment.clone(),
-            stamp: Some((1, now())),
-        };
-        send(&mut m, &mut s, checked, now());
-        let opened = Input::Opened(Ok(Opened { paused: true }));
-        send(&mut m, &mut s, opened, now());
-        let effects = press(&mut m, &mut s, 'j');
+        let effects = send(
+            m,
+            s,
+            Input::Stamped {
+                moment: moment.clone(),
+                stamp: Some((1, now())),
+            },
+            now(),
+        );
         assert!(
-            !effects
-                .iter()
-                .any(|e| matches!(e, Effect::Task(Task::Stamp(_)))),
+            matches!(effects[..], [Effect::Player(PlayerCommand::Open { .. })]),
             "{effects:?}"
         );
+        send(m, s, Input::Opened(Ok(Opened { paused })), now());
+    }
+
+    #[test]
+    fn f_cancels_a_follow_then_catches_up_when_turned_back_on() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        send(
+            &mut m,
+            &mut s,
+            Input::Action(Action::SetFollowing(true)),
+            now(),
+        );
+        open_video(&mut m, &mut s, true);
+        assert_eq!(press(&mut m, &mut s, 'j'), []);
+        assert_eq!(m.selected_entry(), Some(Entry::Row(1)));
+        let due = now() + SignedDuration::from_millis(250);
+        assert_eq!(m.wake(), Some(due));
+
+        assert_eq!(press(&mut m, &mut s, 'F'), []);
+        assert_eq!(
+            status(&m).as_deref(),
+            Some("the video stays put; o or a double-click shows a row")
+        );
+        assert_eq!(m.following, Some(false));
+        assert_eq!(m.wake(), None);
+        assert_eq!(send(&mut m, &mut s, Msg::Wake, due), []);
+
+        let on = due + SignedDuration::from_millis(1);
+        assert_eq!(send(&mut m, &mut s, Msg::Key(KeyCode::Char('F')), on), []);
+        let follows = Some("the video follows the selection");
+        assert_eq!(status(&m).as_deref(), follows);
+        assert_eq!(m.following, Some(true));
+        assert_eq!(m.wake(), Some(on));
+        let effects = send(&mut m, &mut s, Msg::Wake, on);
+        let [Effect::Task(Task::Stamp(moment))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(moment.file, path(2));
+        let effects = send(
+            &mut m,
+            &mut s,
+            Input::Stamped {
+                moment: moment.clone(),
+                stamp: Some((1, on)),
+            },
+            on,
+        );
+        assert!(
+            matches!(
+                effects[..],
+                [Effect::Player(PlayerCommand::Open {
+                    existing_only: true,
+                    play: false,
+                    ..
+                })]
+            ),
+            "{effects:?}"
+        );
+        send(
+            &mut m,
+            &mut s,
+            Input::Opened(Ok(Opened { paused: true })),
+            on,
+        );
+        assert_eq!(status(&m).as_deref(), follows);
+    }
+
+    #[test]
+    fn f_also_toggles_following_in_the_files_pane() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        send(
+            &mut m,
+            &mut s,
+            Input::Action(Action::SetFollowing(true)),
+            now(),
+        );
+        key(&mut m, &mut s, KeyCode::Tab);
+        assert_eq!(m.pane, Pane::Files);
+        press(&mut m, &mut s, 'F');
+        assert_eq!(m.following, Some(false));
+    }
+
+    #[test]
+    fn a_question_takes_f_without_toggling_following() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        m.following = Some(true);
+        m.confirm = Some(Confirm::Apply);
+        assert_eq!(press(&mut m, &mut s, 'F'), []);
+        assert_eq!(m.confirm, None);
+        assert_eq!(m.following, Some(true));
+    }
+
+    #[test]
+    fn two_spaces_with_following_off_pause_then_open_the_selected_row() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        send(
+            &mut m,
+            &mut s,
+            Input::Action(Action::SetFollowing(true)),
+            now(),
+        );
+        press(&mut m, &mut s, 'F');
+        open_video(&mut m, &mut s, false);
+        assert_eq!(press(&mut m, &mut s, 'j'), []);
         assert_eq!(m.wake(), None);
         assert_eq!(
             press(&mut m, &mut s, ' '),
             [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
         );
+        // The next key sees the pause reply because the loop runs playback effects before reading it.
+        assert_eq!(
+            send(
+                &mut m,
+                &mut s,
+                Input::Played(Ok(PlayState {
+                    paused: true,
+                    at_ms: 10
+                })),
+                now(),
+            ),
+            []
+        );
+        let effects = press(&mut m, &mut s, ' ');
+        let [Effect::Task(Task::Stamp(moment))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(moment.file, path(2));
+        let opened = send(
+            &mut m,
+            &mut s,
+            Input::Stamped {
+                moment: moment.clone(),
+                stamp: Some((1, now())),
+            },
+            now(),
+        );
+        assert!(
+            matches!(
+                &opened[..],
+                [Effect::Player(PlayerCommand::Open {
+                    moment: opened, existing_only: false, play: true, ..
+                })] if opened == moment
+            ),
+            "{opened:?}"
+        );
     }
 
     #[test]
-    fn a_double_click_survives_the_scans_messages_between_its_clicks() {
+    fn a_wake_follows_only_the_final_selection_once_it_settles() {
+        let mut m = tests_support::many(3);
+        let mut s = Screen::default();
+        let at = |ms| now() + SignedDuration::from_millis(ms);
+        assert_eq!(
+            send(
+                &mut m,
+                &mut s,
+                Input::Action(Action::SetFollowing(true)),
+                at(-1)
+            ),
+            []
+        );
+        let effects = send(&mut m, &mut s, Msg::Key(KeyCode::Char('o')), at(-1));
+        let [Effect::Task(Task::Stamp(moment))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(moment.file, path(1));
+        let checked = Input::Stamped {
+            moment: moment.clone(),
+            stamp: Some((1, at(-1))),
+        };
+        let effects = send(&mut m, &mut s, checked, at(-1));
+        assert!(
+            matches!(effects[..], [Effect::Player(PlayerCommand::Open { .. })]),
+            "{effects:?}"
+        );
+        send(
+            &mut m,
+            &mut s,
+            Input::Opened(Ok(Opened { paused: true })),
+            at(-1),
+        );
+
+        for (ms, row) in [(0, 1), (100, 2)] {
+            assert_eq!(send(&mut m, &mut s, Msg::Key(KeyCode::Down), at(ms)), []);
+            assert_eq!(m.selected_entry(), Some(Entry::Row(row)));
+        }
+        assert_eq!(send(&mut m, &mut s, Msg::Wake, at(349)), []);
+        let effects = send(&mut m, &mut s, Msg::Wake, at(350));
+        assert!(
+            matches!(&effects[..], [Effect::Task(Task::Stamp(moment))] if moment.file == path(3)),
+            "{effects:?}"
+        );
+        assert_eq!(s.ticks, 0);
+    }
+
+    #[test]
+    fn a_double_click_survives_background_messages_between_its_clicks() {
         let opens = |effects: Vec<Effect>| matches!(effects[..], [Effect::Task(Task::Stamp(_))]);
         // The spinner's tick, which comes after 250 ms without a message while a job runs.
         let (mut m, mut s) = on_screen();
         assert_eq!(click(&mut m, &mut s, 5, 2, 0), []);
         send(&mut m, &mut s, Msg::Tick, now());
         assert!(opens(click(&mut m, &mut s, 5, 2, 300)), "a tick in between");
+        let (mut m, mut s) = on_screen();
+        assert_eq!(click(&mut m, &mut s, 5, 2, 0), []);
+        assert_eq!(
+            send(
+                &mut m,
+                &mut s,
+                Msg::Wake,
+                now() + SignedDuration::from_millis(250)
+            ),
+            []
+        );
+        assert!(opens(click(&mut m, &mut s, 5, 2, 300)), "a wake in between");
         // A file's findings, a row of them above the snacks row, which moves down a line: the
         // second click lands on it there.
         let (mut m, mut s) = on_screen();
@@ -1256,6 +1460,11 @@ pub(crate) mod tests {
         assert_eq!(press(&mut m, &mut s, 'a'), []);
         assert!(!s.help);
         assert_eq!(states(&m), [State::Pending; 4]);
+        press(&mut m, &mut s, '?');
+        m.following = Some(true);
+        assert_eq!(press(&mut m, &mut s, 'F'), []);
+        assert!(!s.help);
+        assert_eq!(m.following, Some(true));
         press(&mut m, &mut s, '?');
         key(&mut m, &mut s, KeyCode::Esc);
         assert!(!s.help);

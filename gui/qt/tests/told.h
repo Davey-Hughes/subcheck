@@ -82,6 +82,7 @@ inline QString told(const subcheck_ffi::Action &action) {
                 return a.on ? QStringLiteral("SetFollowing on")
                             : QStringLiteral("SetFollowing off");
             },
+            [](const Action::kToggleFollowing &) { return QStringLiteral("ToggleFollowing"); },
             [](const Action::kWake &) { return QStringLiteral("Wake"); },
             [](const Action::kClosePlayer &) { return QStringLiteral("ClosePlayer"); },
             [](const Action::kPlayPause &a) {

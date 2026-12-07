@@ -183,6 +183,11 @@ QString statusWords(const Status &status) {
                          exactClock(p.state.at_ms));
             },
             [](const Status::kClosed &) { return QStringLiteral("Video closed"); },
+            [](const Status::kFollowing &f) {
+                return f.on ? QStringLiteral("The video follows the selection")
+                            : QStringLiteral("The video stays put; Show in Video or a double-click "
+                                             "shows a row");
+            },
             [](const Status::kNotOpen &n) {
                 return n.asked == Asked::kPlayback
                            ? QStringLiteral("No video is open; Show in Video opens one")

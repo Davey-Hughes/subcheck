@@ -8,7 +8,9 @@ use std::collections::HashSet;
 
 use jiff::{SignedDuration, Timestamp};
 
-use super::model::{Confirm, Edit, Entry, EntryKey, Mark, Pane, Review, UndoStep, note_for};
+use super::model::{
+    Confirm, Edit, Entry, EntryKey, Mark, OpenCheck, Pane, Review, UndoStep, note_for,
+};
 use super::progress::{Scan, Stage};
 use super::status::{Asked, Failure, Kept, Refusal, Status};
 use crate::apply;
@@ -70,6 +72,8 @@ pub enum Input {
     StillChecking { moment: Moment },
     /// A [`PlayerCommand::Open`] finished: where mpv was left, or why it did not open.
     Opened(Result<Opened, PlayerError>),
+    /// The terminal's follow found no file open in mpv or lost its connection.
+    FollowFoundNoVideo,
     /// A [`PlayerCommand::Playback`] finished: where mpv is now.
     Played(Result<PlayState, PlayerError>),
     /// A [`PlayerCommand::Close`] finished.
@@ -189,6 +193,8 @@ pub enum Action {
     /// the selection's, the video comes to the selection at once; turned off, a follow due is
     /// dropped. Not the person's press: it lets no question or message go.
     SetFollowing(bool),
+    /// The person's press to switch whether the video follows the selection.
+    ToggleFollowing,
     /// What a UI sends at the time review asks to be woken ([`Review::wake`]): a follow come due
     /// ([`Review::follow_due`]) opens the selection's moment, the moment `Play` opens, opened as
     /// `Play` opens it, unless the video was last opened for it ([`Review::opened_for`]). Not the
@@ -356,7 +362,7 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             Vec::new()
         }
         Input::Switched { asked, result } => switched(m, asked, result),
-        Input::Stamped { moment, stamp } => stamped(m, moment, stamp),
+        Input::Stamped { moment, stamp } => stamped(m, moment, stamp, now),
         // Said of the press review waits for alone: an older one's check opens nothing whenever
         // it answers.
         Input::StillChecking { moment } => {
@@ -368,7 +374,11 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             Vec::new()
         }
         Input::Opened(result) => {
-            opened(m, result);
+            opened(m, result, false);
+            Vec::new()
+        }
+        Input::FollowFoundNoVideo => {
+            opened(m, Err(PlayerError::NotOpen), true);
             Vec::new()
         }
         Input::Played(result) => played(m, result),
@@ -566,6 +576,7 @@ fn answers_later(action: &Action) -> bool {
         | Action::Apply { .. }
         | Action::Play
         | Action::SetFollowing(_)
+        | Action::ToggleFollowing
         | Action::Wake
         | Action::PlayPause { .. }
         | Action::Playback(_)
@@ -622,7 +633,12 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::OpenView(words) => return open_view(m, words),
         Action::OpenFolder(folder) => return open_folder(m, folder),
         Action::Apply { dry_run } => return apply_key(m, dry_run),
-        Action::Play => return open(m),
+        Action::Play => return open(m, false),
+        Action::ToggleFollowing => {
+            let on = !m.following.unwrap_or(true);
+            set_following(m, on, now);
+            m.status = Some(Status::Following { on });
+        }
         // Performed by `perform`, before a question or the line is touched.
         Action::SetFollowing(_) | Action::Wake => {
             unreachable!("the UI's own actions are performed before any other")
@@ -1132,11 +1148,12 @@ fn previous_file(m: &mut Review) {
 /// `Play`'s open of the focused finding's moment, and a follow's ([`follow`]), which writes no
 /// `Opening` over a message it keeps (`follow_keeps`). A follow comes only for a moment to open
 /// ([`wake`]), so a finding with nothing to open is the person's press, which says why.
-fn open(m: &mut Review) -> Vec<Effect> {
+fn open(m: &mut Review, existing_only: bool) -> Vec<Effect> {
     // The newest press wins even when it opens nothing: the user has moved past the older one. A
     // Space held for the older one's video is for this one's, when it waits; with nothing to wait
     // for, it would act after its wait had ended ([`Review::held`]).
     let waited = m.stamping.take().is_some();
+    let previous_check = m.open_check.take();
     let held = std::mem::take(&mut m.held);
     let Some(i) = m.focus() else {
         return opens_nothing(m, waited);
@@ -1162,6 +1179,14 @@ fn open(m: &mut Review) -> Vec<Effect> {
             play: m.held,
         });
     }
+    m.open_check = Some(OpenCheck {
+        existing_only,
+        // A superseded check never reached the player, even if it was explicit.
+        previous: previous_check.map_or_else(
+            || (m.opened_for.clone(), m.opened_entry.clone()),
+            |check| check.previous,
+        ),
+    });
     m.opened_for = Some(moment.clone());
     m.opened_entry = m.selected_key();
     m.stamping = Some(moment.clone());
@@ -1227,13 +1252,14 @@ pub fn video_row(m: &Review) -> Option<usize> {
 
 /// The player's word on an Open: where it left mpv, or why it did not open. A follow's open leaves
 /// the message it keeps on the line, while the line still shows it ([`Review::follow_keeps`]). A
+/// follow that finds no video ends it quietly, putting back a message displaced by the wait. A
 /// failure while a newer press waits for its file's check is an older open's, which leaves the
 /// video open and the line to the newer one. A word that comes while a close is unanswered is of
 /// an Open sent before it ([`Review::closes_unanswered`]), whose file the close stops, and a
 /// failure then leaves an Open sent since to its own word. Any other word is taken as that of the
 /// Open still out, as the player's words do not name the Open they answer
 /// ([`Review::open_pending`]).
-fn opened(m: &mut Review, result: Result<Opened, PlayerError>) {
+fn opened(m: &mut Review, result: Result<Opened, PlayerError>, quiet: bool) {
     m.pause_sent = false;
     // Of an Open sent before the close, which put the flag down: one sent since may still be out.
     let before_close = m.closes_unanswered > 0;
@@ -1267,7 +1293,17 @@ fn opened(m: &mut Review, result: Result<Opened, PlayerError>) {
             if matches!(e, PlayerError::NotOpen | PlayerError::NoFile) || !m.shown {
                 end_video(m);
             }
-            m.status = Some(player_status(m, Asked::Open, e));
+            if quiet {
+                let kept = m.follow_keeps.take();
+                if matches!(
+                    m.status,
+                    Some(Status::Opening { .. } | Status::NotAnswering { .. })
+                ) {
+                    m.status = kept;
+                }
+            } else {
+                m.status = Some(player_status(m, Asked::Open, e));
+            }
         }
     }
 }
@@ -1296,7 +1332,7 @@ fn played(m: &mut Review, result: Result<PlayState, PlayerError>) -> Vec<Effect>
             // person is answering or typing, and an open would act behind them.
             if pause && !m.question_or_edit_open() {
                 m.held = true;
-                return open(m);
+                return open(m, false);
             }
             m.status = Some(player_status(m, Asked::Playback, e));
         }
@@ -1311,9 +1347,9 @@ fn end_video(m: &mut Review) {
     m.shown = false;
 }
 
-/// A press that opens nothing. Should it have ended a wait, with nothing shown since the video was
-/// opened, nor an Open still out as far as [`Review::open_pending`] can tell, the wait was all of
-/// the video: mpv shows nothing, so no video is open ([`Review::video_open`]). The line is left as
+/// A press or deferred follow that opens nothing. If it ended a wait with nothing showing and no
+/// Open still out as far as [`Review::open_pending`] can tell, the wait was all of the video: mpv
+/// shows nothing, so no video is open ([`Review::video_open`]). The line is left as
 /// it is, as no caller comes here with a wait's words, `Opening` or `NotAnswering`, still on it:
 /// `perform` clears the line for `Play` before it opens, and a press during a wait never opens, as
 /// a video waiting on its check is open ([`Review::stamping`] is set only with
@@ -1335,7 +1371,7 @@ fn follow(m: &mut Review) -> Vec<Effect> {
         return Vec::new();
     }
     m.follow_keeps = m.status.clone().filter(|s| !of_the_video(s));
-    open(m)
+    open(m, true)
 }
 
 /// Whether the video follows the selection now: the UI's setting is on, and a video is open.
@@ -1467,6 +1503,7 @@ fn of_the_video(status: &Status) -> bool {
         | Status::CheckingAgain { .. }
         | Status::NoSuchFile { .. }
         | Status::OpeningView
+        | Status::Following { .. }
         | Status::Warned { .. } => false,
     }
 }
@@ -1511,7 +1548,7 @@ fn play_pause(m: &mut Review, shows_play: Option<bool>, may_open: bool) -> Vec<E
         && selection_moment(m).is_some_and(|moment| m.opened_for.as_ref() != Some(&moment))
     {
         m.held = true;
-        return open(m);
+        return open(m, false);
     }
     if (m.loaded.is_none() || m.closes_unanswered > 0 || m.held)
         && let Some(moment) = &m.stamping
@@ -1530,7 +1567,7 @@ fn play_pause(m: &mut Review, shows_play: Option<bool>, may_open: bool) -> Vec<E
             return Vec::new();
         }
         m.held = true;
-        return open(m);
+        return open(m, false);
     }
     if let Some(Status::Opening { play, .. }) = &mut m.status {
         *play = false;
@@ -1560,13 +1597,44 @@ fn playback(m: &mut Review, p: Playback) -> Vec<Effect> {
 /// is not there (whose size and mtime cannot be read) is not opened: mpv could not read it either,
 /// and the terminal's player, which does not wait for a load to land, would say it opened. The
 /// next `Play` checks it again, so that a file on a share that came back opens.
-fn stamped(m: &mut Review, moment: Moment, stamp: Option<(u64, Timestamp)>) -> Vec<Effect> {
+fn stamped(
+    m: &mut Review,
+    moment: Moment,
+    stamp: Option<(u64, Timestamp)>,
+    now: Timestamp,
+) -> Vec<Effect> {
     if m.stamping.as_ref() != Some(&moment) {
         return Vec::new();
     }
     m.stamping = None;
+    let check = m.open_check.take();
+    let existing_only = check.as_ref().is_some_and(|check| check.existing_only);
     // The wait the Space was held in ends here, whatever the answer.
     let play = std::mem::take(&mut m.held);
+    match note_for(&m.run, &moment.file, stamp) {
+        Some(note) => m.notes.insert(moment.file.clone(), note),
+        None => m.notes.remove(&moment.file),
+    };
+    m.fresh.insert(moment.file.clone());
+    if m.question_or_edit_open()
+        && let Some(OpenCheck {
+            existing_only: true,
+            previous,
+        }) = check
+    {
+        // The modal may have arrived during the check. Let its dismissal settle the selection
+        // again, without treating the unsent open as a move of the video.
+        (m.opened_for, m.opened_entry) = previous;
+        m.follow_due.get_or_insert(now);
+        let kept = m.follow_keeps.take();
+        if matches!(
+            m.status,
+            Some(Status::Opening { .. } | Status::NotAnswering { .. })
+        ) {
+            m.status = kept;
+        }
+        return opens_nothing(m, true);
+    }
     // The share has answered for this press, so its words that it has not would otherwise stay
     // through mpv's whole load; any other status was set since and is newer.
     if matches!(m.status, Some(Status::NotAnswering { .. })) {
@@ -1576,11 +1644,6 @@ fn stamped(m: &mut Review, moment: Moment, stamp: Option<(u64, Timestamp)>) -> V
             play,
         });
     }
-    match note_for(&m.run, &moment.file, stamp) {
-        Some(note) => m.notes.insert(moment.file.clone(), note),
-        None => m.notes.remove(&moment.file),
-    };
-    m.fresh.insert(moment.file.clone());
     let Some(stamp) = stamp else {
         // Whatever comes back at this path is loaded anew. Another file's load stays: nothing went
         // to the player, which still has that file, so a Space during the next check toggles the
@@ -1594,19 +1657,20 @@ fn stamped(m: &mut Review, moment: Moment, stamp: Option<(u64, Timestamp)>) -> V
         m.status = Some(Status::Refused(Refusal::FileMissing { path: moment.file }));
         return Vec::new();
     };
-    let now = Some((moment.file.clone(), stamp));
-    let how = if m.loaded == now {
+    let loaded = Some((moment.file.clone(), stamp));
+    let how = if m.loaded == loaded {
         How::Seek
     } else {
         How::Load
     };
-    m.loaded = now;
+    m.loaded = loaded;
     m.open_pending = true;
     vec![Effect::Player(PlayerCommand::Open {
         moment,
         how,
         options: player::load_options(),
         play,
+        existing_only,
     })]
 }
 
@@ -1617,6 +1681,7 @@ fn stamped(m: &mut Review, moment: Moment, stamp: Option<(u64, Timestamp)>) -> V
 fn close_player(m: &mut Review) -> Vec<Effect> {
     m.closes_unanswered += 1;
     let waited = m.stamping.take();
+    m.open_check = None;
     m.held = false;
     end_video(m);
     m.pause_sent = false;
@@ -2544,6 +2609,7 @@ mod tests {
             Action::SwitchView,
             Action::Apply { dry_run: true },
             Action::Play,
+            Action::ToggleFollowing,
             Action::ClosePlayer,
             Action::Playback(Playback::Pause),
             Action::SelectFile(path(3)),
@@ -3581,6 +3647,7 @@ mod tests {
             how,
             options: player::load_options(),
             play: false,
+            existing_only: false,
         })]
     }
 
@@ -3591,6 +3658,7 @@ mod tests {
             how,
             options: player::load_options(),
             play: true,
+            existing_only: false,
         })]
     }
 
@@ -5354,8 +5422,14 @@ mod tests {
         assert_eq!(followed.stamping, played.stamping);
         let moment = asked(effects);
         let sent = checked(&mut followed, &moment, Some(stamp(1)));
-        assert_eq!(sent, checked(&mut played, &moment, Some(stamp(1))));
-        assert_eq!(sent, open(moment, How::Load));
+        let mut explicit = checked(&mut played, &moment, Some(stamp(1)));
+        assert_eq!(explicit, open(moment, How::Load));
+        let [Effect::Player(PlayerCommand::Open { existing_only, .. })] = explicit.as_mut_slice()
+        else {
+            panic!("expected an explicit open, got {explicit:?}");
+        };
+        *existing_only = true;
+        assert_eq!(sent, explicit);
         assert_eq!(followed.status, Some(opening("E01", 165_060)));
         update(
             &mut followed,
@@ -5541,9 +5615,19 @@ mod tests {
         assert_eq!(space(&mut m), []);
         assert!(m.held);
         assert_eq!(m.status, Some(will_play("E01", 165_060)));
-        assert_eq!(
-            checked(&mut m, &moment, Some(stamp(1))),
-            open_to_play(moment, How::Load)
+        let sent = checked(&mut m, &moment, Some(stamp(1)));
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Effect::Player(PlayerCommand::Open {
+                    moment: opened,
+                    how: How::Load,
+                    play: true,
+                    existing_only: true,
+                    ..
+                })] if opened == &moment
+            ),
+            "{sent:?}"
         );
         update(&mut m, Input::Opened(Ok(Opened { paused: false })), now());
         assert_eq!(m.status, Some(Status::Opened { paused: false }));
@@ -5645,9 +5729,20 @@ mod tests {
             Some(will_play("E02", player::start_ms(e02.start_us)))
         );
         assert_eq!(checked(&mut m, &e01, Some(stamp(1))), []);
-        assert_eq!(
-            checked(&mut m, &e02, Some(stamp(1))),
-            open_to_play(e02, How::Load)
+        act(&mut m, Action::SetFollowing(false));
+        let sent = checked(&mut m, &e02, Some(stamp(1)));
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Effect::Player(PlayerCommand::Open {
+                    moment: opened,
+                    how: How::Load,
+                    play: true,
+                    existing_only: true,
+                    ..
+                })] if opened == &e02
+            ),
+            "{sent:?}"
         );
     }
 
@@ -5672,6 +5767,30 @@ mod tests {
             assert_eq!(m.follow_due, Some(now()), "{before:?}");
             assert_eq!((m.editing.clone(), m.confirm.clone()), before);
         }
+    }
+
+    #[test]
+    fn an_explicit_open_replaces_a_follow_waiting_for_the_same_moment() {
+        let mut m = sample();
+        following(&mut m);
+        act(&mut m, Action::Move(1));
+        let moment = asked(wake_at(&mut m, 250));
+        assert_eq!(moment.file, path(2));
+        assert_eq!(asked(act_at(&mut m, Action::Play, 251)), moment);
+        act_at(&mut m, Action::Edit, 252);
+        assert!(m.editing.is_some());
+        let sent = checked(&mut m, &moment, Some(stamp(1)));
+        assert!(
+            matches!(
+                sent[..],
+                [Effect::Player(PlayerCommand::Open {
+                    existing_only: false,
+                    ..
+                })]
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(checked(&mut m, &moment, Some(stamp(1))), []);
     }
 
     // A press that ends a wait and opens nothing leaves nothing waiting, so no word that a load
@@ -5812,6 +5931,157 @@ mod tests {
         assert_eq!(m.confirm, Some(Confirm::Quit));
         act_at(&mut m, Action::Answer(false), 400);
         assert_eq!(m.wake(), Some(at(650)));
+    }
+
+    fn a_checked_follow_waits_out_a_modal(enter: &Action, dismiss: &Action) {
+        for (move_after, target) in [(-2, None), (0, Some(3)), (1, Some(4))] {
+            let mut m = tests_support::many(4);
+            m.run.decisions.insert(
+                1,
+                Decision {
+                    finding: 1,
+                    state: State::Accepted,
+                    edited: None,
+                    at: now(),
+                },
+            );
+            act(&mut m, Action::SetFollowing(true));
+            let playing = asked(space(&mut m));
+            checked(&mut m, &playing, Some(stamp(1)));
+            update(&mut m, Input::Opened(Ok(Opened { paused: false })), now());
+            let loaded = m.loaded.clone();
+            act_at(&mut m, Action::Move(1), 0);
+            let older = asked(wake_at(&mut m, 250));
+            act_at(&mut m, Action::Move(1), 300);
+            let moment = asked(wake_at(&mut m, 550));
+            assert_eq!(moment.file, path(3));
+
+            act_at(&mut m, enter.clone(), 600);
+            assert!(m.question_or_edit_open(), "{enter:?}");
+            assert_eq!(checked(&mut m, &older, Some(stamp(2))), []);
+            let reply = Input::Stamped {
+                moment: moment.clone(),
+                stamp: Some(stamp(3)),
+            };
+            assert_eq!(update(&mut m, reply, at(700)), [], "{enter:?}");
+            assert_eq!(m.notes.get(&moment.file), Some(&FileNote::Changed));
+            assert!(m.fresh.contains(&moment.file));
+            assert_eq!(m.loaded, loaded);
+            assert!(m.video_open && m.shown && !m.heard_paused);
+            assert_eq!(video_row(&m), Some(0));
+            assert_eq!(m.wake(), None);
+
+            act_at(&mut m, dismiss.clone(), 800);
+            assert_eq!(m.wake(), Some(at(1050)));
+            let due = if move_after == 0 {
+                1050
+            } else {
+                act_at(&mut m, Action::Move(move_after), 900);
+                1150
+            };
+            assert_eq!(wake_at(&mut m, due - 1), []);
+            let effects = wake_at(&mut m, due);
+            if let Some(ep) = target {
+                let settled = asked(effects);
+                assert_eq!(settled.file, path(ep));
+                assert!(matches!(
+                    checked(&mut m, &settled, Some(stamp(4)))[..],
+                    [Effect::Player(PlayerCommand::Open {
+                        existing_only: true,
+                        play: false,
+                        ..
+                    })]
+                ));
+            } else {
+                assert_eq!(effects, []);
+            }
+            assert_eq!(m.wake(), None);
+        }
+    }
+
+    #[test]
+    fn a_follow_checked_under_an_editor_waits_for_the_final_selection() {
+        a_checked_follow_waits_out_a_modal(&Action::Edit, &Action::CancelEdit);
+    }
+
+    #[test]
+    fn a_follow_checked_under_a_question_waits_for_the_final_selection() {
+        a_checked_follow_waits_out_a_modal(
+            &Action::Apply { dry_run: false },
+            &Action::Answer(false),
+        );
+    }
+
+    #[test]
+    fn a_modal_follow_deferral_does_not_restore_an_unsent_explicit_target() {
+        let mut m = tests_support::many(3);
+        following(&mut m);
+        act_at(&mut m, Action::Move(1), 0);
+        let explicit = asked(act_at(&mut m, Action::Play, 100));
+        assert_eq!(explicit.file, path(2));
+        act_at(&mut m, Action::Move(1), 200);
+        let automatic = asked(wake_at(&mut m, 450));
+        assert_eq!(automatic.file, path(3));
+        act_at(&mut m, Action::Edit, 500);
+        assert!(m.editing.is_some());
+        assert_eq!(checked(&mut m, &explicit, Some(stamp(2))), []);
+        assert_eq!(checked(&mut m, &automatic, Some(stamp(3))), []);
+
+        act_at(&mut m, Action::CancelEdit, 600);
+        assert_eq!(m.wake(), Some(at(850)));
+        act_at(&mut m, Action::Move(-1), 700);
+        assert_eq!(m.wake(), Some(at(950)));
+        assert_eq!(wake_at(&mut m, 949), []);
+        assert_eq!(
+            wake_at(&mut m, 950),
+            [Effect::Task(Task::Stamp(explicit.clone()))]
+        );
+        assert!(matches!(
+            checked(&mut m, &explicit, Some(stamp(2)))[..],
+            [Effect::Player(PlayerCommand::Open {
+                existing_only: true,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn a_modal_follow_deferral_ends_a_failed_video_unless_an_open_is_still_out() {
+        for open_pending in [false, true] {
+            let mut m = sample();
+            following(&mut m);
+            if open_pending {
+                let replay = asked(act(&mut m, Action::Play));
+                assert_eq!(
+                    checked(&mut m, &replay, Some(stamp(1))),
+                    open(replay, How::Seek)
+                );
+            }
+            act_at(&mut m, Action::Move(1), 0);
+            let moment = asked(wake_at(&mut m, 250));
+            let failed = Input::PlayerFailed(PlayerError::CouldNotOpen { file: path(1) });
+            assert_eq!(update(&mut m, failed, at(300)), []);
+            assert!(m.video_open && !m.shown && m.loaded.is_none());
+            act_at(&mut m, Action::Edit, 350);
+            assert!(m.editing.is_some());
+            assert_eq!(checked(&mut m, &moment, Some(stamp(2))), []);
+            assert_eq!(m.video_open, open_pending);
+
+            act_at(&mut m, Action::CancelEdit, 400);
+            if open_pending {
+                assert_eq!(m.wake(), Some(at(650)));
+                update(&mut m, Input::Opened(Ok(Opened { paused: true })), at(500));
+                assert_eq!(asked(wake_at(&mut m, 650)), moment);
+            } else {
+                assert_eq!(m.wake(), None);
+                assert_eq!(wake_at(&mut m, 650), []);
+                assert_eq!(asked(space(&mut m)), moment);
+                assert_eq!(
+                    checked(&mut m, &moment, Some(stamp(2))),
+                    open_to_play(moment, How::Load)
+                );
+            }
+        }
     }
 
     // The edit's end and the move on that its write makes come together: one follow, onto the row
@@ -5985,6 +6255,47 @@ mod tests {
         assert!(m.video_open);
         act_at(&mut m, Action::Move(-1), 300);
         assert_eq!(m.wake(), Some(at(550)));
+    }
+
+    #[test]
+    fn a_follow_that_loses_mpv_ends_quietly() {
+        let decided = Some(was_decided(State::Accepted, 1, 0, None));
+        for (said, slow) in [(None, false), (decided.clone(), false), (decided, true)] {
+            let mut m = sample();
+            following(&mut m);
+            act(&mut m, Action::Move(1));
+            m.status.clone_from(&said);
+            let moment = asked(wake_at(&mut m, 250));
+            if slow {
+                word(&mut m, &moment);
+                assert!(matches!(m.status, Some(Status::NotAnswering { .. })));
+            }
+            checked(&mut m, &moment, Some(stamp(1)));
+            assert!(m.video_open && m.open_pending && m.loaded.is_some());
+            update(&mut m, Input::FollowFoundNoVideo, at(300));
+            assert!(!m.video_open);
+            assert!(!m.open_pending);
+            assert_eq!(m.loaded, None);
+            assert_eq!(m.wake(), None);
+            assert_eq!(m.status, said);
+
+            act_at(&mut m, Action::Move(-1), 301);
+            assert_eq!(m.wake(), None);
+            let moment = asked(space(&mut m));
+            let sent = checked(&mut m, &moment, Some(stamp(1)));
+            assert!(
+                matches!(
+                    sent[..],
+                    [Effect::Player(PlayerCommand::Open {
+                        existing_only: false,
+                        how: How::Load,
+                        play: true,
+                        ..
+                    })]
+                ),
+                "{sent:?}"
+            );
+        }
     }
 
     #[test]

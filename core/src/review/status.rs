@@ -75,6 +75,8 @@ pub enum Status {
     Played(PlayState),
     /// The player closed.
     Closed,
+    /// The person turned following on or off. A catch-up follow keeps this message.
+    Following { on: bool },
     /// The player has no mpv to ask, or none open to close; `asked` is what it was asked.
     NotOpen { asked: Asked },
     /// mpv has no file open.

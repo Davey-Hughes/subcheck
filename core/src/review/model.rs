@@ -281,6 +281,12 @@ pub struct Edit {
     pub findings: Vec<u64>,
 }
 
+pub(super) struct OpenCheck {
+    pub(super) existing_only: bool,
+    /// The target before any of the pending checks, for a follow deferred by a modal.
+    pub(super) previous: (Option<Moment>, Option<EntryKey>),
+}
+
 /// Review's state, whatever UI shows it: the run's findings in rows, the list as shown and its
 /// selection, what is under way, and what the status line says.
 // No two flags are cases of one state, which an enum would name. `held` is set only while
@@ -341,7 +347,7 @@ pub struct Review {
     /// (slow for a big file over NFS). A remux in place keeps the path, and after a fix of
     /// one letter even the size.
     pub loaded: Option<(String, (u64, Timestamp))>,
-    /// The moment of the newest `Play` still waiting for its file's check, until the check
+    /// The moment of the newest open still waiting for its file's check, until the check
     /// answers ([`Input::Stamped`]) or `ClosePlayer` ends the wait. Only this moment's answer
     /// opens: on a slow share an older press's check can answer after the user has pressed again,
     /// or given up, and opening it then would show a moment they have moved past. Moving the
@@ -349,6 +355,7 @@ pub struct Review {
     ///
     /// [`Input::Stamped`]: crate::review::update::Input::Stamped
     pub stamping: Option<Moment>,
+    pub(super) open_check: Option<OpenCheck>,
     /// A Space (a press of Play/Pause: `PlayPause`, or `Playback::Pause`) pressed while `Play`
     /// waits for its file's check, with no file of review's in the player ([`Review::loaded`]) for
     /// it to toggle, or only one that a close not yet answered stops
@@ -446,9 +453,8 @@ pub struct Review {
     /// video's own words, and from the person's next action on: the line then says what their
     /// action, and the opens after it, say.
     pub follow_keeps: Option<Status>,
-    /// Whether the video follows the selection, as the UI's setting says (`SetFollowing`). None
-    /// until a UI sets it, as the terminal does not: no follow is then ever due
-    /// ([`Review::follow_due`]), and Play/Pause never switches rows.
+    /// Whether the video follows the selection (`SetFollowing` or `ToggleFollowing`). None until
+    /// set: no follow is then ever due ([`Review::follow_due`]), and Play/Pause never switches rows.
     pub following: Option<bool>,
     /// The moment the newest open asked for, the person's or a follow's, set as it starts
     /// ([`Review::stamping`]): the row the video shows, which a follow does not open again. Never
@@ -551,6 +557,7 @@ impl Review {
             replaced_by: HashMap::new(),
             loaded: None,
             stamping: None,
+            open_check: None,
             held: false,
             video_open: false,
             shown: false,

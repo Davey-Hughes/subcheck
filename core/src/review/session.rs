@@ -2250,6 +2250,7 @@ mod tests {
                 how: How::Load,
                 options: player::load_options(),
                 play: false,
+                existing_only: false,
             }))
         );
         s.report(PlayerReport::Opened(Ok(player::Opened { paused: true })));
@@ -3224,6 +3225,7 @@ mod tests {
             how: How::Seek,
             options: vec![],
             play: false,
+            existing_only: false,
         });
         let others = [
             Effect::Player(PlayerCommand::Playback(Playback::Seek(5))),
@@ -3265,6 +3267,7 @@ mod tests {
             how: How::Seek,
             options: vec![],
             play: false,
+            existing_only: false,
         };
         let open = Effect::Player(command.clone());
         let mut events = Vec::new();

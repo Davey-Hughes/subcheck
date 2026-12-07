@@ -71,8 +71,8 @@ pub enum How {
 pub enum PlayerCommand {
     /// Open `moment`, in these steps, each once mpv has answered the one before; how a move
     /// lands is each player's. Whether mpv plays is read first, as the pause makes every mpv
-    /// paused: it plays when it has a file open and its `pause` is off. mpv refusing the read of
-    /// `path` counts as no file open, and refusing that of `pause`, or giving no flag, as paused;
+    /// paused: it plays when it has a file open and its `pause` is off. An unavailable `path`
+    /// means no file is open. Refusing the read of `pause`, or giving no flag, counts as paused;
     /// no answer at all fails the open.
     ///
     /// 1. mpv paused, so that a playing mpv does not go on past the frame while it gets there. A
@@ -80,9 +80,9 @@ pub enum PlayerCommand {
     /// 2. [`How::Seek`]: in the file mpv has open, the moment's subtitle track (`sid`, when it
     ///    names one) and subtitles on, then an exact seek to it, then pause off if mpv played or
     ///    `play` is set. With another file open or none, or with any of the first three refused,
-    ///    the player loads the file instead. A refused unpause leaves mpv paused on the frame,
-    ///    still opened. Review says seek only in a file it had loaded, so `options` hold for it
-    ///    still.
+    ///    the player loads the file instead, provided the open can go ahead. A refused unpause
+    ///    leaves mpv paused on the frame, still opened. Review says seek only in a file it had
+    ///    loaded, so `options` hold for it still.
     /// 3. [`How::Load`], or in place of a seek: the file, with options for that file alone: its
     ///    start at the moment, the subtitle track and subtitles on, every one of `options`, and
     ///    pause as mpv is to end up, off if mpv played or `play` is set; nothing after it. None
@@ -100,6 +100,8 @@ pub enum PlayerCommand {
         ///
         /// [`Review::held`]: crate::review::model::Review::held
         play: bool,
+        /// Use only a player that already has a file open.
+        existing_only: bool,
     },
     /// Pause or seek the open mpv.
     Playback(Playback),

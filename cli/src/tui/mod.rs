@@ -28,6 +28,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use jiff::Timestamp;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
@@ -43,7 +44,7 @@ use subcheck_core::review::status::Status;
 use subcheck_core::review::{jobs, model, progress, runner, update};
 use subcheck_core::scan;
 use subcheck_core::store::{Run, Store};
-use update::{Effect, Input};
+use update::{Action, Effect, Input};
 
 /// A terminal event as a `Msg`. Ctrl and Alt chords never reach the plain-key handlers, so Ctrl+C
 /// quits instead of reading as `c`; with the mouse they are ignored.
@@ -136,7 +137,19 @@ pub fn run_effect(effect: Effect, runner: &mut Runner<Msg>, player: &mut Player)
             how,
             options,
             play,
-        }) => Input::Opened(player.open(&moment, how, &options, play)),
+            existing_only,
+        }) => {
+            if existing_only {
+                match player.open_existing(&moment, how, &options, play) {
+                    Err(PlayerError::NotOpen | PlayerError::NoFile | PlayerError::HungUp) => {
+                        Input::FollowFoundNoVideo
+                    }
+                    result => Input::Opened(result),
+                }
+            } else {
+                Input::Opened(player.open(&moment, how, &options, play))
+            }
+        }
         Effect::Player(PlayerCommand::Playback(p)) => played(player.playback(p)),
         Effect::Player(PlayerCommand::Close) => Input::Closed(player.close()),
     })
@@ -258,6 +271,11 @@ fn opening_review(run: Run, karaoke: bool, warnings: &[String]) -> (Review, Vec<
     let mut model = Review::new(run, HashMap::new());
     model.karaoke = karaoke;
     model.status = opening_status(warnings);
+    update::update(
+        &mut model,
+        Input::Action(Action::SetFollowing(true)),
+        Timestamp::now(),
+    );
     let first = update::first_effects(&mut model);
     (model, first)
 }
@@ -390,9 +408,8 @@ fn outcome(
     })
 }
 
-/// Run review's `first` effects, then draw, take the next message (the terminal's, a job's or a
-/// check's, or a tick while one runs or waits), update, and run the effects, until the model
-/// quits.
+/// Run review's `first` effects, then draw, take the next message, update, and run the effects,
+/// until the model quits.
 fn screen_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     model: &mut Review,
@@ -405,8 +422,8 @@ fn screen_loop(
     run_effects(first, model, screen, runner, player);
     while !model.should_quit {
         terminal.draw(|f| view::view(model, screen, f))?;
-        let msg = receive(rx, ticking(model));
-        let effects = screen::update(model, screen, msg, jiff::Timestamp::now());
+        let msg = receive(rx, ticking(model), follow_deadline(model));
+        let effects = screen::update(model, screen, msg, Timestamp::now());
         // Show what is about to happen (`opening E02 at …`) before an effect holds the loop:
         // starting mpv can take seconds. With an Open among the effects the spinner stays in this
         // frame (`Screen::open_follows`): the file check has answered, but the wait goes on until
@@ -450,20 +467,41 @@ fn ticking(model: &Review) -> bool {
     model.progress.busy() || model.stamping.is_some() || model.switching.is_some()
 }
 
-/// The loop's next message: the terminal's, a job's or a check's, or, with `tick` ([`ticking`]),
-/// a tick should none come for [`TICK`]. The runner holds a `Sender` of its own (for the jobs `c`,
-/// `A` and `D` start), so the channel cannot close while the screen runs; a disconnect is fatal,
-/// a backstop: each job (the input thread, each scan and apply) reports why it ends before it does
+fn follow_deadline(model: &Review) -> Option<Timestamp> {
+    // Only the explicit first open can launch mpv; leave the deadline armed until it succeeds.
+    if model.shown { model.wake() } else { None }
+}
+
+/// How long to wait for a message, and what to return if none comes: a wake at review's deadline
+/// or a spinner tick, whichever is first. A wake wins a tie.
+fn next_wait(tick: bool, wake: Option<Timestamp>, now: Timestamp) -> Option<(Duration, Msg)> {
+    if let Some(due) = wake {
+        let wait = if due <= now {
+            Duration::ZERO
+        } else {
+            due.duration_since(now).unsigned_abs()
+        };
+        if !tick || wait <= TICK {
+            return Some((wait, Msg::Wake));
+        }
+    }
+    tick.then_some((TICK, Msg::Tick))
+}
+
+/// The loop's next message. A wake already due comes before queued messages, which could otherwise
+/// keep it waiting. The runner holds a `Sender` of its own (for the jobs `c`, `A` and `D` start),
+/// so the channel cannot close while the screen runs; a disconnect is fatal, a backstop: each job
+/// (the input thread, each scan and apply) reports why it ends before it does
 /// (`Input::Fatal`, `Input::ScanEnded`, `Input::ApplyEnded`), and with the input thread gone no
 /// key can quit.
-fn receive(rx: &mpsc::Receiver<Msg>, tick: bool) -> Msg {
-    let got = if tick {
-        match rx.recv_timeout(TICK) {
-            Err(mpsc::RecvTimeoutError::Timeout) => return Msg::Tick,
+fn receive(rx: &mpsc::Receiver<Msg>, tick: bool, wake: Option<Timestamp>) -> Msg {
+    let got = match next_wait(tick, wake, Timestamp::now()) {
+        Some((Duration::ZERO, timed_out)) => return timed_out,
+        Some((wait, timed_out)) => match rx.recv_timeout(wait) {
+            Err(mpsc::RecvTimeoutError::Timeout) => return timed_out,
             got => got.ok(),
-        }
-    } else {
-        rx.recv().ok()
+        },
+        None => rx.recv().ok(),
     };
     got.unwrap_or_else(|| Input::Fatal("the screen's input stopped".into()).into())
 }
@@ -616,16 +654,152 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Key(KeyCode::Char('j'))).unwrap();
         drop(tx);
-        assert_eq!(receive(&rx, true), Msg::Key(KeyCode::Char('j')));
+        assert_eq!(receive(&rx, true, None), Msg::Key(KeyCode::Char('j')));
         // Every job gone without a word: busy or not, the screen cannot go on.
         for running in [true, false] {
             assert_eq!(
-                receive(&rx, running),
+                receive(&rx, running, None),
                 Msg::Input(Input::Fatal("the screen's input stopped".into()))
             );
         }
         let (_tx, rx) = mpsc::channel();
-        assert_eq!(receive(&rx, true), Msg::Tick);
+        assert_eq!(receive(&rx, true, None), Msg::Tick);
+    }
+
+    #[test]
+    fn the_next_wait_chooses_the_earlier_timeout_favoring_a_wake_on_a_tie() {
+        let now = update::tests_support::now();
+        let in_ms = |ms| Some(now + jiff::SignedDuration::from_millis(ms));
+        assert_eq!(next_wait(false, None, now), None);
+        assert_eq!(next_wait(true, None, now), Some((TICK, Msg::Tick)));
+        assert_eq!(
+            next_wait(true, in_ms(40), now),
+            Some((Duration::from_millis(40), Msg::Wake))
+        );
+        assert_eq!(next_wait(true, in_ms(250), now), Some((TICK, Msg::Wake)));
+        assert_eq!(next_wait(true, in_ms(400), now), Some((TICK, Msg::Tick)));
+        assert_eq!(
+            next_wait(false, in_ms(0), now),
+            Some((Duration::ZERO, Msg::Wake))
+        );
+        assert_eq!(
+            next_wait(true, in_ms(-1), now),
+            Some((Duration::ZERO, Msg::Wake))
+        );
+    }
+
+    #[test]
+    fn a_key_queued_before_a_future_wake_is_taken_first() {
+        let (tx, rx) = mpsc::channel();
+        let key = Msg::Key(KeyCode::Char('j'));
+        tx.send(key.clone()).unwrap();
+        let future = Timestamp::now() + jiff::SignedDuration::from_secs(60);
+        assert_eq!(receive(&rx, false, Some(future)), key);
+    }
+
+    #[test]
+    fn a_due_wake_leaves_job_messages_queued() {
+        let (tx, rx) = mpsc::channel();
+        let jobs = (1..=3).map(|ep| {
+            Msg::Input(Input::Scan(scan::Event::Queued(vec![
+                model::tests_support::path(ep).into(),
+            ])))
+        });
+        for msg in jobs.clone() {
+            tx.send(msg).unwrap();
+        }
+        let due = Timestamp::now() - jiff::SignedDuration::from_secs(60);
+        assert_eq!(receive(&rx, true, Some(due)), Msg::Wake);
+        for msg in jobs {
+            assert_eq!(rx.try_recv().unwrap(), msg);
+        }
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn a_quiet_live_channel_wakes_at_the_deadline() {
+        let (_tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let due = Timestamp::now() + jiff::SignedDuration::from_millis(40);
+        assert_eq!(receive(&rx, true, Some(due)), Msg::Wake);
+        assert!(started.elapsed() >= Duration::from_millis(40));
+    }
+
+    fn first_open_survives_a_settled_move(key: char, play: bool) {
+        let (mut m, _) = opening_review(model::tests_support::run(), false, &[]);
+        let mut s = Screen::default();
+        let now = update::tests_support::now();
+        let effects = screen::update(&mut m, &mut s, Msg::Key(KeyCode::Char(key)), now);
+        let [Effect::Task(Task::Stamp(first))] = effects.as_slice() else {
+            panic!("expected an explicit file check, got {effects:?}");
+        };
+        assert_eq!(first.file, model::tests_support::path(1));
+        assert!(m.video_open);
+        assert_eq!(
+            screen::update(&mut m, &mut s, Msg::Key(KeyCode::Down), now),
+            []
+        );
+
+        let due = now + jiff::SignedDuration::from_millis(250);
+        let answered = due + jiff::SignedDuration::from_secs(1);
+        assert_eq!(m.wake(), Some(due));
+        assert_eq!(
+            next_wait(ticking(&m), follow_deadline(&m), answered),
+            Some((TICK, Msg::Tick)),
+            "a settled selection must not displace the launch-capable check"
+        );
+
+        let stamped = Input::Stamped {
+            moment: first.clone(),
+            stamp: Some((1, now)),
+        };
+        assert_eq!(
+            screen::update(&mut m, &mut s, stamped.into(), answered),
+            [Effect::Player(PlayerCommand::Open {
+                moment: first.clone(),
+                how: How::Load,
+                options: subcheck_core::player::load_options(),
+                play,
+                existing_only: false,
+            })]
+        );
+        assert_eq!(follow_deadline(&m), None);
+        let opened = Input::Opened(Ok(Opened { paused: !play }));
+        assert_eq!(screen::update(&mut m, &mut s, opened.into(), answered), []);
+        assert_eq!(follow_deadline(&m), Some(due));
+        assert_eq!(
+            next_wait(ticking(&m), follow_deadline(&m), answered),
+            Some((Duration::ZERO, Msg::Wake))
+        );
+
+        let effects = screen::update(&mut m, &mut s, Msg::Wake, answered);
+        let [Effect::Task(Task::Stamp(follow))] = effects.as_slice() else {
+            panic!("expected a catch-up file check, got {effects:?}");
+        };
+        assert_eq!(follow.file, model::tests_support::path(2));
+        let stamped = Input::Stamped {
+            moment: follow.clone(),
+            stamp: Some((1, now)),
+        };
+        assert!(matches!(
+            screen::update(&mut m, &mut s, stamped.into(), answered)[..],
+            [Effect::Player(PlayerCommand::Open {
+                existing_only: true,
+                play: false,
+                ..
+            })]
+        ));
+        assert_eq!(follow_deadline(&m), None);
+    }
+
+    #[test]
+    fn first_open_with_o_stays_launchable_while_the_selection_settles() {
+        first_open_survives_a_settled_move('o', false);
+    }
+
+    #[test]
+    fn first_open_with_space_stays_launchable_while_the_selection_settles() {
+        first_open_survives_a_settled_move(' ', true);
     }
 
     /// A disk check that blocks, as one on a share that does not answer does, until the sender it
@@ -657,6 +831,12 @@ mod tests {
     fn the_screen_opens_before_its_files_are_checked() {
         let warnings = ["warning: /m/locked: skipped: Permission denied (os error 13)".to_string()];
         let (mut m, first) = opening_review(model::tests_support::run(), true, &warnings);
+        let (fresh_review, _) = opening_review(model::tests_support::run(), false, &[]);
+        for fresh in [&m, &fresh_review] {
+            assert_eq!(fresh.following, Some(true));
+            assert_eq!(fresh.wake(), None);
+        }
+        assert_eq!(fresh_review.status, None);
         assert!(m.notes.is_empty(), "{:?}", m.notes);
         assert!(m.karaoke);
         assert_eq!(m.status, opening_status(&warnings));
@@ -726,7 +906,7 @@ mod tests {
         assert!(!m.progress.busy());
         let (_tx, rx) = mpsc::channel();
         let started = Instant::now();
-        assert_eq!(receive(&rx, ticking(&m)), Msg::Tick);
+        assert_eq!(receive(&rx, ticking(&m), None), Msg::Tick);
         assert!(started.elapsed() >= TICK);
         let moment = m.stamping.clone().unwrap();
         let answered = Input::Stamped {
@@ -781,17 +961,20 @@ mod tests {
             sid: None,
         };
         // No mpv to start, and none on the socket: each says so as its own input.
-        let opened = ran(PlayerCommand::Open {
-            moment,
+        let open = |existing_only| PlayerCommand::Open {
+            moment: moment.clone(),
             how: How::Load,
             options: Vec::new(),
             play: false,
-        });
+            existing_only,
+        };
+        let opened = ran(open(false));
         let missing = "no-mpv not found: install mpv to open findings";
         assert!(
             matches!(&opened, Input::Opened(Err(PlayerError::Failed(e))) if e.ends_with(missing)),
             "{opened:?}"
         );
+        assert_eq!(ran(open(true)), Input::FollowFoundNoVideo);
         assert_eq!(
             ran(PlayerCommand::Playback(
                 subcheck_core::player::Playback::Pause

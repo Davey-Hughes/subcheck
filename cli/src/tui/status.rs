@@ -77,6 +77,10 @@ pub fn words(status: &Status) -> String {
             timestamp_ms(p.at_ms)
         ),
         Status::Closed => "closed mpv".into(),
+        Status::Following { on: true } => "the video follows the selection".into(),
+        Status::Following { on: false } => {
+            "the video stays put; o or a double-click shows a row".into()
+        }
         Status::NotOpen {
             asked: Asked::Playback,
         } => "mpv is not open (o opens it)".into(),
