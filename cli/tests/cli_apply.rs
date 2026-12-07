@@ -1519,6 +1519,70 @@ fn a_file_ffmpeg_wrote_last_is_fixed_and_passes_the_quick_check() {
 }
 
 #[test]
+fn apply_inserts_a_letter_in_a_static_per_letter_ass_sign() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let raw = r"N{*\fax0.492}i{*\fax0.483}g{*\fax0.480}h{*\fax0.462}h{*\fax0.453}a{*\fax0.444}w{*\fax0.435}k";
+    let want = r"N{*\fax0.492}i{*\fax0.483}g{*\fax0.480}h{*\fax0.471}t{*\fax0.462}h{*\fax0.453}a{*\fax0.444}w{*\fax0.435}k";
+    let s = Setup::with_changed(
+        "apply.mkv",
+        &[("Default", "Nighhawk", "Nighthawk", &[(2, 1000, 2500)])],
+        0,
+        |file| {
+            let sign = file.with_file_name("sign.ass");
+            let temp = file.with_file_name("temp.mkv");
+            std::fs::write(
+                &sign,
+                expected(2, "ass").replace("We should leave befor it rains.", raw),
+            )
+            .unwrap();
+            let o = Command::new("mkvmerge")
+                .args(["--quiet", "-o"])
+                .arg(&temp)
+                .arg("--no-subtitles")
+                .arg(file)
+                .args(["--language", "0:eng"])
+                .arg(&sign)
+                .output()
+                .unwrap();
+            assert_command_succeeded(&o);
+            std::fs::rename(temp, file).unwrap();
+        },
+    );
+    let original_track = track(&s.file, 2);
+    assert!(original_track.contains(raw), "{original_track}");
+    let original_mkv = std::fs::read(&s.file).unwrap();
+
+    let o = s.apply(&["--dry-run"]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(text.contains("to apply 1,"), "{text}");
+    assert_eq!(std::fs::read(&s.file).unwrap(), original_mkv);
+
+    let o = s.apply(&["--full"]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(
+        text.contains("remuxed, verified (full), swapped;"),
+        "{text}"
+    );
+    assert_eq!(track(&s.file, 2), original_track.replace(raw, want));
+    assert_eq!(
+        std::fs::read(apply::backup_path(&s.file)).unwrap(),
+        original_mkv
+    );
+
+    let o = s.apply(&[]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(
+        text.contains("applied 0, already applied 1, by hand 0, not found 0; 0 remuxed, 0 failed"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_lavf_apply_preserves_zero_length_ass_events_on_both_tracks() {
     if !have_mkvmerge() {
         return;

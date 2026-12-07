@@ -1248,6 +1248,11 @@ track whose times its text format cannot keep or whose header is not all UTF-8, 
 with any text track (ASS, SSA, SRT, WebVTT, USF, ASCII) whose lines are not all UTF-8 (mkvmerge
 replaces those bytes in any remux), and a line that is not there any more.
 
+Ordinary apply can insert a single missing letter between two compatible static `\fax` blocks in
+a static ASS text sign without animation, karaoke tags, or drawing-mode controls. It gives the
+new letter the midpoint of the two shears and keeps the original tags. Other edits to signs set
+letter by letter are left for a hand fix.
+
 `--karaoke` makes per-letter karaoke fixes too. Each changed letter keeps its event (tags,
 colours, animation), and a new one is a copy of the letter beside it. The row is then re-spaced
 by each letter's width, measured from where the style's other rows put their letters, and stays

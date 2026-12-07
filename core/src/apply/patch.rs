@@ -451,13 +451,19 @@ fn occurrence<'e>(
 fn patch_event(track: &Track, i: usize, original: &str, fixed: &str) -> Result<Vec<u8>, Outcome> {
     let payload = subs::c_string(&track.blocks[i].payload);
     let at = text::text_field(track.kind, &payload).expect("an event has a text field");
-    if per_letter(&payload[at..], track.kind) {
-        return Err(Outcome::ByHand("per-letter typesetting".into()));
-    }
-    let raw = patch_text(&payload[at..], track.kind, original, fixed).map_err(Outcome::ByHand)?;
+    let raw = &payload[at..];
+    let patched = if per_letter(raw, track.kind) {
+        let sheared = match track.kind {
+            Kind::Ass => patch_sheared_letter(raw, original, fixed),
+            _ => None,
+        };
+        sheared.ok_or_else(|| Outcome::ByHand("per-letter typesetting".into()))?
+    } else {
+        patch_text(raw, track.kind, original, fixed).map_err(Outcome::ByHand)?
+    };
     // Up to the first NUL, as the track is written: anything after one is not kept.
     let mut new = payload.as_bytes()[..at].to_vec();
-    new.extend_from_slice(raw.as_bytes());
+    new.extend_from_slice(patched.as_bytes());
     Ok(new)
 }
 
@@ -836,6 +842,113 @@ fn per_letter(raw: &str, kind: Kind) -> bool {
         .filter(|&&at| raw[..at].ends_with('}'))
         .count();
     letters.len() >= 3 && tagged * 2 >= letters.len()
+}
+
+/// Insert a uniquely placed letter with a shear between its two neighbours' static shears.
+fn patch_sheared_letter(raw: &str, original: &str, fixed: &str) -> Option<String> {
+    let old: Vec<char> = original.chars().collect();
+    let new: Vec<char> = fixed.chars().collect();
+    if new.len() != old.len() + 1 {
+        return None;
+    }
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    // The prefix and suffix can overlap: a repeated letter can fit in more than one place.
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if old.len() - suffix != prefix || prefix == 0 || prefix == old.len() {
+        return None;
+    }
+    let (left, inserted, right) = (old[prefix - 1], new[prefix], old[prefix]);
+    if ![left, inserted, right]
+        .iter()
+        .all(char::is_ascii_alphabetic)
+    {
+        return None;
+    }
+
+    // The text mapper tolerates malformed braces, which can hide overrides from this check.
+    let mut open = false;
+    for brace in raw.bytes().filter(|b| matches!(b, b'{' | b'}')) {
+        let opening = brace == b'{';
+        if opening == open {
+            return None;
+        }
+        open = opening;
+    }
+    if open
+        || text::tags(raw, Kind::Ass).into_iter().any(|tag| {
+            let tag = tag.trim_start();
+            // Cleaned byte spans can still point to drawing commands rather than glyphs.
+            let drawing =
+                tag.starts_with('p') && !tag.starts_with("pos") && !tag.starts_with("pbo");
+            drawing
+                || tag.starts_with(['t', 'k', 'K'])
+                || tag.starts_with("move")
+                || tag.starts_with("fad")
+        })
+    {
+        return None;
+    }
+
+    let m = text::cleaned(raw, Kind::Ass);
+    debug_assert_eq!(m.text, original);
+    let (left_span, right_span) = (&m.spans[prefix - 1], &m.spans[prefix]);
+    if !raw[left_span.clone()].chars().eq([left]) || !raw[right_span.clone()].chars().eq([right]) {
+        return None;
+    }
+    let before_left = if prefix == 1 {
+        0
+    } else {
+        m.spans[prefix - 2].end
+    };
+    let (marker, left_shear) = shear_block(&raw[before_left..left_span.start])?;
+    let (right_marker, right_shear) = shear_block(&raw[left_span.end..right_span.start])?;
+    if marker != right_marker {
+        return None;
+    }
+
+    let sum = i128::from(left_shear) + i128::from(right_shear);
+    // Division truncates; the signed remainder rounds a half-thousandth away from zero.
+    let midpoint = sum / 2 + sum % 2;
+    let sign = if midpoint < 0 { "-" } else { "" };
+    let magnitude = midpoint.unsigned_abs();
+    let at = left_span.end;
+    Some(format!(
+        r"{}{{{marker}\fax{sign}{}.{:03}}}{inserted}{}",
+        &raw[..at],
+        magnitude / 1000,
+        magnitude % 1000,
+        &raw[at..]
+    ))
+}
+
+/// One entire `\fax` block, with its marker and shear in integer thousandths.
+fn shear_block(gap: &str) -> Option<(&str, i64)> {
+    let body = gap.strip_prefix('{')?.strip_suffix('}')?;
+    let (marker, tag) = body.strip_prefix('*').map_or(("", body), |tag| ("*", tag));
+    let value = tag.strip_prefix(r"\fax")?;
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, digits)) if digits.len() <= 3 && text::is_number(digits) => {
+            let scale = [100, 10, 1][digits.len() - 1];
+            (whole, digits.parse::<i64>().ok()? * scale)
+        }
+        Some(_) => return None,
+        None => (value, 0),
+    };
+    if !text::is_number(whole.strip_prefix(['+', '-']).unwrap_or(whole)) {
+        return None;
+    }
+    let whole = whole.parse::<i64>().ok()?.checked_mul(1000)?;
+    let fraction = if value.starts_with('-') {
+        -fraction
+    } else {
+        fraction
+    };
+    Some((marker, whole.checked_add(fraction)?))
 }
 
 /// Where `old` and `new` differ: the end of their common start, and where their common end begins
@@ -1873,6 +1986,212 @@ mod tests {
         );
         // Italics around a word are not that.
         assert!(!per_letter(r"{\i1}Ihave{\i0} to go.", Kind::Ass));
+    }
+
+    const SHEARED_SIGN: &str = r"N{*\fax0.492}i{*\fax0.483}g{*\fax0.480}h{*\fax0.462}h{*\fax0.453}a{*\fax0.444}w{*\fax0.435}k";
+
+    #[test]
+    fn a_per_letter_ass_insertion_keeps_each_existing_shear() {
+        let want = r"N{*\fax0.492}i{*\fax0.483}g{*\fax0.480}h{*\fax0.471}t{*\fax0.462}h{*\fax0.453}a{*\fax0.444}w{*\fax0.435}k";
+        let blocks = [block(1000, 0, "Sign", SHEARED_SIGN)];
+        let f = finding(1, "Sign", "Nighhawk", &[(0, 1000)]);
+        let fixes = [Fix {
+            finding: &f,
+            text: "Nighthawk".into(),
+        }];
+        let p = plan(&[track(0, &blocks)], &fixes, false);
+        assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
+        assert_eq!(payload(&p, 0, 0), format!("0,0,Sign,,0,0,0,,{want}"));
+        let changed = edited(Kind::Ass, &blocks, &p.edits[&0]);
+        let [event] = changed.as_slice() else {
+            panic!("expected one edited block, got {}", changed.len());
+        };
+        assert_eq!((event.timestamp, event.duration), (1000, Some(1000)));
+
+        let again = plan(&[track(0, &changed)], &fixes, false);
+        assert_eq!(again.outcomes, [(1, Outcome::AlreadyApplied)]);
+        assert!(again.edits.is_empty());
+    }
+
+    #[test]
+    fn a_per_letter_ass_insertion_keeps_static_positioning() {
+        let raw = format!(r"{{\pos(10,50)\pbo0}}{SHEARED_SIGN}");
+        let want = r"{\pos(10,50)\pbo0}N{*\fax0.492}i{*\fax0.483}g{*\fax0.480}h{*\fax0.471}t{*\fax0.462}h{*\fax0.453}a{*\fax0.444}w{*\fax0.435}k";
+        let blocks = [block(1000, 0, "Sign", &raw)];
+        let f = finding(1, "Sign", "Nighhawk", &[(0, 1000)]);
+        let fixes = [Fix {
+            finding: &f,
+            text: "Nighthawk".into(),
+        }];
+        let p = plan(&[track(0, &blocks)], &fixes, false);
+        assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
+        assert_eq!(payload(&p, 0, 0), format!("0,0,Sign,,0,0,0,,{want}"));
+    }
+
+    #[test]
+    fn a_per_letter_ass_insertion_declines_motion_and_fades() {
+        let f = finding(1, "Sign", "Nighhawk", &[(0, 1000)]);
+        let fixes = [Fix {
+            finding: &f,
+            text: "Nighthawk".into(),
+        }];
+        for tag in [
+            r"\move(10,50,200,50,0,750)",
+            r"\move (10,50,200,50,0,750)",
+            r"\fad(200,200)",
+            r"\fad (200,200)",
+            r"\fade(255,0,255,0,200,800,1000)",
+            r"\fade (255,0,255,0,200,800,1000)",
+        ] {
+            let raw = format!("{{{tag}}}{SHEARED_SIGN}");
+            let blocks = [block(1000, 0, "Sign", &raw)];
+            let p = plan(&[track(0, &blocks)], &fixes, false);
+            assert_eq!(
+                p.outcomes,
+                [(1, Outcome::ByHand("per-letter typesetting".into()))],
+                "{tag}"
+            );
+            assert!(p.edits.is_empty(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_per_letter_ass_insertion_declines_drawing_controls() {
+        let f = finding(1, "Sign", "Nighhawk", &[(0, 1000)]);
+        let fixes = [Fix {
+            finding: &f,
+            text: "Nighthawk".into(),
+        }];
+        for raw in [
+            format!(r"{{\p1 }}{SHEARED_SIGN}"),
+            format!(r"{{\p(1)}}{SHEARED_SIGN}"),
+            format!(r"{SHEARED_SIGN}{{\p0}}"),
+        ] {
+            let blocks = [block(1000, 0, "Sign", &raw)];
+            let p = plan(&[track(0, &blocks)], &fixes, false);
+            assert_eq!(
+                p.outcomes,
+                [(1, Outcome::ByHand("per-letter typesetting".into()))],
+                "{raw}"
+            );
+            assert!(p.edits.is_empty(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_per_letter_ass_insertion_rounds_signed_midpoints() {
+        let f = finding(1, "Sign", "abcd", &[(0, 1000)]);
+        let fixes = [Fix {
+            finding: &f,
+            text: "abXcd".into(),
+        }];
+        for (left, right, inserted) in [
+            ("0.001", "0", r"{\fax0.001}X"),
+            ("-0.001", "0", r"{\fax-0.001}X"),
+            ("-0.001", "+0.001", r"{\fax0.000}X"),
+        ] {
+            let raw = format!(r"a{{\fax{left}}}b{{\fax{right}}}cd");
+            let blocks = [block(1000, 0, "Sign", &raw)];
+            let p = plan(&[track(0, &blocks)], &fixes, false);
+            assert_eq!(p.outcomes, [(1, Outcome::Patched)], "{raw}");
+            assert_eq!(
+                payload(&p, 0, 0),
+                format!(r"0,0,Sign,,0,0,0,,a{{\fax{left}}}b{inserted}{{\fax{right}}}cd")
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_per_letter_ass_insertions_stay_by_hand() {
+        let tagged_start = r"{\fax0.490}a{\fax0.480}b{\fax0.462}cd";
+        for (kind, raw, original, fixed) in [
+            (Kind::Ass, r"a{\fax0.480}b{\fax0.462}bd", "abbd", "abbbd"),
+            (
+                Kind::Ass,
+                r"a{\fax0.480}b{\t(0,100,\fax0.462)}cd",
+                "abcd",
+                "abXcd",
+            ),
+            (
+                Kind::Ass,
+                r"{\t (0,100,\blur3)}a{\fax0.480}b{\fax0.462}cd",
+                "abcd",
+                "abXcd",
+            ),
+            (
+                Kind::Ass,
+                r"{\kt0}a{\fax0.480}b{\fax0.462}cd",
+                "abcd",
+                "abXcd",
+            ),
+            (Kind::Ass, r"a{{\fax0.480}b{\fax0.462}cd", "abcd", "abXcd"),
+            (Kind::Ass, r"a{\fax0.480}b{\faxNaN}cd", "abcd", "abXcd"),
+            (Kind::Ass, r"a{\fax0.480}b{\fax0.4621}cd", "abcd", "abXcd"),
+            (Kind::Ass, r"a{\fax0.480}b{\fax0.462e0}cd", "abcd", "abXcd"),
+            (Kind::Ass, r"a{*\fax0.480}b{\fax0.462}cd", "abcd", "abXcd"),
+            (
+                Kind::Ass,
+                r"a{\fax0.480}b\N{\fax0.462}cd",
+                "ab cd",
+                "abX cd",
+            ),
+            (
+                Kind::Ass,
+                r"a{\fax0.480}b\h{\fax0.462}cd",
+                "ab cd",
+                "abX cd",
+            ),
+            (Kind::Ass, tagged_start, "abcd", "Xabcd"),
+            (Kind::Ass, tagged_start, "abcd", "abcdX"),
+            (Kind::Ass, tagged_start, "abcd", "abd"),
+            (Kind::Ass, tagged_start, "abcd", "abXd"),
+            (Kind::Ass, tagged_start, "abcd", "abXYcd"),
+            (Kind::Ass, tagged_start, "abcd", "abécd"),
+            (Kind::Ssa, r"a{\fax0.480}b{\fax0.462}cd", "abcd", "abXcd"),
+        ] {
+            let blocks = [block(1000, 0, "Sign", raw)];
+            let f = finding(1, "Sign", original, &[(0, 1000)]);
+            let fixes = [Fix {
+                finding: &f,
+                text: fixed.into(),
+            }];
+            let p = plan(
+                &[Track {
+                    kind,
+                    ..track(0, &blocks)
+                }],
+                &fixes,
+                false,
+            );
+            assert_eq!(
+                p.outcomes,
+                [(1, Outcome::ByHand("per-letter typesetting".into()))],
+                "{kind:?}: {raw} → {fixed}"
+            );
+            assert!(p.edits.is_empty(), "{kind:?}: {raw} → {fixed}");
+        }
+    }
+
+    #[test]
+    fn one_unsupported_per_letter_ass_occurrence_leaves_all_untouched() {
+        let eligible = [block(1000, 0, "Sign", r"a{\fax0.480}b{\fax0.462}cd")];
+        let animated = [block(
+            1000,
+            0,
+            "Sign",
+            r"a{\fax0.480}b{\t(0,100,\fax0.462)}cd",
+        )];
+        let f = finding(1, "Sign", "abcd", &[(0, 1000), (1, 1000)]);
+        let fixes = [Fix {
+            finding: &f,
+            text: "abXcd".into(),
+        }];
+        let p = plan(&[track(0, &eligible), track(1, &animated)], &fixes, false);
+        assert_eq!(
+            p.outcomes,
+            [(1, Outcome::ByHand("per-letter typesetting".into()))]
+        );
+        assert!(p.edits.is_empty());
     }
 
     #[test]
