@@ -1579,6 +1579,7 @@ mod tests {
             language_bcp47: None,
             default: true,
             forced: false,
+            lacing_allowed: true,
             default_duration,
             codec_private: Vec::new(),
             encodings: Vec::new(),

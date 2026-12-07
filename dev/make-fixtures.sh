@@ -316,6 +316,30 @@ ffmpeg -nostdin -loglevel error -y -i "$src/ffmpeg-stats.mkv" -i "$src/ffmpeg.as
   -fflags +bitexact -flags:a +bitexact "$out/apply-ffmpeg.mkv"
 mkvpropedit --quiet "$out/apply-ffmpeg.mkv" --edit track:a1 --delete default-duration
 
+# Lavf leaves DTS unlaced and PGS uncompressed. Move one DTS packet off cadence so a muxer that
+# puts it in a lace (with only one timestamp for the group) cannot preserve its time.
+ffmpeg -nostdin -loglevel error -y -f lavfi -i 'anoisesrc=d=0.5:r=48000:seed=1' \
+  -c:a dca -b:a 768k -strict -2 -fflags +bitexact -flags:a +bitexact "$src/apply-dts.mkv"
+{
+  # One 2×2 bitmap at 0 ms: composition, window, palette, object, end.
+  printf 'PG\x00\x00\x00\x00\x00\x00\x00\x00\x16\x00\x13\x07\x80\x04\x38\x10\x00\x00\x80\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00'
+  printf 'PG\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x0a\x01\x00\x00\x00\x00\x00\x00\x02\x00\x02'
+  printf 'PG\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x0c\x00\x00\x00\x10\x80\x80\x00\x01\xeb\x80\x80\xff'
+  printf 'PG\x00\x00\x00\x00\x00\x00\x00\x00\x15\x00\x13\x00\x00\x00\xc0\x00\x00\x0c\x00\x02\x00\x02\x01\x01\x00\x00\x01\x01\x00\x00'
+  printf 'PG\x00\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00'
+  # Clear at 400 ms (36000 ticks).
+  printf 'PG\x00\x00\x8c\xa0\x00\x00\x8c\xa0\x16\x00\x0b\x07\x80\x04\x38\x10\x00\x01\x00\x00\x00\x00'
+  printf 'PG\x00\x00\x8c\xa0\x00\x00\x8c\xa0\x80\x00\x00'
+} >"$src/apply-pgs.sup"
+mux -o "$src/apply-pgs.mkv" --compression 0:none "$src/apply-pgs.sup"
+printf '1\n00:00:00,100 --> 00:00:00,400\nOver tehre\n\n' >"$src/apply-lavf-pgs-dts.srt"
+ffmpeg -nostdin -loglevel error -y -i "$src/apply-dts.mkv" -i "$src/apply-pgs.mkv" \
+  -i "$src/apply-lavf-pgs-dts.srt" -map 0:a -map 1:s -map 2:s -c copy \
+  -bsf:a 'setts=pts=PTS+3*eq(N\,2):dts=DTS+3*eq(N\,2)' -fflags +bitexact \
+  "$out/apply-lavf-pgs-dts.mkv"
+# Lavf records its 32-bit sample format here; mkvmerge reads the DTS header's 16-bit resolution.
+mkvpropedit --quiet "$out/apply-lavf-pgs-dts.mkv" --edit track:a1 --set bit-depth=16 --delete default-duration
+
 # Text tracks timed by their DefaultDuration: blocks with no BlockDuration, so each line lasts the
 # track's DefaultDuration. mkvmerge's --default-duration also retimes a track's lines to one per
 # DefaultDuration: the SRT's are already that, 2 s each from 0 s; the ASS's become a frame each at

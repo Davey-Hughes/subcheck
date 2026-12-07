@@ -12,11 +12,11 @@ use std::process::{Command, Output};
 use common::{fixture, have_mkvmerge, patch, script};
 use subcheck_core::apply::patch::Outcome;
 use subcheck_core::apply::{self, Event, Mode, Stage};
-use subcheck_core::scan::file_stamp;
 use subcheck_core::store::{
     Attempt, Check, CheckedWith, Decision, Finding, Made, Run, RunHeader, Selector, State, Store,
 };
 use subcheck_core::text::Occurrence;
+use subcheck_core::{mkv, scan::file_stamp};
 
 /// A finding: style, original, fix, and occurrences as (track, start ms, end ms).
 type Line<'a> = (&'a str, &'a str, &'a str, &'a [(usize, i64, i64)]);
@@ -78,6 +78,9 @@ const APPLY_LINES: &[Line] = &[
     ),
 ];
 
+const PGS_DTS_FIXTURE: &str = "apply-lavf-pgs-dts.mkv";
+const PGS_DTS_LINES: &[Line] = &[("", "Over tehre", "Over there", &[(2, 100, 400)])];
+
 /// Findings for `path`, their IDs for the store to give.
 fn findings(path: &Path, lines: &[Line]) -> Vec<Finding> {
     lines
@@ -123,11 +126,22 @@ impl Setup {
 
     /// A copy of fixture `name` in `media/`, and a run of `lines` for it.
     fn with(name: &str, lines: &[Line], rejected: u64) -> Setup {
+        Self::with_changed(name, lines, rejected, |_| {})
+    }
+
+    /// As [`Setup::with`], the copy changed before recording the findings.
+    fn with_changed(
+        name: &str,
+        lines: &[Line],
+        rejected: u64,
+        change: impl FnOnce(&Path),
+    ) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::create_dir(root.join("media")).unwrap();
         let file = root.join("media").join(name);
         std::fs::copy(fixture(name), &file).unwrap();
+        change(&file);
         let s = Setup {
             _dir: dir,
             root,
@@ -1499,6 +1513,97 @@ fn a_file_ffmpeg_wrote_last_is_fixed_and_passes_the_quick_check() {
         std::fs::read_to_string(fixture("expected/apply-ffmpeg.track2.ass"))
             .unwrap()
             .replace("befor it", "before it")
+    );
+}
+
+#[test]
+fn a_lavf_remux_keeps_uncompressed_pgs_and_unlaced_dts() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::with(PGS_DTS_FIXTURE, PGS_DTS_LINES, 0);
+    run_remux_command(&tracks_only_command(&s));
+    check_full_remux(&s);
+
+    let s = Setup::with(PGS_DTS_FIXTURE, PGS_DTS_LINES, 0);
+    let o = s.apply(&["--full"]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(
+        text.contains("  remuxed, verified (full), swapped;"),
+        "{text}"
+    );
+    assert!(track(&s.file, 2).contains("Over there"));
+    assert_eq!(
+        std::fs::read(apply::backup_path(&s.file)).unwrap(),
+        std::fs::read(fixture(PGS_DTS_FIXTURE)).unwrap()
+    );
+}
+
+#[test]
+fn a_remux_keeps_zlib_pgs_and_laced_dts() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::with_changed(PGS_DTS_FIXTURE, PGS_DTS_LINES, 0, |file| {
+        let laced = file.with_extension("laced.mkv");
+        let o = Command::new("mkvmerge")
+            .args(["--quiet", "--timestamp-scale", "1000000", "-o"])
+            .arg(&laced)
+            .args(["--compression", "1:zlib"])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert_command_succeeded(&o);
+        std::fs::rename(laced, file).unwrap();
+    });
+    let (_, layout) = mkv::open(&s.file).unwrap();
+    assert!(layout.tracks[0].lacing_allowed);
+    assert_eq!(
+        layout.tracks[1].encodings,
+        [mkv::ContentEncoding {
+            order: 0,
+            scope: mkv::SCOPE_FRAMES,
+            encoding: mkv::Encoding::Zlib,
+        }]
+    );
+
+    let command = tracks_only_command(&s);
+    assert!(!command.contains("--disable-lacing"), "{command}");
+    run_remux_command(&command);
+    check_full_remux(&s);
+}
+
+fn tracks_only_command(s: &Setup) -> String {
+    let other = s.root.join("other tracks");
+    let o = s.apply(&["--tracks-only", other.to_str().unwrap()]);
+    assert_command_succeeded(&o);
+    stdout(&o)
+        .lines()
+        .find(|l| l.starts_with("  mkvmerge "))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn run_remux_command(command: &str) {
+    let o = Command::new("sh").args(["-c", command]).output().unwrap();
+    assert_command_succeeded(&o);
+}
+
+fn check_full_remux(s: &Setup) {
+    let o = s.apply(&["--check", "--full"]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(text.contains(" checked (full): OK\n"), "{text}");
+}
+
+fn assert_command_succeeded(o: &Output) {
+    assert!(
+        o.status.success(),
+        "{}{}",
+        stdout(o),
+        String::from_utf8_lossy(&o.stderr)
     );
 }
 

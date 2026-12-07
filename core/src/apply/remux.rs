@@ -47,9 +47,27 @@ pub fn args(
         out.push("--segment-uid".into());
         out.push(hex(uid).into());
     }
+    let copied: Vec<&Track> = layout
+        .tracks
+        .iter()
+        .filter(|t| !replaced.iter().any(|r| r.id == t.id))
+        .collect();
+    // Putting copied audio into laces can replace irregular frame times with a regular cadence.
+    // The switch is global, so only use it when every copied track already forbids lacing.
+    if copied.iter().any(|t| t.kind == mkv::TRACK_TYPE_AUDIO)
+        && copied.iter().all(|t| !t.lacing_allowed)
+    {
+        out.push("--disable-lacing".into());
+    }
     let ids: Vec<String> = replaced.iter().map(|r| r.id.to_string()).collect();
     out.push("--subtitle-tracks".into());
     out.push(format!("!{}", ids.join(",")).into());
+    for track in copied {
+        if let Some(method) = copied_compression(track) {
+            out.push("--compression".into());
+            out.push(format!("{}:{method}", track.id).into());
+        }
+    }
     out.push(original.into());
     for r in replaced {
         let track = &layout.tracks[r.id];
@@ -80,6 +98,21 @@ pub fn args(
     out.push("--track-order".into());
     out.push(order.join(",").into());
     out
+}
+
+/// Override mkvmerge's codec defaults only when its options can express the original encoding.
+fn copied_compression(track: &Track) -> Option<&'static str> {
+    match track.encodings.as_slice() {
+        [] => Some("none"),
+        [
+            mkv::ContentEncoding {
+                order: 0,
+                scope: mkv::SCOPE_FRAMES,
+                encoding: Encoding::Zlib,
+            },
+        ] => Some("zlib"),
+        _ => None,
+    }
 }
 
 /// Bytes as lowercase hex, the way mkvmerge takes a segment UID.
@@ -463,6 +496,12 @@ mod tests {
             &uid,
             "--subtitle-tracks",
             "!3,4",
+            "--compression",
+            "0:none",
+            "--compression",
+            "1:none",
+            "--compression",
+            "2:none",
             path.to_str().unwrap(),
             "--language",
             "0:en",
@@ -500,6 +539,129 @@ mod tests {
             "0:0,0:1,0:2,1:0,2:0",
         ];
         assert_eq!(a, expected);
+    }
+
+    #[test]
+    fn copied_tracks_keep_representable_compression() {
+        use crate::mkv::{ContentEncoding, SCOPE_CODEC_PRIVATE, SCOPE_FRAMES};
+
+        let (path, mut layout) = fixture();
+        let zlib = ContentEncoding {
+            order: 0,
+            scope: SCOPE_FRAMES,
+            encoding: Encoding::Zlib,
+        };
+        for (encodings, expected) in [
+            (vec![], Some("1:none")),
+            (vec![zlib.clone()], Some("1:zlib")),
+            (
+                vec![ContentEncoding {
+                    encoding: Encoding::HeaderStrip(vec![1, 2]),
+                    ..zlib.clone()
+                }],
+                None,
+            ),
+            (
+                vec![ContentEncoding {
+                    scope: SCOPE_CODEC_PRIVATE,
+                    ..zlib.clone()
+                }],
+                None,
+            ),
+            (
+                vec![ContentEncoding {
+                    scope: SCOPE_FRAMES | SCOPE_CODEC_PRIVATE,
+                    ..zlib.clone()
+                }],
+                None,
+            ),
+            (
+                vec![ContentEncoding {
+                    order: 1,
+                    ..zlib.clone()
+                }],
+                None,
+            ),
+            (
+                vec![
+                    ContentEncoding {
+                        order: 1,
+                        ..zlib.clone()
+                    },
+                    zlib.clone(),
+                ],
+                None,
+            ),
+            (
+                vec![ContentEncoding {
+                    encoding: Encoding::Unsupported("encryption".into()),
+                    ..zlib
+                }],
+                None,
+            ),
+        ] {
+            layout.tracks[1].encodings = encodings;
+            let a = args(&path, &layout, &[], &Languages::new(), Path::new("out.mkv"));
+            let compression: Vec<_> = a
+                .split(|arg| arg == path.as_os_str())
+                .next()
+                .unwrap()
+                .windows(2)
+                .filter(|pair| pair[0] == "--compression")
+                .filter_map(|pair| pair[1].to_str().filter(|v| v.starts_with("1:")))
+                .collect();
+            assert_eq!(
+                compression,
+                expected.as_slice(),
+                "{:?}",
+                layout.tracks[1].encodings
+            );
+        }
+    }
+
+    #[test]
+    fn lacing_is_disabled_only_when_all_copied_tracks_forbid_it() {
+        let (path, mut layout) = fixture();
+        let replaced = [Replacement {
+            id: 4,
+            file: PathBuf::from("/t/4.srt"),
+            tags: None,
+            sync_ms: 0,
+        }];
+        let disable_lacing = |layout: &Layout, replaced: &[Replacement]| {
+            args(
+                &path,
+                layout,
+                replaced,
+                &Languages::new(),
+                Path::new("out.mkv"),
+            )
+            .iter()
+            .any(|a| a == "--disable-lacing")
+        };
+
+        for track in &mut layout.tracks {
+            track.lacing_allowed = false;
+        }
+        assert!(disable_lacing(&layout, &replaced));
+
+        layout.tracks[1].lacing_allowed = true;
+        assert!(!disable_lacing(&layout, &replaced), "audio allows lacing");
+        layout.tracks[1].lacing_allowed = false;
+        layout.tracks[2].lacing_allowed = true;
+        assert!(
+            !disable_lacing(&layout, &replaced),
+            "a copied subtitle allows lacing"
+        );
+        layout.tracks[2].lacing_allowed = false;
+        layout.tracks[4].lacing_allowed = true;
+        assert!(
+            disable_lacing(&layout, &replaced),
+            "only the replaced subtitle allows lacing"
+        );
+
+        layout.tracks.truncate(1);
+        assert!(!disable_lacing(&layout, &[]), "no copied audio");
     }
 
     /// One element whose size fits a 1-byte vint.

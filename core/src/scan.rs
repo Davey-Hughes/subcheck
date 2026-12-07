@@ -2415,6 +2415,7 @@ mod tests {
             language_bcp47: bcp47.map(Into::into),
             default: true,
             forced: false,
+            lacing_allowed: true,
             default_duration: None,
             codec_private: Vec::new(),
             encodings: Vec::new(),

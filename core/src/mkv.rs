@@ -25,6 +25,7 @@ pub const TRACK_UID: u32 = 0x73C5;
 pub const TRACK_TYPE: u32 = 0x83;
 pub const FLAG_DEFAULT: u32 = 0x88;
 pub const FLAG_FORCED: u32 = 0x55AA;
+pub const FLAG_LACING: u32 = 0x9C;
 pub const FLAG_ENABLED: u32 = 0xB9;
 pub const FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
 pub const FLAG_VISUAL_IMPAIRED: u32 = 0x55AC;
@@ -105,6 +106,7 @@ pub struct ContentEncoding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // these fields record independent Matroska properties
 pub struct Track {
     /// mkvmerge's track ID: the 0-based position of the TrackEntry within Tracks.
     pub id: usize,
@@ -121,6 +123,8 @@ pub struct Track {
     pub language_bcp47: Option<String>,
     pub default: bool,
     pub forced: bool,
+    /// Whether FlagLacing allows lacing, regardless of whether any blocks use it.
+    pub lacing_allowed: bool,
     /// Nanoseconds.
     pub default_duration: Option<u64>,
     pub codec_private: Vec<u8>,
@@ -498,6 +502,7 @@ fn parse_track(id: usize, data: &[u8], base: u64) -> Result<Track> {
         language_bcp47: None,
         default: true,
         forced: false,
+        lacing_allowed: true,
         default_duration: None,
         codec_private: Vec::new(),
         encodings: Vec::new(),
@@ -513,6 +518,7 @@ fn parse_track(id: usize, data: &[u8], base: u64) -> Result<Track> {
             TRACK_TYPE => t.kind = ebml::uint(v),
             FLAG_DEFAULT => t.default = ebml::uint(v) != 0,
             FLAG_FORCED => t.forced = ebml::uint(v) != 0,
+            FLAG_LACING if !v.is_empty() => t.lacing_allowed = ebml::uint(v) != 0,
             DEFAULT_DURATION => t.default_duration = Some(ebml::uint(v)),
             // Spaces and tabs around a name are not part of it, and an empty or blank one is none:
             // mkvmerge trims those from a name it is given (`--track-name`), and leaves an empty
@@ -841,6 +847,22 @@ mod tests {
         assert_eq!(bcp47(b""), None);
         assert_eq!(bcp47(b" "), None);
         assert_eq!(bcp47(b" ja "), Some("ja".into()));
+    }
+
+    #[test]
+    fn flag_lacing_defaults_to_allowed_and_honors_explicit_zero() {
+        for (entry, allowed) in [
+            (vec![], true),
+            (el(&[0x9C], &[]), true),
+            (el(&[0x9C], &[1]), true),
+            (el(&[0x9C], &[0]), false),
+        ] {
+            assert_eq!(
+                parse_track(0, &entry, 0).unwrap().lacing_allowed,
+                allowed,
+                "{entry:02x?}"
+            );
+        }
     }
 
     #[test]
