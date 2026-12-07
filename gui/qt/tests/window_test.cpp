@@ -696,10 +696,10 @@ QQuickItem *inEdit(const Shown &w, const char *name) {
 
 // Answers as mpv would the Open the window's player has under way on `mpv`, from its first
 // request, where mpv is, to its load of `file`, which is left to land: mpv with `held` open (none
-// when empty) and paused. What the player asked, said, should it not be what the Open asks;
-// nothing once it is.
+// when empty), with the given pause state. What the player asked, said, should it not be what the
+// Open asks; nothing once it is.
 QString answeredUpToTheLoad(FakeMpv &mpv, PlayerPort &player, const QString &file,
-                            const QString &held = {}) {
+                            const QString &held = {}, bool paused = true) {
     QStringList expected{QStringLiteral("get path")};
     QStringList asked{mpv.last()};
     if (held.isEmpty()) {
@@ -708,7 +708,7 @@ QString answeredUpToTheLoad(FakeMpv &mpv, PlayerPort &player, const QString &fil
         mpv.answer(player, held);
         expected << QStringLiteral("get pause");
         asked << mpv.last();
-        mpv.answer(player, true);
+        mpv.answer(player, paused);
     }
     expected << QStringLiteral("set pause yes") << QStringLiteral("loadfile %1 replace").arg(file);
     asked << mpv.last();
@@ -9937,6 +9937,90 @@ Window {
         QCOMPARE(changed.count(), 3);
     }
 
+    void theClockHoldsItsTimeThroughAReplacement_data() {
+        QTest::addColumn<QString>("outcome");
+        QTest::newRow("restarts") << QStringLiteral("restarts");
+        QTest::newRow("fails") << QStringLiteral("fails");
+        QTest::newRow("closes") << QStringLiteral("closes");
+        QTest::newRow("closes then opens") << QStringLiteral("closes then opens");
+    }
+    void theClockHoldsItsTimeThroughAReplacement() {
+        using subcheck_ffi::How;
+        using subcheck_ffi::Moment;
+        using subcheck_ffi::PlayerCommand;
+
+        QFETCH(QString, outcome);
+        FakeMpv fake;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QQuickItem *paneClock = w.videoItem("clockLabel");
+        QQuickItem *rowClock = Shown::item(w.item("rowBar"), "clockLabel");
+        QVERIFY(mpv && paneClock && rowClock);
+        const auto clocksSay = [paneClock, rowClock] {
+            return QStringList{paneClock->property("text").toString(),
+                               rowClock->property("text").toString()};
+        };
+        w.player.attach(&fake);
+        w.player.ready();
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        const QString first = QString::fromStdString(w.bridge.findings()->at(0)->file);
+        const QString next = QString::fromStdString(w.bridge.findings()->at(2)->file);
+        QVERIFY(first != next);
+        w.bridge.play();
+        QTRY_COMPARE(fake.last(), "get path");
+        QCOMPARE(answeredUpToTheLoad(fake, w.player, first), QString());
+        w.player.restarted();
+        mpv->heard(QStringLiteral("vo-configured"), true);
+        mpv->heard(QStringLiteral("time-pos"), 3.520);
+        const QStringList before = {"0:00:03.520", "0:00:03.520"};
+        QCOMPARE(clocksSay(), before);
+
+        w.bridge.select(2);
+        QTRY_COMPARE(fake.last(), "get path");
+        QCOMPARE(answeredUpToTheLoad(fake, w.player, next, first), QString());
+        w.player.ended(PlayerPort::End::Stopped);
+        QSignalSpy changed(mpv, &MpvItem::clockChanged);
+        mpv->heard(QStringLiteral("time-pos"), {});
+        QCOMPARE(clocksSay(), before);
+        QCOMPARE(rowClock->opacity(), 1.0);
+        QCOMPARE(paneClock->opacity(), 1.0);
+        QCOMPARE(changed.count(), 0);
+
+        if (outcome == "restarts") {
+            w.player.restarted();
+            QCOMPARE(clocksSay(), before);
+            QVERIFY(!w.player.opening());
+            mpv->heard(QStringLiteral("time-pos"), 5.0);
+            QCOMPARE(clocksSay(), (QStringList{"0:00:05.000", "0:00:05.000"}));
+        } else {
+            if (outcome.startsWith("closes")) {
+                w.player.run(PlayerCommand(PlayerCommand::kClose{}));
+                if (outcome == "closes then opens") {
+                    w.player.run(PlayerCommand(PlayerCommand::kOpen{
+                        Moment{first.toStdString(), 0, std::nullopt}, How::kLoad, {}, false}));
+                }
+                w.player.restarted();
+                QCOMPARE(clocksSay(), before);
+                QCOMPARE(fake.last(), "get path");
+                fake.answer(w.player, next);
+                QCOMPARE(fake.last(), "stop");
+                fake.answer(w.player);
+            } else {
+                w.player.ended(PlayerPort::End::Failed);
+            }
+            const bool openingAgain = outcome == "closes then opens";
+            QTRY_COMPARE(w.bridge.videoWaits(), openingAgain);
+            QCOMPARE(clocksSay(), (QStringList{clockDashes, clockDashes}));
+            QAccessibleInterface *named = QAccessible::queryAccessibleInterface(rowClock);
+            QVERIFY(named);
+            QCOMPARE(named->text(QAccessible::Name), openingAgain ? "Opening video" : "No video");
+        }
+        QCOMPARE(changed.count(), 1);
+    }
+
     // While Show in Video waits, the dashes are heard as the video opening, in the row's bar and
     // in the pane's, and as no video once nothing waits; a time is heard as itself, waiting or
     // not. Review is held, and its changes stood in for.
@@ -10288,6 +10372,129 @@ Window {
             QTRY_VERIFY2(says() == said,
                          qPrintable(QStringLiteral("%1: %2").arg(step, says().join(", "))));
         }
+    }
+
+    void aPlayingSeekKeepsItsPlaybackMarks_data() {
+        QTest::addColumn<bool>("out");
+        QTest::addColumn<bool>("resumes");
+        QTest::addColumn<bool>("pauseObservedBeforeReply");
+        QTest::addColumn<bool>("pausesAgain");
+        QTest::newRow("docked, resumes") << false << true << true << false;
+        QTest::newRow("popped out, resumes") << true << true << true << false;
+        QTest::newRow("docked, cannot resume") << false << false << true << false;
+        QTest::newRow("resume refused before pause event") << false << false << false << false;
+        QTest::newRow("pause events coalesce") << false << true << true << true;
+    }
+    void aPlayingSeekKeepsItsPlaybackMarks() {
+        QFETCH(bool, out);
+        QFETCH(bool, resumes);
+        QFETCH(bool, pauseObservedBeforeReply);
+        QFETCH(bool, pausesAgain);
+        FakeMpv fake;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        if (out) {
+            QVERIFY(QMetaObject::invokeMethod(w.find("popOutVideo"), "trigger"));
+            QTRY_VERIFY(w.window->property("videoOut").toBool());
+        }
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QQuickItem *corner = w.videoItem("playIndicator");
+        QQuickItem *word = Shown::item(w.shownBar(), "playWord");
+        QVERIFY(mpv && corner && word);
+        const auto says = [corner, word] {
+            return QStringList{corner->property("paused").toBool() ? "paused" : "playing",
+                               word->property("text").toString()};
+        };
+        const QStringList playing = {"playing", "Pause"};
+        const QStringList paused = {"paused", "Play"};
+        w.player.attach(&fake);
+        w.player.ready();
+        const QString file = QString::fromStdString(w.bridge.findings()->at(0)->file);
+        w.bridge.play();
+        QTRY_COMPARE(fake.last(), "get path");
+        QCOMPARE(answeredUpToTheLoad(fake, w.player, file), QString());
+        w.player.restarted();
+        mpv->heard(QStringLiteral("vo-configured"), true);
+        mpv->heard(QStringLiteral("pause"), false);
+        QVERIFY(corner->isVisible());
+        QCOMPARE(says(), playing);
+
+        w.bridge.play();
+        QTRY_COMPARE(fake.last(), "get path");
+        fake.answer(w.player, file);
+        QCOMPARE(fake.last(), "get pause");
+        fake.answer(w.player, false);
+        QCOMPARE(fake.last(), "set pause yes");
+        fake.answer(w.player);
+        if (pauseObservedBeforeReply) {
+            mpv->heard(QStringLiteral("pause"), true);
+        }
+        const QStringList duringSeek = says();
+        if (fake.last().startsWith("set sid ")) {
+            fake.answer(w.player);
+        }
+        QCOMPARE(fake.last(), "set sub-visibility yes");
+        fake.answer(w.player);
+        QVERIFY(fake.last().startsWith("seek "));
+        fake.answer(w.player);
+        w.player.restarted();
+        QCOMPARE(fake.last(), "set pause no");
+        const int watches = fake.pauseRefreshes;
+        fake.answer(w.player, {}, resumes ? QString() : QStringLiteral("command failed"));
+        const QStringList atReply = says();
+        if (pausesAgain) {
+            // The unpause and pause can coalesce. Only a fresh watch reports the unchanged value.
+            if (fake.pauseRefreshes != watches) {
+                mpv->heard(QStringLiteral("pause"), true);
+            }
+        } else if (resumes) {
+            mpv->heard(QStringLiteral("pause"), false);
+            QCOMPARE(says(), playing);
+            mpv->heard(QStringLiteral("pause"), true);
+        }
+        QCOMPARE(says(), paused);
+        QCOMPARE((QStringList{duringSeek.join(", "), atReply.join(", ")}),
+                 (QStringList{playing.join(", "), (resumes ? playing : paused).join(", ")}));
+    }
+
+    void aPlayingReplacementKeepsItsPlaybackMarks_data() {
+        QTest::addColumn<bool>("late");
+        QTest::newRow("normal") << false;
+        QTest::newRow("late") << true;
+    }
+    void aPlayingReplacementKeepsItsPlaybackMarks() {
+        QFETCH(bool, late);
+        FakeMpv fake;
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        auto *mpv = qobject_cast<MpvItem *>(w.videoItem("video"));
+        QQuickItem *corner = w.videoItem("playIndicator");
+        QQuickItem *word = Shown::item(w.shownBar(), "playWord");
+        QVERIFY(mpv && corner && word);
+        w.player.attach(&fake);
+        w.player.ready();
+        mpv->heard(QStringLiteral("vo-configured"), true);
+        mpv->heard(QStringLiteral("pause"), false);
+        const QString file = QString::fromStdString(w.bridge.findings()->at(0)->file);
+        QSignalSpy reports(&w.player, &PlayerPort::reported);
+        w.bridge.play();
+        QTRY_COMPARE(fake.last(), "get path");
+        QCOMPARE(answeredUpToTheLoad(fake, w.player, file, "other.mkv", false), QString());
+        mpv->heard(QStringLiteral("pause"), true);
+        QVERIFY(!corner->property("paused").toBool());
+        QCOMPARE(word->property("text").toString(), "Pause");
+        if (late) {
+            QTRY_COMPARE(reports.count(), 1);
+            QVERIFY(w.player.opening());
+        }
+        w.player.restarted();
+        QVERIFY(!corner->property("paused").toBool());
+        QCOMPARE(word->property("text").toString(), "Pause");
+        mpv->heard(QStringLiteral("pause"), false);
+        QVERIFY(!corner->property("paused").toBool());
+        QCOMPARE(word->property("text").toString(), "Pause");
     }
 
     void theControlBarKeepsEachGroupWholeAtEveryTextSize_data() {

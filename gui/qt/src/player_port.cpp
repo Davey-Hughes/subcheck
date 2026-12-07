@@ -266,7 +266,10 @@ void PlayerPort::answered(std::uint64_t id, const QString &error, const QVariant
 void PlayerPort::restarted() {
     // A file plays: a late load's has landed, or another move did after it.
     if (late) {
+        showLandingPause(lateResumes == (busy && isPause(*busy)));
         emit shows(*late);
+    } else if (settling && loading) {
+        showLandingPause(!*resumes);
     }
     stopWaitingForLate();
     if (landing == Landing::OnRestart) {
@@ -444,7 +447,10 @@ void PlayerPort::open(const PlayerCommand::kOpen &command) {
 // answered that.
 // Refused, mpv stays paused on the frame, which is still the moment opened, and the report says so.
 void PlayerPort::opened(bool resume) {
-    const auto done = [this](bool paused) { finish(PlayerReport(PlayerReport::kOpened{paused})); };
+    const auto done = [this](bool paused) {
+        showLandingPause(paused);
+        finish(PlayerReport(PlayerReport::kOpened{paused}));
+    };
     if (!resume) {
         done(true);
         return;
@@ -452,6 +458,13 @@ void PlayerPort::opened(bool resume) {
     ask(
         setPause(false), [done](const QVariant &) { done(false); },
         [done](const QString &) { done(true); });
+}
+
+void PlayerPort::showLandingPause(bool paused) {
+    // mpv's pause notification can arrive after the Open lands, or never if changes
+    // coalesce back to the observed value. Show the landing state until a fresh watch reports.
+    mpv->refreshPause();
+    emit pauseAtLanding(paused);
 }
 
 // As the terminal's (cli/src/mpv.rs, `loadfile_command`): the moment's start and track, subtitles
@@ -581,8 +594,10 @@ void PlayerPort::playback(Playback playback) {
 void PlayerPort::close() {
     const auto stop = [this](std::optional<PlayerError> said) {
         stopWaitingForLate();
-        ask({QStringLiteral("stop")},
-            [this, said](const QVariant &) { finish(PlayerReport(PlayerReport::kClosed{said})); });
+        ask({QStringLiteral("stop")}, [this, said](const QVariant &) {
+            emit stopped();
+            finish(PlayerReport(PlayerReport::kClosed{said}));
+        });
     };
     read(
         QStringLiteral("path"), [stop](const QVariant &) { stop(std::nullopt); }, nullptr,

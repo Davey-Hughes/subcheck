@@ -116,8 +116,10 @@ selected finding's moment as Show in Video would open it, playing on if it playe
 so that several quick moves open only the finding they stop on. It does not switch while an edit is
 open or review asks a question, and catches up once the edit or the question has ended; nor while an
 episode's log shows in the finding's place, until you move to a finding again. While the video
-follows, the status line keeps the message of the decision or undo that moved it. A move onto a
-timing finding that has no moment to open opens nothing, and the status line says nothing of it.
+switches, the corner mark and Play/Pause reflect how playback will resume, and the clock keeps its
+last time until the new position is ready. While the video follows, the status line keeps the message
+of the decision or undo that moved it. A move onto a timing finding that has no moment to open opens
+nothing, and the status line says nothing of it.
 Settings can leave the video where it is instead (below). Return opens and closes a row of several
 in both views. The switch keeps the selection, the filter, the Find box's words and the decisions.
 An episode the check found nothing in is greyed in the sidebar and says `No findings`. A click on

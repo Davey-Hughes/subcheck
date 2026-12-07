@@ -63,7 +63,7 @@ Control {
         anchors.top: video.top
         anchors.right: video.right
         anchors.margins: 8
-        paused: video.paused
+        paused: pane.bridge.showsPlay
         visible: video.showing
     }
     // Only while the animation runs. The alpha is its colour's alone, as an opacity would fade the

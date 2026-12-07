@@ -25,6 +25,9 @@ struct FakeMpv : Mpv {
         QString text;
     };
     std::vector<Request> requests;
+    int pauseRefreshes = 0;
+
+    void refreshPause() override { ++pauseRefreshes; }
 
     void command(std::uint64_t id, const QStringList &args) override {
         requests.push_back({id, args.join(QLatin1Char(' '))});

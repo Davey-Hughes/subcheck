@@ -18,8 +18,8 @@ class MpvItem : public MpvAbstractItem, public Mpv {
     // As mpv says: whether it is paused, and whether it has a video output, which a file open has.
     Q_PROPERTY(bool paused READ paused NOTIFY pausedChanged)
     Q_PROPERTY(bool showing READ showing NOTIFY showingChanged)
-    // Where mpv last said the video is, to the millisecond, as the details panel says a time:
-    // 0:12:34.450. Empty while mpv has no place to say, as with no file open or once one ends.
+    // Where mpv last said the video is, to the millisecond, held while a replacement loads.
+    // Empty with no position to show.
     Q_PROPERTY(QString clock READ clock NOTIFY clockChanged)
     // Whether the frame drawn is stretched to the pane's size rather than drawn again at it, which
     // the window sets while a column is dragged: mpv drawing the frame again at each step of a
@@ -43,6 +43,7 @@ public:
 
     void command(std::uint64_t id, const QStringList &args) override;
     void get(std::uint64_t id, const QString &name) override;
+    void refreshPause() override;
 
     // What mpv says of a property it is observed on, as the controller's signal carries it; public
     // so that a test can say it for mpv.
@@ -56,10 +57,15 @@ signals:
     void stretchingChanged();
 
 private:
+    void setClock(const QString &clock);
+    void clearHeldClock();
+    void setPaused(bool paused);
+
     // Null once the player has gone, whichever of the two goes first.
     QPointer<PlayerPort> port;
     bool isPaused = false;
     bool isShowing = false;
     QString saidClock;
+    bool positionMissing = true;
     bool isStretching = false;
 };

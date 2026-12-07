@@ -31,6 +31,7 @@ public:
     virtual void command(std::uint64_t id, const QStringList &args) = 0;
     // A property's value, as the answer's data.
     virtual void get(std::uint64_t id, const QString &name) = 0;
+    virtual void refreshPause() = 0;
 };
 
 class PlayerPort : public QObject {
@@ -106,6 +107,8 @@ signals:
     void reported(const subcheck_ffi::PlayerReport &report);
     void openingChanged();
     void landsPlayingChanged();
+    void pauseAtLanding(bool paused);
+    void stopped();
     // mpv shows `file`, an Open's, as far as the port can tell: the Open's load has started to
     // play, or reached the file's end as it settled, or its seek in the file mpv had open has
     // landed. Not at the load's answer, nor at the end of its settle time with mpv having said
@@ -141,6 +144,7 @@ private:
     void load(const subcheck_ffi::PlayerCommand::kOpen &command, bool resume);
     void seekTo(const subcheck_ffi::PlayerCommand::kOpen &command, bool resume);
     void opened(bool resume);
+    void showLandingPause(bool paused);
     void playback(subcheck_ffi::Playback playback);
     void close();
     std::uint64_t request(Answer then, Refused otherwise);

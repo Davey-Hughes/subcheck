@@ -1,9 +1,9 @@
 // The video's control bar, in three groups: Play/Pause, with a mark and a word for what a click
 // does, to how the video will land while an open is under way, which the bridge works out and a
 // press tells review (the mark in the video's corner keeps the state), beside the time mpv last
-// said, or dimmed dashes in its room while mpv has none; the seeks, back and forward 5 s and a
-// frame each way; and Pop Out, Pop In while the video is out. It has two places, each with a bar of
-// its own: the details panel's row under the video while the video is in, and under the video in
+// said, or dimmed dashes in its room while the pane has none to show; the seeks, back and forward
+// 5 s and a frame each way; and Pop Out, Pop In while the video is out. It has two places, each
+// with a bar of its own: the details panel's row while the video is in, and under the video in
 // the video's own window while it is out; one shows at a time, and the hidden one's parts are kept
 // from a screen reader. Each button sends what the Video menu's item of its name sends, and waits
 // while that item does. The bar wraps between its groups and never inside one, as a group split
@@ -23,7 +23,7 @@ Control {
     // Whether a click plays, which the button's mark and word say: the bridge's word, the same in
     // both of the bar's places, which a press tells review.
     readonly property bool showsPlay: bar.bridge.showsPlay
-    // Where the video is, as mpv last said it; empty while it has no place to say.
+    // The time the pane shows, empty when it has none to show.
     required property string clock
     // Whether the video's window is out of the details panel, where Pop In puts it back.
     required property bool out
@@ -168,9 +168,8 @@ Control {
             Label {
                 id: clockLabel
 
-                // Shaped like a time, for while mpv has none to say: dimmed, as the rows dim their
-                // reason line, and heard by a screen reader as words: that the video opens while
-                // Show in Video waits, as nothing shows yet, and else that there is none.
+                // Shaped like a time and dimmed as the rows dim their reason line; a screen reader
+                // hears that the video opens while Show in Video waits, and else that there is none.
                 readonly property string dashes: "‒:‒‒:‒‒.‒‒‒"
                 readonly property bool saysTime: bar.clock !== ""
 
