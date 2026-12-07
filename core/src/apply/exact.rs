@@ -180,6 +180,28 @@ pub fn rewritten(track: &mkv::Track) -> bool {
     track.kind == mkv::TRACK_TYPE_SUBTITLE && track.codec.starts_with("S_TEXT/")
 }
 
+/// Lavf can omit BlockDuration on zero-length ASS events. A remux can give those events a
+/// positive duration or drop them, so plan against explicit zeroes in the original.
+pub(super) fn preserve_lavf_ass_zeroes(
+    writing_app: Option<&str>,
+    track: &mkv::Track,
+    blocks: &mut [Block],
+) -> bool {
+    if !writing_app.is_some_and(|app| app.starts_with("Lavf"))
+        || track.kind != mkv::TRACK_TYPE_SUBTITLE
+        || Kind::of(track) != Some(Kind::Ass)
+        || track.default_duration.is_some()
+    {
+        return false;
+    }
+    let mut changed = false;
+    for block in blocks.iter_mut().filter(|b| b.duration.is_none()) {
+        block.duration = Some(0);
+        changed = true;
+    }
+    changed
+}
+
 /// Whether a file's tracks, with their blocks, can be remuxed as they are: a line that is not
 /// UTF-8, in any [`rewritten`] one, comes back changed (any other is not looked at). Every mkvmerge
 /// version checked gives their headers back as they are.
@@ -437,6 +459,47 @@ mod tests {
             flags: mkv::Flags::default(),
             video: None,
             audio: None,
+        }
+    }
+
+    #[test]
+    fn preserve_lavf_ass_zeroes_only_sets_missing_ass_durations() {
+        let ass = subtitle(0, "S_TEXT/ASS");
+        let before = [
+            block(500, None),
+            block(800, Some(0)),
+            block(1500, Some(400)),
+        ];
+        let mut expected = before.clone();
+        expected[0].duration = Some(0);
+        for writer in ["Lavf61.7.100", "Lavf"] {
+            let mut blocks = before.clone();
+            assert!(preserve_lavf_ass_zeroes(Some(writer), &ass, &mut blocks));
+            assert_eq!(blocks, expected);
+            assert!(!preserve_lavf_ass_zeroes(Some(writer), &ass, &mut blocks));
+            assert_eq!(blocks, expected);
+        }
+        let video = mkv::Track {
+            kind: mkv::TRACK_TYPE_VIDEO,
+            ..ass.clone()
+        };
+        let timed = mkv::Track {
+            default_duration: Some(40_000_000),
+            ..ass.clone()
+        };
+        for (writer, track) in [
+            (None, &ass),
+            (Some("mkvmerge"), &ass),
+            (Some("not Lavf"), &ass),
+            (Some("Lavf"), &subtitle(0, "S_TEXT/SSA")),
+            (Some("Lavf"), &subtitle(0, "S_TEXT/UTF8")),
+            (Some("Lavf"), &subtitle(0, "S_HDMV/PGS")),
+            (Some("Lavf"), &video),
+            (Some("Lavf"), &timed),
+        ] {
+            let mut blocks = before.clone();
+            assert!(!preserve_lavf_ass_zeroes(writer, track, &mut blocks));
+            assert_eq!(blocks, before);
         }
     }
 

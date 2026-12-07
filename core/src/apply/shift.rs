@@ -1288,6 +1288,28 @@ mod tests {
     }
 
     #[test]
+    fn a_timing_fix_moves_a_lavf_zero_length_event_as_zero_length() {
+        let path = crate::test_support::fixture("apply-zero-ass.mkv");
+        let (_, layout) = crate::mkv::open(&path).unwrap();
+        let mut blocks = [Block {
+            track: layout.tracks[1].number,
+            duration: None,
+            ..block(0, 2040, 2040, "One.")
+        }];
+        crate::apply::exact::preserve_lavf_ass_zeroes(
+            Some("Lavf61.7.100"),
+            &layout.tracks[1],
+            &mut blocks,
+        );
+        let ends = (line(2040, 2040, "One."), line(2040, 2040, "One."));
+        let fix = fix(vec![stretch(None, None, 1, Some(ends))], vec![]);
+        assert_eq!(
+            plan(&fix, &track(&blocks), &grid()).times,
+            [(0, 2000, Some(0))]
+        );
+    }
+
+    #[test]
     fn a_typos_times_shift_with_the_stretch_they_fall_in() {
         let ends = (line(2040, 4040, "One."), line(6040, 8040, "Two."));
         let partial = fix(

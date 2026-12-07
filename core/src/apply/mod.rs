@@ -460,13 +460,45 @@ struct Original<'a> {
     read: &'a BTreeMap<usize, &'a [Block]>,
 }
 
-/// A track with fixes: the original's header, its blocks as patched, and how early its written times
+/// A replacement track: the original's header, its blocks as patched, and how early its written times
 /// come back ([`exact::writable`]).
 struct Fixed<'a> {
     track: &'a Track,
     kind: Kind,
     patched: Vec<Block>,
     early: exact::Early,
+    preservation_only: bool,
+}
+
+fn subtitle_header(track: &Track) -> Result<Vec<u8>, String> {
+    blocks::decode(
+        track.codec_private.clone(),
+        &track.encodings,
+        mkv::SCOPE_CODEC_PRIVATE,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The track at its original times, before deciding which edits it can take.
+fn track_view<'a>(
+    track: &Track,
+    header: &'a [u8],
+    blocks: &'a [Block],
+    scale: u64,
+    file: Result<(), exact::Unwritable>,
+) -> patch::Track<'a> {
+    let mut view = patch::Track {
+        id: track.id,
+        kind: Kind::of(track).expect("a text subtitle track"),
+        blocks,
+        header,
+        scale,
+        default_duration: track.default_duration,
+        timing: patch::Timing::AsScanned,
+        writable: Ok(exact::Early::NONE),
+    };
+    view.writable = exact::writable(&view, &BTreeMap::new(), file);
+    view
 }
 
 /// Fixed-track files written for mkvmerge to read ([`Job::write_tracks`]).
@@ -522,7 +554,18 @@ impl Job<'_> {
             .collect();
         let numbers: Vec<u64> = wanted.iter().map(|t| t.number).collect();
         let walk = verify::must_walk(&layout, &wanted);
-        let read = blocks::read_tracks(&r, &layout, &numbers, walk).map_err(|e| e.to_string())?;
+        let mut read =
+            blocks::read_tracks(&r, &layout, &numbers, walk).map_err(|e| e.to_string())?;
+        let mut preserve = BTreeSet::new();
+        for (track, read) in wanted.iter().zip(&mut read) {
+            if exact::preserve_lavf_ass_zeroes(
+                layout.writing_app.as_deref(),
+                track,
+                &mut read.blocks,
+            ) {
+                preserve.insert(track.id);
+            }
+        }
         let read: BTreeMap<usize, &[Block]> = wanted
             .iter()
             .zip(&read)
@@ -531,54 +574,59 @@ impl Job<'_> {
         let file = exact::remuxable(wanted.iter().map(|t| (*t, read[&t.id])));
         let headers: Vec<Vec<u8>> = chosen
             .iter()
-            .map(|t| {
-                blocks::decode(
-                    t.codec_private.clone(),
-                    &t.encodings,
-                    mkv::SCOPE_CODEC_PRIVATE,
-                )
-            })
-            .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?;
+            .map(|t| subtitle_header(t))
+            .collect::<Result<_, _>>()?;
         let mut views: Vec<patch::Track> = chosen
             .iter()
             .zip(&headers)
-            .map(|(t, header)| {
-                let mut view = patch::Track {
-                    id: t.id,
-                    kind: Kind::of(t).expect("a text subtitle track"),
-                    blocks: read[&t.id],
-                    header,
-                    scale: layout.timestamp_scale,
-                    default_duration: t.default_duration,
-                    timing: patch::Timing::AsScanned,
-                    writable: Ok(exact::Early::NONE),
-                };
-                view.writable = exact::writable(&view, &BTreeMap::new(), file);
-                view
-            })
+            .map(|(t, header)| track_view(t, header, read[&t.id], layout.timestamp_scale, file))
             .collect();
         let mut known = Vec::new();
         let (plan, grid) = self.plan(&mut views, &r, &layout, file, &mut known)?;
         self.report(&plan, &views, grid.as_ref(), out)
             .map_err(|e| e.to_string())?;
-        note_tags(&r, &layout, &chosen, &plan, out)?;
-        let fixed: Vec<Fixed> = chosen
+        let mut fixed: Vec<Fixed> = chosen
             .iter()
             .zip(&views)
             .filter_map(|(t, view)| {
                 let edits = plan.edits.get(&t.id)?;
-                let kind = Kind::of(t).expect("a text subtitle track");
                 Some(Fixed {
                     track: t,
-                    kind,
-                    patched: patch::edited(kind, read[&t.id], edits),
+                    kind: view.kind,
+                    patched: patch::edited(view.kind, read[&t.id], edits),
                     early: view
                         .writable
                         .expect("a track is edited only where it can be written"),
+                    preservation_only: false,
                 })
             })
             .collect();
+        if !fixed.is_empty() {
+            // An unedited track must keep its original times, even if a rejected timing fix
+            // would have made it unwritable.
+            for t in wanted
+                .iter()
+                .filter(|t| preserve.contains(&t.id) && !plan.edits.contains_key(&t.id))
+            {
+                let header = subtitle_header(t)?;
+                let view = track_view(t, &header, read[&t.id], layout.timestamp_scale, file);
+                fixed.push(Fixed {
+                    track: t,
+                    kind: view.kind,
+                    patched: view.blocks.to_vec(),
+                    early: view.writable.map_err(|e| e.to_string())?,
+                    preservation_only: true,
+                });
+            }
+            fixed.sort_by_key(|f| f.track.id);
+        }
+        note_tags(&r, &layout, &fixed, out)?;
+        for f in fixed.iter().filter(|f| preserve.contains(&f.track.id)) {
+            say(
+                out,
+                &format!("track {}: preserving zero-length ASS events", f.track.id),
+            )?;
+        }
         note_early(&fixed, out)?;
         let original = Original {
             r: &r,
@@ -956,11 +1004,15 @@ impl Job<'_> {
         let tags = tags_data(o.r, o.layout)?;
         // A file is ours to remove once it is created (a write cut short leaves part of it); one
         // that could not even be created is someone else's, and is not registered.
-        let mut write = |path: PathBuf, bytes: &[u8]| {
+        let mut write = |path: PathBuf, bytes: &[u8], preservation_only: bool| {
             let fail = |e: io::Error| format!("writing {}: {e}", path.display());
             let mut created = None;
             let guard = group::create_removing(&path, |p| {
-                created = Some(fs::File::create(p)?);
+                created = Some(if preservation_only {
+                    fs::File::create_new(p)?
+                } else {
+                    fs::File::create(p)?
+                });
                 Ok(())
             })
             .map_err(fail)?;
@@ -970,7 +1022,10 @@ impl Job<'_> {
             Ok::<PathBuf, String>(path)
         };
         let mut files = Vec::new();
-        for f in fixed {
+        // A preservation collision must fail before an edited track overwrites an earlier export.
+        let preserving = fixed.iter().filter(|f| f.preservation_only);
+        let edited = fixed.iter().filter(|f| !f.preservation_only);
+        for f in preserving.chain(edited) {
             let mut buf = Vec::new();
             subs::write_track(
                 f.track,
@@ -984,6 +1039,7 @@ impl Job<'_> {
             let file = write(
                 dir.join(format!("{}.track{}.{ext}", self.name, f.track.id)),
                 &buf,
+                f.preservation_only,
             )?;
             let xml = match &tags {
                 Some((data, base)) => {
@@ -997,6 +1053,7 @@ impl Job<'_> {
                 Some(xml) => Some(write(
                     dir.join(format!("{}.track{}.tags.xml", self.name, f.track.id)),
                     xml.as_bytes(),
+                    f.preservation_only,
                 )?),
                 None => None,
             };
@@ -1007,6 +1064,7 @@ impl Job<'_> {
                 sync_ms: f.early.ms,
             });
         }
+        files.sort_by_key(|f| f.id);
         Ok(files)
     }
 
@@ -1199,8 +1257,7 @@ fn verify(
 fn note_tags(
     r: &crate::ebml::Reader,
     layout: &Layout,
-    chosen: &[&Track],
-    plan: &patch::Plan,
+    fixed: &[Fixed],
     out: &mut impl Write,
 ) -> Result<(), String> {
     let data = match tags_data(r, layout) {
@@ -1209,7 +1266,8 @@ fn note_tags(
         Err(e) => return say(out, &format!("note: the file's tags cannot be read: {e}")),
     };
     let (data, base) = data;
-    for t in chosen.iter().filter(|t| plan.edits.contains_key(&t.id)) {
+    for f in fixed {
+        let t = f.track;
         let odd = match remux::track_tags_xml(&data, base, t.uid) {
             Ok((_, odd)) => odd,
             Err(e) => return say(out, &format!("note: the file's tags cannot be read: {e}")),

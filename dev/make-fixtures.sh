@@ -5,7 +5,7 @@
 #   dev/make-fixtures.sh            # writes core/tests/fixtures/
 #   dev/make-fixtures.sh OUT_DIR
 #
-# Needs mkvmerge, mkvextract, mkvpropedit, ffmpeg and jq. The output is committed, so neither CI nor
+# Needs mkvmerge, mkvextract, mkvinfo, mkvpropedit, ffmpeg and jq. The output is committed, so neither CI nor
 # dev/check-all.sh runs this: run it only to add or change a fixture. Output is deterministic
 # (mkvmerge --deterministic, ffmpeg bitexact), so rerunning it unchanged leaves `git status` clean.
 #
@@ -14,7 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 out=${1:-core/tests/fixtures}
-for tool in mkvmerge mkvextract mkvpropedit ffmpeg jq; do
+for tool in mkvmerge mkvextract mkvinfo mkvpropedit ffmpeg jq; do
   command -v "$tool" >/dev/null || { echo "error: $tool not found" >&2; exit 1; }
 done
 
@@ -294,6 +294,39 @@ mux -o "$out/apply.mkv" --title 'Apply fixture' --chapters "$src/apply-chapters.
   --forced-display-flag 0:yes --compression 0:zlib "$src/apply-signs.ass" \
   --language 0:eng --track-name '0:English SDH' --default-track-flag 0:no \
   --hearing-impaired-flag 0:yes "$src/apply.srt"
+
+# Lavf can omit BlockDuration for a zero-length ASS event. Replace only those elements with Void
+# so the missing durations do not depend on the installed ffmpeg version.
+{
+  apply_header
+  cat <<'EOF'
+Dialogue: 0,0:00:00.50,0:00:00.50,Default,,0,0,0,,Invisible full
+Dialogue: 0,0:00:00.80,0:00:01.20,Default,,0,0,0,,Over tehre
+EOF
+} >"$src/apply-zero-full.ass"
+{
+  apply_header
+  cat <<'EOF'
+Dialogue: 0,0:00:00.50,0:00:00.50,Default,,0,0,0,,Invisible sign
+Dialogue: 0,0:00:00.80,0:00:01.20,Default,,0,0,0,,Keep this sign
+Dialogue: 0,0:00:01.50,0:00:01.50,Default,,0,0,0,,Invisible tail
+EOF
+} >"$src/apply-zero-signs.ass"
+zero_ass="$out/apply-zero-ass.mkv"
+mux -o "$zero_ass" --no-audio "$src/apply-av.mkv" \
+  --language 0:eng --track-name '0:English Full' "$src/apply-zero-full.ass" \
+  --language 0:eng --track-name '0:English Signs' --default-track-flag 0:no \
+  --forced-display-flag 0:yes "$src/apply-zero-signs.ass"
+mkvpropedit --quiet "$zero_ass" --edit info --set writing-application=Lavf61.7.100
+offsets=$(LC_ALL=C mkvinfo -v -v "$zero_ass" |
+  awk '/Block duration: 00:00:00\.000000000 at [0-9]+$/ { print $NF }')
+mapfile -t offsets <<<"$offsets"
+[[ ${#offsets[@]} == 3 ]] || { echo 'error: expected three zero BlockDurations' >&2; exit 1; }
+for offset in "${offsets[@]}"; do
+  [[ $(od -An -tx1 -j "$offset" -N 3 "$zero_ass") == ' 9b 81 00' ]] ||
+    { echo "error: expected a three-byte zero BlockDuration at $offset" >&2; exit 1; }
+  printf '\xec\x81\x00' | dd of="$zero_ass" bs=1 seek="$offset" conv=notrunc status=none
+done
 
 # What apply is tested on where ffmpeg wrote the original last, as a re-encode leaves a file. ffmpeg
 # carries mkvmerge's statistics tags through unchanged, so the audio's still count the PCM it was

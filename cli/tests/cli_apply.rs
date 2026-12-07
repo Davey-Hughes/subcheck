@@ -16,7 +16,7 @@ use subcheck_core::store::{
     Attempt, Check, CheckedWith, Decision, Finding, Made, Run, RunHeader, Selector, State, Store,
 };
 use subcheck_core::text::Occurrence;
-use subcheck_core::{mkv, scan::file_stamp};
+use subcheck_core::{blocks, mkv, scan::file_stamp};
 
 /// A finding: style, original, fix, and occurrences as (track, start ms, end ms).
 type Line<'a> = (&'a str, &'a str, &'a str, &'a [(usize, i64, i64)]);
@@ -80,6 +80,8 @@ const APPLY_LINES: &[Line] = &[
 
 const PGS_DTS_FIXTURE: &str = "apply-lavf-pgs-dts.mkv";
 const PGS_DTS_LINES: &[Line] = &[("", "Over tehre", "Over there", &[(2, 100, 400)])];
+const ZERO_ASS_FIXTURE: &str = "apply-zero-ass.mkv";
+const ZERO_ASS_LINES: &[Line] = &[("Default", "Over tehre", "Over there", &[(1, 800, 1200)])];
 
 /// Findings for `path`, their IDs for the store to give.
 fn findings(path: &Path, lines: &[Line]) -> Vec<Finding> {
@@ -1514,6 +1516,308 @@ fn a_file_ffmpeg_wrote_last_is_fixed_and_passes_the_quick_check() {
             .unwrap()
             .replace("befor it", "before it")
     );
+}
+
+#[test]
+fn a_lavf_apply_preserves_zero_length_ass_events_on_both_tracks() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::with(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0);
+    let before = zero_ass_blocks(&s.file);
+    let durations =
+        |blocks: &[blocks::Block]| blocks.iter().map(|b| b.duration).collect::<Vec<_>>();
+    assert_eq!(durations(&before[0].blocks), [None, Some(400)]);
+    assert_eq!(durations(&before[1].blocks), [None, Some(400), None]);
+
+    let out = s.root.join("tracks");
+    std::fs::create_dir(&out).unwrap();
+    let edited = out.join("apply-zero-ass.track1.ass");
+    std::fs::write(&edited, b"old edited export").unwrap();
+    let exported = s.apply(&["--tracks-only", out.to_str().unwrap()]);
+    assert_command_succeeded(&exported);
+    let text = stdout(&exported);
+    assert!(
+        std::fs::read_to_string(edited)
+            .unwrap()
+            .contains("Over there")
+    );
+    let written: Vec<_> = text.lines().filter(|l| l.starts_with("  wrote ")).collect();
+    assert!(written[0].ends_with("track1.ass"), "{text}");
+    assert!(written[1].ends_with("track2.ass"), "{text}");
+    for id in [1, 2] {
+        assert!(
+            out.join(format!("apply-zero-ass.track{id}.ass")).exists(),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "  track {id}: preserving zero-length ASS events\n"
+            )),
+            "{text}"
+        );
+    }
+    let command = text.lines().find(|l| l.starts_with("  mkvmerge ")).unwrap();
+    run_remux_command(command.trim());
+    let o = s.apply(&["--check"]);
+    assert_command_succeeded(&o);
+    assert!(
+        stdout(&o).contains(" checked (quick): OK\n"),
+        "{}",
+        stdout(&o)
+    );
+    check_full_remux(&s);
+    assert!(s.run().applied.is_empty());
+
+    let s = Setup::with(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0);
+    let o = s.apply(&["--full"]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(
+        text.contains("  remuxed, verified (full), swapped;"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "applied 1, already applied 0, by hand 0, not found 0; 1 remuxed, 0 failed\n"
+        ),
+        "{text}"
+    );
+    let after = zero_ass_blocks(&s.file);
+    assert_eq!(durations(&after[0].blocks), [Some(0), Some(400)]);
+    assert_eq!(durations(&after[1].blocks), [Some(0), Some(400), Some(0)]);
+    for (old, new) in before.iter().zip(&after) {
+        for (old, new) in old.blocks.iter().zip(&new.blocks) {
+            assert_eq!(old.timestamp, new.timestamp);
+            let expected =
+                String::from_utf8_lossy(&old.payload).replace("Over tehre", "Over there");
+            assert_eq!(new.payload, expected.as_bytes());
+        }
+    }
+    assert_eq!(s.run().applied, [1].into());
+    assert_eq!(
+        std::fs::read(apply::backup_path(&s.file)).unwrap(),
+        std::fs::read(fixture(ZERO_ASS_FIXTURE)).unwrap()
+    );
+}
+
+fn zero_ass_blocks(file: &Path) -> Vec<blocks::TrackBlocks> {
+    let (r, layout) = mkv::open(file).unwrap();
+    assert_eq!(layout.timestamp_scale, 1_000_000);
+    let numbers = [layout.tracks[1].number, layout.tracks[2].number];
+    blocks::read_tracks(&r, &layout, &numbers, true).unwrap()
+}
+
+#[test]
+fn a_preservation_subtitle_collision_leaves_existing_exports_untouched() {
+    if !have_mkvmerge() {
+        return;
+    }
+    for symlink in [false, true] {
+        let s = Setup::with(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0);
+        let out = s.root.join("tracks");
+        std::fs::create_dir(&out).unwrap();
+        let ordinary = out.join("apply-zero-ass.track1.ass");
+        let collision = out.join("apply-zero-ass.track2.ass");
+        let target = out.join("missing-target.ass");
+        std::fs::write(&ordinary, b"old edited export").unwrap();
+        if symlink {
+            std::os::unix::fs::symlink(&target, &collision).unwrap();
+        } else {
+            std::fs::write(&collision, b"user subtitle").unwrap();
+        }
+
+        let o = s.apply(&["--tracks-only", out.to_str().unwrap()]);
+        let text = stdout(&o);
+        if symlink {
+            assert_eq!(std::fs::read_link(&collision).unwrap(), target);
+            assert!(!target.exists(), "{text}");
+        } else {
+            assert!(
+                std::fs::read(&collision).unwrap() == b"user subtitle",
+                "subtitle changed: {text}"
+            );
+        }
+        assert!(
+            std::fs::read(&ordinary).unwrap() == b"old edited export",
+            "edited export changed: {text}"
+        );
+        assert_eq!(o.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains(&format!("  failed: writing {}:", collision.display())),
+            "{text}"
+        );
+        assert!(!text.contains("  mkvmerge "), "{text}");
+    }
+}
+
+#[test]
+fn a_preservation_tag_collision_cleans_up_its_new_subtitle_only() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::with_changed(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0, |file| {
+        // Give the signs track a custom tag without remuxing its duration-less events.
+        let mut bytes = std::fs::read(file).unwrap();
+        patch(
+            &mut bytes,
+            b"\x45\xa3\x83BPS\x44\x87\x83816",
+            1,
+            b"\x45\xa3\x83SRC\x44\x87\x83816",
+        );
+        std::fs::write(file, bytes).unwrap();
+    });
+    let out = s.root.join("tracks");
+    std::fs::create_dir(&out).unwrap();
+    let ordinary = out.join("apply-zero-ass.track1.ass");
+    let collision = out.join("apply-zero-ass.track2.tags.xml");
+    std::fs::write(&ordinary, b"old edited export").unwrap();
+    std::fs::write(&collision, b"user tags").unwrap();
+
+    let o = s.apply(&["--tracks-only", out.to_str().unwrap()]);
+    let text = stdout(&o);
+    assert!(
+        std::fs::read(&collision).unwrap() == b"user tags",
+        "tags changed: {text}"
+    );
+    assert!(
+        std::fs::read(&ordinary).unwrap() == b"old edited export",
+        "edited export changed: {text}"
+    );
+    assert!(!out.join("apply-zero-ass.track2.ass").exists(), "{text}");
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!("  failed: writing {}:", collision.display())),
+        "{text}"
+    );
+    assert!(!text.contains("  mkvmerge "), "{text}");
+}
+
+#[test]
+fn an_unwritable_required_ass_replacement_blocks_the_file() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::with_changed(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0, |file| {
+        let mut bytes = std::fs::read(file).unwrap();
+        let at = usize::try_from(zero_ass_blocks(file)[1].blocks[0].position).unwrap();
+        // BlockGroup, Block, track number 3, then the relative timestamp: 500 -> 503.
+        assert_eq!(&bytes[at..at + 7], b"\xa0\xab\xa1\xa6\x83\x01\xf4");
+        bytes[at + 6] = 0xf7;
+        std::fs::write(file, bytes).unwrap();
+    });
+    assert_eq!(
+        zero_ass_blocks(&s.file)[1]
+            .blocks
+            .iter()
+            .map(|b| b.timestamp)
+            .collect::<Vec<_>>(),
+        [503, 800, 1500]
+    );
+    let before = std::fs::read(&s.file).unwrap();
+    let out = s.root.join("tracks");
+    for args in [&["--tracks-only", out.to_str().unwrap()][..], &["--full"]] {
+        let o = s.apply(args);
+        let text = stdout(&o);
+        assert_eq!(o.status.code(), Some(1), "{text}");
+        assert!(text.contains(
+            "  failed: track 2's .ass file cannot keep its times (0:00:00.503 is finer than centiseconds)\n"
+        ), "{text}");
+        assert!(!out.exists());
+        assert!(!apply::remux_path(&s.file).exists());
+        assert!(!apply::backup_path(&s.file).exists());
+        assert_eq!(std::fs::read(&s.file).unwrap(), before);
+        assert!(s.run().applied.is_empty());
+    }
+}
+
+#[test]
+fn a_lavf_ass_noop_does_not_remux_for_preservation() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::with(
+        ZERO_ASS_FIXTURE,
+        &[(
+            "Default",
+            "Something missing.",
+            "Something mising.",
+            &[(1, 800, 1200)],
+        )],
+        0,
+    );
+    let out = s.root.join("tracks");
+    for args in [&["--tracks-only", out.to_str().unwrap()][..], &["--full"]] {
+        let o = s.apply(args);
+        assert_command_succeeded(&o);
+        let text = stdout(&o);
+        assert!(
+            text.contains("not found 1; 0 remuxed, 0 failed\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("preserving zero-length ASS events"),
+            "{text}"
+        );
+        assert!(!out.exists());
+        assert!(!apply::remux_path(&s.file).exists());
+        assert!(!apply::backup_path(&s.file).exists());
+        assert_eq!(
+            std::fs::read(&s.file).unwrap(),
+            std::fs::read(fixture(ZERO_ASS_FIXTURE)).unwrap()
+        );
+        assert!(s.run().applied.is_empty());
+    }
+}
+
+#[test]
+fn check_rejects_a_changed_zero_length_ass_event() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::with(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0);
+    run_remux_command(&tracks_only_command(&s));
+    let remuxed = apply::remux_path(&s.file);
+    let (r, layout) = mkv::open(&remuxed).unwrap();
+    let block = &zero_ass_blocks(&remuxed)[1].blocks[0];
+    assert_eq!((block.timestamp, block.duration), (500, Some(0)));
+    let group = r.header_at(block.position).unwrap();
+    assert_eq!(group.id, mkv::BLOCK_GROUP);
+    let end = usize::try_from(group.end().unwrap()).unwrap();
+    let at = usize::try_from(group.offset).unwrap();
+    let mut good = std::fs::read(&remuxed).unwrap();
+    assert_eq!(&good[end - 3..end], b"\x9b\x81\x00");
+    // Even with a Lavf WritingApp in the remux, verification must require an explicit zero.
+    let writer = layout.writing_app.unwrap();
+    let size = u8::try_from(writer.len()).unwrap();
+    assert!(size < 127);
+    let header = [0x57, 0x41, 0x80 | size];
+    let app = [header.as_slice(), writer.as_bytes()].concat();
+    let mut lavf = [header.as_slice(), b"Lavf61.7.100"].concat();
+    lavf.resize(app.len(), 0);
+    patch(&mut good, &app, 1, &lavf);
+    std::fs::write(&remuxed, &good).unwrap();
+    assert_eq!(
+        mkv::open(&remuxed).unwrap().1.writing_app.as_deref(),
+        Some("Lavf61.7.100")
+    );
+    assert_command_succeeded(&s.apply(&["--check"]));
+
+    let event = "track 2: the event at 0:00:00.50 differs";
+    for (offset, value, reason) in [
+        (end - 1, 100, event),
+        (at, 0xec, "track 2: 2 events, was 3"),
+        (end - 3, 0xec, event),
+    ] {
+        // Keep all surrounding metadata intact; Void is the same size as the element it replaces.
+        let mut changed = good.clone();
+        changed[offset] = value;
+        std::fs::write(&remuxed, changed).unwrap();
+        let o = s.apply(&["--check"]);
+        let text = stdout(&o);
+        assert_eq!(o.status.code(), Some(1), "{text}");
+        assert!(text.contains(reason), "{text}");
+    }
 }
 
 #[test]
