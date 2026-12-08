@@ -1228,7 +1228,10 @@ pub fn parse(reply: &str, lines: &[&Line]) -> Result<Reply, String> {
             out.unknown_ids += 1;
             continue;
         };
-        let rest = rest[digits..].trim_start_matches([':', ' ', '\t']);
+        // A colon after the tab belongs to the subtitle, not the line ID.
+        let rest = rest[digits..]
+            .trim_start_matches([':', ' '])
+            .trim_start_matches([' ', '\t']);
         let mut fields = rest.splitn(2, '\t');
         let corrected = strip_echo(fields.next().unwrap_or_default().trim(), line);
         let reason = fields.next().unwrap_or_default().trim().replace('\t', " ");
@@ -1249,6 +1252,14 @@ pub fn parse(reply: &str, lines: &[&Line]) -> Result<Reply, String> {
     Ok(out)
 }
 
+fn arrow_correction<'a>(field: &'a str, original: &str) -> Option<&'a str> {
+    field
+        .strip_prefix(original)?
+        .strip_prefix(" →")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+}
+
 /// Whether a reply line says "no mistakes": the word NONE alone, or dressed in punctuation or
 /// markdown ("NONE.", "**NONE**", "None - no mistakes found."), as small models write it. A word
 /// that merely starts with it ("Nonetheless") is not NONE.
@@ -1259,9 +1270,12 @@ fn is_none(line: &str) -> bool {
         && !word[4..].starts_with(|c: char| c.is_ascii_alphanumeric())
 }
 
-/// The corrected text without an echoed `[0:02:45.06] (OP en) ` prefix.
-fn strip_echo<'a>(s: &'a str, line: &Line) -> &'a str {
-    let mut s = s;
+/// Match an echoed original before removing each prompt field, which could itself be subtitle text.
+fn strip_echo<'a>(mut s: &'a str, line: &Line) -> &'a str {
+    let original = line.text.as_str();
+    if let Some(corrected) = arrow_correction(s, original) {
+        return corrected;
+    }
     if let Some(rest) = s.strip_prefix('[')
         && let Some(end) = rest.find(']')
         && rest[..end]
@@ -1269,9 +1283,15 @@ fn strip_echo<'a>(s: &'a str, line: &Line) -> &'a str {
             .all(|b| b.is_ascii_digit() || b == b':' || b == b'.')
     {
         s = rest[end + 1..].trim_start();
+        if let Some(corrected) = arrow_correction(s, original) {
+            return corrected;
+        }
     }
     let style = format!("({})", line.style);
-    s.strip_prefix(style.as_str()).map_or(s, str::trim_start)
+    s.strip_prefix(style.as_str()).map_or(s, |rest| {
+        let rest = rest.trim_start();
+        arrow_correction(rest, original).unwrap_or(rest)
+    })
 }
 
 /// After the command exits, how long its output may take to end. Something it left running in the
@@ -1483,12 +1503,84 @@ mod tests {
     }
 
     #[test]
+    fn parse_keeps_colons_in_tab_delimited_corrections() {
+        let a = line("D", ":) Your welcom", 0);
+        for reply in [
+            "L1\t:) You're welcome\tfix the greeting",
+            "L1:\t:) You're welcome\tfix the greeting",
+        ] {
+            let r = parse(reply, &[&a]).unwrap();
+            assert_eq!(r.suggestions[0].corrected, ":) You're welcome");
+        }
+    }
+
+    #[test]
     fn parse_strips_an_echoed_time_and_style() {
         let a = line("OP en", "gets trough to", 0);
         let reply = "L1 [0:02:45.06] (OP en) gets through to\tthrough for trough\n\n";
         let r = parse(reply, &[&a]).unwrap();
         assert_eq!(r.suggestions[0].corrected, "gets through to");
         assert_eq!(r.suggestions[0].reason, "through for trough");
+    }
+
+    #[test]
+    fn parse_strips_the_exact_original_before_a_spaced_arrow() {
+        for (original, field, corrected) in [
+            (
+                "Whats Best for Your Baby",
+                "Whats Best for Your Baby → What's Best for Your Baby",
+                "What's Best for Your Baby",
+            ),
+            (
+                ":) Your welcom",
+                ":) Your welcom → :) You're welcome",
+                ":) You're welcome",
+            ),
+            ("Go → Wset", "Go → Wset → Go → West", "Go → West"),
+            ("Go nuts", "[0:00:00.00] (D) Go nuts → Go Nuts!", "Go Nuts!"),
+            ("(D) Go wset", "(D) Go wset → (D) Go west", "(D) Go west"),
+            (
+                "(D) Go wset",
+                "[0:00:00.00] (D) Go wset → (D) Go west",
+                "(D) Go west",
+            ),
+        ] {
+            let a = line("D", original, 0);
+            let reply = format!("L1\t{field}\tfix the wording");
+            let r = parse(&reply, &[&a]).unwrap();
+            assert_eq!(
+                r.suggestions,
+                [Suggestion {
+                    index: 0,
+                    corrected: corrected.into(),
+                    reason: "fix the wording".into(),
+                }],
+                "{field:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_keeps_arrows_outside_the_echo_format() {
+        for (original, corrected) in [("Goo west", "Go → West"), ("Go", "Go →West")] {
+            let a = line("D", original, 0);
+            let reply = format!("L1\t{corrected}\tfix the sign");
+            let r = parse(&reply, &[&a]).unwrap();
+            assert_eq!(r.suggestions[0].corrected, corrected);
+        }
+    }
+
+    #[test]
+    fn parse_counts_empty_and_unchanged_arrow_corrections_as_no_ops() {
+        let a = line("D", "Go", 0);
+        let b = line("D", ":) Your welcom", 0);
+        let r = parse(
+            "L1\tGo → \tempty\nL1\tGo → Go\tunchanged\nL2\t:) Your welcom → :) Your welcom\tunchanged",
+            &[&a, &b],
+        )
+        .unwrap();
+        assert_eq!(r.suggestions, [] as [Suggestion; 0]);
+        assert_eq!(r.no_ops, 3);
     }
 
     #[test]
