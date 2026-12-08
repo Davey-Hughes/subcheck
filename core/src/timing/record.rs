@@ -1,11 +1,19 @@
 //! A file's timing findings, as a run records them: one for each track whose lines need moving,
 //! by its own times against the cuts or by the lines it shares with another track.
 
-use super::shared::Lines;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::lines;
+use super::shared::{self, Lines, MixedCandidate, MixedSplit};
+use super::wide::{FittedCuts, LocalPeak, LocalScan};
 use super::{Analysis, Stretch, Verdict, Video, detail, frame_offset_at, measured_from};
 use super::{frames_way, rival_words, shift_label, verdict_label};
+use crate::apply::{exact, patch, shift};
+use crate::blocks::{self, Block};
 use crate::store::{Basis, Finding, FixStretch, LineRef, TimingFix};
+use crate::subs::Kind;
 use crate::text::{self, Event, Occurrence};
+use crate::{ebml, mkv};
 
 /// One track of a file, as read and analysed.
 pub struct Track<'a> {
@@ -17,23 +25,440 @@ pub struct Track<'a> {
     pub lines: Option<&'a Lines>,
 }
 
+/// The result of checking a shared-line conflict against the complete file.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // The decisions live in one batch and own their findings.
+pub enum MixedDecision {
+    Fix(Finding),
+    Note(String),
+}
+
+/// Final decisions for the supplied tracks, in input order. Ordinary verdicts need no second read.
+pub fn mixed(
+    r: &ebml::Reader,
+    layout: &mkv::Layout,
+    video: &Video,
+    file: &str,
+    tracks: &[Track<'_>],
+) -> Vec<Option<MixedDecision>> {
+    let analysed: Vec<_> = tracks
+        .iter()
+        .map(|t| (t.id, t.events, t.analysis))
+        .collect();
+    let candidates: Vec<_> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| shared::mixed_candidate(video, &analysed, i, t.lines))
+        .collect();
+    let wanted: BTreeSet<_> = tracks
+        .iter()
+        .zip(&candidates)
+        .filter_map(|(t, c)| c.as_ref().map(|c| [t.id, c.source]))
+        .flatten()
+        .collect();
+    let none = || vec![None; tracks.len()];
+    if wanted.is_empty() {
+        return none();
+    }
+    let Ok(grid) = shift::Grid::fit(video, layout.timestamp_scale) else {
+        return none();
+    };
+    let cued = grid.cued(video);
+    let grid = grid.knowing(&cued);
+    let Some(cuts) = FittedCuts::new(video, grid) else {
+        return none();
+    };
+    let metadata: Vec<_> = layout
+        .tracks
+        .iter()
+        .filter(|t| wanted.contains(&t.id))
+        .collect();
+    let numbers: Vec<_> = metadata.iter().map(|t| t.number).collect();
+    let Ok(reads) = blocks::read_complete_subtitles(r, layout, &numbers) else {
+        return none();
+    };
+    let complete: BTreeMap<_, _> = metadata
+        .into_iter()
+        .zip(reads)
+        .filter_map(|(t, read)| {
+            let original = tracks.iter().find(|original| original.id == t.id)?;
+            if read.track != t.number {
+                return None;
+            }
+            let track = CompleteTrack::new(layout, t, read.blocks, original.events)?;
+            Some((t.id, track))
+        })
+        .collect();
+    tracks
+        .iter()
+        .zip(candidates)
+        .map(|(t, candidate)| {
+            let candidate = candidate?;
+            let full = complete.get(&t.id)?;
+            let companion = complete.get(&candidate.source)?;
+            finalize(file, &cuts, full, companion, candidate)
+        })
+        .collect()
+}
+
+struct CompleteTrack<'a> {
+    track: &'a mkv::Track,
+    events: &'a [Event],
+    kind: Kind,
+    blocks: Vec<Block>,
+    /// Indices into `blocks` corresponding to the analysed events, in that same order.
+    readable: Vec<usize>,
+    scale: u64,
+}
+
+impl<'a> CompleteTrack<'a> {
+    fn new(
+        layout: &mkv::Layout,
+        track: &'a mkv::Track,
+        mut blocks: Vec<Block>,
+        events: &'a [Event],
+    ) -> Option<Self> {
+        let kind = Kind::of(track)?;
+        let scale = layout.timestamp_scale;
+        exact::preserve_lavf_ass_zeroes(layout.writing_app.as_deref(), track, &mut blocks);
+        if !shift::scope_arithmetic_valid(&blocks, scale, track.default_duration) {
+            return None;
+        }
+        let mut readable = Vec::new();
+        let mut original = events.iter();
+        // A different readable snapshot could change both the legacy gate and the local evidence.
+        for (i, block) in blocks.iter().enumerate() {
+            if let Some(event) = text::event(track.id, kind, block, scale, track.default_duration) {
+                if original.next() != Some(&event) {
+                    return None;
+                }
+                readable.push(i);
+            }
+        }
+        original.next().is_none().then_some(Self {
+            track,
+            events,
+            kind,
+            blocks,
+            readable,
+            scale,
+        })
+    }
+
+    fn times(&self, i: usize) -> Option<(i64, i64)> {
+        shift::scope_times(self.blocks.get(i)?, self.scale, self.track.default_duration)
+    }
+
+    fn frames(&self, i: usize, grid: &shift::Grid<'_>) -> Option<[i128; 2]> {
+        let (start, end) = self.times(*self.readable.get(i)?)?;
+        Some([
+            grid.certain_frame_of(start.into())?,
+            grid.certain_frame_of(end.into())?,
+        ])
+    }
+
+    fn supports_hull(&self, (from, to): (i64, i64)) -> bool {
+        self.blocks.iter().all(|block| {
+            shift::scope_bounds(block, self.scale, self.track.default_duration).is_some_and(
+                |(start, end)| {
+                    start > to || end.is_some_and(|end| end < from || (start >= from && end <= to))
+                },
+            )
+        })
+    }
+
+    fn score(&self, cuts: &FittedCuts<'_>, region: &[lines::Block]) -> Option<LocalScan> {
+        let mut endpoints = Vec::new();
+        for &i in region.iter().flat_map(|block| &block.events) {
+            let event = &self.events[i];
+            if event.karaoke {
+                continue;
+            }
+            let (start, end) = self.times(self.readable[i])?;
+            if start < end {
+                let [first, last] = self.frames(i, &cuts.grid)?;
+                // The end frame is exclusive: equal frame numbers leave nothing on screen.
+                if first >= last {
+                    continue;
+                }
+                endpoints.push((
+                    event.style.as_str(),
+                    [(start / 1_000_000, first), (end / 1_000_000, last)],
+                ));
+            }
+        }
+        Some(cuts.score(endpoints))
+    }
+}
+
+/// The whole raw target must leave gaps between the candidate's chronological groups.
+fn split_groups(
+    full: &CompleteTrack<'_>,
+    grid: &shift::Grid<'_>,
+    splits: &[i64],
+    moving: Option<usize>,
+) -> Option<Vec<usize>> {
+    let mut hulls: Vec<Option<(i64, i64)>> = vec![None; splits.len() + 1];
+    let mut groups = Vec::with_capacity(full.blocks.len());
+    for i in 0..full.blocks.len() {
+        let (start, end) = full.times(i)?;
+        let start_ms = start / 1_000_000;
+        let group = splits.partition_point(|&split| split <= start_ms);
+        if (start == end || full.readable.binary_search(&i).is_err())
+            && (moving == Some(group) || splits.contains(&start_ms))
+        {
+            return None;
+        }
+        hulls[group] = Some(hulls[group].map_or((start, end), |(a, b)| (a.min(start), b.max(end))));
+        groups.push(group);
+    }
+    let hulls: Vec<_> = hulls.into_iter().flatten().collect();
+    for pair in hulls.windows(2) {
+        let end = pair[0].1;
+        let start = pair[1].0;
+        if end >= start
+            || grid.certain_frame_of(end.into())? >= grid.certain_frame_of(start.into())?
+        {
+            return None;
+        }
+    }
+    Some(groups)
+}
+
+fn finalize(
+    file: &str,
+    cuts: &FittedCuts<'_>,
+    full: &CompleteTrack<'_>,
+    companion: &CompleteTrack<'_>,
+    candidate: MixedCandidate,
+) -> Option<MixedDecision> {
+    let suffix = match &candidate.split {
+        MixedSplit::Dialogue { stretches, .. } => stretches[2].from_ms,
+        MixedSplit::FarOpening { suffix_start, .. } => *suffix_start,
+    };
+    let mut paired_frames = [BTreeSet::new(), BTreeSet::new()];
+    let mut companion_hulls: [Option<(i64, i64)>; 2] = [None; 2];
+    for &(i, j, gap) in &candidate.matched_gaps {
+        let [a, b] = full.frames(i, &cuts.grid)?;
+        let [c, d] = companion.frames(j, &cuts.grid)?;
+        if a - c != i128::from(gap) || b - d != i128::from(gap) {
+            return None;
+        }
+        let event = &full.events[i];
+        let region = usize::from(suffix.is_some_and(|start| event.start_ms >= start));
+        let (start, end) = companion.times(companion.readable[j])?;
+        let hull = &mut companion_hulls[region];
+        *hull = Some(hull.map_or((start, end), |(s, e)| (s.min(start), e.max(end))));
+        if !event.text.trim().is_empty() {
+            paired_frames[region].extend([a, b]);
+        }
+    }
+    if paired_frames[..=usize::from(suffix.is_some())]
+        .iter()
+        .any(|frames| frames.len() < super::MIN_AT_OFFSET)
+    {
+        return None;
+    }
+    // Unreadable blocks can join a matched region to material outside it.
+    let hulls = companion_hulls.into_iter().flatten().collect::<Vec<_>>();
+    if !hulls.iter().all(|&hull| companion.supports_hull(hull)) {
+        return None;
+    }
+    let local = shared::confirm_mixed(
+        cuts.video,
+        &candidate,
+        full.events,
+        companion.events,
+        |region| full.score(cuts, region),
+        |region| {
+            for &i in region.iter().flat_map(|block| &block.events) {
+                let (start, end) = companion.times(companion.readable[i])?;
+                if !hulls.iter().any(|&(from, to)| from <= start && end <= to) {
+                    return None;
+                }
+            }
+            companion.score(cuts, region)
+        },
+    )?;
+    match candidate.split {
+        MixedSplit::Dialogue { stretches, each } => {
+            dialogue(file, cuts, full, stretches, &each, &local).map(MixedDecision::Fix)
+        }
+        MixedSplit::FarOpening {
+            opening,
+            dialogue,
+            suffix_start,
+            opening_frames,
+            dialogue_frames,
+        } => {
+            let splits: Vec<_> = [opening.0, dialogue.0]
+                .into_iter()
+                .chain(suffix_start)
+                .collect();
+            split_groups(full, &cuts.grid, &splits, None)?;
+            Some(MixedDecision::Note(format!(
+                "track {}: shared opening {} is {}; dialogue {}: no fix",
+                full.track.id,
+                span(opening),
+                shift_label(opening_frames),
+                shift_label(dialogue_frames)
+            )))
+        }
+    }
+}
+
+fn dialogue(
+    file: &str,
+    cuts: &FittedCuts<'_>,
+    full: &CompleteTrack<'_>,
+    stretches: [Stretch; 3],
+    each: &[Option<usize>],
+    local: &LocalScan,
+) -> Option<Finding> {
+    let middle = stretches[1];
+    let from = middle.from_ms?;
+    let groups = split_groups(full, &cuts.grid, &[from, stretches[2].from_ms?], Some(1))?;
+    if !full
+        .readable
+        .iter()
+        .map(|&i| Some(groups[i]))
+        .eq(each.iter().copied())
+    {
+        return None;
+    }
+    let moving: Vec<_> = full
+        .events
+        .iter()
+        .enumerate()
+        .zip(each)
+        .filter_map(|(event, &group)| (group == Some(1)).then_some(event))
+        .collect();
+    let (shown, cut) = fitted_audition(cuts, full, middle, &moving)?;
+    let frame_ms = i64::try_from((i128::from(cut) + 500_000) / 1_000_000).ok()?;
+    let mine: Vec<_> = moving.iter().map(|&(_, event)| event).collect();
+    let fixed = vec![
+        fix_stretch(&[], &stretches[0], None),
+        fix_stretch(&mine, &middle, Some(frame_ms)),
+        fix_stretch(&[], &stretches[2], None),
+    ];
+    let (_, hits) = local.peak.decision()?;
+    let agreeing = local
+        .windows
+        .iter()
+        .filter(|peak| matches!(peak, LocalPeak::Decided(n, _) if *n == middle.frames))
+        .count();
+    let mut fix = TimingFix {
+        track: full.track.id,
+        frame_ns: cuts.video.frame_ns,
+        stretches: fixed,
+        unshifted: Vec::new(),
+        scope: None,
+        basis: Basis::Cuts {
+            times: hits,
+            agreeing,
+            windows: local.windows.len(),
+        },
+    };
+    let header = blocks::decode_codec_private(full.track, true).ok()?;
+    let view = patch::Track {
+        id: full.track.id,
+        kind: full.kind,
+        blocks: &full.blocks,
+        header: &header,
+        scale: full.scale,
+        default_duration: full.track.default_duration,
+        timing: patch::Timing::AsScanned,
+        writable: Ok(exact::Early::NONE),
+    };
+    // This also proves the destination gaps and exact writability with the actual DefaultDuration.
+    let (scope, plan) = shift::dialogue_scope(&fix, &view, &cuts.grid).ok()?;
+    let dialogue = full
+        .readable
+        .iter()
+        .zip(each)
+        .filter_map(|(&block, &group)| (group == Some(1)).then_some(block));
+    if !dialogue.eq(plan.times.iter().map(|&(i, _, _)| i)) {
+        return None;
+    }
+    fix.scope = Some(scope);
+    Some(Finding {
+        id: 0,
+        file: file.into(),
+        style: String::new(),
+        original: original(&Verdict::Partial(stretches.to_vec())),
+        suggestion: format!(
+            "move dialogue {} {}; keep the shared opening and ending in place",
+            span((from, middle.to_ms?)),
+            move_label(middle.frames)
+        ),
+        reason: format!("dialogue: {hits} independent cuts, opening and ending shared"),
+        source: "timing".into(),
+        occurrences: vec![Occurrence {
+            track: full.track.id,
+            start_ms: shown.start_ms,
+            end_ms: shown.end_ms,
+        }],
+        before: Vec::new(),
+        after: Vec::new(),
+        timing: Some(fix),
+    })
+}
+
+fn fitted_audition<'e>(
+    cuts: &FittedCuts<'_>,
+    full: &CompleteTrack<'_>,
+    stretch: Stretch,
+    moving: &[(usize, &'e Event)],
+) -> Option<(&'e Event, u64)> {
+    let from = stretch.from_ms?;
+    let middle = from.midpoint(stretch.to_ms?);
+    // Prefer a late end: it still shows over the new shot.
+    [1, 0].into_iter().find_map(|endpoint| {
+        moving
+            .iter()
+            .filter(|(_, e)| !e.karaoke)
+            .filter_map(|&(i, e)| {
+                let frame = full.frames(i, &cuts.grid)?[endpoint];
+                Some((e, cuts.at(frame - i128::from(stretch.frames))?))
+            })
+            .min_by_key(|(e, _)| (e.start_ms.abs_diff(middle), e.start_ms))
+    })
+}
+
+fn span((start, end): (i64, i64)) -> String {
+    format!("{} – {}", text::timestamp(start), text::timestamp(end))
+}
+
 /// The file's timing findings, numbered 0 for the run to number, and a note for each track whose
 /// own verdict its shared lines contradict, or whose times point two ways and that follows no
 /// other track (neither gets a finding).
 pub fn findings(file: &str, video: &Video, tracks: &[Track]) -> (Vec<Finding>, Vec<String>) {
+    findings_with_mixed(file, video, tracks, &[])
+}
+
+pub(crate) fn findings_with_mixed(
+    file: &str,
+    video: &Video,
+    tracks: &[Track<'_>],
+    mixed: &[Option<MixedDecision>],
+) -> (Vec<Finding>, Vec<String>) {
     let mut out = Vec::new();
     let mut notes = Vec::new();
-    for t in tracks {
+    for (i, t) in tracks.iter().enumerate() {
         let a = t.analysis;
         let (verdict, each, basis) = match (&a.verdict, t.lines) {
             (_, Some(Lines::Disagrees { source, says })) => {
-                notes.push(format!(
-                    "track {}: its times against the cuts say {}, its lines shared with track \
+                match mixed.get(i).and_then(Option::as_ref) {
+                    Some(MixedDecision::Fix(f)) => out.push(f.clone()),
+                    Some(MixedDecision::Note(note)) => notes.push(note.clone()),
+                    None => notes.push(format!(
+                        "track {}: its times against the cuts say {}, its lines shared with track \
                      {source} say {}: no fix",
-                    t.id,
-                    verdict_label(&a.verdict),
-                    verdict_label(says)
-                ));
+                        t.id,
+                        verdict_label(&a.verdict),
+                        verdict_label(says)
+                    )),
+                }
                 continue;
             }
             (Verdict::Shifted(_) | Verdict::Partial(_), _) => (
@@ -78,20 +503,8 @@ pub fn findings(file: &str, video: &Video, tracks: &[Track]) -> (Vec<Finding>, V
             Verdict::Partial(stretches) => stretches.clone(),
             _ => continue,
         };
-        let mut occurrences = Vec::new();
-        let fixed: Vec<FixStretch> = stretches
-            .iter()
-            .enumerate()
-            .map(|(k, s)| {
-                let (fixed, shown) = fix_stretch(video, t.events, each, k, s, centre(a, &basis, s));
-                occurrences.extend(shown.map(|e| Occurrence {
-                    track: t.id,
-                    start_ms: e.start_ms,
-                    end_ms: e.end_ms,
-                }));
-                fixed
-            })
-            .collect();
+        let (fixed, occurrences) =
+            fix_stretches(video, t, each, &stretches, |s| centre(a, &basis, s));
         let reason = reason(a, verdict, &basis);
         let unshifted = t
             .events
@@ -116,6 +529,7 @@ pub fn findings(file: &str, video: &Video, tracks: &[Track]) -> (Vec<Finding>, V
                 frame_ns: video.frame_ns,
                 stretches: fixed,
                 unshifted,
+                scope: None,
                 basis,
             }),
         });
@@ -169,35 +583,53 @@ fn centre(a: &Analysis, basis: &Basis, s: &Stretch) -> i64 {
     }
 }
 
-/// A stretch with its first and last lines and the frame that shows its error, when it moves any;
-/// and the line that frame belongs to. Times are measured around `centre`.
-fn fix_stretch<'e>(
+fn fix_stretches(
     video: &Video,
-    events: &'e [Event],
+    track: &Track<'_>,
     each: &[Option<usize>],
-    k: usize,
-    s: &Stretch,
-    centre: i64,
-) -> (FixStretch, Option<&'e Event>) {
-    let mine: Vec<&Event> = events
+    stretches: &[Stretch],
+    centre: impl Fn(&Stretch) -> i64,
+) -> (Vec<FixStretch>, Vec<Occurrence>) {
+    let mut occurrences = Vec::new();
+    let fixed = stretches
         .iter()
-        .zip(each)
-        .filter(|(_, o)| **o == Some(k))
-        .map(|(e, _)| e)
+        .enumerate()
+        .map(|(i, s)| {
+            let mine: Vec<_> = track
+                .events
+                .iter()
+                .zip(each)
+                .filter_map(|(event, &group)| (group == Some(i)).then_some(event))
+                .collect();
+            let centre = centre(s);
+            let shown = (s.frames != 0)
+                .then(|| evidence(video, &mine, s, centre))
+                .flatten();
+            occurrences.extend(shown.map(|(e, _)| Occurrence {
+                track: track.id,
+                start_ms: e.start_ms,
+                end_ms: e.end_ms,
+            }));
+            let frame = shown.map(|(_, time)| shown_frame_ms(video, time, s.frames, centre));
+            fix_stretch(&mine, s, frame)
+        })
         .collect();
+    (fixed, occurrences)
+}
+
+/// The first and last anchors and audition frame for a stretch that moves.
+fn fix_stretch(mine: &[&Event], s: &Stretch, frame_ms: Option<i64>) -> FixStretch {
     let moves = s.frames != 0;
     let first = mine.iter().min_by_key(|e| (e.start_ms, e.end_ms));
     let last = mine.iter().max_by_key(|e| (e.end_ms, e.start_ms));
-    let shown = moves.then(|| evidence(video, &mine, s, centre)).flatten();
-    let fixed = FixStretch {
+    FixStretch {
         from_ms: s.from_ms,
         to_ms: s.to_ms,
         frames: s.frames,
         first: first.filter(|_| moves).map(|e| line_ref(e)),
         last: last.filter(|_| moves).map(|e| line_ref(e)),
-        frame_ms: shown.map(|(_, time_ms)| shown_frame_ms(video, time_ms, s.frames, centre)),
-    };
-    (fixed, shown.map(|(e, _)| e))
+        frame_ms,
+    }
 }
 
 /// The line that shows a stretch's error best, and the time of it on a cut: of the lines with an
@@ -301,6 +733,541 @@ mod tests {
     use crate::timing::shared::{Follow, Shared};
     use crate::timing::wide::Rival;
     use crate::timing::{OFFSETS, analyse, shared, synthetic};
+
+    fn element(id: u32, body: &[u8]) -> Vec<u8> {
+        let id = id.to_be_bytes();
+        let size = (0x1000_0000 | u32::try_from(body.len()).unwrap()).to_be_bytes();
+        [&id[id.iter().position(|&b| b != 0).unwrap()..], &size, body].concat()
+    }
+
+    fn mixed_layout(
+        file: &std::path::Path,
+        full: &[Event],
+        signs: &[Event],
+        uncued: &[(u8, i64, Option<i64>, &str)],
+        companion_end_offset: u64,
+    ) -> (crate::ebml::Reader, crate::mkv::Layout) {
+        use crate::mkv::*;
+        let uint = |id, n: u64| element(id, &n.to_be_bytes());
+        let info = element(INFO, &uint(TIMESTAMP_SCALE, 100_000));
+        let tracks = element(
+            TRACKS,
+            &[1, 2]
+                .map(|n| {
+                    element(
+                        TRACK_ENTRY,
+                        &[
+                            uint(TRACK_NUMBER, n),
+                            uint(TRACK_UID, n),
+                            uint(TRACK_TYPE, TRACK_TYPE_SUBTITLE),
+                            element(CODEC_ID, b"S_TEXT/ASS"),
+                        ]
+                        .concat(),
+                    )
+                })
+                .concat(),
+        );
+        let mut segment = [info, tracks].concat();
+        let mut cues = Vec::new();
+        let events = [full, signs]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, events)| {
+                let number = u8::try_from(i + 1).unwrap();
+                events.iter().map(move |e| {
+                    (
+                        number,
+                        e.start_ms * 10,
+                        Some(e.end_ms * 10),
+                        e.raw.as_str(),
+                        true,
+                    )
+                })
+            });
+        for (read_order, (track, start, end, raw, cued)) in events
+            .chain(
+                uncued
+                    .iter()
+                    .map(|&(track, start, end, raw)| (track, start, end, raw, false)),
+            )
+            .enumerate()
+        {
+            let duration = end.map(|end| {
+                u64::try_from(end - start).unwrap()
+                    + if track == 2 && start == 76_800 {
+                        companion_end_offset
+                    } else {
+                        0
+                    }
+            });
+            let start = u64::try_from(start).unwrap();
+            let time = uint(TIMESTAMP, start);
+            if cued {
+                cues.push(Cue {
+                    time: start,
+                    track: u64::from(track),
+                    cluster: segment.len() as u64,
+                    relative: Some(time.len() as u64),
+                });
+            }
+            let payload = format!("{read_order},{raw}");
+            let block = element(
+                BLOCK,
+                &[&[0x80 | track, 0, 0, 0], payload.as_bytes()].concat(),
+            );
+            let group = if let Some(duration) = duration {
+                element(
+                    BLOCK_GROUP,
+                    &[block, uint(BLOCK_DURATION, duration)].concat(),
+                )
+            } else {
+                element(
+                    SIMPLE_BLOCK,
+                    &[&[0x80 | track, 0, 0, 0], payload.as_bytes()].concat(),
+                )
+            };
+            segment.extend(element(CLUSTER, &[time, group].concat()));
+        }
+        std::fs::write(
+            file,
+            [element(EBML, b""), element(SEGMENT, &segment)].concat(),
+        )
+        .unwrap();
+        let (reader, mut layout) = open(file).unwrap();
+        layout.cues = cues;
+        (reader, layout)
+    }
+
+    fn mixed_cuts() -> Vec<i64> {
+        synthetic::cuts(160)
+            .into_iter()
+            .map(|f| f * 4 / 5)
+            .collect()
+    }
+
+    fn phase_video(cuts: &[i64], phase: i64) -> Video {
+        Video::new(
+            40_000_000,
+            cuts.iter()
+                .map(|&f| u64::try_from(f * 40_000_000 + phase).unwrap())
+                .collect(),
+        )
+    }
+
+    fn mixed_region(cuts: &[i64], name: &str, frames: i64) -> Vec<Event> {
+        let (pairs, []) = cuts.as_chunks::<2>() else {
+            panic!("each event needs two cut frames");
+        };
+        pairs
+            .iter()
+            .map(|&[s, e]| {
+                synthetic::event(
+                    name,
+                    (s + frames) * 40,
+                    (e + frames) * 40,
+                    &format!("{name} {s}"),
+                )
+            })
+            .collect()
+    }
+
+    fn mixed_fixture() -> (Video, Vec<Event>, Vec<Event>) {
+        let cuts = mixed_cuts();
+        let region =
+            |name, range: std::ops::Range<usize>, frames| mixed_region(&cuts[range], name, frames);
+        let opening = region("Opening", 0..12, 0);
+        let dialogue = region("Dialogue", 22..70, 2);
+        let suffix = region("Ending", 71..81, 0);
+        let full = [&opening[..], &dialogue, &suffix].concat();
+        let signs = [opening, suffix].concat();
+        (phase_video(&cuts, 0), full, signs)
+    }
+
+    #[test]
+    fn mixed_policy_does_not_count_events_that_show_on_no_frame() {
+        let (video, full, signs) = mixed_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.mkv");
+        for visible in [true, false] {
+            let mut full = full.clone();
+            let mut signs = signs.clone();
+            if !visible {
+                let end = full.pop().unwrap();
+                signs.pop().unwrap();
+                let footprints = [end.start_ms, end.end_ms].map(|cut| {
+                    assert_eq!(cut % 40, 0);
+                    synthetic::event("Ending", cut - 10, cut, &format!("Ending {cut}"))
+                });
+                full.extend(footprints.clone());
+                signs.extend(footprints);
+            }
+            let (reader, layout) = mixed_layout(&path, &full, &signs, &[], 0);
+            let reads = blocks::read_complete_subtitles(&reader, &layout, &[1, 2]).unwrap();
+            let events = |id: usize| {
+                text::events(
+                    id,
+                    Kind::Ass,
+                    &reads[id].blocks,
+                    layout.timestamp_scale,
+                    None,
+                )
+            };
+            let (full, signs) = (events(0), events(1));
+            if !visible {
+                let grid = shift::Grid::fit(&video, layout.timestamp_scale).unwrap();
+                let cued = grid.cued(&video);
+                let grid = grid.knowing(&cued);
+                for block in &reads[0].blocks[reads[0].blocks.len() - 2..] {
+                    let (start, end) =
+                        shift::scope_times(block, layout.timestamp_scale, None).unwrap();
+                    assert_eq!(end - start, 10_000_000);
+                    let first = grid.certain_frame_of(start.into()).unwrap();
+                    assert_eq!(grid.certain_frame_of(end.into()), Some(first));
+                }
+            }
+            let (a, b) = (analyse(&video, &full), analyse(&video, &signs));
+            let analysed = [(0, full.as_slice(), &a), (1, signs.as_slice(), &b)];
+            let lines = shared::lines_of(&video, &analysed);
+            let proposed = shared::mixed_candidate(&video, &analysed, 0, lines[0].as_ref());
+            assert!(
+                matches!(proposed.map(|c| c.split), Some(MixedSplit::Dialogue { .. })),
+                "{visible}: {lines:?}"
+            );
+            let tracks = [
+                Track {
+                    id: 0,
+                    events: &full,
+                    analysis: &a,
+                    lines: lines[0].as_ref(),
+                },
+                Track {
+                    id: 1,
+                    events: &signs,
+                    analysis: &b,
+                    lines: lines[1].as_ref(),
+                },
+            ];
+            let decisions = mixed(&reader, &layout, &video, "mixed.mkv", &tracks);
+            let (found, notes) = findings_with_mixed("mixed.mkv", &video, &tracks, &decisions);
+            assert_eq!(found.len(), usize::from(visible), "{visible}: {notes:?}");
+            if !visible {
+                assert_eq!(
+                    notes[0],
+                    "track 0: its times against the cuts say 2 frames late, its lines shared with track 1 say in sync: no fix"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_policy_requires_absolute_cut_evidence_on_the_fitted_grid() {
+        let (_, mut full, mut signs) = mixed_fixture();
+        // The held events stay on their cuts in both phases, with centisecond ASS times.
+        for event in full
+            .iter_mut()
+            .chain(&mut signs)
+            .filter(|e| e.style != "Dialogue")
+        {
+            event.start_ms -= 10;
+            event.end_ms -= 10;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (reader, layout) = mixed_layout(&dir.path().join("mixed.mkv"), &full, &signs, &[], 0);
+        let reads = blocks::read_tracks(&reader, &layout, &[1, 2], false).unwrap();
+        assert!(reads.iter().all(|r| r.path == blocks::ReadPath::Cues));
+        let complete = blocks::read_complete_subtitles(&reader, &layout, &[1, 2]).unwrap();
+        assert_eq!(reads[0].blocks, complete[0].blocks);
+        assert_eq!(reads[1].blocks, complete[1].blocks);
+        let events = |id: usize| text::events(id, Kind::Ass, &reads[id].blocks, 100_000, None);
+        let (full, signs) = (events(0), events(1));
+        for (phase, expected_frames, offer) in [(400_000, 2, true), (-400_000, 3, false)] {
+            let video = phase_video(&mixed_cuts(), phase);
+            assert!(video.judged && video.forced_gaps.is_empty());
+            let dialogue = &full[6];
+            let cut = video.cuts_ns[22];
+            assert_eq!(dialogue.start_ms, 48_560);
+            assert_eq!(cut, 48_480_000_000_u64.checked_add_signed(phase).unwrap());
+            assert_eq!(frame_offset_at(&video, dialogue.start_ms, 2), 2);
+            let grid = shift::Grid::fit(&video, layout.timestamp_scale).unwrap();
+            let cued = grid.cued(&video);
+            let grid = grid.knowing(&cued);
+            let (rendered, _) = shift::scope_times(&reads[0].blocks[6], 100_000, None).unwrap();
+            let at = |ns| grid.certain_frame_of(ns).unwrap();
+            assert_eq!(
+                at(i128::from(full[0].start_ms) * 1_000_000),
+                at(video.cuts_ns[0].into())
+            );
+            assert_eq!(at(rendered.into()) - at(cut.into()), expected_frames);
+
+            let (a, b) = (analyse(&video, &full), analyse(&video, &signs));
+            let analysed = [(0, full.as_slice(), &a), (1, signs.as_slice(), &b)];
+            let lines = shared::lines_of(&video, &analysed);
+            assert!(
+                matches!(lines[0], Some(Lines::Disagrees { .. })),
+                "{lines:?}"
+            );
+            let candidate =
+                shared::mixed_candidate(&video, &analysed, 0, lines[0].as_ref()).unwrap();
+            let MixedSplit::Dialogue { stretches, .. } = candidate.split else {
+                panic!("{candidate:?}");
+            };
+            assert_eq!(stretches.map(|s| s.frames), [0, 2, 0]);
+            let tracks: Vec<_> = analysed
+                .iter()
+                .zip(&lines)
+                .map(|(&(id, events, analysis), lines)| Track {
+                    id,
+                    events,
+                    analysis,
+                    lines: lines.as_ref(),
+                })
+                .collect();
+            let decisions = mixed(&reader, &layout, &video, "mixed.mkv", &tracks);
+            let (findings, notes) = findings_with_mixed("mixed.mkv", &video, &tracks, &decisions);
+            assert_eq!(findings.len(), usize::from(offer), "{phase}: {notes:?}");
+            if !offer {
+                assert!(
+                    notes
+                        .iter()
+                        .any(|n| n.starts_with("track 0: its times against the cuts"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_far_diagnostic_requires_fitted_offsets() {
+        let cuts = mixed_cuts();
+        let full = [
+            mixed_region(&cuts[..20], "Opening", -7),
+            mixed_region(&cuts[21..65], "Dialogue", -2),
+        ]
+        .concat();
+        let signs = mixed_region(&cuts[..20], "Opening", 0);
+        let dir = tempfile::tempdir().unwrap();
+        let (reader, layout) = mixed_layout(&dir.path().join("far.mkv"), &full, &signs, &[], 0);
+        let reads = blocks::read_tracks(&reader, &layout, &[1, 2], false).unwrap();
+        let events = |id: usize| {
+            text::events(
+                id,
+                Kind::Ass,
+                &reads[id].blocks,
+                layout.timestamp_scale,
+                None,
+            )
+        };
+        let (full, signs) = (events(0), events(1));
+        for (phase, expect_note) in [(400_000, true), (-400_000, false)] {
+            let video = phase_video(&cuts, phase);
+            let (a, b) = (analyse(&video, &full), analyse(&video, &signs));
+            let analysed = [(0, full.as_slice(), &a), (1, signs.as_slice(), &b)];
+            let lines = shared::lines_of(&video, &analysed);
+            let proposed =
+                shared::mixed_candidate(&video, &analysed, 0, lines[0].as_ref()).unwrap();
+            assert!(matches!(
+                proposed.split,
+                MixedSplit::FarOpening {
+                    opening_frames: -7,
+                    dialogue_frames: -2,
+                    ..
+                }
+            ));
+            let tracks = [
+                Track {
+                    id: 0,
+                    events: &full,
+                    analysis: &a,
+                    lines: lines[0].as_ref(),
+                },
+                Track {
+                    id: 1,
+                    events: &signs,
+                    analysis: &b,
+                    lines: lines[1].as_ref(),
+                },
+            ];
+            let decisions = mixed(&reader, &layout, &video, "far.mkv", &tracks);
+            let (findings, notes) = findings_with_mixed("far.mkv", &video, &tracks, &decisions);
+            assert!(findings.is_empty(), "{phase}: {findings:?}");
+            let diagnostic = "track 0: shared opening 0:00:07.40 – 0:00:44.16 is 7 frames early; dialogue 2 frames early: no fix";
+            if expect_note {
+                assert_eq!(decisions[0], Some(MixedDecision::Note(diagnostic.into())));
+                assert!(notes.iter().any(|n| n == diagnostic), "{notes:?}");
+            } else {
+                assert_eq!(decisions[0], None, "{notes:?}");
+                assert!(notes.iter().any(|n| n == "track 0: its times against the cuts say 2 frames early, its lines shared with track 1 say 7 frames early: no fix"), "{notes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_action_checks_exact_companion_hulls() {
+        let (video, full, signs) = mixed_fixture();
+        check_companion_hulls(&video, &full, &signs, true);
+    }
+
+    #[test]
+    fn mixed_diagnostic_checks_exact_companion_hulls() {
+        let cuts = mixed_cuts();
+        let full = [
+            mixed_region(&cuts[..20], "Opening", -7),
+            mixed_region(&cuts[21..65], "Dialogue", -2),
+        ]
+        .concat();
+        let signs = mixed_region(&cuts[..20], "Opening", 0);
+        check_companion_hulls(&phase_video(&cuts, 0), &full, &signs, false);
+    }
+
+    fn check_companion_hulls(video: &Video, full: &[Event], signs: &[Event], action: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.mkv");
+        let drawing = r"0,D,,0,0,0,,{\p1}m 0 0 l 1 1{\p0}";
+        let start = signs[0].start_ms * 10;
+        let last = signs.last().unwrap().end_ms * 10;
+        for (case, from, to, expected) in [
+            ("inside", start, Some(start + 1), true),
+            ("before", start - 20, Some(start - 1), true),
+            ("touches from outside", start - 20, Some(start), false),
+            ("crosses by 0.1 ms", start - 1, Some(start + 1), false),
+            ("crosses last hull", last - 1, Some(last + 1), false),
+            ("unknown before hull", start - 1, None, false),
+            ("unknown after hulls", last + 1, None, true),
+        ] {
+            let (reader, layout) = mixed_layout(&path, full, signs, &[(2, from, to, drawing)], 0);
+            let reads = blocks::read_tracks(&reader, &layout, &[1, 2], false).unwrap();
+            let events = |i: usize| {
+                text::events(i, Kind::Ass, &reads[i].blocks, layout.timestamp_scale, None)
+            };
+            let (full, signs) = (events(0), events(1));
+            let (a, b) = (analyse(video, &full), analyse(video, &signs));
+            let analysed = [(0, full.as_slice(), &a), (1, signs.as_slice(), &b)];
+            let lines = shared::lines_of(video, &analysed);
+            let views = analysed
+                .iter()
+                .zip(&lines)
+                .map(|(&(id, events, analysis), line)| Track {
+                    id,
+                    events,
+                    analysis,
+                    lines: line.as_ref(),
+                })
+                .collect::<Vec<_>>();
+            assert!(shared::mixed_candidate(video, &analysed, 0, lines[0].as_ref()).is_some());
+            let decisions = mixed(&reader, &layout, video, "mixed.mkv", &views);
+            let (found, notes) = findings_with_mixed("mixed.mkv", video, &views, &decisions);
+            assert_eq!(
+                decisions[0].is_some(),
+                expected,
+                "action={action} {case}: {notes:?}"
+            );
+            assert_eq!(found.len(), usize::from(action && expected));
+            assert_eq!(
+                notes.iter().any(|n| n.contains("shared opening")),
+                !action && expected
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_policy_requires_complete_subtitle_membership() {
+        let (video, full, signs) = mixed_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.mkv");
+        let budget = vec![(1, 10, Some(20), "0,D,,0,0,0,,oversized membership"); 20_001];
+        let stationary = [(
+            1,
+            290_000,
+            Some(300_000),
+            r"0,D,,0,0,0,,{\p1}m 0 0 l 1 1{\p0}",
+        )];
+        let bridge = [(
+            1,
+            300_000,
+            Some(490_000),
+            r"1,D,,0,0,0,,{\p1}m 0 0 l 1 1{\p0}",
+        )];
+        let moving_drawing = [(
+            1,
+            600_000,
+            Some(601_000),
+            r"1,D,,0,0,0,,{\p1}m 0 0 l 1 1{\p0}",
+        )];
+        let new_line = [(1, 600_000, Some(601_000), "1,D,,0,0,0,,new interior line")];
+        for (case, uncued, expected) in [
+            ("clean", &[][..], true),
+            ("stationary drawing", &stationary[..], true),
+            ("uncued bridge", &bridge[..], false),
+            ("uncued moving drawing", &moving_drawing[..], false),
+            ("uncued readable event", &new_line[..], false),
+            ("different fitted endpoint", &[][..], false),
+            ("truncated", &[][..], false),
+            ("budget exhausted", &budget[..], false),
+        ] {
+            // An end 0.4 ms later still projects to the same text event, but stops on a different frame.
+            let offset = if case == "different fitted endpoint" {
+                4
+            } else {
+                0
+            };
+            let (reader, mut layout) = mixed_layout(&path, &full, &signs, uncued, offset);
+            let reads = blocks::read_tracks(&reader, &layout, &[1, 2], false).unwrap();
+            assert!(reads.iter().all(|r| r.path == blocks::ReadPath::Cues));
+            let events: Vec<_> = reads
+                .iter()
+                .zip(&layout.tracks)
+                .map(|(r, t)| {
+                    text::events(t.id, Kind::Ass, &r.blocks, layout.timestamp_scale, None)
+                })
+                .collect();
+            assert!(events[1].iter().zip(&signs).all(|(actual, expected)| (
+                actual.start_ms,
+                actual.end_ms
+            ) == (
+                expected.start_ms,
+                expected.end_ms
+            )));
+            let measured: Vec<_> = events.iter().map(|e| analyse(&video, e)).collect();
+            let analysed: Vec<_> = events
+                .iter()
+                .zip(&measured)
+                .enumerate()
+                .map(|(id, (e, a))| (id, e.as_slice(), a))
+                .collect();
+            let lines = shared::lines_of(&video, &analysed);
+            assert!(
+                matches!(&lines[0], Some(Lines::Disagrees { .. })),
+                "{case}: {lines:?}"
+            );
+            assert!(
+                shared::mixed_candidate(&video, &analysed, 0, lines[0].as_ref()).is_some(),
+                "{case}"
+            );
+            let views: Vec<_> = analysed
+                .iter()
+                .zip(&lines)
+                .map(|(&(id, events, analysis), line)| Track {
+                    id,
+                    events,
+                    analysis,
+                    lines: line.as_ref(),
+                })
+                .collect();
+            if case == "truncated" {
+                layout.truncated = Some(mkv::Truncated {
+                    declared_end: reader.file_size() + 1,
+                    file_size: reader.file_size(),
+                });
+            }
+            let decisions = mixed(&reader, &layout, &video, "mixed.mkv", &views);
+            assert_eq!(
+                decisions.iter().map(Option::is_some).collect::<Vec<_>>(),
+                [expected, false],
+                "{case}"
+            );
+            let (found, _) = findings_with_mixed("mixed.mkv", &video, &views, &decisions);
+            assert_eq!(found.len(), usize::from(expected), "{case}");
+        }
+    }
 
     /// 25 fps, a keyframe every 2 s.
     fn video() -> Video {

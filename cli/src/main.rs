@@ -673,6 +673,7 @@ fn timing_file(
                     name: t.shown_name(),
                     result: Err(format!("unsupported: {reason}")),
                     lines: None,
+                    mixed: None,
                 })
                 .collect();
             return Ok((tracks, false, None));
@@ -711,17 +712,37 @@ fn timing_file(
         .iter()
         .filter_map(|(t, r)| r.as_ref().ok().map(|(e, a)| (t.id, e.as_slice(), a)))
         .collect();
-    let mut said = timing::shared::lines_of(&video, &analysed).into_iter();
+    let said = timing::shared::lines_of(&video, &analysed);
+    let views: Vec<_> = analysed
+        .iter()
+        .zip(&said)
+        .map(|(&(id, events, analysis), lines)| timing::record::Track {
+            id,
+            events,
+            analysis,
+            lines: lines.as_ref(),
+        })
+        .collect();
+    let mixed = timing::record::mixed(&r, &layout, &video, &file.to_string_lossy(), &views);
+    let mut decisions = said.into_iter().zip(mixed);
     let tracks = read
         .iter()
-        .map(|(t, result)| TrackReport {
-            id: t.id,
-            name: t.shown_name(),
-            result: result
-                .as_ref()
-                .map(|(_, a)| a.clone())
-                .map_err(Clone::clone),
-            lines: result.is_ok().then(|| said.next().flatten()).flatten(),
+        .map(|(t, result)| {
+            let (lines, mixed) = if result.is_ok() {
+                decisions.next().expect("one decision per successful track")
+            } else {
+                (None, None)
+            };
+            TrackReport {
+                id: t.id,
+                name: t.shown_name(),
+                result: result
+                    .as_ref()
+                    .map(|(_, a)| a.clone())
+                    .map_err(Clone::clone),
+                lines,
+                mixed,
+            }
         })
         .collect();
     Ok((tracks, unread, Some(video)))

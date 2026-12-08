@@ -212,10 +212,18 @@ impl Setup {
     /// `subcheck scan` of the file, with core/tests/fake-llm.sh as its LLM and a settings file
     /// that is never written, so the developer's own is not read.
     fn scan(&self) -> Output {
-        self.scan_with_reply(None)
+        self.scan_with(&[])
+    }
+
+    fn scan_with(&self, args: &[&str]) -> Output {
+        self.scan_command(args, None)
     }
 
     fn scan_with_reply(&self, reply: Option<&str>) -> Output {
+        self.scan_command(&[], reply)
+    }
+
+    fn scan_command(&self, args: &[&str], reply: Option<&str>) -> Output {
         let fake = common::fake_llm();
         let mut command = Command::new(env!("CARGO_BIN_EXE_subcheck"));
         if let Some(reply) = reply {
@@ -223,6 +231,7 @@ impl Setup {
         }
         command
             .arg("scan")
+            .args(args)
             .arg(&self.file)
             .arg("--llm-cmd")
             .arg(format!("'{}'", fake.display()))
@@ -324,6 +333,665 @@ impl Setup {
             .output()
             .unwrap()
     }
+}
+
+// Irregular cut frames from the regional timing fixture, at 25 fps.
+const MIXED_CUTS: &[i64] = &[
+    192, 202, 249, 317, 406, 492, 577, 632, 662, 680, 756, 808, 874, 908, 916, 932, 962, 1016,
+    1056, 1111, 1160, 1176, 1212, 1268, 1281, 1348, 1433, 1524, 1571, 1661, 1756, 1805, 1862, 1935,
+    2001, 2058, 2084, 2141, 2211, 2240, 2247, 2264, 2335, 2348, 2372, 2399, 2415, 2510, 2585, 2604,
+    2661, 2724, 2809, 2868, 2952, 2987, 3070, 3084, 3164, 3199, 3224, 3316, 3400, 3423, 3504, 3510,
+    3544, 3573, 3664, 3707, 3776, 3840, 3876, 3947, 3984, 4018, 4096, 4188, 4236, 4261, 4335, 4426,
+    4482, 4563, 4644, 4716, 4773, 4803, 4868, 4908, 4917, 4944, 5007, 5071, 5116, 5154, 5210, 5265,
+    5326, 5417, 5441, 5459, 5509, 5561, 5655, 5688, 5749, 5774, 5840, 5916, 6009, 6075, 6086, 6144,
+    6204, 6272, 6346, 6379, 6393, 6480, 6527, 6584, 6626, 6717, 6794, 6881, 6935, 7026, 7085, 7108,
+    7198, 7267, 7342, 7404, 7488, 7561, 7573, 7580, 7630, 7712, 7756, 7849, 7903, 7945, 8012, 8067,
+    8136, 8197, 8254, 8344, 8407, 8421, 8451, 8485, 8535, 8592, 8640, 8693, 8737, 8817,
+];
+const MIXED_MOVE: &str = "move dialogue 0:00:48.56 – 0:02:28.36 2 frames earlier; keep the shared opening and ending in place";
+const MIXED_TYPO: &[Line] = &[(
+    "Dialogue",
+    "Dialogue 1212 teh answer",
+    "Dialogue 1212 the answer",
+    &[(1, 48_560, 50_800)],
+)];
+const MIXED_APPLY: Mode = Mode::Apply {
+    backup: false,
+    full: false,
+};
+const DRAWING: &str = r"{\p1}m 0 0 l 1 1{\p0}";
+
+fn successful(o: &Output) -> String {
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        stdout(o),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    stdout(o)
+}
+
+fn mixed_setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let cuts = MIXED_CUTS
+        .iter()
+        .map(|&f| mixed_seconds(f * 40))
+        .collect::<Vec<_>>()
+        .join(",");
+    successful(
+        &Command::new("ffmpeg")
+            .current_dir(&root)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=32x32:r=25:d=354",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-preset",
+                "ultrafast",
+                "-sc_threshold",
+                "0",
+                "-g",
+                "1000",
+                "-force_key_frames",
+                &cuts,
+                "video.mkv",
+            ])
+            .output()
+            .unwrap(),
+    );
+    Setup {
+        _dir: dir,
+        file: root.join("mixed.mkv"),
+        root,
+    }
+}
+
+fn mixed_seconds(ms: i64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+fn ass_time(ms: i64) -> String {
+    format!(
+        "{}:{:02}:{:02}.{:02}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms / 10 % 100
+    )
+}
+
+type AssRow = (i64, i64, i64, &'static str, String);
+
+fn mixed_region(style: &'static str, cuts: std::ops::Range<usize>, frames: i64) -> Vec<AssRow> {
+    let (pairs, []) = MIXED_CUTS[cuts].as_chunks::<2>() else {
+        panic!("each subtitle needs two cut frames");
+    };
+    pairs
+        .iter()
+        .map(|&[start, end]| {
+            let text = if start == 1212 && style == "Dialogue" {
+                "Dialogue 1212 teh answer".into()
+            } else {
+                format!("{style} {start}")
+            };
+            (0, (start + frames) * 40, (end + frames) * 40, style, text)
+        })
+        .collect()
+}
+
+fn mixed_rows() -> (Vec<AssRow>, Vec<AssRow>) {
+    let opening = mixed_region("Opening", 0..12, 0);
+    let dialogue = mixed_region("Dialogue", 22..70, 2);
+    let ending = mixed_region("Ending", 71..81, 0);
+    (
+        [&opening[..], &dialogue, &ending].concat(),
+        [opening, ending].concat(),
+    )
+}
+
+fn ass_row((layer, start, end, style, text): &AssRow) -> String {
+    format!(
+        "Dialogue: {layer},{},{},{style},,0,0,0,,{text}",
+        ass_time(*start),
+        ass_time(*end)
+    )
+}
+
+fn mux_mixed(s: &Setup, full: &[AssRow], signs: &[AssRow], cues: &str) {
+    let cues = format!("0:{cues}");
+    for (name, rows) in [("full.ass", full), ("signs.ass", signs)] {
+        let mut rows = rows.to_vec();
+        rows.sort_by_key(|r| r.1);
+        let events = rows.iter().map(ass_row).collect::<Vec<_>>().join("\n");
+        std::fs::write(
+            s.root.join(name),
+            format!(
+                "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+                 Format: Name, Fontname, Fontsize\n\
+                 Style: Opening,Arial,20\nStyle: Dialogue,Arial,20\nStyle: Ending,Arial,20\n\
+                 Style: Pre-dialogue,Arial,20\n\n[Events]\n\
+                 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                 {events}\n"
+            ),
+        )
+        .unwrap();
+    }
+    successful(
+        &Command::new("mkvmerge")
+            .current_dir(&s.root)
+            .arg("-o")
+            .arg(&s.file)
+            .args([
+                "video.mkv",
+                "--language",
+                "0:eng",
+                "--track-name",
+                "0:Full",
+                "--cues",
+                &cues,
+                "full.ass",
+                "--language",
+                "0:eng",
+                "--track-name",
+                "0:Signs",
+                "--cues",
+                &cues,
+                "signs.ass",
+            ])
+            .output()
+            .unwrap(),
+    );
+}
+
+fn mixed_timing(s: &Setup) -> String {
+    successful(
+        &Command::new(env!("CARGO_BIN_EXE_subcheck"))
+            .arg("timing")
+            .arg(&s.file)
+            .output()
+            .unwrap(),
+    )
+}
+
+fn timing_rows(s: &Setup) -> Vec<Finding> {
+    s.run()
+        .findings
+        .into_iter()
+        .filter(|f| f.source == "timing")
+        .collect()
+}
+
+fn accept_mixed(s: &Setup) -> Finding {
+    let scan = s.scan();
+    successful(&scan);
+    let [f]: [Finding; 1] = timing_rows(s)
+        .try_into()
+        .unwrap_or_else(|rows| panic!("{}\n{rows:?}", String::from_utf8_lossy(&scan.stderr)));
+    let fix = f.timing.as_ref().unwrap();
+    assert_eq!(fix.track, 1);
+    let frames: Vec<_> = fix.stretches.iter().map(|stretch| stretch.frames).collect();
+    assert_eq!(frames, [0, 2, 0]);
+    assert!(fix.scope.is_some());
+    s.store().decide(&[decided(f.id, State::Accepted)]).unwrap();
+    f
+}
+
+fn assert_ass_events(file: &Path, id: usize, rows: &[AssRow]) {
+    let got = track(file, id);
+    let expected: Vec<_> = rows.iter().map(ass_row).collect();
+    let got: Vec<_> = got
+        .lines()
+        .filter(|l| l.starts_with("Dialogue: "))
+        .collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn mixed_timing_dialogue_is_recorded_applied_and_retried() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = mixed_setup();
+    let (mut full, signs) = mixed_rows();
+    mux_mixed(&s, &full, &signs, "all");
+    let timing = mixed_timing(&s);
+    assert!(timing.contains(MIXED_MOVE), "{timing}");
+    assert!(!timing.contains("mkvmerge --sync 1:"), "{timing}");
+    let f = accept_mixed(&s);
+    assert_eq!(f.suggestion, MIXED_MOVE);
+    assert_ass_events(&s.file, 1, &full);
+    assert_ass_events(&s.file, 2, &signs);
+
+    let (out, events, summary) = hooked(&s, &MIXED_APPLY);
+    assert_eq!(summary.remuxed, 1, "{out}\n{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Done { outcomes, .. }
+        if outcomes == &[(f.id, Outcome::Shifted { events: 24, cut: vec![] })])),
+        "{out}"
+    );
+    for (_, start, end, style, _) in &mut full {
+        if *style == "Dialogue" {
+            *start -= 80;
+            *end -= 80;
+        }
+    }
+    assert_ass_events(&s.file, 1, &full);
+    assert_ass_events(&s.file, 2, &signs);
+    let committed = std::fs::read(&s.file).unwrap();
+    let stamp = file_stamp(&s.file).unwrap();
+    let (out, events, summary) = hooked(&s, &MIXED_APPLY);
+    assert_eq!(summary.remuxed, 0, "{out}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Done { outcomes, remuxed: false, .. }
+        if outcomes == &[(f.id, Outcome::AlreadyApplied)])),
+        "{out}\n{events:?}"
+    );
+    assert_eq!(file_stamp(&s.file).unwrap(), stamp);
+    assert_eq!(std::fs::read(&s.file).unwrap(), committed);
+}
+
+#[test]
+fn mixed_timing_refuses_unsafe_or_stale_membership() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = mixed_setup();
+    let (full, signs) = mixed_rows();
+    let bridge = (1, 30_000, 49_000, "Dialogue", DRAWING.into());
+    let visible = (1, 30_000, 49_000, "Dialogue", "Visible layer".into());
+    let gap = (
+        0,
+        32_360,
+        34_000,
+        "Dialogue",
+        "Closes the opening gap".into(),
+    );
+    for extra in [visible, bridge.clone(), gap] {
+        mux_mixed(&s, &[&full[..], &[extra]].concat(), &signs, "all");
+        let scan = successful(&s.scan());
+        assert!(timing_rows(&s).is_empty(), "{scan}");
+        let timing = mixed_timing(&s);
+        assert!(
+            !timing.contains("fix:") && !timing.contains("move dialogue"),
+            "{timing}"
+        );
+    }
+
+    for extra in [
+        (0, 60_000, 60_100, "Dialogue", "New interior line".into()),
+        bridge,
+    ] {
+        mux_mixed(&s, &full, &signs, "none");
+        let (_, layout) = mkv::open(&s.file).unwrap();
+        assert!(
+            layout
+                .cues
+                .iter()
+                .all(|cue| cue.track == layout.tracks[0].number)
+        );
+        accept_mixed(&s);
+        mux_mixed(&s, &[&full[..], &[extra]].concat(), &signs, "none");
+        let before = std::fs::read(&s.file).unwrap();
+        let (out, _, summary) = hooked(&s, &MIXED_APPLY);
+        assert!(out.contains("recheck timing"), "{out}");
+        assert_eq!(summary.remuxed, 0, "{out}");
+        assert_eq!(std::fs::read(&s.file).unwrap(), before);
+    }
+}
+
+#[test]
+fn mixed_timing_defers_to_same_track_text_edits() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = mixed_setup();
+    let (mut full, signs) = mixed_rows();
+    mux_mixed(&s, &full, &signs, "all");
+    let original = accept_mixed(&s);
+    s.add(&s.file, MIXED_TYPO);
+    let (out, _, summary) = hooked(&s, &MIXED_APPLY);
+    assert!(out.contains("recheck timing"), "{out}");
+    assert_eq!((summary.fixed, summary.remuxed), (1, 1), "{out}");
+    full[6].4 = "Dialogue 1212 the answer".into();
+    assert_ass_events(&s.file, 1, &full);
+    assert_ass_events(&s.file, 2, &signs);
+
+    let run = s.run().name;
+    successful(&s.scan_with(&["--run", &run]));
+    assert_eq!(timing_rows(&s), std::slice::from_ref(&original));
+    successful(&s.scan_with(&["--run", &run, "--force"]));
+    let [fresh]: [Finding; 1] = timing_rows(&s).try_into().unwrap();
+    assert_ne!(fresh.id, original.id);
+    assert_ne!(fresh.timing, original.timing);
+    assert_eq!(fresh.suggestion, MIXED_MOVE);
+    assert!(!s.run().decisions.contains_key(&fresh.id));
+
+    full[6].4 = "Dialogue 1212 teh answer".into();
+    mux_mixed(&s, &full, &signs, "all");
+    accept_mixed(&s);
+    s.add(&s.file, MIXED_TYPO);
+    full.push((1, 30_000, 49_000, "Dialogue", DRAWING.into()));
+    mux_mixed(&s, &full, &signs, "all");
+    let before = std::fs::read(&s.file).unwrap();
+    let (out, _, summary) = hooked(&s, &MIXED_APPLY);
+    assert!(out.contains("recheck timing"), "{out}");
+    assert_eq!(
+        (summary.fixed, summary.remuxed, summary.by_hand),
+        (0, 0, 2),
+        "{out}"
+    );
+    assert_eq!(std::fs::read(&s.file).unwrap(), before);
+}
+
+fn confirm_mixed_layout(s: &Setup, track: usize, row: &AssRow) -> u64 {
+    let (_, start, end, style, _) = row;
+    let lines = [(
+        *style,
+        "Grape fruit water",
+        "Grapefruit",
+        &[(track, *start, *end)][..],
+    )];
+    let [id] = s.save(&s.file, Check::Llm, findings(&s.file, &lines))[..] else {
+        panic!("expected one wording finding");
+    };
+    let preview = approve_layout(s, id);
+    assert_eq!(preview.result_rows, ["Grape-", "fruit"]);
+    assert_eq!(s.run().decisions[&id].layout, Some(preview));
+    id
+}
+
+#[test]
+fn combined_ass_layout_and_guarded_timing_on_different_tracks_retry_without_writing() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = mixed_setup();
+    let (mut full, mut signs) = mixed_rows();
+    let tag = r"{\pos(120,70)}";
+    signs.push((
+        0,
+        340_000,
+        340_040,
+        "Ending",
+        format!("{tag}{ASS_LINE_SOURCE}"),
+    ));
+    mux_mixed(&s, &full, &signs, "all");
+    let timing = accept_mixed(&s);
+    let layout = confirm_mixed_layout(&s, 2, signs.last().unwrap());
+    let original = std::fs::read(&s.file).unwrap();
+
+    // Keep both decisions pending for retry even though the verified swap succeeds.
+    let db = rusqlite::Connection::open(s.db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_mark BEFORE INSERT ON applied
+         BEGIN SELECT RAISE(ABORT, 'test mark failure'); END;",
+    )
+    .unwrap();
+    let o = s.apply(&["--full"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("test mark failure"),
+        "{o:?}"
+    );
+    assert!(
+        stdout(&o).contains("remuxed, verified (full), swapped;"),
+        "{o:?}"
+    );
+    assert!(s.run().applied.is_empty());
+    for (_, start, end, style, _) in &mut full {
+        if *style == "Dialogue" {
+            *start -= 80;
+            *end -= 80;
+        }
+    }
+    signs.last_mut().unwrap().4 = format!("{tag}{ASS_LINE_RESULT}");
+    assert_ass_events(&s.file, 1, &full);
+    assert_ass_events(&s.file, 2, &signs);
+    let backup = apply::backup_path(&s.file);
+    let applied = std::fs::read(&s.file).unwrap();
+    let stamps = (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap());
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+
+    db.execute_batch("DROP TRIGGER fail_mark").unwrap();
+    let out = successful(&s.apply(&[]));
+    assert!(
+        out.contains("applied 0, already applied 2, by hand 0, not found 0; 0 remuxed, 0 failed"),
+        "{out}"
+    );
+    let run = s.run();
+    assert_eq!(run.applied.len(), 2);
+    assert!(run.applied.contains(&layout));
+    assert!(run.applied.contains(&timing.id));
+    assert_eq!(std::fs::read(&s.file).unwrap(), applied);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    assert_eq!(
+        (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap()),
+        stamps
+    );
+}
+
+#[test]
+fn combined_guarded_timing_requests_recheck_after_a_saved_layout_on_its_track() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    same_track_layout_retry(false);
+}
+
+#[test]
+fn combined_saved_layout_retries_after_an_already_moved_guarded_shift() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    same_track_layout_retry(true);
+}
+
+#[test]
+fn combined_layout_retry_requires_exact_payload_and_the_rest_of_the_scope() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = mixed_setup();
+    let (mut full, signs) = mixed_rows();
+    let tag = r"{\pos(120,70)}";
+    full[6].4 = format!("{tag}{ASS_LINE_SOURCE}");
+    mux_mixed(&s, &full, &signs, "all");
+    accept_mixed(&s);
+    confirm_mixed_layout(&s, 1, &full[6]);
+
+    full[6].4 = format!("{tag}{}", r"Grape-\N\Nfruit");
+    for altered_sibling in [false, true] {
+        if altered_sibling {
+            full[6].4 = format!("{tag}{ASS_LINE_RESULT}");
+            full[0].4 = "Changed held event".into();
+        }
+        mux_mixed(&s, &full, &signs, "all");
+        let before = std::fs::read(&s.file).unwrap();
+        let out = successful(&s.apply(&[]));
+        assert!(out.contains("already applied 0, by hand 2"), "{out}");
+        assert!(
+            out.contains("recheck timing") && out.contains("0 remuxed, 0 failed"),
+            "{out}"
+        );
+        assert!(s.run().applied.is_empty());
+        assert_eq!(std::fs::read(&s.file).unwrap(), before);
+        assert!(!apply::backup_path(&s.file).exists());
+    }
+}
+
+fn same_track_layout_retry(moved: bool) {
+    let s = mixed_setup();
+    let (mut full, signs) = mixed_rows();
+    let tag = r"{\pos(120,70)}";
+    full[6].4 = format!("{tag}{ASS_LINE_SOURCE}");
+    mux_mixed(&s, &full, &signs, "all");
+    let timing = accept_mixed(&s);
+    let layout = confirm_mixed_layout(&s, 1, &full[6]);
+    if moved {
+        for (_, start, end, style, _) in &mut full {
+            if *style == "Dialogue" {
+                *start -= 80;
+                *end -= 80;
+            }
+        }
+        mux_mixed(&s, &full, &signs, "all");
+    }
+
+    let original = std::fs::read(&s.file).unwrap();
+    let db = rusqlite::Connection::open(s.db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_mark BEFORE INSERT ON applied
+         BEGIN SELECT RAISE(ABORT, 'test mark failure'); END;",
+    )
+    .unwrap();
+    let o = s.apply(&[]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("test mark failure"),
+        "{o:?}"
+    );
+    let out = stdout(&o);
+    assert!(out.contains("remuxed, verified (quick), swapped;"), "{out}");
+    let timing_status = if moved {
+        "already applied"
+    } else {
+        "recheck timing after text fixes"
+    };
+    assert!(out.contains(timing_status), "{out}");
+    assert!(s.run().applied.is_empty());
+    full[6].4 = format!("{tag}{ASS_LINE_RESULT}");
+    assert_ass_events(&s.file, 1, &full);
+    assert_ass_events(&s.file, 2, &signs);
+
+    let backup = apply::backup_path(&s.file);
+    let applied = std::fs::read(&s.file).unwrap();
+    let stamps = (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap());
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    db.execute_batch("DROP TRIGGER fail_mark").unwrap();
+    let out = successful(&s.apply(&[]));
+    let counts = if moved {
+        "already applied 2, by hand 0"
+    } else {
+        "already applied 1, by hand 1"
+    };
+    assert!(
+        out.contains(counts) && out.contains("0 remuxed, 0 failed"),
+        "{out}"
+    );
+    assert!(out.contains(timing_status), "{out}");
+    let run = s.run();
+    assert!(run.applied.contains(&layout));
+    assert_eq!(run.applied.contains(&timing.id), moved);
+    assert_eq!(std::fs::read(&s.file).unwrap(), applied);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    assert_eq!(
+        (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap()),
+        stamps
+    );
+}
+
+#[test]
+fn mixed_timing_far_opening_reports_but_does_not_offer_a_fix() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = mixed_setup();
+    for (opening, dialogue, before, expected) in [
+        (
+            -7,
+            -2,
+            0,
+            "0:00:07.40 – 0:00:44.16 is 7 frames early; dialogue 2 frames early",
+        ),
+        (
+            -5,
+            -1,
+            10,
+            "0:00:30.04 – 0:01:06.24 is 5 frames early; dialogue 1 frame early",
+        ),
+        (
+            -6,
+            -1,
+            0,
+            "0:00:07.44 – 0:00:44.20 is 6 frames early; dialogue 1 frame early",
+        ),
+    ] {
+        let signs = mixed_region("Opening", before..before + 20, 0);
+        let full = [
+            mixed_region("Pre-dialogue", 0..before, dialogue),
+            mixed_region("Opening", before..before + 20, opening),
+            mixed_region("Dialogue", before + 21..before + 65, dialogue),
+        ]
+        .concat();
+        mux_mixed(&s, &full, &signs, "all");
+        let note = format!("track 1: shared opening {expected}: no fix");
+        let timing = mixed_timing(&s);
+        assert!(
+            timing.contains("but its lines shared with track 2 say"),
+            "{timing}"
+        );
+        assert!(timing.contains(&note), "{timing}");
+        assert!(
+            !timing.contains("fix:") && !timing.contains("move dialogue"),
+            "{timing}"
+        );
+        let scan = s.scan();
+        successful(&scan);
+        let log = String::from_utf8_lossy(&scan.stderr);
+        assert!(log.contains(&note), "{log}");
+        assert!(timing_rows(&s).is_empty(), "{log}");
+
+        if opening == -7 {
+            let bridge = (1, 43_000, 50_000, "Opening", DRAWING.into());
+            mux_mixed(&s, &[&full[..], &[bridge]].concat(), &signs, "all");
+            let timing = mixed_timing(&s);
+            assert!(
+                timing.contains("but its lines shared with track 2 say"),
+                "{timing}"
+            );
+            assert!(
+                !timing.contains("shared opening") && !timing.contains("fix:"),
+                "{timing}"
+            );
+            let scan = s.scan();
+            successful(&scan);
+            let log = String::from_utf8_lossy(&scan.stderr);
+            assert!(
+                log.contains("its lines shared with track 2 say 7 frames early: no fix"),
+                "{log}"
+            );
+            assert!(!log.contains("shared opening"), "{log}");
+            assert!(timing_rows(&s).is_empty(), "{log}");
+        }
+    }
+
+    let signs = mixed_region("Opening", 0..22, 0);
+    let full = [
+        mixed_region("Opening", 0..22, -7),
+        mixed_region("Dialogue", 24..48, -2),
+    ]
+    .concat();
+    mux_mixed(&s, &full, &signs, "all");
+    let timing = mixed_timing(&s);
+    assert!(timing.contains("fix: mkvmerge --sync 1:280"), "{timing}");
+    assert!(!timing.contains("shared opening"), "{timing}");
+    successful(&s.scan());
+    let [f]: [Finding; 1] = timing_rows(&s).try_into().unwrap();
+    let fix = f.timing.unwrap();
+    assert_eq!(fix.track, 1);
+    assert_eq!(fix.stretches[0].frames, -7);
+    assert!(fix.scope.is_none());
 }
 
 /// Track `id` of `file` now, as extract writes it.
@@ -1617,9 +2285,13 @@ fn ass_line_break_setup() -> Setup {
 }
 
 fn approve_ass_line_break(s: &Setup) -> AssLayout {
+    approve_layout(s, s.run().findings[0].id)
+}
+
+fn approve_layout(s: &Setup, id: u64) -> AssLayout {
     let mut store = s.store();
     let run = store.file_view(s.file.to_str().unwrap()).unwrap();
-    let finding = &run.findings[0];
+    let finding = run.findings.iter().find(|f| f.id == id).unwrap();
     let rows = s.rows();
     let stamp = file_stamp(&s.file).unwrap();
     let preview = apply::preview_layout(&run, finding).unwrap();

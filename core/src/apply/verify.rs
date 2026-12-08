@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use super::{OutputScopes, shift};
 use crate::audio;
 use crate::blocks::{self, Block, Timed};
 use crate::ebml::{self, Reader, Result};
@@ -28,6 +29,26 @@ pub fn compare(
     remuxed: File,
     fixed: &BTreeMap<usize, &[Block]>,
     read: &BTreeMap<usize, &[Block]>,
+    languages: &Languages,
+    full: bool,
+) -> Result<Vec<String>> {
+    compare_with_scopes(
+        original,
+        remuxed,
+        fixed,
+        read,
+        &BTreeMap::new(),
+        languages,
+        full,
+    )
+}
+
+pub(super) fn compare_with_scopes(
+    original: File,
+    remuxed: File,
+    fixed: &BTreeMap<usize, &[Block]>,
+    read: &BTreeMap<usize, &[Block]>,
+    scopes: &OutputScopes<'_>,
     languages: &Languages,
     full: bool,
 ) -> Result<Vec<String>> {
@@ -63,13 +84,14 @@ pub fn compare(
             languages.get(&t.uid),
             u,
             fixed.contains_key(&t.id),
+            scopes.contains_key(&t.id),
             &mut diffs,
         )?;
     }
     if !diffs.is_empty() {
         return Ok(diffs);
     }
-    subtitles(original, remuxed, fixed, read, &mut diffs)?;
+    subtitles(original, remuxed, fixed, read, scopes, &mut diffs)?;
     others(original, remuxed, full, &mut diffs)?;
     audio_times(original, remuxed, &mut diffs)?;
     Ok(diffs)
@@ -270,6 +292,7 @@ fn header(
     read_as: Option<&Language>,
     u: &Track,
     fixed: bool,
+    guarded: bool,
     diffs: &mut Vec<String>,
 ) -> Result<()> {
     let mut differs = |what: &str| diffs.push(format!("track {}: {what} differs", t.id));
@@ -311,13 +334,7 @@ fn header(
     if t.encodings != u.encodings {
         differs("compression");
     }
-    let private = |track: &Track| {
-        blocks::decode(
-            track.codec_private.clone(),
-            &track.encodings,
-            mkv::SCOPE_CODEC_PRIVATE,
-        )
-    };
+    let private = |track: &Track| blocks::decode_codec_private(track, guarded);
     let (p, q) = (private(t)?, private(u)?);
     if if fixed {
         script(&p) != script(&q)
@@ -543,6 +560,7 @@ fn subtitles(
     remuxed: File,
     fixed: &BTreeMap<usize, &[Block]>,
     read: &BTreeMap<usize, &[Block]>,
+    scopes: &OutputScopes<'_>,
     diffs: &mut Vec<String>,
 ) -> Result<()> {
     let text: Vec<(&Track, &Track)> = original
@@ -552,6 +570,16 @@ fn subtitles(
         .zip(&remuxed.layout.tracks)
         .filter(|(t, _)| t.is_text_subtitle())
         .collect();
+    let walk_after = must_walk(
+        remuxed.layout,
+        &text.iter().map(|(_, u)| *u).collect::<Vec<_>>(),
+    );
+    let (guarded, text): (Vec<_>, Vec<_>) = text
+        .into_iter()
+        .partition(|(t, _)| scopes.get(&t.id).is_some_and(Option::is_some));
+    if !guarded.is_empty() {
+        guarded_subtitles(original, remuxed, fixed, read, scopes, &guarded, diffs)?;
+    }
     let reread = |f: File, tracks: Vec<&Track>| {
         let numbers: Vec<u64> = tracks.iter().map(|t| t.number).collect();
         blocks::read_tracks(f.r, f.layout, &numbers, must_walk(f.layout, &tracks))
@@ -568,7 +596,8 @@ fn subtitles(
     } else {
         reread(original, unread)?
     };
-    let after = reread(remuxed, text.iter().map(|(_, u)| *u).collect())?;
+    let numbers: Vec<_> = text.iter().map(|(_, u)| u.number).collect();
+    let after = blocks::read_tracks(remuxed.r, remuxed.layout, &numbers, walk_after)?;
     let scale = remuxed.layout.timestamp_scale;
     for ((t, u), now) in text.iter().zip(&after) {
         let kind = Kind::of(t).expect("a text subtitle track");
@@ -608,6 +637,80 @@ fn subtitles(
         } else if let Some(i) = (0..want.len()).find(|&i| want[i] != got[i]) {
             let at = timestamp(i64::try_from(want[i].0 / 1_000_000).unwrap_or(0));
             diffs.push(format!("track {}: the event at {at} differs", t.id));
+        }
+    }
+    Ok(())
+}
+
+fn guarded_subtitles(
+    original: File,
+    remuxed: File,
+    fixed: &BTreeMap<usize, &[Block]>,
+    read: &BTreeMap<usize, &[Block]>,
+    scopes: &OutputScopes<'_>,
+    guarded: &[(&Track, &Track)],
+    diffs: &mut Vec<String>,
+) -> Result<()> {
+    let numbers: Vec<_> = guarded.iter().map(|(_, u)| u.number).collect();
+    let after = blocks::read_complete_subtitles(remuxed.r, remuxed.layout, &numbers)?;
+    let scale = remuxed.layout.timestamp_scale;
+    let fitted = crate::timing::frames(remuxed.layout).and_then(|video| {
+        let grid = shift::Grid::fit(&video, scale)?;
+        Ok((grid, grid.cued(&video)))
+    });
+    let grid = fitted.as_ref().ok().map(|(grid, cued)| grid.knowing(cued));
+    for ((t, u), mut now) in guarded.iter().zip(after) {
+        super::exact::preserve_lavf_ass_zeroes(
+            remuxed.layout.writing_app.as_deref(),
+            u,
+            &mut now.blocks,
+        );
+        let kind = Kind::of(u).expect("a text subtitle track");
+        let proof = scopes[&t.id].as_ref().expect("guarded destination");
+        if !shift::matches_destination(
+            proof.edited.as_ref().unwrap_or(proof.original),
+            &now.blocks,
+            kind,
+            scale,
+            u.default_duration,
+        ) {
+            diffs.push(format!("track {}: remuxed timing scope differs", t.id));
+            continue;
+        }
+        // Text edits on a retry can replace rows at their existing times. The accepted move
+        // still has to fit the remux's grid at its original and destination endpoints.
+        if !grid.is_some_and(|grid| {
+            shift::destination_safe(proof.fix, proof.original, t.id, kind, &grid)
+        }) {
+            diffs.push(format!(
+                "track {}: remuxed frame grid cannot prove the timing scope",
+                t.id
+            ));
+        }
+        if kind != Kind::Srt {
+            let expected = fixed
+                .get(&t.id)
+                .or(read.get(&t.id))
+                .expect("guarded source read");
+            let mut want = events(
+                kind,
+                expected,
+                original.layout.timestamp_scale,
+                t.default_duration.map(i128::from),
+                false,
+            );
+            let mut got = events(
+                kind,
+                &now.blocks,
+                scale,
+                u.default_duration.map(i128::from),
+                false,
+            );
+            want.sort_unstable();
+            got.sort_unstable();
+            if want != got {
+                diffs.push(format!("track {}: remuxed ASS ReadOrder differs", t.id));
+            }
         }
     }
     Ok(())
@@ -1102,7 +1205,7 @@ mod tests {
     /// What [`header`] finds between two tracks, neither one fixed.
     fn diffs(a: &Track, b: &Track) -> Vec<String> {
         let mut d = Vec::new();
-        header(a, None, b, false, &mut d).unwrap();
+        header(a, None, b, false, false, &mut d).unwrap();
         d
     }
 
@@ -1159,7 +1262,7 @@ mod tests {
         };
         let check = |t: &Track, read: &Language, u: &Track| {
             let mut d = Vec::new();
-            header(t, Some(read), u, false, &mut d).unwrap();
+            header(t, Some(read), u, false, false, &mut d).unwrap();
             d
         };
         let none = [] as [String; 0];

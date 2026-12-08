@@ -71,7 +71,7 @@ pub fn read_tracks(
         }
     }
     if !walk.is_empty() {
-        let mut walked = walk_clusters(r, layout, &walk)?;
+        let mut walked = walk_clusters(r, layout, &walk, None)?;
         for &n in &walk {
             found.insert(n, (ReadPath::Walk, walked.remove(&n).unwrap_or_default()));
         }
@@ -96,6 +96,102 @@ pub fn read_tracks(
         });
     }
     Ok(out)
+}
+
+/// Chronological proofs need every block, even when Cues or statistics claim to cover the track.
+pub(crate) fn read_complete_subtitles(
+    r: &Reader,
+    layout: &Layout,
+    numbers: &[u64],
+) -> Result<Vec<TrackBlocks>> {
+    let (tracks, refused) = complete_subtitles(r, layout, numbers)?;
+    match refused.into_values().next() {
+        Some(error) => Err(error),
+        None => Ok(tracks),
+    }
+}
+
+/// Apply can leave an unprovable track alone. A failed traversal supplies no proof for any track.
+pub(crate) fn read_complete_subtitles_independently(
+    r: &Reader,
+    layout: &Layout,
+    numbers: &[u64],
+) -> Result<Vec<TrackBlocks>> {
+    complete_subtitles(r, layout, numbers).map(|(tracks, _)| tracks)
+}
+
+fn complete_subtitles(
+    r: &Reader,
+    layout: &Layout,
+    numbers: &[u64],
+) -> Result<(Vec<TrackBlocks>, BTreeMap<u64, Error>)> {
+    if layout.truncated.is_some() || layout.segment_end > r.file_size() {
+        return ebml::parse_err(layout.segment_end, "incomplete Segment");
+    }
+    let mut encodings = HashMap::new();
+    let mut refused = BTreeMap::new();
+    for &number in numbers {
+        let track = find_track(layout, number)?;
+        if !track.is_text_subtitle() || number == 0 {
+            return Err(Error::Unsupported(format!(
+                "track {number} is not a valid text subtitle track"
+            )));
+        }
+        if layout.tracks.iter().filter(|t| t.number == number).count() != 1 {
+            return Err(Error::Unsupported(format!(
+                "ambiguous track number {number}"
+            )));
+        }
+        if let Err(error) = complete_encoding(track) {
+            refused.insert(number, error);
+        } else {
+            encodings.insert(number, track.encodings.as_slice());
+        }
+    }
+    let mut complete = Complete {
+        encodings,
+        refused,
+        read: 64 << 20,
+        elements: 1_000_000,
+        payload: COMPLETE_SUBTITLE_BYTES,
+        decode_work: 64 << 20,
+        blocks: 20_000,
+    };
+    let tracks = numbers.iter().copied().collect();
+    let mut all = walk_clusters(r, layout, &tracks, Some(&mut complete))?;
+    let mut seen = HashSet::new();
+    let tracks = numbers
+        .iter()
+        .copied()
+        .filter(|n| !complete.refused.contains_key(n) && seen.insert(*n))
+        .map(|track| TrackBlocks {
+            track,
+            path: ReadPath::Walk,
+            blocks: all.remove(&track).unwrap_or_default(),
+        })
+        .collect();
+    Ok((tracks, complete.refused))
+}
+
+fn complete_encoding(track: &Track) -> Result<()> {
+    let mut orders = HashSet::new();
+    for enc in &track.encodings {
+        if enc.scope == 0
+            || enc.scope & !(mkv::SCOPE_FRAMES | mkv::SCOPE_CODEC_PRIVATE) != 0
+            || !orders.insert(enc.order)
+        {
+            return Err(Error::Unsupported(format!(
+                "ambiguous content encoding on track {}",
+                track.number
+            )));
+        }
+        if let Encoding::Unsupported(why) = &enc.encoding
+            && enc.scope & mkv::SCOPE_FRAMES != 0
+        {
+            return Err(Error::Unsupported(why.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// The blocks of each track numbered `numbers`, in one pass so a file whose tracks have no Cues is
@@ -140,19 +236,106 @@ fn find_track(layout: &Layout, number: u64) -> Result<&Track> {
 /// Undo the content encodings that apply to `scope` ([`mkv::SCOPE_FRAMES`] or
 /// [`mkv::SCOPE_CODEC_PRIVATE`]), highest order first.
 pub fn decode(data: Vec<u8>, encodings: &[ContentEncoding], scope: u64) -> Result<Vec<u8>> {
+    decode_bounded(data, encodings, scope, None)
+}
+
+const COMPLETE_SUBTITLE_BYTES: usize = 4 << 20;
+
+#[cfg(test)]
+pub(crate) fn with_codec_private_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    CODEC_PRIVATE_LIMIT.with(|value| {
+        struct Restore<'a>(&'a std::cell::Cell<usize>, usize);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(value, value.replace(limit));
+        f()
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CODEC_PRIVATE_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(COMPLETE_SUBTITLE_BYTES) };
+}
+
+pub(crate) fn decode_codec_private(track: &Track, guarded: bool) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    let limit = CODEC_PRIVATE_LIMIT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let limit = COMPLETE_SUBTITLE_BYTES;
+    if guarded && track.codec_private.len() > limit {
+        return Err(complete_limit("codec private bytes"));
+    }
+    decode_bounded(
+        track.codec_private.clone(),
+        &track.encodings,
+        mkv::SCOPE_CODEC_PRIVATE,
+        guarded.then_some(limit),
+    )
+}
+
+fn decode_bounded(
+    data: Vec<u8>,
+    encodings: &[ContentEncoding],
+    scope: u64,
+    limit: Option<usize>,
+) -> Result<Vec<u8>> {
     let mut data = data;
     for enc in encodings.iter().filter(|e| e.scope & scope != 0) {
         data = match &enc.encoding {
             Encoding::Zlib => {
-                let mut out = Vec::new();
-                flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut out)?;
-                out
+                if let Some(limit) = limit {
+                    complete_zlib(&data, limit)?
+                } else {
+                    let mut out = Vec::new();
+                    flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut out)?;
+                    out
+                }
             }
-            Encoding::HeaderStrip(prefix) => [prefix.as_slice(), &data].concat(),
+            Encoding::HeaderStrip(prefix) => {
+                if limit.is_some_and(|n| prefix.len().saturating_add(data.len()) > n) {
+                    return Err(complete_limit("decoded subtitle bytes"));
+                }
+                [prefix.as_slice(), &data].concat()
+            }
             Encoding::Unsupported(what) => return Err(Error::Unsupported(what.clone())),
         };
     }
+    if limit.is_some_and(|n| data.len() > n) {
+        return Err(complete_limit("decoded subtitle bytes"));
+    }
     Ok(data)
+}
+
+fn complete_zlib(mut data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let invalid = || Error::Unsupported("invalid zlib subtitle payload".into());
+    let mut decoder = Decompress::new(true);
+    let mut out = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let (read, written) = (decoder.total_in(), decoder.total_out());
+        let space = buf.len().min(limit - out.len() + 1);
+        let status = decoder
+            .decompress(data, &mut buf[..space], FlushDecompress::None)
+            .map_err(|_| invalid())?;
+        let used = usize::try_from(decoder.total_in() - read).expect("within the input slice");
+        let produced = usize::try_from(decoder.total_out() - written).expect("within the buffer");
+        if produced > limit - out.len() {
+            return Err(complete_limit("decoded subtitle bytes"));
+        }
+        out.extend_from_slice(&buf[..produced]);
+        data = &data[used..];
+        if status == Status::StreamEnd && data.is_empty() {
+            return Ok(out);
+        }
+        if status == Status::StreamEnd || used == 0 && produced == 0 {
+            return Err(invalid());
+        }
+    }
 }
 
 /// The track's blocks, read through the Cues; `None` when the Cues cannot be trusted for it.
@@ -367,6 +550,16 @@ fn parse_block_element(buf: &[u8], offset: u64) -> Result<Parsed> {
 
 /// A Block or SimpleBlock body: track number, 16-bit relative timestamp, flags, frame.
 fn parse_block(data: &[u8], at: u64, duration: Option<u64>) -> Result<Parsed> {
+    let (track, relative, start) = parse_block_header(data, at)?;
+    Ok(Parsed {
+        track,
+        relative,
+        duration,
+        payload: data[start..].to_vec(),
+    })
+}
+
+fn parse_block_header(data: &[u8], at: u64) -> Result<(u64, i16, usize)> {
     let Some((track, n, _)) = ebml::read_vint(data) else {
         return ebml::parse_err(at, "bad block track number");
     };
@@ -378,12 +571,198 @@ fn parse_block(data: &[u8], at: u64, duration: Option<u64>) -> Result<Parsed> {
             "laced subtitle block at byte {at}"
         )));
     }
-    Ok(Parsed {
-        track,
-        relative: i16::from_be_bytes([hi, lo]),
-        duration,
-        payload: data[n + 3..].to_vec(),
-    })
+    Ok((track, i16::from_be_bytes([hi, lo]), n + 3))
+}
+
+struct Complete<'a> {
+    encodings: HashMap<u64, &'a [ContentEncoding]>,
+    refused: BTreeMap<u64, Error>,
+    read: usize,
+    elements: usize,
+    payload: usize,
+    decode_work: usize,
+    blocks: usize,
+}
+
+enum CompleteBlock {
+    Found(Parsed),
+    Skipped,
+    Refused(u64),
+}
+
+fn complete_limit(what: &str) -> Error {
+    Error::Unsupported(format!(
+        "complete subtitle read exceeded its limit for {what}"
+    ))
+}
+
+impl Complete<'_> {
+    fn read(&mut self, r: &Reader, at: u64, n: usize) -> Result<Vec<u8>> {
+        self.read = self
+            .read
+            .checked_sub(n)
+            .ok_or_else(|| complete_limit("bytes read"))?;
+        r.read_exact(at, n)
+    }
+
+    fn header(&mut self, r: &Reader, at: u64, end: u64) -> Result<Header> {
+        self.elements = self
+            .elements
+            .checked_sub(1)
+            .ok_or_else(|| complete_limit("elements"))?;
+        // Read only the ID and size; peeking past the header would pull in other tracks' frames.
+        if end - at < 2 {
+            return ebml::parse_err(at, "incomplete element header");
+        }
+        let mut bytes = self.read(r, at, 2)?;
+        let id = bytes[0].leading_zeros() as usize + 1;
+        if id > 4 || (id + 1) as u64 > end - at {
+            return ebml::parse_err(at, "bad element ID");
+        }
+        if id > 1 {
+            bytes.extend(self.read(r, at + 2, id - 1)?);
+        }
+        let size = bytes[id].leading_zeros() as usize + 1;
+        if size > 8 || (id + size) as u64 > end - at {
+            return ebml::parse_err(at, "bad element size");
+        }
+        if size > 1 {
+            bytes.extend(self.read(r, at + (id + 1) as u64, size - 1)?);
+        }
+        ebml::parse_header(&bytes, at)
+    }
+
+    fn block(&mut self, r: &Reader, h: &Header) -> Result<CompleteBlock> {
+        let mut body = Some(*h);
+        let mut duration = None;
+        if h.id == mkv::BLOCK_GROUP {
+            body = None;
+            let end = h.end().expect("bounded by the Cluster");
+            let mut pos = h.data_start;
+            while pos < end {
+                let child = self.header(r, pos, end)?;
+                let next = bounded_end(&child, end)?;
+                match child.id {
+                    mkv::BLOCK => {
+                        if body.replace(child).is_some() {
+                            return ebml::parse_err(pos, "multiple Blocks in a BlockGroup");
+                        }
+                    }
+                    mkv::BLOCK_DURATION => {
+                        let d = self.uint(r, &child)?;
+                        if duration.replace(d).is_some() {
+                            return ebml::parse_err(pos, "multiple durations in a BlockGroup");
+                        }
+                    }
+                    _ => {}
+                }
+                pos = next;
+            }
+        }
+        let Some(body) = body else {
+            return ebml::parse_err(h.offset, "BlockGroup without a Block");
+        };
+        let end = body.end().expect("bounded by its parent");
+        if end == body.data_start {
+            return ebml::parse_err(body.data_start, "empty block");
+        }
+        let mut bytes = self.read(r, body.data_start, 1)?;
+        let n = bytes[0].leading_zeros() as usize + 1;
+        if n > 8 || n as u64 > end - body.data_start {
+            return ebml::parse_err(body.data_start, "bad block header");
+        }
+        if n > 1 {
+            bytes.extend(self.read(r, body.data_start + 1, n - 1)?);
+        }
+        let Some((track, _, _)) = ebml::read_vint(&bytes).filter(|&(t, _, _)| t > 0) else {
+            return ebml::parse_err(body.data_start, "bad block track number");
+        };
+        let Some(&encodings) = self.encodings.get(&track) else {
+            return Ok(if self.refused.contains_key(&track) {
+                CompleteBlock::Refused(track)
+            } else {
+                CompleteBlock::Skipped
+            });
+        };
+        if (n + 3) as u64 > end - body.data_start {
+            return Ok(self.refuse(
+                track,
+                Error::Parse {
+                    offset: body.data_start,
+                    msg: "block too short".into(),
+                },
+            ));
+        }
+        bytes.extend(self.read(r, body.data_start + n as u64, 3)?);
+        let (_, relative, prefix) = match parse_block_header(&bytes, body.data_start) {
+            Ok(header) => header,
+            Err(error) => return Ok(self.refuse(track, error)),
+        };
+        let at = body.data_start + prefix as u64;
+        let size = usize::try_from(end - at).unwrap_or(usize::MAX);
+        self.blocks = self
+            .blocks
+            .checked_sub(1)
+            .ok_or_else(|| complete_limit("subtitle blocks"))?;
+        let compressed = encodings
+            .iter()
+            .any(|e| e.scope & mkv::SCOPE_FRAMES != 0 && matches!(e.encoding, Encoding::Zlib));
+        let input_limit = if compressed {
+            usize::try_from(MAX_BLOCK).expect("bounded block size")
+        } else {
+            self.payload
+        };
+        if size > input_limit {
+            return Ok(self.refuse(track, complete_limit("subtitle bytes")));
+        }
+        let input = self.read(r, at, size)?;
+        let cap = self.payload.min(self.decode_work);
+        let payload = decode_bounded(input, encodings, mkv::SCOPE_FRAMES, Some(cap));
+        // Failed decodes can have expanded up to the cap. Bound that extra work as well as
+        // the total successfully decoded payload, even for tracks we later drop.
+        self.decode_work -= payload.as_ref().map_or(cap, Vec::len);
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(_) if cap < self.payload => return Err(complete_limit("subtitle decode work")),
+            Err(error) => return Ok(self.refuse(track, error)),
+        };
+        self.payload -= payload.len();
+        Ok(CompleteBlock::Found(Parsed {
+            track,
+            relative,
+            duration,
+            payload,
+        }))
+    }
+
+    fn refuse(&mut self, track: u64, error: Error) -> CompleteBlock {
+        self.encodings.remove(&track);
+        self.refused.insert(track, error);
+        CompleteBlock::Refused(track)
+    }
+
+    fn uint(&mut self, r: &Reader, h: &Header) -> Result<u64> {
+        let size = h
+            .size
+            .filter(|n| (1..=8).contains(n))
+            .ok_or_else(|| Error::Parse {
+                offset: h.offset,
+                msg: "invalid unsigned integer size".into(),
+            })?;
+        Ok(ebml::uint(&self.read(
+            r,
+            h.data_start,
+            usize::try_from(size).expect("at most 8 bytes"),
+        )?))
+    }
+}
+
+fn bounded_end(h: &Header, parent_end: u64) -> Result<u64> {
+    match h.end() {
+        Some(end) if end <= parent_end => Ok(end),
+        Some(_) => ebml::parse_err(h.offset, "element runs past the end of its parent"),
+        None => ebml::parse_err(h.offset, "unknown-size element"),
+    }
 }
 
 /// Every block of `tracks`, found by walking the Clusters element by element. Reads only element
@@ -392,13 +771,23 @@ fn walk_clusters(
     r: &Reader,
     layout: &Layout,
     tracks: &HashSet<u64>,
+    mut complete: Option<&mut Complete>,
 ) -> Result<HashMap<u64, Vec<Block>>> {
     let mut out: HashMap<u64, Vec<Block>> = HashMap::new();
-    let Some(mut pos) = layout.first_cluster else {
+    let first = if complete.is_some() {
+        Some(layout.segment_data)
+    } else {
+        layout.first_cluster
+    };
+    let Some(mut pos) = first else {
         return Ok(out);
     };
     while pos < layout.segment_end {
-        let h = match r.header_at(pos) {
+        let header = match &mut complete {
+            Some(proof) => proof.header(r, pos, layout.segment_end),
+            None => r.header_at(pos),
+        };
+        let h = match header {
             Ok(h) => h,
             // The cut in a file cut short fell inside this header: the walk is over.
             Err(Error::Parse { .. }) if cut_in_header(r, layout, pos) => break,
@@ -410,10 +799,21 @@ fn walk_clusters(
                 h.id
             )));
         };
+        if complete.is_some() {
+            bounded_end(&h, layout.segment_end)?;
+        }
         if h.id == mkv::CLUSTER {
             // The Cluster the cut falls in is read up to the cut.
             let cut = layout.truncated.is_some() && end > layout.segment_end;
-            walk_cluster(r, &h, end.min(layout.segment_end), cut, tracks, &mut out)?;
+            walk_cluster(
+                r,
+                &h,
+                end.min(layout.segment_end),
+                cut,
+                tracks,
+                &mut out,
+                complete.as_deref_mut(),
+            )?;
         }
         pos = end;
     }
@@ -434,12 +834,19 @@ fn walk_cluster(
     cut: bool,
     tracks: &HashSet<u64>,
     out: &mut HashMap<u64, Vec<Block>>,
+    mut complete: Option<&mut Complete>,
 ) -> Result<()> {
     let mut cluster_ts = None;
     let mut pos = cluster.data_start;
     while pos < end {
-        let head = r.peek(pos, 32)?;
-        let c = match ebml::parse_header(&head, pos) {
+        let mut head = Vec::new();
+        let header = if let Some(proof) = &mut complete {
+            proof.header(r, pos, end)
+        } else {
+            head = r.peek(pos, 32)?;
+            ebml::parse_header(&head, pos)
+        };
+        let c = match header {
             Ok(c) => c,
             Err(Error::Parse { .. }) if cut && end - pos < ebml::MAX_HEADER as u64 => break,
             Err(e) => return Err(e),
@@ -450,32 +857,60 @@ fn walk_cluster(
         if cut && c_end > end {
             break;
         }
+        if complete.is_some() {
+            bounded_end(&c, end)?;
+        }
         match c.id {
             mkv::TIMESTAMP => {
-                let v = bytes_at(r, &head, pos, c.data_start, c_end - c.data_start)?;
+                let ts = if let Some(proof) = &mut complete {
+                    if cluster_ts.is_some() {
+                        return ebml::parse_err(pos, "multiple Cluster timestamps");
+                    }
+                    proof.uint(r, &c)?
+                } else {
+                    let v = bytes_at(r, &head, pos, c.data_start, c_end - c.data_start)?;
+                    ebml::uint(&v)
+                };
                 // One no i64 holds is an error for a block that needs it, and only then.
-                cluster_ts = Some((pos, i64::try_from(ebml::uint(&v)).ok()));
+                cluster_ts = Some((pos, i64::try_from(ts).ok()));
             }
-            mkv::SIMPLE_BLOCK | mkv::BLOCK_GROUP
-                if tracks.contains(&block_track(r, &c, &head)?) =>
-            {
-                let Some((ts_at, ts)) = cluster_ts else {
-                    return ebml::parse_err(pos, "block before its Cluster's Timestamp");
+            mkv::SIMPLE_BLOCK | mkv::BLOCK_GROUP => {
+                let parsed = if let Some(proof) = &mut complete {
+                    match proof.block(r, &c)? {
+                        CompleteBlock::Found(parsed) => Some(parsed),
+                        skipped => {
+                            if let CompleteBlock::Refused(track) = skipped {
+                                // Even a refused track is part of the requested structural walk.
+                                cluster_time(cluster_ts, pos)?;
+                                out.remove(&track);
+                            }
+                            pos = c_end;
+                            continue;
+                        }
+                    }
+                } else {
+                    if !tracks.contains(&block_track(r, &c, &head)?) {
+                        pos = c_end;
+                        continue;
+                    }
+                    None
                 };
-                let Some(ts) = ts else {
-                    return ebml::parse_err(ts_at, "Cluster timestamp out of range");
+                let ts = cluster_time(cluster_ts, pos)?;
+                let parsed = if let Some(parsed) = parsed {
+                    parsed
+                } else {
+                    if c_end > end {
+                        return ebml::parse_err(pos, "block runs past the end of its Cluster");
+                    }
+                    if c_end - pos > MAX_BLOCK {
+                        return ebml::parse_err(
+                            pos,
+                            format!("block of {} bytes is too large", c_end - pos),
+                        );
+                    }
+                    let len = usize::try_from(c_end - pos).unwrap_or(usize::MAX);
+                    parse_block_element(&r.read_exact(pos, len)?, pos)?
                 };
-                if c_end > end {
-                    return ebml::parse_err(pos, "block runs past the end of its Cluster");
-                }
-                if c_end - pos > MAX_BLOCK {
-                    return ebml::parse_err(
-                        pos,
-                        format!("block of {} bytes is too large", c_end - pos),
-                    );
-                }
-                let len = usize::try_from(c_end - pos).unwrap_or(usize::MAX);
-                let parsed = parse_block_element(&r.read_exact(pos, len)?, pos)?;
                 let Some(timestamp) = ts.checked_add(i64::from(parsed.relative)) else {
                     return ebml::parse_err(pos, "block timestamp out of range");
                 };
@@ -492,6 +927,14 @@ fn walk_cluster(
         pos = c_end;
     }
     Ok(())
+}
+
+fn cluster_time(timestamp: Option<(u64, Option<i64>)>, block_at: u64) -> Result<i64> {
+    match timestamp {
+        Some((_, Some(ts))) => Ok(ts),
+        Some((at, None)) => ebml::parse_err(at, "Cluster timestamp out of range"),
+        None => ebml::parse_err(block_at, "block before its Cluster's Timestamp"),
+    }
 }
 
 /// The track number of the SimpleBlock or BlockGroup `h`, whose first bytes are `head`.
@@ -1006,6 +1449,37 @@ mod tests {
     }
 
     #[test]
+    fn guarded_codec_private_decode_limits_ordinary_header_bytes() {
+        let header = b"[Script Info]\nTitle: Example\n";
+        let decode_header = |data: &[u8], encodings: &[_], budget| {
+            decode_bounded(
+                data.to_vec(),
+                encodings,
+                mkv::SCOPE_CODEC_PRIVATE,
+                Some(budget),
+            )
+        };
+        assert_eq!(decode_header(header, &[], header.len()).unwrap(), header);
+        assert!(decode_header(header, &[], header.len() - 1).is_err());
+
+        let encodings = [ContentEncoding {
+            order: 0,
+            scope: mkv::SCOPE_CODEC_PRIVATE,
+            encoding: Encoding::HeaderStrip(b"[Script Info]\n".to_vec()),
+        }];
+        let title = b"Title: Example\n";
+        assert_eq!(
+            decode_header(title, &encodings, header.len()).unwrap(),
+            header
+        );
+        assert!(decode_header(title, &encodings, header.len() - 1).is_err());
+        assert_eq!(
+            decode(title.to_vec(), &encodings, mkv::SCOPE_CODEC_PRIVATE).unwrap(),
+            header
+        );
+    }
+
+    #[test]
     fn decode_refuses_unsupported_encodings() {
         let encodings = [ContentEncoding {
             order: 0,
@@ -1120,7 +1594,8 @@ mod tests {
         let h = r.header_at(0).unwrap();
         let mut out = HashMap::new();
         let end = h.end().unwrap();
-        let err = walk_cluster(&r, &h, end, false, &HashSet::from([1]), &mut out).unwrap_err();
+        let err =
+            walk_cluster(&r, &h, end, false, &HashSet::from([1]), &mut out, None).unwrap_err();
         assert!(
             err.to_string().contains("block timestamp out of range"),
             "{err}"
@@ -1150,7 +1625,8 @@ mod tests {
         let h = r.header_at(0).unwrap();
         let mut out = HashMap::new();
         let end = h.end().unwrap();
-        let err = walk_cluster(&r, &h, end, false, &HashSet::from([1]), &mut out).unwrap_err();
+        let err =
+            walk_cluster(&r, &h, end, false, &HashSet::from([1]), &mut out, None).unwrap_err();
         assert!(
             err.to_string().contains("Cluster timestamp out of range"),
             "{err}"
@@ -1161,7 +1637,7 @@ mod tests {
         );
         // A Cluster none of whose blocks is wanted needs no time: walking past it is fine.
         let mut out = HashMap::new();
-        walk_cluster(&r, &h, end, false, &HashSet::from([2]), &mut out).unwrap();
+        walk_cluster(&r, &h, end, false, &HashSet::from([2]), &mut out, None).unwrap();
         assert!(out.is_empty());
     }
 
@@ -1283,6 +1759,108 @@ mod tests {
         two.number = 2;
         layout.tracks.push(two);
         (dir, r, layout)
+    }
+
+    #[test]
+    fn complete_subtitle_read_ignores_indexed_start_and_zero_count() {
+        let first = cluster([0; 8], &[simple_block(1, 0x80, b"hidden")]);
+        let second = cluster([0; 8], &[simple_block(1, 0x80, b"indexed")]);
+        let second_at = first.len() as u64;
+        let (_dir, r, mut layout) = clusters_file(&[first, second]);
+        layout.first_cluster = Some(second_at);
+        layout.frame_counts.insert(layout.tracks[0].uid, 0);
+        let complete = read_complete_subtitles(&r, &layout, &[1]).unwrap();
+        assert_eq!(
+            complete[0]
+                .blocks
+                .iter()
+                .map(|b| b.payload.as_slice())
+                .collect::<Vec<_>>(),
+            [b"hidden".as_slice(), b"indexed".as_slice()]
+        );
+        layout.segment_end -= 1;
+        assert!(read_complete_subtitles(&r, &layout, &[1]).is_err());
+    }
+
+    #[test]
+    fn complete_subtitle_read_refuses_ambiguous_or_oversized_data() {
+        let first = vec![0xa1, 0x85, 0x82, 0, 0, 0, b'x'];
+        let second = vec![0xa1, 0x85, 0x81, 0, 0, 0, b'y'];
+        let group = [&[0xa0, 0x8e][..], &first, &second].concat();
+        let bad_size = vec![0xa0, 0x87, 0xa1, 0x86, 0x81, 0, 0, 0, b'x'];
+        for corrupt in [group, bad_size, simple_block(1, 0x02, b"laced")] {
+            let (_dir, r, layout) = clusters_file(&[cluster([0; 8], &[corrupt])]);
+            assert!(read_complete_subtitles(&r, &layout, &[1]).is_err());
+        }
+        let authored = cluster(
+            [0; 8],
+            &[simple_block(1, 0x80, b"x"), simple_block(2, 0x80, b"y")],
+        );
+        let (_dir, r, layout) = clusters_file(&vec![authored; 10_001]);
+        assert!(
+            read_complete_subtitles(&r, &layout, &[1, 2])
+                .unwrap_err()
+                .to_string()
+                .contains("subtitle blocks")
+        );
+
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&[b'x'; 1024]).unwrap();
+        let compressed = zlib.finish().unwrap();
+        assert_eq!(complete_zlib(&compressed, 1024).unwrap(), [b'x'; 1024]);
+        assert!(complete_zlib(&compressed[..compressed.len() - 1], 1024).is_err());
+        for (encoding, data) in [
+            (Encoding::HeaderStrip(vec![b'x'; 1024]), b"y".to_vec()),
+            (Encoding::Zlib, compressed),
+        ] {
+            let (_dir, r, mut layout) = clusters_file(&[cluster(
+                [0; 8],
+                &[simple_block(1, 0x80, &data), simple_block(2, 0x80, b"safe")],
+            )]);
+            layout.tracks[0].encodings = vec![ContentEncoding {
+                order: 0,
+                scope: mkv::SCOPE_FRAMES,
+                encoding,
+            }];
+            let mut proof = Complete {
+                encodings: HashMap::from([(1, layout.tracks[0].encodings.as_slice()), (2, &[])]),
+                refused: BTreeMap::new(),
+                read: 4096,
+                elements: 100,
+                payload: 100,
+                decode_work: 1000,
+                blocks: 10,
+            };
+            let got = walk_clusters(&r, &layout, &HashSet::from([1, 2]), Some(&mut proof)).unwrap();
+            assert!(
+                proof.refused[&1]
+                    .to_string()
+                    .contains("decoded subtitle bytes")
+            );
+            assert!(!got.contains_key(&1));
+            assert_eq!(got[&2][0].payload, b"safe");
+        }
+    }
+
+    #[test]
+    fn independent_subtitle_proof_ignores_only_the_track_with_unsupported_encoding() {
+        let (_dir, r, mut layout) = clusters_file(&[cluster(
+            [0; 8],
+            &[
+                simple_block(1, 0x80, b"first"),
+                simple_block(2, 0x80, b"second"),
+            ],
+        )]);
+        layout.tracks[0].encodings = vec![ContentEncoding {
+            order: 0,
+            scope: mkv::SCOPE_FRAMES,
+            encoding: Encoding::Unsupported("track-local encoding".into()),
+        }];
+        let got = read_complete_subtitles_independently(&r, &layout, &[1, 2]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].track, 2);
+        assert_eq!(got[0].blocks[0].payload, b"second");
+        assert!(read_complete_subtitles(&r, &layout, &[1, 2]).is_err());
     }
 
     #[test]

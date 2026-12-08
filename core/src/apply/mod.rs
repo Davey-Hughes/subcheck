@@ -3,6 +3,8 @@
 //! swap it in, keeping the original as `.orig` unless told not to.
 
 pub mod exact;
+#[cfg(test)]
+mod guard_tests;
 pub mod karaoke;
 mod line_break;
 pub mod patch;
@@ -469,8 +471,8 @@ pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String>
         text: patch::wording(finding, run.decisions.get(&finding.id)),
         layout: None,
     };
-    let source = Source::open(path, Some(before))?;
-    let chosen = source.chosen(&ids)?;
+    let (source, headers) = Source::open(path, Some(before), &ids, &guarded_tracks(&timing))?;
+    let chosen = chosen(&source.layout, &source.refused, headers, &ids)?;
     let mut views = source.views(&chosen);
     let mut known = Vec::new();
     prepare_timing(
@@ -486,6 +488,7 @@ pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String>
 }
 
 const SOURCE_CHANGED: &str = "the source changed; make a fresh line-break preview";
+const TIMING_AFTER_TEXT: &str = "recheck timing after text fixes";
 
 /// Only compared within an operation. The recorded scan stamp and the approval's event match
 /// serve different purposes: a remux completed before this operation can still match.
@@ -565,22 +568,30 @@ fn check_layout_reader(r: &crate::ebml::Reader, before: Option<SourceStamp>) -> 
     Ok(())
 }
 
-/// Read all the subtitle tracks a remux can rewrite, even if only some have fixes.
-struct Source {
+/// Subtitle reads for planning and checking a remux, including tracks with no fixes.
+struct Source<'a> {
     r: crate::ebml::Reader,
     layout: Layout,
     read: BTreeMap<usize, Vec<Block>>,
     preserve: BTreeSet<usize>,
     writable: Result<(), exact::Unwritable>,
+    refused: BTreeSet<usize>,
+    guarded: BTreeSet<usize>,
+    scopes: OutputScopes<'a>,
 }
 
-impl Source {
+impl Source<'_> {
     fn check_stamp(&self, path: &Path, stamp: Option<SourceStamp>) -> Result<(), String> {
         check_layout_reader(&self.r, stamp)?;
         check_layout_source(path, stamp)
     }
 
-    fn open(path: &Path, stamp: Option<SourceStamp>) -> Result<Self, String> {
+    fn open(
+        path: &Path,
+        stamp: Option<SourceStamp>,
+        ids: &BTreeSet<usize>,
+        guarded: &BTreeSet<usize>,
+    ) -> Result<(Self, BTreeMap<usize, Vec<u8>>), String> {
         let opened = mkv::open(path);
         check_layout_source(path, stamp)?;
         let (r, layout) = opened.map_err(|e| e.to_string())?;
@@ -593,44 +604,88 @@ impl Source {
             .iter()
             .filter(|t| exact::rewritten(t))
             .collect();
-        let numbers: Vec<_> = wanted.iter().map(|t| t.number).collect();
+        let targets: Vec<_> = wanted
+            .iter()
+            .copied()
+            .filter(|t| ids.contains(&t.id) && t.is_text_subtitle())
+            .collect();
+        let guarded_targets: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|t| guarded.contains(&t.id))
+            .collect();
+        let guarded_numbers: Vec<_> = guarded_targets.iter().map(|t| t.number).collect();
+        let mut complete: BTreeMap<_, _> = if guarded_numbers.is_empty() {
+            BTreeMap::new()
+        } else {
+            blocks::read_complete_subtitles_independently(&r, &layout, &guarded_numbers)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| (b.track, b.blocks))
+                .collect()
+        };
+        let guarded_headers: BTreeMap<_, _> = guarded_targets
+            .iter()
+            .filter(|t| complete.contains_key(&t.number))
+            .filter_map(|t| Some((t.id, blocks::decode_codec_private(t, true).ok()?)))
+            .collect();
+        let refused: BTreeSet<_> = guarded_targets
+            .iter()
+            .filter(|t| !guarded_headers.contains_key(&t.id))
+            .map(|t| t.id)
+            .collect();
+        // When every target was refused, there can be no remux to which sibling reads matter.
+        let only_refusals = !refused.is_empty() && refused.len() == targets.len();
+        let numbers: Vec<_> = wanted
+            .iter()
+            .filter(|t| {
+                !only_refusals && !refused.contains(&t.id) && !complete.contains_key(&t.number)
+            })
+            .map(|t| t.number)
+            .collect();
         let walk = verify::must_walk(&layout, &wanted);
         let blocks = blocks::read_tracks(&r, &layout, &numbers, walk);
         check_layout_reader(&r, stamp)?;
         check_layout_source(path, stamp)?;
-        let blocks = blocks.map_err(|e| e.to_string())?;
+        complete.extend(
+            blocks
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|b| (b.track, b.blocks)),
+        );
         let mut preserve = BTreeSet::new();
         let read: BTreeMap<_, _> = wanted
             .iter()
-            .zip(blocks)
-            .map(|(track, mut read)| {
+            .filter_map(|track| {
+                let mut blocks = complete.remove(&track.number)?;
                 if exact::preserve_lavf_ass_zeroes(
                     layout.writing_app.as_deref(),
                     track,
-                    &mut read.blocks,
+                    &mut blocks,
                 ) {
                     preserve.insert(track.id);
                 }
-                (track.id, read.blocks)
+                Some((track.id, blocks))
             })
             .collect();
-        let writable = exact::remuxable(wanted.iter().map(|t| (*t, read[&t.id].as_slice())));
-        Ok(Self {
-            r,
-            layout,
-            read,
-            preserve,
-            writable,
-        })
-    }
-
-    fn chosen(&self, ids: &BTreeSet<usize>) -> Result<Vec<(&Track, Vec<u8>)>, String> {
-        self.layout
-            .tracks
-            .iter()
-            .filter(|t| ids.contains(&t.id) && t.is_text_subtitle())
-            .map(|t| Ok((t, subtitle_header(t)?)))
-            .collect()
+        let writable = exact::remuxable(
+            wanted
+                .iter()
+                .filter_map(|t| Some((*t, read.get(&t.id)?.as_slice()))),
+        );
+        Ok((
+            Self {
+                r,
+                layout,
+                read,
+                preserve,
+                writable,
+                refused,
+                guarded: guarded.clone(),
+                scopes: BTreeMap::new(),
+            },
+            guarded_headers,
+        ))
     }
 
     fn views<'a>(&'a self, chosen: &'a [(&Track, Vec<u8>)]) -> Vec<patch::Track<'a>> {
@@ -641,14 +696,100 @@ impl Source {
     }
 
     fn view<'a>(&'a self, track: &Track, header: &'a [u8]) -> patch::Track<'a> {
-        track_view(
+        let mut view = track_view(
             track,
             header,
-            &self.read[&track.id],
+            self.read.get(&track.id).map_or(&[], Vec::as_slice),
             self.layout.timestamp_scale,
             self.writable,
-        )
+            self.guarded.contains(&track.id),
+        );
+        if self.refused.contains(&track.id) {
+            view.timing = patch::Timing::Recheck;
+        }
+        view
     }
+
+    /// An unrelated replacement still needs these reads to check the untouched tracks.
+    fn read_refused(&self) -> Result<BTreeMap<usize, Vec<Block>>, String> {
+        if self.refused.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let wanted: Vec<_> = self
+            .layout
+            .tracks
+            .iter()
+            .filter(|t| exact::rewritten(t))
+            .collect();
+        let refused: Vec<_> = wanted
+            .iter()
+            .copied()
+            .filter(|t| self.refused.contains(&t.id) && !self.read.contains_key(&t.id))
+            .collect();
+        if refused
+            .iter()
+            .any(|t| exact::lavf_ass_zeroes(self.layout.writing_app.as_deref(), t))
+        {
+            return Err("cannot prove the original zero-length ASS events; recheck timing".into());
+        }
+        let walk = verify::must_walk(&self.layout, &wanted);
+        let numbers: Vec<_> = refused.iter().map(|t| t.number).collect();
+        let fallback = blocks::read_tracks(&self.r, &self.layout, &numbers, walk)
+            .map_err(|e| e.to_string())?;
+        exact::remuxable(
+            refused
+                .iter()
+                .zip(&fallback)
+                .map(|(t, b)| (*t, b.blocks.as_slice())),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(refused
+            .iter()
+            .zip(fallback)
+            .map(|(t, b)| (t.id, b.blocks))
+            .collect())
+    }
+}
+
+fn chosen<'a>(
+    layout: &'a Layout,
+    refused: &BTreeSet<usize>,
+    mut guarded_headers: BTreeMap<usize, Vec<u8>>,
+    ids: &BTreeSet<usize>,
+) -> Result<Vec<(&'a Track, Vec<u8>)>, String> {
+    layout
+        .tracks
+        .iter()
+        .filter(|t| ids.contains(&t.id) && t.is_text_subtitle())
+        .map(|t| {
+            if let Some(header) = guarded_headers.remove(&t.id) {
+                Ok((t, header))
+            } else if refused.contains(&t.id) {
+                Ok((t, Vec::new()))
+            } else {
+                let header = blocks::decode_codec_private(t, false).map_err(|e| e.to_string())?;
+                Ok((t, header))
+            }
+        })
+        .collect()
+}
+
+struct OutputScope<'a> {
+    fix: &'a store::TimingFix,
+    original: &'a store::TimingScope,
+    edited: Option<store::TimingScope>,
+}
+
+/// Guarded tracks, with a destination proof for each successful timing outcome.
+type OutputScopes<'a> = BTreeMap<usize, Option<OutputScope<'a>>>;
+
+fn guarded_tracks(timing: &[&Finding]) -> BTreeSet<usize> {
+    timing
+        .iter()
+        .map(|f| timing_fix(f))
+        .filter(|fix| fix.scope.is_some())
+        .map(|fix| fix.track)
+        .collect()
 }
 
 /// A replacement track: the original's header, its blocks as patched, and how early its written times
@@ -661,15 +802,6 @@ struct Fixed<'a> {
     preservation_only: bool,
 }
 
-fn subtitle_header(track: &Track) -> Result<Vec<u8>, String> {
-    blocks::decode(
-        track.codec_private.clone(),
-        &track.encodings,
-        mkv::SCOPE_CODEC_PRIVATE,
-    )
-    .map_err(|e| e.to_string())
-}
-
 /// The track at its original times, before deciding which edits it can take.
 fn track_view<'a>(
     track: &Track,
@@ -677,6 +809,7 @@ fn track_view<'a>(
     blocks: &'a [Block],
     scale: u64,
     file: Result<(), exact::Unwritable>,
+    guarded: bool,
 ) -> patch::Track<'a> {
     let mut view = patch::Track {
         id: track.id,
@@ -688,6 +821,12 @@ fn track_view<'a>(
         timing: patch::Timing::AsScanned,
         writable: Ok(exact::Early::NONE),
     };
+    if guarded && !shift::scope_times_valid(blocks, scale, view.default_duration) {
+        // Even text planning reads event times on every view.
+        view.blocks = &[];
+        view.timing = patch::Timing::Recheck;
+        return view;
+    }
     view.writable = exact::writable(&view, &BTreeMap::new(), file);
     view
 }
@@ -716,11 +855,29 @@ impl Job<'_> {
     }
 
     /// Plan, report, then act as the mode says.
-    #[allow(clippy::too_many_lines)] // plan, report, then act, in the order it happens
     fn run(&self, out: &mut impl Write) -> Result<Done, String> {
+        let has_layout = self.fixes.iter().any(|fix| fix.layout.is_some());
+        let guarded = guarded_tracks(self.timing);
+        self.run_with_guards(out, has_layout, &guarded)
+            .map_err(|e| {
+                if !has_layout && !guarded.is_empty() {
+                    e.replace(SOURCE_CHANGED, "file changed during apply; recheck timing")
+                } else {
+                    e
+                }
+            })
+    }
+
+    #[allow(clippy::too_many_lines)] // plan, report, then act, in the order it happens
+    fn run_with_guards(
+        &self,
+        out: &mut impl Write,
+        has_layout: bool,
+        guarded: &BTreeSet<usize>,
+    ) -> Result<Done, String> {
         self.stage(Stage::Plan);
         // The file as apply reads it: a swap moves the checks made of it to the swapped file.
-        let (before, candidate_stamp) = if self.fixes.iter().any(|fix| fix.layout.is_some()) {
+        let (before, candidate_stamp) = if has_layout || !guarded.is_empty() {
             let stamp = SourceStamp::read(self.path).map_err(|e| e.to_string())?;
             (stamp.scan_stamp(), Some(stamp))
         } else {
@@ -732,25 +889,11 @@ impl Job<'_> {
             .flat_map(|f| f.finding.occurrences.iter().map(|o| o.track))
             .chain(self.timing.iter().map(|f| timing_fix(f).track))
             .collect();
-        let source = Source::open(self.path, candidate_stamp)?;
-        let chosen = source.chosen(&ids)?;
+        let (mut source, headers) = Source::open(self.path, candidate_stamp, &ids, guarded)?;
+        let chosen = chosen(&source.layout, &source.refused, headers, &ids)?;
         let mut views = source.views(&chosen);
         let mut known = Vec::new();
         let (plan, grid) = self.plan(&mut views, &source, &mut known)?;
-        // The stamp covers this operation only. A remux before it is safe if its events match.
-        let layout_stamp = if self
-            .fixes
-            .iter()
-            .zip(&plan.outcomes)
-            .any(|(fix, (_, outcome))| {
-                fix.layout.is_some()
-                    && matches!(outcome, Outcome::Patched | Outcome::AlreadyApplied)
-            }) {
-            candidate_stamp
-        } else {
-            None
-        };
-        source.check_stamp(self.path, layout_stamp)?;
         self.report(&plan, &views, grid.as_ref(), out)
             .map_err(|e| e.to_string())?;
         let mut fixed: Vec<Fixed> = chosen
@@ -770,6 +913,23 @@ impl Job<'_> {
             })
             .collect();
         if !fixed.is_empty() {
+            // Fallback blocks are for verification, never replacement.
+            source.read.extend(source.read_refused()?);
+            // The ordinary verifier can compare an unchanged event whose end is unknown.
+            if chosen
+                .iter()
+                .map(|(t, _)| *t)
+                .filter(|t| guarded.contains(&t.id))
+                .any(|t| {
+                    !shift::scope_arithmetic_valid(
+                        &source.read[&t.id],
+                        source.layout.timestamp_scale,
+                        t.default_duration,
+                    )
+                })
+            {
+                return Err(shift::RECHECK.into());
+            }
             // An unedited track must keep its original times, even if a rejected timing fix
             // would have made it unwritable.
             for t in source
@@ -778,8 +938,17 @@ impl Job<'_> {
                 .iter()
                 .filter(|t| source.preserve.contains(&t.id) && !plan.edits.contains_key(&t.id))
             {
-                let header = subtitle_header(t)?;
-                let view = source.view(t, &header);
+                let guarded_write = guarded.contains(&t.id);
+                let header =
+                    blocks::decode_codec_private(t, guarded_write).map_err(|e| e.to_string())?;
+                let view = track_view(
+                    t,
+                    &header,
+                    &source.read[&t.id],
+                    source.layout.timestamp_scale,
+                    source.writable,
+                    guarded_write,
+                );
                 fixed.push(Fixed {
                     track: t,
                     kind: view.kind,
@@ -801,11 +970,26 @@ impl Job<'_> {
             )?;
         }
         note_early(&fixed, out)?;
-        source.check_stamp(self.path, layout_stamp)?;
+        source.scopes = self.output_scopes(&plan, &fixed, &source)?;
+        // Guard successful marks and every guarded replacement, including preservation-only.
+        let stamp = if !source.scopes.is_empty()
+            || self
+                .fixes
+                .iter()
+                .zip(&plan.outcomes)
+                .any(|(fix, (_, outcome))| {
+                    fix.layout.is_some()
+                        && matches!(outcome, Outcome::Patched | Outcome::AlreadyApplied)
+                }) {
+            candidate_stamp
+        } else {
+            None
+        };
+        source.check_stamp(self.path, stamp)?;
         let remuxed = if fixed.is_empty() {
             false
         } else {
-            self.act(&source, &fixed, layout_stamp, out)?
+            self.act(&source, &fixed, stamp, out)?
         };
         // Only a swap (the default mode's remux) changes the file.
         let stamps = if remuxed {
@@ -820,6 +1004,73 @@ impl Job<'_> {
         })
     }
 
+    fn output_scopes(
+        &self,
+        plan: &patch::Plan,
+        fixed: &[Fixed],
+        source: &Source,
+    ) -> Result<OutputScopes<'_>, String> {
+        let mut output = BTreeMap::new();
+        for (f, (_, outcome)) in self.timing.iter().zip(&plan.outcomes[self.fixes.len()..]) {
+            let fix = timing_fix(f);
+            let Some(scope) = &fix.scope else { continue };
+            if !matches!(outcome, Outcome::Shifted { .. } | Outcome::AlreadyApplied) {
+                if !source.refused.contains(&fix.track)
+                    && fixed.iter().any(|t| t.track.id == fix.track)
+                {
+                    output.entry(fix.track).or_insert(None);
+                }
+                continue;
+            }
+            let edited_retry = if matches!(outcome, Outcome::AlreadyApplied) {
+                fixed
+                    .iter()
+                    .find(|t| t.track.id == fix.track && !t.preservation_only)
+            } else {
+                None
+            };
+            let edited = if let Some(replacement) = edited_retry {
+                Some(
+                    shift::current_scope(
+                        &replacement.patched,
+                        replacement.kind,
+                        source.layout.timestamp_scale,
+                        replacement.track.default_duration,
+                    )
+                    .ok_or(shift::RECHECK)?,
+                )
+            } else if plan.layout_retry_tracks.contains(&fix.track) {
+                let (track, blocks) = source
+                    .layout
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == fix.track)
+                    .and_then(|t| Some((t, source.read.get(&t.id)?)))
+                    .ok_or(shift::RECHECK)?;
+                Some(
+                    shift::current_scope(
+                        blocks,
+                        Kind::Ass,
+                        source.layout.timestamp_scale,
+                        track.default_duration,
+                    )
+                    .ok_or(shift::RECHECK)?,
+                )
+            } else {
+                None
+            };
+            output.insert(
+                fix.track,
+                Some(OutputScope {
+                    fix,
+                    original: scope,
+                    edited,
+                }),
+            );
+        }
+        Ok(output)
+    }
+
     fn plan<'v>(
         &'v self,
         views: &mut [patch::Track<'v>],
@@ -828,7 +1079,48 @@ impl Job<'_> {
     ) -> Result<(patch::Plan, Option<Grid<'v>>), String> {
         let (shifted, grid) = prepare_timing(self.timing, self.fixes, views, source, known)?;
         let mut plan = patch::plan(views, self.fixes, self.karaoke);
-        for (f, p) in self.timing.iter().zip(shifted) {
+        let retry_grid = self.layout_retry_grid(source, &shifted);
+        let retry_grid = retry_grid.as_ref().map(|(grid, cued)| grid.knowing(cued));
+        for (f, mut p) in self.timing.iter().zip(shifted) {
+            let fix = timing_fix(f);
+            if fix.scope.is_some()
+                && p.lines == Lines::Unsure
+                && !source.refused.contains(&fix.track)
+                && let Some(grid) = &retry_grid
+                && self
+                    .timing
+                    .iter()
+                    .filter(|f| timing_fix(f).track == fix.track)
+                    .count()
+                    == 1
+                && let Some((moved, layouts)) = layout_retry(fix, views, self.fixes, grid)
+            {
+                // The restored payloads were proof input. The live track stays closed to edits.
+                for (id, outcome) in &mut plan.outcomes {
+                    if layouts.contains(id) {
+                        *outcome = Outcome::AlreadyApplied;
+                    }
+                }
+                if moved {
+                    plan.layout_retry_tracks.insert(fix.track);
+                    p.outcome = Outcome::AlreadyApplied;
+                } else {
+                    p.outcome = Outcome::ByHand(TIMING_AFTER_TEXT.into());
+                }
+            }
+            if fix.scope.is_some() && !p.times.is_empty() {
+                if plan.edits.contains_key(&fix.track) {
+                    p.outcome = Outcome::ByHand(TIMING_AFTER_TEXT.into());
+                    p.times.clear();
+                } else if let Some(view) = views.iter_mut().find(|v| v.id == fix.track) {
+                    let moved = p.times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
+                    view.writable = exact::writable_guarded(view, &moved, source.writable);
+                    if let Err(why) = view.writable {
+                        p.outcome = Outcome::ByHand(why.to_string());
+                        p.times.clear();
+                    }
+                }
+            }
             // A track with nothing to change gets no edits: they would remux it.
             if !p.times.is_empty() {
                 let times = &mut plan.edits.entry(timing_fix(f).track).or_default().times;
@@ -838,6 +1130,63 @@ impl Job<'_> {
         }
         Ok((plan, grid))
     }
+
+    fn layout_retry_grid(
+        &self,
+        source: &Source,
+        plans: &[shift::Plan],
+    ) -> Option<(Grid<'static>, Vec<(i128, i128)>)> {
+        if !self.fixes.iter().any(|f| f.layout.is_some())
+            || !self
+                .timing
+                .iter()
+                .zip(plans)
+                .any(|(f, p)| timing_fix(f).scope.is_some() && p.lines == Lines::Unsure)
+        {
+            return None;
+        }
+        let video = crate::timing::frames(&source.layout).ok()?;
+        let grid = Grid::fit(&video, source.layout.timestamp_scale).ok()?;
+        Some((grid, grid.cued(&video)))
+    }
+}
+
+fn layout_retry(
+    fix: &store::TimingFix,
+    views: &[patch::Track],
+    fixes: &[Fix],
+    grid: &Grid,
+) -> Option<(bool, BTreeSet<u64>)> {
+    let index = views
+        .iter()
+        .position(|v| v.id == fix.track && v.kind == Kind::Ass)?;
+    let mut candidates = views.to_vec();
+    let mut proved = None;
+    for moved in [false, true] {
+        candidates[index].timing = if moved {
+            patch::Timing::Moved(Shifts::new(fix, *grid, Kind::Ass))
+        } else {
+            patch::Timing::AsScanned
+        };
+        let track = candidates[index];
+        let Some((blocks, layouts)) = patch::undo_layouts_for_proof(&candidates, fixes, &track)
+        else {
+            continue;
+        };
+        let restored = patch::Track {
+            blocks: &blocks,
+            ..track
+        };
+        let replay = shift::plan(fix, &restored, grid);
+        if matches!(
+            (moved, replay.outcome),
+            (false, Outcome::Shifted { .. }) | (true, Outcome::AlreadyApplied)
+        ) && proved.replace((moved, layouts)).is_some()
+        {
+            return None;
+        }
+    }
+    proved
 }
 
 /// Resolve where wording findings' events are now, and plan any timing edits still to make.
@@ -862,7 +1211,10 @@ fn prepare_timing<'v>(
         *known = grid.cued(video);
     }
     let cued = fit.clone().map(|g| g.knowing(known));
-    let mut shifted = timing_shifts(timing, views, &cued);
+    let mut shifted: Vec<_> = timing
+        .iter()
+        .map(|f| timing_shift(timing_fix(f), timing, views, &cued))
+        .collect();
     let unsure = unsure_frames(timing, fixes, views, &cued, &shifted);
     let read = match &cued {
         Ok(grid) if !unsure.is_empty() => stored(&source.r, layout, grid, &unsure)?,
@@ -874,11 +1226,19 @@ fn prepare_timing<'v>(
     let known: &'v Vec<(i128, i128)> = known;
     let grid = fit.map(|g| g.knowing(known));
     if again {
-        shifted = timing_shifts(timing, views, &grid);
+        for (f, plan) in timing.iter().zip(&mut shifted) {
+            let fix = timing_fix(f);
+            if fix.scope.is_none() {
+                *plan = timing_shift(fix, timing, views, &grid);
+            }
+        }
     }
     // A track its timing fix moves is written at the new times. One that cannot be written out
     // exactly so gets neither the shift nor (as its view says) its typo fixes.
     for (f, p) in timing.iter().zip(&mut shifted) {
+        if timing_fix(f).scope.is_some() {
+            continue;
+        }
         let Some(view) = views.iter_mut().find(|v| v.id == timing_fix(f).track) else {
             continue;
         };
@@ -891,11 +1251,21 @@ fn prepare_timing<'v>(
     }
     // Where each track's typos are, by where its timing fix's lines are.
     for view in views.iter_mut() {
+        if timing.iter().zip(&shifted).any(|(f, p)| {
+            let fix = timing_fix(f);
+            fix.track == view.id && fix.scope.is_some() && p.lines == Lines::Unsure
+        }) {
+            view.timing = patch::Timing::Recheck;
+            continue;
+        }
         let mut mine = timing.iter().zip(&shifted);
         let Some((f, p)) = mine.find(|(f, _)| timing_fix(f).track == view.id) else {
             continue;
         };
         let fix = timing_fix(f);
+        if fix.scope.is_some() && p.lines == Lines::Moved {
+            view.writable = exact::writable_guarded(view, &BTreeMap::new(), source.writable);
+        }
         view.timing = match (p.lines, &grid) {
             (Lines::AsScanned, _) => patch::Timing::AsScanned,
             (Lines::Moved, Ok(grid)) => patch::Timing::Moved(Shifts::new(fix, *grid, view.kind)),
@@ -921,6 +1291,9 @@ fn unsure_frames(
     let mut frames: BTreeSet<i128> = shifted.iter().flat_map(|p| p.unsure.clone()).collect();
     for (f, p) in timing.iter().zip(shifted) {
         let fix = timing_fix(f);
+        if fix.scope.is_some() {
+            continue;
+        }
         let Some(view) = views.iter().find(|v| v.id == fix.track) else {
             continue;
         };
@@ -941,12 +1314,13 @@ fn unsure_frames(
     frames
 }
 
-/// Each timing fix's plan on its track, on the file's frame grid (or why it has none).
-fn timing_shifts(
+/// A timing fix's plan on its track, on the file's frame grid (or why it has none).
+fn timing_shift(
+    fix: &store::TimingFix,
     timing: &[&Finding],
     views: &[patch::Track],
     grid: &Result<Grid, String>,
-) -> Vec<shift::Plan> {
+) -> shift::Plan {
     // Not looked at: where its lines are is not known.
     let none = |outcome| shift::Plan {
         outcome,
@@ -954,27 +1328,34 @@ fn timing_shifts(
         lines: Lines::Unsure,
         unsure: Vec::new(),
     };
-    timing
-        .iter()
-        .map(|f| {
-            let fix = timing_fix(f);
-            let Some(view) = views.iter().find(|v| v.id == fix.track) else {
-                return none(Outcome::NotFound);
-            };
-            let on_track = timing.iter().filter(|g| timing_fix(g).track == fix.track);
-            if on_track.count() > 1 {
-                return none(Outcome::ByHand("two timing fixes on one track".into()));
-            }
-            match grid {
-                Ok(grid) => shift::plan(fix, view, grid),
-                // Where its lines are needs no grid where they are as the scan found them.
-                Err(why) => shift::Plan {
-                    lines: shift::lines_without_grid(fix, view),
-                    ..none(Outcome::ByHand(why.clone()))
-                },
-            }
-        })
-        .collect()
+    let guarded = fix.scope.is_some();
+    let Some(view) = views.iter().find(|v| v.id == fix.track) else {
+        return if guarded {
+            shift::recheck()
+        } else {
+            none(Outcome::NotFound)
+        };
+    };
+    let on_track = timing.iter().filter(|g| timing_fix(g).track == fix.track);
+    if on_track.count() > 1 {
+        return if guarded {
+            shift::recheck()
+        } else {
+            none(Outcome::ByHand("two timing fixes on one track".into()))
+        };
+    }
+    if guarded && matches!(view.timing, patch::Timing::Recheck) {
+        return shift::recheck();
+    }
+    match grid {
+        Ok(grid) => shift::plan(fix, view, grid),
+        Err(_) if guarded => shift::recheck(),
+        // Where its lines are needs no grid where they are as the scan found them.
+        Err(why) => shift::Plan {
+            lines: shift::lines_without_grid(fix, view),
+            ..none(Outcome::ByHand(why.clone()))
+        },
+    }
 }
 
 impl Job<'_> {
@@ -983,7 +1364,7 @@ impl Job<'_> {
         &self,
         o: &Source,
         fixed: &[Fixed],
-        layout_stamp: Option<SourceStamp>,
+        stamp: Option<SourceStamp>,
         out: &mut impl Write,
     ) -> Result<bool, String> {
         match self.mode {
@@ -991,11 +1372,11 @@ impl Job<'_> {
             // not go with --no-backup, and the screen's apply always keeps one.
             Mode::DryRun => {
                 self.preflight(true)?;
-                o.check_stamp(self.path, layout_stamp)?;
+                o.check_stamp(self.path, stamp)?;
                 Ok(false)
             }
             Mode::TracksOnly(dir) => {
-                let guarded = layout_stamp.is_some();
+                let guarded = stamp.is_some();
                 let Written { files, removing } = self.write_tracks(dir, o, fixed, guarded)?;
                 let mut report_written = || {
                     for f in &files {
@@ -1018,7 +1399,7 @@ impl Job<'_> {
                 // Identification opens the source again, so keep the exports tentative until
                 // we know the command still refers to the source they were planned from.
                 if let Some(removing) = pending {
-                    if let Err(e) = o.check_stamp(self.path, layout_stamp) {
+                    if let Err(e) = o.check_stamp(self.path, stamp) {
                         remove_written(removing);
                         return Err(e);
                     }
@@ -1046,7 +1427,7 @@ impl Job<'_> {
                 }
                 let diffs = remux::languages(self.mkvmerge, self.path)
                     .and_then(|languages| verify(o, &remuxed, fixed, *full, &languages));
-                o.check_stamp(self.path, layout_stamp)?;
+                o.check_stamp(self.path, stamp)?;
                 let diffs = diffs?;
                 if !diffs.is_empty() {
                     return Err(differs(&remuxed, &diffs));
@@ -1063,7 +1444,7 @@ impl Job<'_> {
             }
             Mode::Apply { backup, full } => {
                 let full = *full || !backup;
-                let kept = self.apply(o, fixed, *backup, full, layout_stamp)?;
+                let kept = self.apply(o, fixed, *backup, full, stamp)?;
                 say(
                     out,
                     &format!(
@@ -1243,12 +1624,13 @@ impl Job<'_> {
         let edited = fixed.iter().filter(|f| !f.preservation_only);
         for f in preserving.chain(edited) {
             let mut buf = Vec::new();
-            subs::write_track(
+            subs::write_track_with(
                 f.track,
                 f.kind,
                 &f.patched,
                 o.layout.timestamp_scale,
                 &mut buf,
+                o.scopes.contains_key(&f.track.id),
             )
             .map_err(|e| e.to_string())?;
             let ext = f.kind.extension();
@@ -1315,10 +1697,10 @@ impl Job<'_> {
         fixed: &[Fixed],
         backup: bool,
         full: bool,
-        mut layout_stamp: Option<SourceStamp>,
+        mut stamp: Option<SourceStamp>,
     ) -> Result<Option<PathBuf>, String> {
         self.preflight(backup)?;
-        o.check_stamp(self.path, layout_stamp)?;
+        o.check_stamp(self.path, stamp)?;
         let kept = backup_path(self.path);
         let dir = dir_of(self.path);
         let remuxed = remux_path(self.path);
@@ -1341,26 +1723,23 @@ impl Job<'_> {
             let mut probe = remuxed.as_os_str().to_owned();
             probe.push(".link");
             let probe = PathBuf::from(probe);
-            layout_stamp =
-                probe_backup(self.path, &probe, layout_stamp, link_source).inspect_err(|_| {
-                    let _ = fs::remove_file(&remuxed);
-                })?;
+            stamp = probe_backup(self.path, &probe, stamp, link_source).inspect_err(|_| {
+                let _ = fs::remove_file(&remuxed);
+            })?;
         }
         // mkvmerge's reading of the languages goes into the remux and its check: read before the
         // remux, so a file it cannot read is told before many GB are written, not after.
         self.stage(Stage::Remux);
-        let result = check_layout_source(self.path, layout_stamp)
+        let result = check_layout_source(self.path, stamp)
             .and_then(|()| remux::languages(self.mkvmerge, self.path))
-            .and_then(|languages| {
-                self.remux_and_check(o, fixed, &remuxed, &languages, full, layout_stamp)
-            })
+            .and_then(|languages| self.remux_and_check(o, fixed, &remuxed, &languages, full, stamp))
             .and_then(|()| {
                 self.stage(Stage::Swap);
                 swap(
                     self.path,
                     &remuxed,
                     backup.then_some(kept.as_path()),
-                    layout_stamp,
+                    stamp,
                     link_source,
                 )
             });
@@ -1377,18 +1756,18 @@ impl Job<'_> {
         remuxed: &Path,
         languages: &Languages,
         full: bool,
-        layout_stamp: Option<SourceStamp>,
+        stamp: Option<SourceStamp>,
     ) -> Result<(), String> {
         let tracks = self.state.join("apply");
-        check_layout_source(self.path, layout_stamp)?;
+        check_layout_source(self.path, stamp)?;
         let Written { files, removing } = self.write_tracks(&tracks, o, fixed, false)?;
         let args = remux::args(self.path, &o.layout, &files, languages, remuxed);
         let ran = o
-            .check_stamp(self.path, layout_stamp)
+            .check_stamp(self.path, stamp)
             .and_then(|()| remux::run(self.mkvmerge, &args));
         // Each removed before it is forgotten: a signal finds it either way.
         remove_written(removing);
-        o.check_stamp(self.path, layout_stamp)?;
+        o.check_stamp(self.path, stamp)?;
         // To the hook, not stderr: review's screen draws on the terminal.
         if let Some(warnings) = ran? {
             (self.report)(Event::Warned {
@@ -1397,9 +1776,9 @@ impl Job<'_> {
             });
         }
         self.stage(Stage::Check);
-        o.check_stamp(self.path, layout_stamp)?;
+        o.check_stamp(self.path, stamp)?;
         let diffs = verify(o, remuxed, fixed, full, languages);
-        o.check_stamp(self.path, layout_stamp)?;
+        o.check_stamp(self.path, stamp)?;
         let diffs = diffs?;
         if !diffs.is_empty() {
             return Err(differs(remuxed, &diffs));
@@ -1564,7 +1943,7 @@ fn verify(
         .iter()
         .map(|(&id, blocks)| (id, blocks.as_slice()))
         .collect();
-    verify::compare(
+    verify::compare_with_scopes(
         verify::File {
             r: &o.r,
             layout: &o.layout,
@@ -1575,6 +1954,7 @@ fn verify(
         },
         &patched,
         &read,
+        &o.scopes,
         languages,
         full,
     )

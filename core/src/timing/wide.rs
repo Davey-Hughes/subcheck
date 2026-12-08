@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::{
     MAX_OFFSET, MIN_AT_OFFSET, OFFSETS, Video, frames_from, is_timed, window_of, window_start,
 };
+use crate::apply::shift::Grid;
 use crate::text::Event;
 
 /// How far either way a shift is looked for.
@@ -34,20 +35,23 @@ pub fn reach(video: &Video) -> i64 {
 /// The shifts a time at `ms` hits, ascending: each `s` within `reach` that puts it on the frame `s`
 /// after a cut.
 pub fn shifts_of(video: &Video, ms: i64, reach: i64) -> Vec<i64> {
+    let mut out: Vec<i64> = cut_shifts(video, ms, reach).map(|(s, _)| s).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn cut_shifts(video: &Video, ms: i64, reach: i64) -> impl Iterator<Item = (i64, u64)> + '_ {
     let x = i128::from(ms) * 1_000_000;
     let span = (i128::from(reach) + 1) * i128::from(video.frame_ns);
     let lo = video.cuts_ns.partition_point(|&c| i128::from(c) < x - span);
     let hi = video
         .cuts_ns
         .partition_point(|&c| i128::from(c) <= x + span);
-    let mut out: Vec<i64> = video.cuts_ns[lo..hi]
-        .iter()
-        .filter_map(|&c| i64::try_from(frames_from(video, ms, i128::from(c))).ok())
-        .filter(|s| s.unsigned_abs() <= reach.unsigned_abs())
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
+    video.cuts_ns[lo..hi].iter().filter_map(move |&c| {
+        let s = i64::try_from(frames_from(video, ms, i128::from(c))).ok()?;
+        (s.unsigned_abs() <= reach.unsigned_abs()).then_some((s, c))
+    })
 }
 
 /// A track's times against the cuts at every shift within reach.
@@ -89,9 +93,7 @@ pub fn scan(video: &Video, events: &[Event]) -> Scan {
                 *hits.entry(s).or_default() += 1;
             }
         }
-        let timed = best_where(&hits, |_| true)
-            .is_some_and(|(top, n)| n >= MIN_AT_OFFSET && is_timed(&around(&hits, top)));
-        if timed {
+        if timed_style(&hits) {
             for (s, n) in hits {
                 *out.hits.entry(s).or_default() += n;
             }
@@ -100,6 +102,168 @@ pub fn scan(video: &Video, events: &[Event]) -> Scan {
     }
     out.times.sort_unstable();
     out
+}
+
+fn timed_style(hits: &Hits) -> bool {
+    best_where(hits, |_| true)
+        .is_some_and(|(top, n)| n >= MIN_AT_OFFSET && is_timed(&around(hits, top)))
+}
+
+#[derive(Default)]
+struct CutHits(BTreeMap<i64, HashSet<u64>>);
+
+impl CutHits {
+    fn insert(&mut self, shift: i64, cut: u64) {
+        self.0.entry(shift).or_default().insert(cut);
+    }
+
+    fn counts(&self) -> Hits {
+        self.0
+            .iter()
+            .map(|(&shift, cuts)| (shift, cuts.len()))
+            .collect()
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (shift, cuts) in other.0 {
+            self.0.entry(shift).or_default().extend(cuts);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LocalPeak {
+    Weak,
+    Ambiguous,
+    Decided(i64, usize),
+}
+
+impl LocalPeak {
+    fn of(hits: &CutHits) -> Self {
+        let hits = hits.counts();
+        match decided_by(&hits, |s, top| s != top) {
+            Some((shift, n)) if !matches!(centre(&hits), Centre::Rival(_)) => {
+                Self::Decided(shift, n)
+            }
+            _ if hits.values().any(|&n| n >= MIN_AT_OFFSET) => Self::Ambiguous,
+            _ => Self::Weak,
+        }
+    }
+
+    pub(super) fn decision(&self) -> Option<(i64, usize)> {
+        match *self {
+            Self::Decided(shift, n) => Some((shift, n)),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct LocalScan {
+    pub peak: LocalPeak,
+    pub windows: Vec<LocalPeak>,
+}
+
+/// Score only filtered picture cuts. The same cut can provide both a line end and a start, or
+/// serve several subtitle layers, but that is still one independent observation at a shift.
+pub(super) fn local_scan<'a>(
+    video: &Video,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> LocalScan {
+    let reach = reach(video);
+    let endpoints = events
+        .into_iter()
+        .filter(|e| !e.karaoke && e.start_ms < e.end_ms)
+        .map(|e| {
+            (
+                e.style.as_str(),
+                [e.start_ms, e.end_ms].map(|ms| (ms, i128::from(ms))),
+            )
+        });
+    local_scan_with(endpoints, |ms| {
+        cut_shifts(video, i64::try_from(ms).expect("event time in ms"), reach)
+    })
+}
+
+/// The filtered Cues indexed by their unambiguous frame on apply's grid.
+pub(super) struct FittedCuts<'a> {
+    pub video: &'a Video,
+    pub grid: Grid<'a>,
+    cuts: Vec<(i128, u64)>,
+}
+
+impl<'a> FittedCuts<'a> {
+    pub fn new(video: &'a Video, grid: Grid<'a>) -> Option<Self> {
+        let cuts: Vec<_> = video
+            .cuts_ns
+            .iter()
+            .map(|&cut| Some((grid.certain_frame_of(cut.into())?, cut)))
+            .collect::<Option<_>>()?;
+        if cuts.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return None;
+        }
+        Some(Self { video, grid, cuts })
+    }
+
+    pub fn score<'e>(
+        &self,
+        events: impl IntoIterator<Item = (&'e str, [(i64, i128); 2])>,
+    ) -> LocalScan {
+        let span = i128::from(reach(self.video));
+        local_scan_with(events, |frame| {
+            let lo = self.cuts.partition_point(|&(c, _)| c < frame - span);
+            let hi = self.cuts.partition_point(|&(c, _)| c <= frame + span);
+            self.cuts[lo..hi]
+                .iter()
+                .map(move |&(c, cut)| (i64::try_from(frame - c).expect("within reach"), cut))
+        })
+    }
+
+    pub fn at(&self, frame: i128) -> Option<u64> {
+        let i = self.cuts.binary_search_by_key(&frame, |&(c, _)| c).ok()?;
+        Some(self.cuts[i].1)
+    }
+}
+
+/// Each endpoint has its window time and the coordinate used to look up its cut votes.
+fn local_scan_with<'a, I>(
+    events: impl IntoIterator<Item = (&'a str, [(i64, i128); 2])>,
+    shifts: impl Fn(i128) -> I,
+) -> LocalScan
+where
+    I: IntoIterator<Item = (i64, u64)>,
+{
+    let mut by_style: BTreeMap<&str, HashSet<(i64, i128)>> = BTreeMap::new();
+    for (style, times) in events {
+        by_style.entry(style).or_default().extend(times);
+    }
+    let mut total = CutHits::default();
+    let mut by_window: BTreeMap<usize, CutHits> = BTreeMap::new();
+    for times in by_style.into_values() {
+        let mut style_hits = CutHits::default();
+        let mut style_windows: BTreeMap<usize, CutHits> = BTreeMap::new();
+        for (ms, at) in times {
+            let window = style_windows.entry(window_of(ms)).or_default();
+            for (shift, cut) in shifts(at) {
+                style_hits.insert(shift, cut);
+                window.insert(shift, cut);
+            }
+        }
+        let timed_in_region = timed_style(&style_hits.counts());
+        if timed_in_region {
+            total.merge(style_hits);
+        }
+        // Locally timed styles can be diffuse elsewhere, and sparse votes from regionally
+        // timed styles can decide a window together.
+        for (window, hits) in style_windows {
+            if timed_in_region || timed_style(&hits.counts()) {
+                by_window.entry(window).or_default().merge(hits);
+            }
+        }
+    }
+    LocalScan {
+        peak: LocalPeak::of(&total),
+        windows: by_window.values().map(LocalPeak::of).collect(),
+    }
 }
 
 /// The hits at the OFFSETS shifts around `centre`, much as the ±MAX_OFFSET analysis there counts

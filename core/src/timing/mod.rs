@@ -24,7 +24,7 @@ pub mod wide;
 
 /// The version of these rules, kept with each file `scan` checks: a file checked by other rules is
 /// checked again. Bump it when a rule or threshold changes what a track's verdict would be.
-pub const RULES_VERSION: u32 = 2;
+pub const RULES_VERSION: u32 = 3;
 
 /// Fewer keyframe Cues than this and there is nothing to measure against.
 const MIN_KEYFRAMES: usize = 10;
@@ -650,7 +650,7 @@ fn is_timed(counts: &[usize; OFFSETS]) -> bool {
 }
 
 /// One subtitle track's result, as [`render`] prints it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TrackReport {
     /// mkvmerge's track ID.
     pub id: usize,
@@ -659,6 +659,8 @@ pub struct TrackReport {
     pub result: Result<Analysis, String>,
     /// What its lines shared with another track say.
     pub lines: Option<shared::Lines>,
+    /// A guarded resolution or specific diagnostic for a shared-line conflict.
+    pub mixed: Option<record::MixedDecision>,
 }
 
 /// One file's block: its name, with `verbose` what its keyframes are taken for, a line per track,
@@ -700,7 +702,9 @@ pub fn render(file: &str, video: Option<&Video>, tracks: &[TrackReport], verbose
         let Ok(a) = &t.result else {
             continue;
         };
-        out.push_str(&fix(&indent, t.id, &a.verdict, a.frame_ns, &a.unshifted));
+        if !matches!(t.lines, Some(shared::Lines::Disagrees { .. })) {
+            out.push_str(&fix(&indent, t.id, &a.verdict, a.frame_ns, &a.unshifted));
+        }
         if let Some(r) = &a.rival {
             let _ = writeln!(out, "{indent}{}", rival_words(r));
         }
@@ -722,6 +726,15 @@ pub fn render(file: &str, video: Option<&Video>, tracks: &[TrackReport], verbose
                     "{indent}but its lines shared with track {source} say {}",
                     verdict_label(says)
                 );
+                match &t.mixed {
+                    Some(record::MixedDecision::Fix(f)) => {
+                        let _ = writeln!(out, "{indent}{}", f.suggestion);
+                    }
+                    Some(record::MixedDecision::Note(note)) => {
+                        let _ = writeln!(out, "{indent}{note}");
+                    }
+                    None => {}
+                }
             }
             None => {}
         }
@@ -1285,6 +1298,7 @@ mod tests {
                 peaks: Vec::new(),
             }),
             lines: None,
+            mixed: None,
         }
     }
 
@@ -1394,6 +1408,7 @@ mod tests {
                 name: "(jpn)".into(),
                 result: Err("unsupported: no video track".into()),
                 lines: None,
+                mixed: None,
             },
         ];
         assert_eq!(

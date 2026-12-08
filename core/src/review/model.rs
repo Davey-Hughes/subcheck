@@ -1824,6 +1824,7 @@ pub mod tests_support {
                 } else {
                     vec![]
                 },
+                scope: None,
                 basis: Basis::Cuts {
                     times: 345,
                     agreeing: 5,

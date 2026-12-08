@@ -1268,6 +1268,7 @@ pub(super) mod tests {
                     frame_ms: Some(1000),
                 }],
                 unshifted: vec![],
+                scope: None,
                 basis: Basis::Cuts {
                     times: 85,
                     agreeing: 2,
@@ -1348,6 +1349,7 @@ pub(super) mod tests {
                     },
                 ],
                 unshifted: vec![],
+                scope: None,
                 basis: Basis::Cuts {
                     times,
                     agreeing: 2,
@@ -1389,6 +1391,144 @@ pub(super) mod tests {
             save(&mut store, fix(476_000, 2, 301, 250_000, "First.")).carried,
             []
         );
+    }
+
+    #[test]
+    fn mixed_acceptance_carries_only_for_the_same_edit() {
+        let (_dir, mut store) = store();
+        let scan = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[A.into()])
+            .unwrap();
+        let tracks = [track("cues")];
+        let timing = CheckedWith::timing(&["eng".into()], 1);
+        let save = |store: &mut Store, value: &serde_json::Value, wording: &str| {
+            let finding = Finding {
+                source: "timing".into(),
+                original: wording.into(),
+                timing: Some(serde_json::from_value(value.clone()).unwrap()),
+                ..typo(A, "", "")
+            };
+            store
+                .save(
+                    &attempt(scan.id, A, &tracks, "2026-10-17T10:01:00Z"),
+                    vec![Made {
+                        with: timing.clone(),
+                        lines: 0,
+                        findings: vec![finding],
+                    }],
+                )
+                .unwrap()
+                .carried
+        };
+        let mut fix = serde_json::json!({
+            "track": 2, "frame_ns": 40_000_000,
+            "stretches": [
+                {"from_ms": null, "to_ms": 800, "frames": 0},
+                {"from_ms": 1000, "to_ms": 1160, "frames": 2},
+                {"from_ms": 1600, "to_ms": null, "frames": 0}
+            ],
+            "basis": {"kind": "cuts", "times": 6, "agreeing": 1, "windows": 1},
+            "scope": {"events": [
+                {"raw": "Prefix", "before_ns": [400_000_000, 800_000_000], "after_ns": null},
+                {"raw": "Moving", "before_ns": [1_000_000_000, 1_160_000_000], "after_ns": [920_000_000, 1_080_000_000]}
+            ]}
+        });
+        assert_eq!(save(&mut store, &fix, "first evidence"), []);
+        store.decide(&[decision(1, State::Accepted, None)]).unwrap();
+        fix["scope"]["events"].as_array_mut().unwrap().reverse();
+        let carried = save(&mut store, &fix, "different evidence");
+        assert_eq!(carried[0].state, State::Accepted);
+        let mut changed = fix.clone();
+        changed["scope"]["events"][0]["raw"] = "Replaced".into();
+        assert_eq!(save(&mut store, &changed, "different moving row"), []);
+        store.decide(&[decision(3, State::Accepted, None)]).unwrap();
+        changed["unshifted"] =
+            serde_json::json!([{"raw": "another", "start_ms": 1000, "end_ms": 1160}]);
+        assert_eq!(save(&mut store, &changed, "different exclusion"), []);
+        store.decide(&[decision(4, State::Accepted, None)]).unwrap();
+        changed["unshifted"][0]["start_ms"] = 1040.into();
+        assert_eq!(save(&mut store, &changed, "different exclusion times"), []);
+        store.decide(&[decision(5, State::Accepted, None)]).unwrap();
+        changed["scope"] = serde_json::Value::Null;
+        assert_eq!(save(&mut store, &changed, "legacy"), []);
+    }
+
+    #[test]
+    fn forced_recheck_schedules_timing_after_a_text_only_swap_restamps_the_check() {
+        use crate::{llm, scan, settings::Settings, timing};
+        let (dir, mut store) = store();
+        let file = dir.path().join("subtitles.mkv");
+        let files = std::slice::from_ref(&file);
+        std::fs::write(&file, b"before text fixes").unwrap();
+        let path = file.to_str().unwrap();
+        let mut h = header("2026-10-17T10:00:00Z");
+        h.prompt_version = llm::PROMPT_VERSION;
+        let run = store.begin_scan(&h, files).unwrap();
+        let (backend, langs) = scan::resume(
+            &run,
+            None,
+            None,
+            &[],
+            &Settings::parse(dir.path(), "").unwrap(),
+        )
+        .unwrap();
+        let from = scan::file_stamp(&file).unwrap();
+        let a = Attempt {
+            size: from.0,
+            mtime: from.1,
+            ..attempt(run.id, path, &[], "2026-10-17T10:01:00Z")
+        };
+        let checked = CheckedWith::timing(&langs, timing::RULES_VERSION);
+        let saved = store
+            .save(
+                &a,
+                vec![
+                    Made {
+                        with: CheckedWith::new(&backend.label, &langs, llm::PROMPT_VERSION),
+                        lines: 1,
+                        findings: vec![typo(path, "Before.", "After.")],
+                    },
+                    Made {
+                        with: checked.clone(),
+                        lines: 1,
+                        findings: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+        std::fs::write(&file, b"after text fixes").unwrap();
+        let to = scan::file_stamp(&file).unwrap();
+        let swap = Swapped {
+            path: path.into(),
+            from,
+            to,
+        };
+        let mark = Applied {
+            finding: saved.findings[0].id,
+            at: a.at,
+        };
+        assert!(store.mark_applied(&[mark], Some(&swap)).unwrap());
+        assert!(store.is_fresh(path, to.0, to.1, &checked).unwrap());
+        let mut opts = scan::Options {
+            jobs: backend.jobs,
+            backend,
+            langs,
+            force: false,
+            verbose: false,
+            into: Some(run.name),
+            chunk_lines: None,
+        };
+        let mut log = std::io::sink();
+        assert!(matches!(
+            scan::plan(files, &opts, &mut store, &mut log).unwrap(),
+            scan::Planned::Nothing(_)
+        ));
+        opts.force = true;
+        let scan::Planned::Scan(recheck) = scan::plan(files, &opts, &mut store, &mut log).unwrap()
+        else {
+            panic!("forced recheck skipped a restamped file");
+        };
+        assert_eq!(recheck.todo(), &[(file, vec![Check::Llm, Check::Timing])]);
     }
 
     #[test]

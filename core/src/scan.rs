@@ -16,6 +16,7 @@ use std::thread;
 use jiff::Timestamp;
 
 use crate::blocks::{self, ReadPath};
+use crate::ebml::Reader;
 use crate::list::shell_quote;
 use crate::llm::{self, Answer, Backend, Spent, Suggestion, TooBig, Usage, Used, Via, Waits};
 use crate::mkv::{self, Layout, TRACK_TYPE_SUBTITLE, Track, Truncated};
@@ -336,10 +337,12 @@ fn prepare(path: &Path, langs: &[String], checks: &[Check]) -> Prepared {
             read,
         });
     }
+    let timing = (checks.contains(&Check::Timing) && !events.is_empty())
+        .then(|| timing_findings(path, &r, &layout, &events));
     p.notes
         .push(format!("{} bytes read", r.bytes_read() - before));
-    if checks.contains(&Check::Timing) && !events.is_empty() {
-        match timing_findings(path, &layout, &events) {
+    if let Some(timing) = timing {
+        match timing {
             Ok((found, notes)) => (p.timing, p.timing_notes) = (found, notes),
             Err(reason) => p.notes.push(format!("timing: unsupported: {reason}")),
         }
@@ -356,6 +359,7 @@ fn prepare(path: &Path, langs: &[String], checks: &[Check]) -> Prepared {
 /// the file.
 fn timing_findings(
     path: &Path,
+    reader: &Reader,
     layout: &Layout,
     tracks: &[(usize, Vec<text::Event>)],
 ) -> Result<(Vec<Finding>, Vec<String>), String> {
@@ -380,7 +384,9 @@ fn timing_findings(
             lines: lines.as_ref(),
         })
         .collect();
-    Ok(record::findings(&path.to_string_lossy(), &video, &views))
+    let file = path.to_string_lossy();
+    let mixed = record::mixed(reader, layout, &video, &file, &views);
+    Ok(record::findings_with_mixed(&file, &video, &views, &mixed))
 }
 
 /// Lines bound for the LLM.

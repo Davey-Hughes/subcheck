@@ -8,7 +8,7 @@ use std::io::{self, Write};
 
 use crate::blocks::{self, Block, ReadPath};
 use crate::ebml::{Error, Reader, Result};
-use crate::mkv::{self, Layout, Track};
+use crate::mkv::{Layout, Track};
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -80,13 +80,20 @@ pub fn write_track(
     scale: u64,
     out: &mut impl Write,
 ) -> Result<usize> {
+    write_track_with(track, kind, blocks, scale, out, false)
+}
+
+pub(crate) fn write_track_with(
+    track: &Track,
+    kind: Kind,
+    blocks: &[Block],
+    scale: u64,
+    out: &mut impl Write,
+    guarded: bool,
+) -> Result<usize> {
     Ok(match kind {
         Kind::Ass | Kind::Ssa => {
-            let private = blocks::decode(
-                track.codec_private.clone(),
-                &track.encodings,
-                mkv::SCOPE_CODEC_PRIVATE,
-            )?;
+            let private = blocks::decode_codec_private(track, guarded)?;
             let writer = AssWriter::new(&private, kind == Kind::Ssa);
             let lines: Vec<(i64, String)> = blocks
                 .iter()

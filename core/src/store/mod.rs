@@ -182,14 +182,15 @@ pub enum CarryKey {
         original: String,
         suggestion: String,
     },
-    /// A timing fix: its track, and how far it moves each stretch. What it rests on, the frame that
-    /// shows it and the lines it names differ between timing rules; the fix `apply` makes does not.
+    /// A timing fix: its track and each stretch's move, plus exact membership when guarded.
     Timing {
         path: String,
         track: usize,
         frame_ns: u64,
         /// Each stretch's `from_ms`, `to_ms` and `frames`, in order.
         stretches: Vec<(Option<i64>, Option<i64>, i64)>,
+        scope: Option<TimingScope>,
+        exclusions: Vec<(i64, i64)>,
     },
 }
 
@@ -206,16 +207,27 @@ impl Finding {
     /// Its [`CarryKey`].
     pub fn carry_key(&self) -> CarryKey {
         match &self.timing {
-            Some(t) => CarryKey::Timing {
-                path: self.file.clone(),
-                track: t.track,
-                frame_ns: t.frame_ns,
-                stretches: t
-                    .stretches
-                    .iter()
-                    .map(|s| (s.from_ms, s.to_ms, s.frames))
-                    .collect(),
-            },
+            Some(t) => {
+                let scope = t.scope.as_ref().map(TimingScope::canonical);
+                let mut exclusions = Vec::new();
+                if scope.is_some() {
+                    exclusions.extend(t.unshifted.iter().map(|l| (l.start_ms, l.end_ms)));
+                    exclusions.sort_unstable();
+                    exclusions.dedup();
+                }
+                CarryKey::Timing {
+                    path: self.file.clone(),
+                    track: t.track,
+                    frame_ns: t.frame_ns,
+                    stretches: t
+                        .stretches
+                        .iter()
+                        .map(|s| (s.from_ms, s.to_ms, s.frames))
+                        .collect(),
+                    scope,
+                    exclusions,
+                }
+            }
             None => CarryKey::Text {
                 path: self.file.clone(),
                 original: self.original.clone(),
@@ -238,7 +250,31 @@ pub struct TimingFix {
     /// in a window the scan puts at a shift the fix does not see.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unshifted: Vec<LineRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<TimingScope>,
     pub basis: Basis,
+}
+
+/// Exact membership and destinations of a guarded timing fix.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TimingScope {
+    pub events: Vec<ScopeEvent>,
+}
+
+impl TimingScope {
+    pub(crate) fn canonical(&self) -> Self {
+        let mut sorted = self.clone();
+        sorted.events.sort_unstable();
+        sorted
+    }
+}
+
+/// A canonical event payload and its absolute start and end in nanoseconds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ScopeEvent {
+    pub raw: String,
+    pub before_ns: (i64, i64),
+    pub after_ns: Option<(i64, i64)>,
 }
 
 /// Part of a track at one offset.
@@ -565,6 +601,7 @@ mod tests {
                 frame_ms: Some(1_091_924),
             }],
             unshifted: vec![],
+            scope: None,
             basis: Basis::Cuts {
                 times: 289,
                 agreeing: 7,
@@ -577,7 +614,21 @@ mod tests {
             "{json}"
         );
         assert!(!json.contains("unshifted"), "{json}");
+        assert!(!json.contains("scope"), "{json}");
         assert_eq!(serde_json::from_str::<TimingFix>(&json).unwrap(), fix);
+        let scoped = TimingFix {
+            scope: Some(TimingScope {
+                events: vec![ScopeEvent {
+                    raw: line(1000).raw,
+                    before_ns: (1_000_000_000, 2_000_000_000),
+                    after_ns: Some((960_000_000, 1_960_000_000)),
+                }],
+            }),
+            ..fix
+        };
+        let json = serde_json::to_string(&scoped).unwrap();
+        assert!(json.contains(r#""scope":{"events":"#), "{json}");
+        assert_eq!(serde_json::from_str::<TimingFix>(&json).unwrap(), scoped);
     }
 
     #[test]

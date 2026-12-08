@@ -492,6 +492,7 @@ mod tests {
                     stretch(Some(940_470), None, 1, Some(1_200_115)),
                 ],
                 unshifted: vec![line(1_300_000)],
+                scope: None,
                 basis: Basis::Cuts {
                     times: 250,
                     agreeing: 0,

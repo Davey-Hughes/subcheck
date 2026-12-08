@@ -53,10 +53,7 @@ fn reach(video: &Video) -> i64 {
 /// or a sign that comes back within reach is told from its repeat by the nearer bound.
 pub fn twins(video: &Video, track: &[Event], other: &[Event]) -> Vec<Option<usize>> {
     let bounds = [MAX_OFFSET, reach(video)].map(|b| u128::from(b.unsigned_abs()));
-    let mut by_raw: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, e) in other.iter().enumerate() {
-        by_raw.entry(e.raw.as_str()).or_default().push(i);
-    }
+    let by_raw = namesakes(other);
     track
         .iter()
         .map(|e| {
@@ -73,6 +70,14 @@ pub fn twins(video: &Video, track: &[Event], other: &[Event]) -> Vec<Option<usiz
                 .flatten()
         })
         .collect()
+}
+
+fn namesakes(events: &[Event]) -> HashMap<&str, Vec<usize>> {
+    let mut by_raw: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        by_raw.entry(e.raw.as_str()).or_default().push(i);
+    }
+    by_raw
 }
 
 /// The gaps between `track`'s lines and their twins in `other`.
@@ -301,6 +306,431 @@ fn follow(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct MixedCandidate {
+    pub source: usize,
+    /// Regional pairs whose endpoint gaps still need confirmation against the fitted grid.
+    pub matched_gaps: Vec<(usize, usize, i64)>,
+    pub split: MixedSplit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MixedSplit {
+    Dialogue {
+        stretches: [Stretch; 3],
+        each: Vec<Option<usize>>,
+    },
+    FarOpening {
+        opening: (i64, i64),
+        dialogue: (i64, i64),
+        suffix_start: Option<i64>,
+        opening_frames: i64,
+        dialogue_frames: i64,
+    },
+}
+
+pub(super) fn mixed_candidate(
+    video: &Video,
+    tracks: &[(usize, &[Event], &Analysis)],
+    index: usize,
+    legacy: Option<&Lines>,
+) -> Option<MixedCandidate> {
+    if !video.judged || !matches!(legacy, Some(Lines::Disagrees { .. })) {
+        return None;
+    }
+    let &(id, full, _) = tracks.get(index)?;
+    let blocks = lines::blocks(full);
+    let mut best: Option<MixedCandidate> = None;
+    for &(source, companion, _) in tracks.iter().filter(|&&(other, _, _)| other != id) {
+        let local =
+            |region: &[lines::Block]| Some(wide::local_scan(video, region_events(full, region)));
+        let other = |region: &[lines::Block]| {
+            Some(wide::local_scan(video, region_events(companion, region)))
+        };
+        let Some((candidate, _)) =
+            mixed_with(video, full, &blocks, source, companion, local, other)
+        else {
+            continue;
+        };
+        if let Some(prior) = &best {
+            if prior.split != candidate.split {
+                return None;
+            }
+            if prior.source <= source {
+                continue;
+            }
+        }
+        best = Some(candidate);
+    }
+    best
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    Unmatched,
+    Paired(usize),
+    Ambiguous,
+}
+
+fn strict_twins(video: &Video, track: &[Event], other: &[Event]) -> Vec<Match> {
+    let forward = twins(video, track, other);
+    let reverse = twins(video, other, track);
+    let mine = namesakes(track);
+    let theirs = namesakes(other);
+    let bound = u128::from(reach(video).unsigned_abs());
+    let near = |a: &Event, b: &Event| {
+        (frame_index(video, a.start_ms) - frame_index(video, b.start_ms)).unsigned_abs() <= bound
+    };
+    let matches: Vec<Match> = track
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let mut possible = theirs
+                .get(e.raw.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&j| near(e, &other[j]));
+            let Some(j) = possible.next() else {
+                return Match::Unmatched;
+            };
+            if possible.next().is_none()
+                && forward[i] == Some(j)
+                && reverse[j] == Some(i)
+                && mine[e.raw.as_str()]
+                    .iter()
+                    .all(|&k| k == i || (!near(&track[k], e) && !near(&track[k], &other[j])))
+                && theirs[e.raw.as_str()]
+                    .iter()
+                    .all(|&k| k == j || !near(&other[k], &other[j]))
+            {
+                Match::Paired(j)
+            } else {
+                Match::Ambiguous
+            }
+        })
+        .collect();
+    // A same-track namesake may fall outside the other member's reach and have no plausible
+    // twin itself. It still belongs to the ambiguity around the pair, not to the dialogue.
+    matches
+        .iter()
+        .enumerate()
+        .map(|(i, &matched)| {
+            let e = &track[i];
+            if matched == Match::Unmatched
+                && theirs.contains_key(e.raw.as_str())
+                && mine[e.raw.as_str()]
+                    .iter()
+                    .any(|&k| matches[k] != Match::Unmatched && near(e, &track[k]))
+            {
+                Match::Ambiguous
+            } else {
+                matched
+            }
+        })
+        .collect()
+}
+
+fn readable(event: &Event) -> bool {
+    !event.text.trim().is_empty()
+}
+
+/// Whether a block is shared. An unknown or interleaved block cannot mark either side of a split.
+fn shared_block(full: &[Event], block: &lines::Block, matches: &[Match]) -> Option<bool> {
+    let members = &block.events;
+    if members.iter().any(|&i| matches[i] == Match::Ambiguous) {
+        return None;
+    }
+    let mut text = members.iter().copied().filter(|&i| readable(&full[i]));
+    let first = text.next()?;
+    let shared = matches!(matches[first], Match::Paired(_));
+    if shared {
+        text.all(|i| matches!(matches[i], Match::Paired(_)))
+            .then_some(true)
+    } else {
+        members
+            .iter()
+            .all(|&i| matches[i] == Match::Unmatched && !full[i].karaoke)
+            .then_some(false)
+    }
+}
+
+fn region_events<'a>(
+    events: &'a [Event],
+    blocks: &'a [lines::Block],
+) -> impl Iterator<Item = &'a Event> {
+    blocks
+        .iter()
+        .flat_map(|b| b.events.iter().map(|&i| &events[i]))
+}
+
+fn hull(blocks: &[lines::Block]) -> (i64, i64) {
+    (blocks[0].start_ms, blocks[blocks.len() - 1].end_ms)
+}
+
+struct PairedRegion<'a> {
+    gap: i64,
+    pairs: Vec<(usize, usize, i64)>,
+    companion: &'a [lines::Block],
+}
+
+fn paired_region<'a>(
+    video: &Video,
+    full: &[Event],
+    blocks: &[lines::Block],
+    matches: &[Match],
+    companion: &[Event],
+    companion_blocks: &'a [lines::Block],
+) -> Option<PairedRegion<'a>> {
+    let mut pairs = Vec::new();
+    let mut lines = HashSet::new();
+    let mut frames = HashSet::new();
+    let (mut from, mut to) = (i64::MAX, i64::MIN);
+    let mut agreed = None;
+    for &i in blocks.iter().flat_map(|b| &b.events) {
+        let Match::Paired(j) = matches[i] else {
+            continue;
+        };
+        let (a, b) = (&full[i], &companion[j]);
+        from = from.min(b.start_ms);
+        to = to.max(b.end_ms);
+        let bears_text = readable(a);
+        if bears_text {
+            lines.insert(&a.raw);
+        }
+        for (a, b) in [(a.start_ms, b.start_ms), (a.end_ms, b.end_ms)] {
+            let a = frame_index(video, a);
+            let gap = i64::try_from(a - frame_index(video, b)).ok()?;
+            if *agreed.get_or_insert(gap) != gap {
+                return None;
+            }
+            if bears_text {
+                frames.insert(a);
+            }
+        }
+        pairs.push((i, j, agreed?));
+    }
+    if lines.len() < 5 || frames.len() < super::MIN_AT_OFFSET {
+        return None;
+    }
+    let start = companion_blocks.partition_point(|b| b.end_ms < from);
+    let end = companion_blocks.partition_point(|b| b.start_ms <= to);
+    let inside = companion_blocks.get(start..end)?;
+    if inside.first()?.start_ms < from || inside.last()?.end_ms > to {
+        return None;
+    }
+    Some(PairedRegion {
+        gap: agreed?,
+        pairs,
+        companion: inside,
+    })
+}
+
+fn windows_agree(scan: &wide::LocalScan, shift: i64) -> bool {
+    scan.windows.iter().all(|peak| match *peak {
+        wide::LocalPeak::Weak => true,
+        wide::LocalPeak::Ambiguous => false,
+        wide::LocalPeak::Decided(local, _) => local == shift,
+    })
+}
+
+fn held_in_sync(
+    own: &wide::LocalScan,
+    paired: &PairedRegion<'_>,
+    other: &impl Fn(&[lines::Block]) -> Option<wide::LocalScan>,
+) -> bool {
+    match own.peak {
+        wide::LocalPeak::Decided(0, _) => windows_agree(own, 0),
+        wide::LocalPeak::Weak if paired.gap == 0 && windows_agree(own, 0) => {
+            other(paired.companion).is_some_and(|scan| {
+                matches!(scan.peak, wide::LocalPeak::Decided(0, _)) && windows_agree(&scan, 0)
+            })
+        }
+        _ => false,
+    }
+}
+
+struct MixedRegions<'a> {
+    before: Option<&'a [lines::Block]>,
+    opening: &'a [lines::Block],
+    dialogue: &'a [lines::Block],
+    suffix: Option<&'a [lines::Block]>,
+}
+
+fn mixed_regions<'a>(
+    full: &[Event],
+    blocks: &'a [lines::Block],
+    matches: &[Match],
+) -> Option<MixedRegions<'a>> {
+    let shared: Vec<bool> = blocks
+        .iter()
+        .map(|block| shared_block(full, block, matches))
+        .collect::<Option<_>>()?;
+    let mut at = 0;
+    let runs: Vec<_> = shared
+        .chunk_by(|a, b| a == b)
+        .map(|run| {
+            let range = at..at + run.len();
+            at = range.end;
+            (run[0], &blocks[range])
+        })
+        .collect();
+    let (before, runs) = match runs.as_slice() {
+        [(false, first), rest @ ..] => (Some(*first), rest),
+        rest => (None, rest),
+    };
+    let (opening, dialogue, suffix) = match runs {
+        [(true, opening), (false, dialogue), (true, suffix)] => {
+            (*opening, *dialogue, Some(*suffix))
+        }
+        [(true, opening), (false, dialogue)] => (*opening, *dialogue, None),
+        _ => return None,
+    };
+    Some(MixedRegions {
+        before,
+        opening,
+        dialogue,
+        suffix,
+    })
+}
+
+/// Repeat the regional decisions for the provisional companion with complete fitted-grid evidence.
+pub(super) fn confirm_mixed(
+    video: &Video,
+    candidate: &MixedCandidate,
+    full: &[Event],
+    companion: &[Event],
+    local: impl Fn(&[lines::Block]) -> Option<wide::LocalScan>,
+    other: impl Fn(&[lines::Block]) -> Option<wide::LocalScan>,
+) -> Option<wide::LocalScan> {
+    let (confirmed, dialogue) = mixed_with(
+        video,
+        full,
+        &lines::blocks(full),
+        candidate.source,
+        companion,
+        local,
+        other,
+    )?;
+    (&confirmed == candidate).then_some(dialogue)
+}
+
+fn mixed_with(
+    video: &Video,
+    full: &[Event],
+    blocks: &[lines::Block],
+    source: usize,
+    companion: &[Event],
+    local: impl Fn(&[lines::Block]) -> Option<wide::LocalScan>,
+    other: impl Fn(&[lines::Block]) -> Option<wide::LocalScan>,
+) -> Option<(MixedCandidate, wide::LocalScan)> {
+    let matches = strict_twins(video, full, companion);
+    let MixedRegions {
+        before,
+        opening,
+        dialogue,
+        suffix,
+    } = mixed_regions(full, blocks, &matches)?;
+    let companion_blocks = lines::blocks(companion);
+    let pair = |region| paired_region(video, full, region, &matches, companion, &companion_blocks);
+    let opening_pair = pair(opening)?;
+    let opening_scan = local(opening)?;
+    let dialogue_scan = local(dialogue)?;
+    let (dialogue_frames, _) = dialogue_scan.peak.decision()?;
+    let suffix_pair = if let Some(suffix) = suffix {
+        let paired = pair(suffix)?;
+        if !held_in_sync(&local(suffix)?, &paired, &other) {
+            return None;
+        }
+        Some(paired)
+    } else {
+        None
+    };
+
+    let split = if let Some(suffix) = suffix.filter(|_| {
+        before.is_none()
+            && (1..=MAX_OFFSET).contains(&dialogue_frames)
+            && held_in_sync(&opening_scan, &opening_pair, &other)
+    }) {
+        let (first, second) = dialogue.split_at(dialogue.len() / 2);
+        let agrees = |region| {
+            local(region)
+                .and_then(|scan| scan.peak.decision())
+                .is_some_and(|(s, _)| s == dialogue_frames)
+        };
+        if !agrees(first) || !agrees(second) || !windows_agree(&dialogue_scan, dialogue_frames) {
+            return None;
+        }
+        dialogue_split(full.len(), [opening, dialogue, suffix], dialogue_frames)
+    } else {
+        let (opening_frames, opening_hits) = opening_scan.peak.decision()?;
+        let opening = hull(opening);
+        if opening_hits < 2 * super::MIN_AT_OFFSET
+            || opening_frames.abs() <= MAX_OFFSET
+            || opening_frames.abs_diff(dialogue_frames) <= MAX_OFFSET.unsigned_abs()
+            || i128::from(opening.1) - i128::from(opening.0) >= i128::from(super::WINDOW_MS)
+            || !windows_agree(&opening_scan, opening_frames)
+            || !windows_agree(&dialogue_scan, dialogue_frames)
+        {
+            return None;
+        }
+        if let Some(region) = before {
+            let scan = local(region)?;
+            if scan.peak.decision()?.0 != dialogue_frames || !windows_agree(&scan, dialogue_frames)
+            {
+                return None;
+            }
+        }
+        let companion_scan = other(opening_pair.companion)?;
+        let (other_frames, _) = companion_scan.peak.decision()?;
+        if opening_frames != other_frames + opening_pair.gap
+            || !windows_agree(&companion_scan, other_frames)
+        {
+            return None;
+        }
+        MixedSplit::FarOpening {
+            opening,
+            dialogue: hull(dialogue),
+            suffix_start: suffix.map(|blocks| hull(blocks).0),
+            opening_frames,
+            dialogue_frames,
+        }
+    };
+
+    let mut matched_gaps = opening_pair.pairs;
+    if let Some(paired) = suffix_pair {
+        matched_gaps.extend(paired.pairs);
+    }
+    Some((
+        MixedCandidate {
+            source,
+            matched_gaps,
+            split,
+        },
+        dialogue_scan,
+    ))
+}
+
+fn dialogue_split(events: usize, regions: [&[lines::Block]; 3], frames: i64) -> MixedSplit {
+    let mut each = vec![None; events];
+    for (k, region) in regions.into_iter().enumerate() {
+        for &i in region.iter().flat_map(|b| &b.events) {
+            each[i] = Some(k);
+        }
+    }
+    let mut stretches = regions.map(|region| {
+        let (from, to) = hull(region);
+        Stretch {
+            from_ms: Some(from),
+            to_ms: Some(to),
+            frames: 0,
+        }
+    });
+    stretches[0].from_ms = None;
+    stretches[1].frames = frames;
+    MixedSplit::Dialogue { stretches, each }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +770,567 @@ mod tests {
                 event(&format!("Sign {i}"), start, start + 3000)
             })
             .collect()
+    }
+
+    const MIXED_FRAME_NS: u64 = 40_000_000;
+
+    fn mixed_cuts() -> Vec<i64> {
+        synthetic::cuts(160)
+            .into_iter()
+            .map(|f| f * 4 / 5)
+            .collect()
+    }
+
+    fn mixed_video(frames: &[i64]) -> Video {
+        Video::new(
+            MIXED_FRAME_NS,
+            frames.iter().copied().map(mixed_ns).collect(),
+        )
+    }
+
+    fn mixed_ns(frame: i64) -> u64 {
+        u64::try_from(frame).unwrap() * MIXED_FRAME_NS
+    }
+
+    fn mixed_region(name: &str, frames: &[i64], late: i64) -> Vec<Event> {
+        let (pairs, []) = frames.as_chunks::<2>() else {
+            panic!("fixture needs a cut at both endpoints");
+        };
+        pairs
+            .iter()
+            .map(|&[from, to]| {
+                synthetic::event(
+                    name,
+                    (from + late) * 40,
+                    (to + late) * 40,
+                    &format!("{name} {from}"),
+                )
+            })
+            .collect()
+    }
+
+    fn mixed_action(
+        cuts: &[i64],
+        prefix: &[Event],
+        other_prefix: &[Event],
+    ) -> (Vec<Event>, Vec<Event>) {
+        let dialogue = mixed_region("Dialogue", &cuts[22..70], 2);
+        let suffix = mixed_region("Suffix", &cuts[71..81], 0);
+        (
+            [prefix, &dialogue, &suffix].concat(),
+            [other_prefix, &suffix].concat(),
+        )
+    }
+
+    fn mixed_legacy(
+        video: &Video,
+        full: &[Event],
+        other: &[Event],
+    ) -> (Analysis, Analysis, Option<Lines>) {
+        let a = analyse(video, full);
+        let b = analyse(video, other);
+        let legacy = lines_of(video, &[(3, full, &a), (5, other, &b)]).remove(0);
+        (a, b, legacy)
+    }
+
+    fn mixed_conflict(
+        video: &Video,
+        full: &[Event],
+        other: &[Event],
+        own: i64,
+        says: i64,
+    ) -> Option<MixedCandidate> {
+        let (a, b, legacy) = mixed_legacy(video, full, other);
+        assert_eq!(a.verdict, super::super::whole(own), "{a:?}");
+        assert_eq!(b.verdict, Verdict::InSync, "{b:?}");
+        assert_eq!(
+            legacy,
+            Some(Lines::Disagrees {
+                source: 5,
+                says: super::super::whole(says),
+            })
+        );
+        mixed_candidate(video, &[(3, full, &a), (5, other, &b)], 0, legacy.as_ref())
+    }
+
+    #[test]
+    fn mixed_dialogue_is_local_even_within_one_window() {
+        let cuts = mixed_cuts();
+        let video = mixed_video(&cuts);
+        assert!(video.judged && video.forced_gaps.is_empty());
+        let prefix = mixed_region("Prefix", &cuts[..12], 0);
+        let (full, other) = mixed_action(&cuts, &prefix, &prefix);
+        // The paired prefix can also be held when only the companion has cut-timed lines there.
+        let mut weak = mixed_region("Prefix", &cuts[..12], 0);
+        for (pad, e) in (11..).zip(&mut weak) {
+            e.start_ms -= pad * 40;
+            e.end_ms += (pad + 1) * 40;
+        }
+        let other_prefix = [&weak[..], &mixed_region("Companion only", &cuts[..12], 0)].concat();
+        let (weak_full, weak_other) = mixed_action(&cuts, &weak, &other_prefix);
+        assert_eq!(wide::local_scan(&video, &weak).peak, wide::LocalPeak::Weak);
+        assert_eq!(
+            wide::local_scan(&video, &other_prefix).peak,
+            wide::LocalPeak::Decided(0, 12)
+        );
+
+        let cases = [(full, other), (weak_full, weak_other)].map(|(full, other)| {
+            assert!(full.iter().all(|e| (0..180_000).contains(&e.end_ms)));
+            let result = mixed_conflict(&video, &full, &other, 2, 0);
+            (full, result)
+        });
+        for (full, result) in cases {
+            let result = result.expect("local dialogue should resolve the legacy disagreement");
+            assert_eq!(result.source, 5);
+            let MixedSplit::Dialogue { stretches, each } = result.split else {
+                panic!("{result:?}");
+            };
+            assert_eq!(stretches.map(|s| s.frames), [0, 2, 0]);
+            assert_eq!(
+                stretches.map(|s| s.from_ms),
+                [None, Some(cuts[22] * 40 + 80), Some(cuts[71] * 40)]
+            );
+            assert_eq!(
+                stretches.map(|s| s.to_ms),
+                [
+                    Some(full[5].end_ms),
+                    Some(cuts[69] * 40 + 80),
+                    Some(cuts[80] * 40)
+                ]
+            );
+            assert_eq!(
+                each,
+                [vec![Some(0); 6], vec![Some(1); 24], vec![Some(2); 5]].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_far_openings_are_local_diagnostics() {
+        let cuts = mixed_cuts();
+        let video = mixed_video(&cuts);
+        assert!(video.judged && video.forced_gaps.is_empty());
+        let cases = [(-7, -2, 0), (-5, -1, 10), (-6, -1, 0)].map(|(opening, dialogue, before)| {
+            let on = mixed_region("Opening", &cuts[before..before + 20], 0);
+            let early = mixed_region("Opening", &cuts[before..before + 20], opening);
+            let pre = mixed_region("Pre-dialogue", &cuts[..before], dialogue);
+            let post = mixed_region("Dialogue", &cuts[before + 21..before + 65], dialogue);
+            let full = [&pre[..], &early, &post].concat();
+            assert!(full.iter().all(|e| (0..180_000).contains(&e.end_ms)));
+            (
+                mixed_conflict(&video, &full, &on, dialogue, opening),
+                MixedSplit::FarOpening {
+                    opening: (early[0].start_ms, early.last().unwrap().end_ms),
+                    dialogue: (post[0].start_ms, post.last().unwrap().end_ms),
+                    suffix_start: None,
+                    opening_frames: opening,
+                    dialogue_frames: dialogue,
+                },
+                (0..10)
+                    .map(|i| (before / 2 + i, i, opening))
+                    .collect::<Vec<_>>(),
+            )
+        });
+
+        let on = mixed_region("Opening", &cuts[..22], 0);
+        let early = mixed_region("Opening", &cuts[..22], -7);
+        let dialogue = mixed_region("Dialogue", &cuts[24..48], -2);
+        let full = [&early[..], &dialogue].concat();
+        let (a, b, legacy) = mixed_legacy(&video, &full, &on);
+        let Some(Lines::Follows(follow)) = &legacy else {
+            panic!("{a:?} {b:?} {legacy:?}");
+        };
+        assert_eq!(follow.verdict, Verdict::Shifted(-7));
+        assert_eq!(
+            mixed_candidate(&video, &[(3, &full, &a), (5, &on, &b)], 0, legacy.as_ref()),
+            None
+        );
+        for (result, split, gaps) in cases {
+            let result =
+                result.expect("the local far opening should explain the legacy disagreement");
+            assert_eq!(result.split, split);
+            assert_eq!(result.matched_gaps, gaps);
+        }
+    }
+
+    fn mixed_abstains(video: &Video, full: &[Event], other: &[Event], case: &str) {
+        let (a, b, legacy) = mixed_legacy(video, full, other);
+        assert_eq!(a.verdict, Verdict::Shifted(2), "{case}: {a:?}");
+        assert_eq!(b.verdict, Verdict::InSync, "{case}: {b:?}");
+        assert_eq!(
+            legacy,
+            Some(Lines::Disagrees {
+                source: 5,
+                says: Verdict::InSync
+            }),
+            "{case}"
+        );
+        assert_eq!(
+            mixed_candidate(video, &[(3, full, &a), (5, other, &b)], 0, legacy.as_ref()),
+            None,
+            "{case}"
+        );
+    }
+
+    #[test]
+    fn mixed_needs_one_to_one_matches_and_picture_evidence() {
+        let cuts = mixed_cuts();
+        let video = mixed_video(&cuts);
+        let prefix = mixed_region("Prefix", &[&cuts[..10], &cuts[18..20]].concat(), 0);
+        let (full, other) = mixed_action(&cuts, &prefix, &prefix);
+
+        let mut one_way = full.clone();
+        one_way.push(full[0].clone());
+        assert_eq!(twins(&video, &one_way, &other)[0], Some(0));
+        assert_eq!(twins(&video, &other, &one_way)[0], None);
+        mixed_abstains(&video, &one_way, &other, "one-way twin");
+
+        let mut namesakes = other.clone();
+        let repeat = &prefix[5];
+        namesakes.push(Event {
+            start_ms: full[6].start_ms,
+            end_ms: full[6].start_ms + 40,
+            ..repeat.clone()
+        });
+        assert_eq!(twins(&video, &full, &namesakes)[5], Some(5));
+        assert!((namesakes.last().unwrap().start_ms - repeat.start_ms) <= wide::REACH_MS);
+        mixed_abstains(&video, &full, &namesakes, "repeat beyond the near bound");
+
+        let mut touching = full.clone();
+        touching[5].end_ms = touching[6].start_ms;
+        let mut touched = other.clone();
+        touched[5].end_ms = touching[6].start_ms;
+        mixed_abstains(&video, &touching, &touched, "touching dialogue and shared");
+
+        let mut straddling = other.clone();
+        straddling.push(synthetic::event(
+            "Companion only",
+            prefix[0].start_ms - 40,
+            prefix[0].start_ms + 40,
+            "Crosses the matched hull",
+        ));
+        mixed_abstains(
+            &video,
+            &full,
+            &straddling,
+            "companion block straddles its hull",
+        );
+
+        let mut mixed_gaps = other.clone();
+        mixed_gaps[0].end_ms += 40;
+        mixed_abstains(
+            &video,
+            &full,
+            &mixed_gaps,
+            "different gaps within one region",
+        );
+
+        let beat: Vec<_> = (0..6)
+            .map(|i| {
+                let start = 11_000 + 2_380 * i;
+                synthetic::event("Beat", start, start + 810, &format!("Beat {i}"))
+            })
+            .collect();
+        assert_eq!(wide::local_scan(&video, &beat).peak, wide::LocalPeak::Weak);
+        let (beat_full, beat_other) = mixed_action(&cuts, &beat, &beat);
+        mixed_abstains(
+            &video,
+            &beat_full,
+            &beat_other,
+            "a song sharing no cut proof",
+        );
+
+        let competing = [
+            mixed_region("Prefix", &cuts[..10], 0),
+            mixed_region("Prefix", &cuts[10..20], 1),
+        ]
+        .concat();
+        assert_eq!(
+            wide::local_scan(&video, &competing).peak,
+            wide::LocalPeak::Ambiguous
+        );
+        let (ambiguous_full, ambiguous_other) = mixed_action(&cuts, &competing, &competing);
+        mixed_abstains(
+            &video,
+            &ambiguous_full,
+            &ambiguous_other,
+            "comparable adjacent peaks",
+        );
+
+        let mut crowded: Vec<_> = (0..10)
+            .map(|i| {
+                let ms = cuts[2] * 40 - i;
+                let mut e = synthetic::event("Layered", ms, ms + 640, &format!("Layered {i}"));
+                e.layer = i.to_string();
+                e
+            })
+            .collect();
+        assert_eq!(wide::scan(&video, &crowded).hits.get(&0), Some(&10));
+        assert_eq!(
+            wide::local_scan(&video, &crowded).peak,
+            wide::LocalPeak::Weak
+        );
+        crowded.extend(beat);
+        let (crowded_full, crowded_other) = mixed_action(&cuts, &crowded, &crowded);
+        mixed_abstains(
+            &video,
+            &crowded_full,
+            &crowded_other,
+            "layered votes on one cut",
+        );
+    }
+
+    #[test]
+    fn mixed_companions_must_agree_on_the_scope() {
+        let cuts = mixed_cuts();
+        let video = mixed_video(&cuts);
+        let prefix = mixed_region("Prefix", &cuts[..12], 0);
+        let (mut full, other) = mixed_action(&cuts, &prefix, &prefix);
+        let boundary = synthetic::event(
+            "Boundary",
+            cuts[15] * 40 + 500,
+            cuts[15] * 40 + 800,
+            "A sign",
+        );
+        full.push(boundary.clone());
+        let mut more = other.clone();
+        more.push(boundary);
+        let a = analyse(&video, &full);
+        let b = analyse(&video, &other);
+        let c = analyse(&video, &more);
+        assert_eq!(a.verdict, Verdict::Shifted(2));
+        assert_eq!(b.verdict, Verdict::InSync);
+        assert_eq!(c.verdict, Verdict::InSync);
+        let full = (3, full.as_slice(), &a);
+        let other = (5, other.as_slice(), &b);
+        let more = (7, more.as_slice(), &c);
+        let candidate = |tracks: &[(usize, &[Event], &Analysis)], source| {
+            let legacy = &lines_of(&video, tracks)[0];
+            assert_eq!(
+                *legacy,
+                Some(Lines::Disagrees {
+                    source,
+                    says: Verdict::InSync
+                })
+            );
+            mixed_candidate(&video, tracks, 0, legacy.as_ref())
+        };
+        let twin = candidate(&[full, other, (2, other.1, &b)], 2)
+            .expect("equivalent evidence should keep the candidate");
+        assert_eq!(twin.source, 2);
+        let distinct = candidate(&[full, more], 7)
+            .expect("the boundary line can instead be held with its twin");
+        assert_ne!(twin.split, distinct.split);
+        assert_eq!(candidate(&[full, other, more], 7), None);
+
+        // A stronger, concordant companion removes the legacy conflict even though the
+        // same regional evidence is still available from the other track.
+        let tracks = [full, other, (1, full.1, &a)];
+        let legacy = &lines_of(&video, &tracks)[0];
+        assert_eq!(*legacy, None);
+        assert_eq!(mixed_candidate(&video, &tracks, 0, legacy.as_ref()), None);
+    }
+
+    #[test]
+    fn mixed_action_vetoes_a_contrary_window_even_when_its_style_is_diffuse_elsewhere() {
+        let cuts = mixed_cuts();
+        let second: Vec<_> = cuts.iter().map(|&f| f + 4500).collect();
+        let third: Vec<_> = cuts.iter().map(|&f| f + 9000).collect();
+        let video = mixed_video(&[&cuts[..81], &second[..81], &third[..81]].concat());
+        assert!(video.judged && video.forced_gaps.is_empty());
+        let prefix = mixed_region("Prefix", &cuts[..12], 0);
+        let suffix = mixed_region("Suffix", &third[71..81], 0);
+        let other = [&prefix[..], &suffix].concat();
+        let late = [
+            mixed_region("Late", &cuts[22..70], 2),
+            mixed_region("Late", &third[22..70], 2),
+        ]
+        .concat();
+        let mut diffuse = [
+            mixed_region("Other dialogue", &cuts[22..70], 0),
+            mixed_region("Other dialogue", &third[22..70], 0),
+        ]
+        .concat();
+        for (late, event) in (-3..=3).cycle().zip(&mut diffuse) {
+            event.start_ms += late * 40;
+            event.end_ms += late * 40;
+        }
+        let contrary = mixed_region("Other dialogue", &second[22..34], 1);
+        assert!(
+            wide::scan(&video, &[&diffuse[..], &contrary].concat())
+                .hits
+                .is_empty(),
+            "the conflicting style should be filtered out of the regional total"
+        );
+        assert_eq!(
+            wide::local_scan(&video, &contrary).peak,
+            wide::LocalPeak::Decided(1, 12)
+        );
+        let dialogue = [&late[..], &diffuse, &contrary].concat();
+        let blocks = lines::blocks(&dialogue);
+        let (first, second) = blocks.split_at(blocks.len() / 2);
+        for region in [&blocks[..], first, second] {
+            assert!(matches!(
+                wide::local_scan(&video, region_events(&dialogue, region)).peak,
+                wide::LocalPeak::Decided(2, _)
+            ));
+        }
+        let control = [&prefix[..], &late, &diffuse, &suffix].concat();
+        assert!(mixed_conflict(&video, &control, &other, 2, 0).is_some());
+        let full = [&prefix[..], &dialogue, &suffix].concat();
+        mixed_abstains(&video, &full, &other, "locally contrary window");
+    }
+
+    #[test]
+    fn mixed_window_pools_sparse_votes_from_regionally_timed_styles() {
+        let cuts = mixed_cuts();
+        let second: Vec<_> = cuts.iter().map(|&f| f + 4500).collect();
+        let video = mixed_video(&[&cuts[..61], &second[..61]].concat());
+        assert!(video.judged && video.forced_gaps.is_empty());
+        let first_style = [
+            mixed_region("A", &cuts[..12], 2),
+            mixed_region("A", &second[..6], 1),
+        ]
+        .concat();
+        let second_style = [
+            mixed_region("B", &cuts[12..24], 2),
+            mixed_region("B", &second[6..12], 1),
+        ]
+        .concat();
+        for style in [&first_style, &second_style] {
+            assert_eq!(
+                wide::local_scan(&video, style).peak,
+                wide::LocalPeak::Decided(2, 12)
+            );
+            assert_eq!(
+                wide::local_scan(&video, &style[6..]).peak,
+                wide::LocalPeak::Weak
+            );
+        }
+        let pooled = wide::local_scan(&video, first_style.iter().chain(&second_style));
+        assert_eq!(pooled.peak, wide::LocalPeak::Decided(2, 24));
+        assert_eq!(
+            pooled.windows,
+            [
+                wide::LocalPeak::Decided(2, 24),
+                wide::LocalPeak::Decided(1, 12)
+            ]
+        );
+        let duplicates = mixed_region("B", &second[..6], 1);
+        let overlapping = wide::local_scan(
+            &video,
+            first_style
+                .iter()
+                .chain(&second_style[..6])
+                .chain(&duplicates),
+        );
+        assert_eq!(
+            overlapping.windows,
+            [wide::LocalPeak::Decided(2, 24), wide::LocalPeak::Weak]
+        );
+    }
+
+    #[test]
+    fn mixed_rejects_a_namesake_within_its_own_members_reach() {
+        let cuts = mixed_cuts();
+        let video = mixed_video(&cuts);
+        let on = mixed_region("Opening", &cuts[10..30], 0);
+        let early = mixed_region("Opening", &cuts[10..30], -5);
+        let pre = mixed_region("Pre-dialogue", &cuts[..10], -1);
+        let post = mixed_region("Dialogue", &cuts[31..75], -1);
+        let start = early[0].start_ms - 9920;
+        let ordinary = synthetic::event("Opening", start, start + 40, "Ordinary repeat");
+        let extra = Event {
+            start_ms: start - 80,
+            end_ms: start - 40,
+            ..ordinary.clone()
+        };
+        let mut full = [&pre[..], &early, &post, &[extra, ordinary]].concat();
+        assert!(mixed_conflict(&video, &full, &on, -1, -5).is_some());
+        let index = full.len() - 1;
+        full[index].raw.clone_from(&early[0].raw);
+        full[index].text.clone_from(&early[0].text);
+        let legacy_twins = twins(&video, &full, &on);
+        assert_eq!(legacy_twins[pre.len()], Some(0));
+        assert_eq!(legacy_twins[index], None);
+        let (a, b, legacy) = mixed_legacy(&video, &full, &on);
+        assert_eq!(a.verdict, Verdict::Shifted(-1));
+        assert_eq!(b.verdict, Verdict::InSync);
+        assert_eq!(
+            legacy,
+            Some(Lines::Disagrees {
+                source: 5,
+                says: Verdict::Shifted(-5)
+            })
+        );
+        assert!(
+            mixed_candidate(&video, &[(3, &full, &a), (5, &on, &b)], 0, legacy.as_ref()).is_none(),
+            "a shared pair with a nearby namesake cannot anchor a split"
+        );
+        let strict = strict_twins(&video, &full, &on);
+        assert!(strict[pre.len()] == Match::Ambiguous && strict[index] == Match::Ambiguous);
+        assert!(strict[index - 1] == Match::Unmatched);
+    }
+
+    #[test]
+    fn mixed_ignores_forced_keyframes_and_existing_own_fixes() {
+        let cuts = mixed_cuts();
+        let frames = synthetic::keyframes(&cuts, 26, &[24]);
+        let video = mixed_video(&frames);
+        assert!(video.forced_gaps.contains(&26), "{:?}", video.forced_gaps);
+        let forced: Vec<_> = frames
+            .into_iter()
+            .filter(|&f| {
+                f < cuts[15]
+                    && cuts.binary_search(&f).is_err()
+                    && video.cuts_ns.binary_search(&mixed_ns(f)).is_err()
+            })
+            .take(10)
+            .collect();
+        let alias = mixed_region("Forced", &forced, 0);
+        let all = Video::all_cuts(MIXED_FRAME_NS, video.keyframes_ns.clone());
+        assert_eq!(wide::scan(&all, &alias).hits.get(&0), Some(&10));
+        assert!(
+            wide::scan(&video, &alias)
+                .hits
+                .get(&0)
+                .copied()
+                .unwrap_or(0)
+                < 10
+        );
+        let (full, other) = mixed_action(&cuts, &alias, &alias);
+        mixed_abstains(&video, &full, &other, "forced-cut alias");
+
+        let video = mixed_video(&cuts);
+        let on = mixed_region("Signs", &cuts[..20], 0);
+        for (events, partial) in [
+            (mixed_region("Signs", &cuts[..20], 2), false),
+            (
+                [
+                    mixed_region("Signs", &cuts[..20], 2),
+                    mixed_region("Late dialogue", &cuts[90..130], 1),
+                ]
+                .concat(),
+                true,
+            ),
+        ] {
+            let (a, b, legacy) = mixed_legacy(&video, &events, &on);
+            if partial {
+                assert!(matches!(a.verdict, Verdict::Partial(_)), "{a:?}");
+            } else {
+                assert_eq!(a.verdict, Verdict::Shifted(2));
+            }
+            assert_eq!(legacy, None);
+            assert_eq!(
+                mixed_candidate(
+                    &video,
+                    &[(3, &events, &a), (5, &on, &b)],
+                    0,
+                    legacy.as_ref()
+                ),
+                None
+            );
+        }
     }
 
     #[test]

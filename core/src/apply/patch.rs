@@ -93,6 +93,8 @@ pub enum Timing<'a> {
     /// moves could be at either time, where a sign set frame by frame has another copy of it, so
     /// is left for a hand fix; one on a line it does not move is where the scan found it.
     Unsure(&'a TimingFix),
+    /// This track's complete timing scope could not be verified.
+    Recheck,
 }
 
 /// What the fixes do to one track's blocks.
@@ -157,6 +159,8 @@ pub struct Plan {
     pub edits: BTreeMap<usize, Edits>,
     /// The karaoke rows re-spaced, in fix order.
     pub rows: Vec<KaraokeRow>,
+    /// Already-moved tracks proved after undoing approved wording in the proof input only.
+    pub(super) layout_retry_tracks: BTreeSet<usize>,
 }
 
 /// `blocks` as `edits` leaves them: payloads replaced, blocks left out, new blocks beside the ones
@@ -478,6 +482,7 @@ fn occurrence<'e>(
             Err(_) => return unknown(),
         },
         Timing::Unsure(t) if shift::moves(t, o.start_ms, o.end_ms) => return unknown(),
+        Timing::Recheck => return Err(shift::RECHECK.into()),
         Timing::AsScanned | Timing::Unsure(_) => recorded,
     };
     Ok(at(start, end))
@@ -649,6 +654,57 @@ fn layout_candidates<'a>(
         }
     }
     Ok(LayoutCandidates(candidates))
+}
+
+/// Recover the old payloads only for complete, exact approvals at the proposed placement.
+pub(super) fn undo_layouts_for_proof(
+    tracks: &[Track],
+    fixes: &[Fix],
+    track: &Track,
+) -> Option<(Vec<Block>, BTreeSet<u64>)> {
+    let mut layouts = fixes
+        .iter()
+        .filter_map(|fix| {
+            let layout = fix.layout?;
+            layout
+                .events
+                .iter()
+                .any(|event| event.occurrence.track == track.id)
+                .then_some((fix.finding, layout))
+        })
+        .peekable();
+    layouts.peek()?;
+    let events = track_events(tracks);
+    let mut undo = BTreeMap::new();
+    let mut findings = BTreeSet::new();
+    for (finding, layout) in layouts {
+        let candidates = layout_slots(tracks, &events, finding)
+            .and_then(|slots| layout_candidates(&slots, finding, layout));
+        let Ok(candidates) = candidates else { continue };
+        if !candidates.matches(layout, |event| &event.result) {
+            continue;
+        }
+        for event in layout
+            .events
+            .iter()
+            .filter(|event| event.occurrence.track == track.id)
+        {
+            let &(index, read_order) = &candidates.0[&(event.occurrence, event.result.as_str())];
+            let payload = [read_order.as_bytes(), event.source.as_bytes()].concat();
+            if undo.insert(index, payload).is_some() {
+                return None;
+            }
+        }
+        findings.insert(finding.id);
+    }
+    if undo.is_empty() {
+        return None;
+    }
+    let mut blocks = track.blocks.to_vec();
+    for (index, payload) in undo {
+        blocks[index].payload = payload;
+    }
+    Some((blocks, findings))
 }
 
 /// Block `i` of `track` (an ordinary line reading `original`) with the change to `fixed` made in
@@ -1481,6 +1537,7 @@ mod tests {
                 frame_ms: None,
             }],
             unshifted: vec![],
+            scope: None,
             basis: Basis::Cuts {
                 times: 2,
                 agreeing: 0,
@@ -1578,6 +1635,7 @@ mod tests {
                 frame_ms: None,
             }],
             unshifted: vec![],
+            scope: None,
             basis: Basis::Cuts {
                 times: 2,
                 agreeing: 0,
@@ -1672,6 +1730,7 @@ mod tests {
                 frame_ms: None,
             }],
             unshifted: vec![],
+            scope: None,
             basis: Basis::Cuts {
                 times: 2,
                 agreeing: 0,
@@ -2762,6 +2821,7 @@ mod tests {
             frame_ns: 41_708_333,
             stretches: vec![],
             unshifted: vec![],
+            scope: None,
             basis: Basis::Cuts {
                 times: 0,
                 agreeing: 0,

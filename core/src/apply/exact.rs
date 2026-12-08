@@ -122,10 +122,28 @@ pub fn writable(
     moved: &BTreeMap<usize, (i64, Option<u64>)>,
     file: Result<(), Unwritable>,
 ) -> Result<Early, Unwritable> {
+    let default = verify::as_remuxed(track.default_duration, remux::SCALE);
+    writable_with_default(track, moved, file, default)
+}
+
+pub(super) fn writable_guarded(
+    track: &patch::Track,
+    moved: &BTreeMap<usize, (i64, Option<u64>)>,
+    file: Result<(), Unwritable>,
+) -> Result<Early, Unwritable> {
+    // A guarded destination must retain the effective duration in its scope on the next read.
+    writable_with_default(track, moved, file, track.default_duration.map(i128::from))
+}
+
+fn writable_with_default(
+    track: &patch::Track,
+    moved: &BTreeMap<usize, (i64, Option<u64>)>,
+    file: Result<(), Unwritable>,
+    default: Option<i128>,
+) -> Result<Early, Unwritable> {
     if !utf8(track.header) {
         return Err(Unwritable::HeaderNotUtf8 { track: track.id });
     }
-    let default = verify::as_remuxed(track.default_duration, remux::SCALE);
     // At the times a timing fix moves them to, as they are written.
     let blocks: Cow<[Block]> = if moved.is_empty() {
         Cow::Borrowed(track.blocks)
@@ -182,16 +200,12 @@ pub fn rewritten(track: &mkv::Track) -> bool {
 
 /// Lavf can omit BlockDuration on zero-length ASS events. A remux can give those events a
 /// positive duration or drop them, so plan against explicit zeroes in the original.
-pub(super) fn preserve_lavf_ass_zeroes(
+pub(crate) fn preserve_lavf_ass_zeroes(
     writing_app: Option<&str>,
     track: &mkv::Track,
     blocks: &mut [Block],
 ) -> bool {
-    if !writing_app.is_some_and(|app| app.starts_with("Lavf"))
-        || track.kind != mkv::TRACK_TYPE_SUBTITLE
-        || Kind::of(track) != Some(Kind::Ass)
-        || track.default_duration.is_some()
-    {
+    if !lavf_ass_zeroes(writing_app, track) {
         return false;
     }
     let mut changed = false;
@@ -200,6 +214,13 @@ pub(super) fn preserve_lavf_ass_zeroes(
         changed = true;
     }
     changed
+}
+
+pub(super) fn lavf_ass_zeroes(writing_app: Option<&str>, track: &mkv::Track) -> bool {
+    writing_app.is_some_and(|app| app.starts_with("Lavf"))
+        && track.kind == mkv::TRACK_TYPE_SUBTITLE
+        && Kind::of(track) == Some(Kind::Ass)
+        && track.default_duration.is_none()
 }
 
 /// Whether a file's tracks, with their blocks, can be remuxed as they are: a line that is not

@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 
 use super::patch::{Outcome, Track};
-use crate::store::{Finding, FixStretch, LineRef, Run, State, TimingFix};
+use crate::blocks::Block;
+use crate::store::{Finding, FixStretch, LineRef, Run, ScopeEvent, State, TimingFix, TimingScope};
 use crate::subs::{self, Kind};
 use crate::text;
 use crate::timing::{Video, lines};
@@ -174,6 +175,24 @@ impl Grid<'_> {
             last += 1;
         }
         [first, last]
+    }
+
+    /// The rendered frame, when neither the allowed phases nor a stored-time tie changes it.
+    pub(crate) fn certain_frame_of(&self, x: i128) -> Option<i128> {
+        let [first, last] = self.frame_bounds(x);
+        (first == last).then_some(first)
+    }
+
+    fn frame_bounds(&self, x: i128) -> [i128; 2] {
+        let late = Grid {
+            phase: self.lo.max(self.hi - 1),
+            ..*self
+        };
+        let early = Grid {
+            phase: self.lo,
+            ..*self
+        };
+        [late.frames_of(x)[0], early.frames_of(x)[1]]
     }
 
     /// `x` moved `frames` frames earlier (later when negative), to the same place in its new
@@ -472,6 +491,9 @@ fn ends(
 /// Where `fix`'s lines are on `track` with no frame grid to shift their times by: where the scan
 /// found them, or not to be told.
 pub fn lines_without_grid(fix: &TimingFix, track: &Track) -> Lines {
+    if fix.scope.is_some() {
+        return Lines::Unsure;
+    }
     let lines: Vec<(String, i64, i64)> = (0..track.blocks.len()).map(|i| line(track, i)).collect();
     let keys: Vec<(&str, i64, i64)> = lines
         .iter()
@@ -528,6 +550,356 @@ fn stretches<'f>(
 /// stretch's frames, so one a frame after a keyframe lands on it, or the fix is left for a hand
 /// fix.
 pub fn plan(fix: &TimingFix, track: &Track, grid: &Grid) -> Plan {
+    match &fix.scope {
+        Some(scope) => guarded_plan(fix, track, grid, scope).unwrap_or_else(recheck),
+        None => plan_shift(fix, track, grid),
+    }
+}
+
+pub(super) const RECHECK: &str = "timing scope changed or is unsafe; recheck timing";
+
+pub(super) fn recheck() -> Plan {
+    Plan {
+        outcome: Outcome::ByHand(RECHECK.into()),
+        times: Vec::new(),
+        lines: Lines::Unsure,
+        unsure: Vec::new(),
+    }
+}
+
+pub(crate) fn scope_bounds(
+    block: &Block,
+    scale: u64,
+    default_duration: Option<u64>,
+) -> Option<(i64, Option<i64>)> {
+    if scale == 0 || block.timestamp < 0 {
+        return None;
+    }
+    // Reject a duration that cannot fit even before adding it to the start.
+    if let Some(duration) = block.duration {
+        i64::try_from(duration.checked_mul(scale)?).ok()?;
+    }
+    let (start, duration) = super::verify::expected(block, scale, default_duration.map(i128::from));
+    Some((
+        i64::try_from(start).ok()?,
+        duration
+            .map(|d| i64::try_from(start + d))
+            .transpose()
+            .ok()?,
+    ))
+}
+
+pub(crate) fn scope_times(
+    block: &Block,
+    scale: u64,
+    default_duration: Option<u64>,
+) -> Option<(i64, i64)> {
+    let (start, end) = scope_bounds(block, scale, default_duration)?;
+    Some((start, end?))
+}
+
+pub(crate) fn scope_arithmetic_valid(
+    blocks: &[Block],
+    scale: u64,
+    default_duration: Option<u64>,
+) -> bool {
+    blocks
+        .iter()
+        .all(|block| scope_bounds(block, scale, default_duration).is_some())
+}
+
+pub(super) fn scope_times_valid(
+    blocks: &[Block],
+    scale: u64,
+    default_duration: Option<u64>,
+) -> bool {
+    blocks
+        .iter()
+        .all(|block| scope_times(block, scale, default_duration).is_some())
+}
+
+fn scope_rows(
+    blocks: &[Block],
+    kind: Kind,
+    scale: u64,
+    default_duration: Option<u64>,
+) -> Option<Vec<ScopeEvent>> {
+    blocks
+        .iter()
+        .map(|block| {
+            let payload = std::str::from_utf8(subs::c_bytes(&block.payload)).ok()?;
+            text::text_field(kind, payload)?;
+            let raw = match kind {
+                Kind::Srt => payload.replace('\r', ""),
+                Kind::Ass | Kind::Ssa => {
+                    subs::read_order(payload.as_bytes())?;
+                    text::raw(kind, payload).to_owned()
+                }
+            };
+            Some(ScopeEvent {
+                raw,
+                before_ns: scope_times(block, scale, default_duration)?,
+                after_ns: None,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn current_scope(
+    blocks: &[Block],
+    kind: Kind,
+    scale: u64,
+    default_duration: Option<u64>,
+) -> Option<TimingScope> {
+    Some(TimingScope {
+        events: scope_rows(blocks, kind, scale, default_duration)?,
+    })
+}
+
+pub(super) fn matches_destination(
+    scope: &TimingScope,
+    blocks: &[Block],
+    kind: Kind,
+    scale: u64,
+    default_duration: Option<u64>,
+) -> bool {
+    scope_rows(blocks, kind, scale, default_duration)
+        .is_some_and(|rows| snapshot(&rows, false) == snapshot(&scope.events, true))
+}
+
+fn snapshot(rows: &[ScopeEvent], moved: bool) -> Vec<(&str, (i64, i64))> {
+    let mut snapshot: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let time = if moved {
+                row.after_ns.unwrap_or(row.before_ns)
+            } else {
+                row.before_ns
+            };
+            (row.raw.as_str(), time)
+        })
+        .collect();
+    snapshot.sort_unstable();
+    snapshot
+}
+
+struct Dialogue<'a> {
+    middle: &'a FixStretch,
+    from: i64,
+    suffix: i64,
+}
+
+impl<'a> Dialogue<'a> {
+    fn of(fix: &'a TimingFix, id: usize) -> Option<Self> {
+        let [prefix, middle, suffix] = fix.stretches.as_slice() else {
+            return None;
+        };
+        let (from, end) = (middle.from_ms?, suffix.from_ms?);
+        (id == fix.track
+            && fix.unshifted.is_empty()
+            && [prefix.frames, middle.frames, suffix.frames] == [0, middle.frames, 0]
+            && (1..=3).contains(&middle.frames)
+            && prefix.from_ms.is_none()
+            && from >= 0
+            && from < end
+            && end <= i64::MAX / 1_000_000
+            && middle.first.is_some()
+            && middle.last.is_some())
+        .then_some(Self {
+            middle,
+            from,
+            suffix: end,
+        })
+    }
+
+    fn group(&self, start_ns: i64) -> usize {
+        let start = start_ns / 1_000_000;
+        usize::from(start >= self.from) + usize::from(start >= self.suffix)
+    }
+
+    fn safe(&self, rows: &[ScopeEvent], shifts: &Shifts, kind: Kind) -> bool {
+        let mut before = [None; 3];
+        let mut after = [None; 3];
+        for row in rows {
+            let group = self.group(row.before_ns.0);
+            let moved = row.after_ns.unwrap_or(row.before_ns);
+            if (group == 1) != row.after_ns.is_some()
+                || !hull(&mut before[group], row.before_ns)
+                || !hull(&mut after[group], moved)
+            {
+                return false;
+            }
+            if group == 1 {
+                let frame = |t| shifts.grid.certain_frame_of(i128::from(t));
+                let (s, e) = row.before_ns;
+                let [Some(first), Some(last)] = [frame(s), frame(e)] else {
+                    return false;
+                };
+                let frames = i128::from(self.middle.frames);
+                if (s < e && first >= last)
+                    || (s == e) != (moved.0 == moved.1)
+                    || frame(moved.0) != Some(first - frames)
+                    || frame(moved.1) != Some(last - frames)
+                    || [(s, moved.0), (e, moved.1)].into_iter().any(|(x, to)| {
+                        shifts.grid.moved_surely(
+                            i128::from(x),
+                            self.middle.frames,
+                            shifts.precision,
+                        ) != Some(i128::from(to))
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        let gaps = |hulls: [Option<(i64, i64)>; 3]| {
+            let [Some((_, a)), Some((b, c)), Some((d, _))] = hulls else {
+                return false;
+            };
+            [(a, b), (c, d)].into_iter().all(|(end, start)| {
+                end < start
+                    && shifts.grid.frame_bounds(i128::from(end))[1]
+                        < shifts.grid.frame_bounds(i128::from(start))[0]
+            })
+        };
+        let mut anchors = self.middle.first.iter().chain(&self.middle.last);
+        gaps(before)
+            && gaps(after)
+            && anchors.all(|anchor| {
+                shifts.stretch(anchor.start_ms, anchor.end_ms).is_some()
+                    && rows.iter().filter(|r| r.after_ns.is_some()).any(|r| {
+                        let (s, e) = r.before_ns;
+                        let start = s / 1_000_000;
+                        let end = start + (e - s) / 1_000_000;
+                        let raw = if kind == Kind::Srt {
+                            anchor.raw.replace('\r', "")
+                        } else {
+                            anchor.raw.clone()
+                        };
+                        (start, end, r.raw.as_str())
+                            == (anchor.start_ms, anchor.end_ms, raw.as_str())
+                    })
+            })
+    }
+}
+
+fn hull(hull: &mut Option<(i64, i64)>, (start, end): (i64, i64)) -> bool {
+    if start < 0 || end < start {
+        return false;
+    }
+    *hull = Some(hull.map_or((start, end), |(s, e)| (s.min(start), e.max(end))));
+    true
+}
+
+fn shifted_anchors(fix: &TimingFix, rows: &[ScopeEvent], kind: Kind, shifts: &Shifts) -> bool {
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let (s, e) = r.after_ns.unwrap_or(r.before_ns);
+            let start = s / 1_000_000;
+            key(kind, &r.raw, start, start + (e - s) / 1_000_000)
+        })
+        .collect();
+    let found = ends(fix, &keys, kind, Some(shifts));
+    !found.is_empty() && found.iter().all(|&f| f == Found::Shifted)
+}
+
+pub(super) fn destination_safe(
+    fix: &TimingFix,
+    scope: &TimingScope,
+    id: usize,
+    kind: Kind,
+    grid: &Grid,
+) -> bool {
+    let shifts = Shifts::new(fix, *grid, kind);
+    Dialogue::of(fix, id).is_some_and(|dialogue| {
+        dialogue.safe(&scope.events, &shifts, kind)
+            && shifted_anchors(fix, &scope.events, kind, &shifts)
+    })
+}
+
+/// Prove that the ordinary move is exactly the chronological middle, isolated even after it moves.
+pub(crate) fn dialogue_scope(
+    fix: &TimingFix,
+    track: &Track<'_>,
+    grid: &Grid<'_>,
+) -> Result<(TimingScope, Plan), String> {
+    let unsafe_scope = || RECHECK.to_owned();
+    let dialogue = Dialogue::of(fix, track.id).ok_or_else(unsafe_scope)?;
+    let mut rows = scope_rows(
+        track.blocks,
+        track.kind,
+        track.scale,
+        track.default_duration,
+    )
+    .ok_or_else(unsafe_scope)?;
+    let p = plan_shift(fix, track, grid);
+    if !matches!(&p.outcome, Outcome::Shifted { events, cut } if *events > 0 && cut.is_empty()) {
+        return Err(unsafe_scope());
+    }
+    let expected = track.blocks.iter().enumerate().filter_map(|(i, block)| {
+        let (start, _) = text::event_times(block, track.scale, track.default_duration);
+        stretch_of(&fix.stretches, start)
+            .is_some_and(|s| std::ptr::eq(s, dialogue.middle))
+            .then_some(i)
+    });
+    if !expected.eq(p.times.iter().map(|&(i, _, _)| i)) {
+        return Err(unsafe_scope());
+    }
+    for &(i, timestamp, duration) in &p.times {
+        let projected = Block {
+            timestamp,
+            duration,
+            payload: Vec::new(),
+            ..track.blocks[i]
+        };
+        rows[i].after_ns = Some(
+            scope_times(&projected, track.scale, track.default_duration)
+                .ok_or_else(unsafe_scope)?,
+        );
+    }
+    let shifts = Shifts::new(fix, *grid, track.kind);
+    if !dialogue.safe(&rows, &shifts, track.kind)
+        || snapshot(&rows, false) == snapshot(&rows, true)
+        || !shifted_anchors(fix, &rows, track.kind, &shifts)
+    {
+        return Err(unsafe_scope());
+    }
+    let moved = p.times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
+    super::exact::writable_guarded(track, &moved, Ok(())).map_err(|_| unsafe_scope())?;
+    rows.sort_unstable();
+    Ok((TimingScope { events: rows }, p))
+}
+
+fn guarded_plan(fix: &TimingFix, track: &Track, grid: &Grid, scope: &TimingScope) -> Option<Plan> {
+    let current = scope_rows(
+        track.blocks,
+        track.kind,
+        track.scale,
+        track.default_duration,
+    )?;
+    let current = snapshot(&current, false);
+    let before = snapshot(&scope.events, false);
+    let after = snapshot(&scope.events, true);
+    if before == after {
+        return None;
+    }
+    if current == before {
+        let (regenerated, plan) = dialogue_scope(fix, track, grid).ok()?;
+        return (regenerated == scope.canonical()).then_some(plan);
+    }
+    if current == after && destination_safe(fix, scope, track.id, track.kind, grid) {
+        return Some(Plan {
+            outcome: Outcome::AlreadyApplied,
+            times: Vec::new(),
+            lines: Lines::Moved,
+            unsure: Vec::new(),
+        });
+    }
+    None
+}
+
+fn plan_shift(fix: &TimingFix, track: &Track, grid: &Grid) -> Plan {
     let shifts = Shifts::new(fix, *grid, track.kind);
     let lines: Vec<(String, i64, i64)> = (0..track.blocks.len()).map(|i| line(track, i)).collect();
     let keys: Vec<(&str, i64, i64)> = lines
@@ -889,6 +1261,7 @@ mod tests {
             frame_ns: 40_000_000,
             stretches,
             unshifted,
+            scope: None,
             basis: crate::store::Basis::Cuts {
                 times: 6,
                 agreeing: 1,
@@ -921,6 +1294,305 @@ mod tests {
     fn whole() -> TimingFix {
         let ends = (line(2040, 4040, "One."), line(10_040, 12_040, "Three."));
         fix(vec![stretch(None, None, 1, Some(ends))], vec![])
+    }
+
+    fn mixed_blocks() -> Vec<Block> {
+        vec![
+            block(0, 400, 800, r"{\p1}m 0 0 l 1 1"),
+            block(1, 1000, 1160, "One."),
+            block(2, 1200, 1200, "Point."),
+            block(3, 1280, 1440, "Last."),
+            block(4, 1600, 1800, r"{\p1}m 0 0 l 2 2"),
+        ]
+    }
+
+    fn mixed_fix() -> TimingFix {
+        fix(
+            vec![
+                stretch(None, Some(800), 0, None),
+                stretch(
+                    Some(1000),
+                    Some(1440),
+                    2,
+                    Some((line(1000, 1160, "One."), line(1280, 1440, "Last."))),
+                ),
+                stretch(Some(1600), None, 0, None),
+            ],
+            vec![],
+        )
+    }
+
+    fn saved_mixed_fix(blocks: &[Block]) -> TimingFix {
+        let mut json = serde_json::to_value(mixed_fix()).unwrap();
+        json["scope"] = serde_json::json!({"events": (0..blocks.len()).map(|i| {
+            let (raw, s, e) = super::line(&track(blocks), i);
+            serde_json::json!({
+                "raw": raw, "before_ns": [s * 1_000_000, e * 1_000_000],
+                "after_ns": (1..=3).contains(&i).then(|| [(s - 80) * 1_000_000, (e - 80) * 1_000_000]),
+            })
+        }).collect::<Vec<_>>()});
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn mixed_scope_replays_then_recognizes_the_moved_multiset() {
+        use crate::apply::patch::{Edits, edited};
+        let blocks = mixed_blocks();
+        let fix = saved_mixed_fix(&blocks);
+        let plan = |blocks: &[Block]| super::plan(&fix, &track(blocks), &grid());
+        let first = plan(&blocks);
+        assert_eq!(first.outcome, shifted(3));
+        assert_eq!(
+            first.times,
+            [
+                (1, 920, Some(160)),
+                (2, 1120, Some(0)),
+                (3, 1200, Some(160))
+            ]
+        );
+        let edits = Edits {
+            times: first
+                .times
+                .into_iter()
+                .map(|(i, t, d)| (i, (t, d)))
+                .collect(),
+            ..Edits::default()
+        };
+        let mut moved = edited(Kind::Ass, &blocks, &edits);
+        moved[1].payload[0] = b'9';
+        let retried = plan(&moved);
+        assert_eq!(retried.outcome, Outcome::AlreadyApplied);
+        assert_eq!(retried.times, []);
+        let mut reticked = moved.clone();
+        for block in &mut reticked {
+            block.timestamp *= 10;
+            block.duration = block.duration.map(|d| d * 10);
+            if block.duration == Some(1600) {
+                block.duration = None;
+            }
+        }
+        reticked.reverse();
+        let view = Track {
+            scale: 100_000,
+            default_duration: Some(160_000_000),
+            ..track(&reticked)
+        };
+        assert_eq!(
+            super::plan(&fix, &view, &grid()).outcome,
+            Outcome::AlreadyApplied
+        );
+        moved.push(block(9, 1900, 2000, "Extra."));
+        assert_recheck(&plan(&moved));
+    }
+
+    fn assert_recheck(plan: &Plan) {
+        assert_eq!(plan.times, [], "{plan:?}");
+        assert!(
+            matches!(plan.outcome, Outcome::ByHand(ref why) if why.contains("recheck timing")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_scope_rejects_stale_or_unsafe_blocks() {
+        let blocks = mixed_blocks();
+        let fix = saved_mixed_fix(&blocks);
+        let check = |blocks: &[Block]| assert_recheck(&plan(&fix, &track(blocks), &grid()));
+        for extra in [
+            block(9, 1460, 1480, "Extra."),
+            blocks[2].clone(),
+            block(9, 990, 1010, r"{\p1}m 0 0 l 1 1"),
+            block(9, 1590, 1610, r"{\p1}m 0 0 l 1 1"),
+        ] {
+            let mut changed = blocks.clone();
+            changed.push(extra);
+            check(&changed);
+        }
+        let mut changed = blocks.clone();
+        changed[2] = block(2, 1200, 1200, "Replaced.");
+        check(&changed);
+    }
+
+    #[test]
+    fn mixed_scope_preflight_requires_open_gaps_and_certain_visible_moves() {
+        let original = mixed_blocks();
+        let fix = mixed_fix();
+        let g = grid();
+        let approved = dialogue_scope(&fix, &track(&original), &g).unwrap().0;
+        assert_eq!(
+            approved.canonical(),
+            saved_mixed_fix(&original).scope.unwrap().canonical()
+        );
+
+        for held in [
+            block(0, 400, 1000, "Raw gap closes."),
+            block(0, 400, 920, "Moved gap closes."),
+            block(0, 400, 910, "Same rendered frame as the moved start."),
+            block(0, 920, 920, "Point on the held edge."),
+        ] {
+            let mut blocks = original.clone();
+            blocks[0] = held;
+            assert!(dialogue_scope(&fix, &track(&blocks), &g).is_err());
+        }
+        let mut too_short = original.clone();
+        too_short.push(block(9, 1210, 1220, "No visible frame."));
+        assert!(dialogue_scope(&fix, &track(&too_short), &g).is_err());
+        let mut no_end = original.clone();
+        no_end[2].duration = None;
+        assert!(dialogue_scope(&fix, &track(&no_end), &g).is_err());
+        let mut malformed = original.clone();
+        malformed[0].payload = b"0,0,Style,Not enough fields".to_vec();
+        assert!(dialogue_scope(&fix, &track(&malformed), &g).is_err());
+        for extra in [
+            block(9, 990, 1010, r"{\p1}m 0 0 l 1 1"),
+            block(9, 1590, 1610, r"{\p1}m 0 0 l 1 1"),
+            block(9, 1080, 1240, "Would occupy the original anchor times."),
+        ] {
+            let mut blocks = original.clone();
+            blocks.push(extra);
+            assert!(dialogue_scope(&fix, &track(&blocks), &g).is_err());
+        }
+
+        // At 24000/1001 fps, phases fitting these Cues store frame 29 on either 1209 or 1210 ms.
+        let video = Video::unjudged(41_708_333, vec![0, 1_001_000_000, 2_002_000_000]);
+        let ambiguous = Grid::fit(&video, 1_000_000).unwrap();
+        assert_eq!(ambiguous.certain_frame_of(1_210_000_000), None);
+        let mut blocks = original.clone();
+        blocks[2] = block(2, 1210, 1210, "Ambiguous point.");
+        assert!(dialogue_scope(&fix, &track(&blocks), &ambiguous).is_err());
+        assert_recheck(&plan(
+            &saved_mixed_fix(&original),
+            &track(&original),
+            &ambiguous,
+        ));
+    }
+
+    fn mixed_source() -> crate::apply::Source<'static> {
+        use crate::apply::Source;
+        use crate::mkv;
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        let fixture = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/typos.mkv"
+        ));
+        let (r, mut layout) = mkv::open(fixture).unwrap();
+        let mut video = layout.tracks[0].clone();
+        video.kind = mkv::TRACK_TYPE_VIDEO;
+        video.default_duration = Some(40_000_000);
+        video.number = 100;
+        layout.tracks = vec![video];
+        layout.timestamp_scale = 1_000_000;
+        layout.cues = (0..=100)
+            .map(|n| mkv::Cue {
+                time: n * 2000,
+                track: 100,
+                cluster: 0,
+                relative: None,
+            })
+            .collect();
+        Source {
+            r,
+            layout,
+            read: BTreeMap::new(),
+            preserve: BTreeSet::new(),
+            writable: Ok(()),
+            refused: BTreeSet::new(),
+            guarded: BTreeSet::from([1]),
+            scopes: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn mixed_scope_defers_to_effective_text_edits_and_blocks_stale_tracks_only() {
+        use crate::apply::{Job, Mode, patch};
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let blocks = mixed_blocks();
+        let mut other = blocks.clone();
+        other[1].track = 2;
+        let typo = |id, track| Finding {
+            id,
+            file: "generated.mkv".into(),
+            style: "Default".into(),
+            original: "One.".into(),
+            suggestion: "Fixed.".into(),
+            reason: String::new(),
+            source: "llm".into(),
+            occurrences: vec![text::Occurrence {
+                track,
+                start_ms: 1000,
+                end_ms: 1160,
+            }],
+            before: vec![],
+            after: vec![],
+            timing: None,
+        };
+        let (one, two) = (typo(1, 1), typo(2, 2));
+        let accepted = Finding {
+            timing: Some(saved_mixed_fix(&blocks)),
+            source: "timing".into(),
+            ..typo(3, 1)
+        };
+        let fixes = [
+            patch::Fix {
+                finding: &one,
+                text: one.suggestion.clone(),
+                layout: None,
+            },
+            patch::Fix {
+                finding: &two,
+                text: two.suggestion.clone(),
+                layout: None,
+            },
+        ];
+        let job = Job {
+            path: Path::new("generated.mkv"),
+            name: "generated".into(),
+            fixes: &fixes,
+            timing: &[&accepted],
+            mode: &Mode::DryRun,
+            karaoke: false,
+            state: Path::new("."),
+            mkvmerge: OsStr::new(""),
+            report: &|_| {},
+        };
+        let source = mixed_source();
+        let planned = |first: &[Block]| {
+            let mut views = [
+                track(first),
+                Track {
+                    id: 2,
+                    ..track(&other)
+                },
+            ];
+            job.plan(&mut views, &source, &mut Vec::new()).unwrap().0
+        };
+
+        let p = planned(&blocks);
+        assert_eq!(
+            p.outcomes,
+            [
+                (1, Outcome::Patched),
+                (2, Outcome::Patched),
+                (3, Outcome::ByHand("recheck timing after text fixes".into())),
+            ]
+        );
+        assert!(p.edits[&1].times.is_empty());
+        let patched = patch::edited(Kind::Ass, &blocks, &p.edits[&1]);
+        let newer = planned(&patched);
+        assert!(!newer.edits.contains_key(&1));
+        assert!(newer.edits.contains_key(&2));
+        assert_eq!(newer.outcomes[2], (3, Outcome::ByHand(RECHECK.into())));
+
+        let mut views = [Track {
+            timing: patch::Timing::Recheck,
+            ..track(&blocks)
+        }];
+        let (no_proof, _) = job.plan(&mut views, &source, &mut Vec::new()).unwrap();
+        assert!(!no_proof.edits.contains_key(&1));
+        assert_eq!(no_proof.outcomes[0], (1, Outcome::ByHand(RECHECK.into())));
     }
 
     #[test]
