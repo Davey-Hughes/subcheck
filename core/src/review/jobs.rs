@@ -10,12 +10,22 @@ use std::ffi::OsStr;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use super::update::Input;
-use crate::apply::{self, Mode};
-use crate::scan::{self, Options, Plan};
+use crate::apply::{self, ApplyEnd, Mode};
+use crate::scan::{self, ExecuteEnd, Options, Plan};
 use crate::store::{Run, Store};
+
+/// How a review job (scan, recheck, or apply) ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobEnd<T> {
+    Done(T),
+    Cancelled(T),
+    Failed(String),
+}
 
 /// Run `plan` on a thread of its own, saving through `store`, a connection of its own: each step
 /// sent as `Input::Scan`, then how it ended as `Input::ScanEnded`. What `scan` would log goes
@@ -26,7 +36,14 @@ pub fn scan<T: From<Input> + Send + 'static>(
     store: Store,
     tx: Sender<T>,
 ) -> io::Result<()> {
-    check(plan, opts, store, tx, false)
+    check(
+        plan,
+        opts,
+        store,
+        tx,
+        false,
+        Arc::new(AtomicBool::new(false)),
+    )
 }
 
 /// Run `plan` as [`scan()`] does, on a thread named `recheck`, readying `opts.backend` there first
@@ -35,8 +52,8 @@ pub fn scan<T: From<Input> + Send + 'static>(
 /// Ollama load a model it has not. What those wait on (the key command, the check, the load) is
 /// sent as `Input::Scan(scan::Event::Waiting(..))` as each starts and ends, so the status line
 /// names it while nothing is counted yet. An error of either ends the job as
-/// `Input::ScanEnded(Err(..))` with nothing checked, its wait ended first. A warning of the
-/// server's context ([`Options::size_warning`]) is sent as `Input::Warned` before the scan's
+/// `Input::ScanEnded(JobEnd::Failed(..))` with nothing checked, its wait ended first. A warning of
+/// the server's context ([`Options::size_warning`]) is sent as `Input::Warned` before the scan's
 /// first step: a recheck sizes its chunks by the entry and the server as they are now, never by a
 /// `--chunk-lines` the run's own scan had, so that scan may not have said it. Readying's own
 /// warnings are dropped, as the scan that made the run said them; one it did not say (its entry
@@ -47,7 +64,19 @@ pub fn recheck<T: From<Input> + Send + 'static>(
     store: Store,
     tx: Sender<T>,
 ) -> io::Result<()> {
-    check(plan, opts, store, tx, true)
+    recheck_until(plan, opts, store, tx, Arc::new(AtomicBool::new(false)))
+}
+
+/// Run `plan` as [`recheck()`] does, stopping cooperatively between setup steps, files, or chunks
+/// when `cancel` becomes `true`.
+pub fn recheck_until<T: From<Input> + Send + 'static>(
+    plan: Plan,
+    opts: Options,
+    store: Store,
+    tx: Sender<T>,
+    cancel: Arc<AtomicBool>,
+) -> io::Result<()> {
+    check(plan, opts, store, tx, true, cancel)
 }
 
 /// [`scan()`], or with `ready_first` [`recheck()`].
@@ -57,6 +86,7 @@ fn check<T: From<Input> + Send + 'static>(
     mut store: Store,
     tx: Sender<T>,
     ready_first: bool,
+    cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name(if ready_first { "recheck" } else { "scan" }.into())
@@ -64,16 +94,40 @@ fn check<T: From<Input> + Send + 'static>(
             let report = |event: scan::Event| {
                 let _ = tx.send(Input::Scan(event).into());
             };
-            let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-                if ready_first {
+            let ran = panic::catch_unwind(AssertUnwindSafe(|| -> JobEnd<scan::Summary> {
+                if ready_first && !cancel.load(Ordering::Acquire) {
                     let waits = |wait| report(scan::Event::Waiting(wait));
-                    opts.backend = opts.backend.ready(&waits)?.0.sized(&waits)?;
-                    if let Some(w) = opts.size_warning() {
-                        let _ = tx.send(Input::Warned(format!("warning: {w}")).into());
+                    let ready = match opts.backend.ready(&waits) {
+                        Ok((backend, _)) => backend,
+                        Err(e) => return JobEnd::Failed(e),
+                    };
+                    if cancel.load(Ordering::Acquire) {
+                        opts.backend = ready;
+                    } else {
+                        let sized = match ready.sized(&waits) {
+                            Ok(backend) => backend,
+                            Err(e) => return JobEnd::Failed(e),
+                        };
+                        opts.backend = sized;
+                        if !cancel.load(Ordering::Acquire)
+                            && let Some(w) = opts.size_warning()
+                        {
+                            let _ = tx.send(Input::Warned(format!("warning: {w}")).into());
+                        }
                     }
                 }
-                scan::execute(plan, &opts, &mut store, &mut io::sink(), &report)
-                    .map_err(|e| format!("{e:#}"))
+                match scan::execute_until(
+                    plan,
+                    &opts,
+                    &mut store,
+                    &mut io::sink(),
+                    &report,
+                    &cancel,
+                ) {
+                    Ok(ExecuteEnd::Done(s)) => JobEnd::Done(s),
+                    Ok(ExecuteEnd::Cancelled(s)) => JobEnd::Cancelled(s),
+                    Err(e) => JobEnd::Failed(format!("{e:#}")),
+                }
             }));
             let last = match ran {
                 Ok(ended) => Input::ScanEnded(ended),
@@ -96,9 +150,31 @@ pub fn apply<T: From<Input> + Send + 'static>(
     run: Run,
     dry_run: bool,
     karaoke: bool,
+    store: Store,
+    state: PathBuf,
+    tx: Sender<T>,
+) -> io::Result<()> {
+    apply_until(
+        run,
+        dry_run,
+        karaoke,
+        store,
+        state,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Run apply as [`apply()`] does, stopping cooperatively between episodes when `cancel` becomes
+/// `true`.
+pub fn apply_until<T: From<Input> + Send + 'static>(
+    run: Run,
+    dry_run: bool,
+    karaoke: bool,
     mut store: Store,
     state: PathBuf,
     tx: Sender<T>,
+    cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("apply".into())
@@ -115,7 +191,7 @@ pub fn apply<T: From<Input> + Send + 'static>(
                 }
             };
             let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-                apply::run(
+                apply::run_until(
                     &run,
                     &mut store,
                     &state,
@@ -124,10 +200,13 @@ pub fn apply<T: From<Input> + Send + 'static>(
                     OsStr::new("mkvmerge"),
                     &mut io::sink(),
                     &report,
+                    &cancel,
                 )
             }));
             let last = match ran {
-                Ok(ended) => Input::ApplyEnded(ended.map_err(|e| format!("{e:#}"))),
+                Ok(Ok(ApplyEnd::Done(s))) => Input::ApplyEnded(JobEnd::Done(s)),
+                Ok(Ok(ApplyEnd::Cancelled(s))) => Input::ApplyEnded(JobEnd::Cancelled(s)),
+                Ok(Err(e)) => Input::ApplyEnded(JobEnd::Failed(format!("{e:#}"))),
                 Err(panic) => {
                     Input::Fatal(format!("apply panicked: {}", panic_text(panic.as_ref())))
                 }

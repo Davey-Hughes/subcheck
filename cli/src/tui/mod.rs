@@ -34,6 +34,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 
 use crate::mpv::{self, Player};
+use jobs::JobEnd;
 use model::Review;
 use progress::Scan;
 use runner::Runner;
@@ -399,7 +400,7 @@ fn outcome(
     )?;
     let failed = model.progress.earlier_failed
         || model.progress.failed > 0
-        || matches!(model.progress.scan, Scan::Ended(Err(_)))
+        || matches!(model.progress.scan, Scan::Ended(JobEnd::Failed(_)))
         || model.progress.apply_failed();
     Ok(if failed {
         ExitCode::FAILURE
@@ -1086,8 +1087,11 @@ mod tests {
         });
         assert_eq!(ended(&mut m, Ok(())).0.unwrap(), ExitCode::FAILURE);
         let mut m = scanning();
-        m.progress.scan = Scan::Ended(Err("disk full".into()));
+        m.progress.scan = Scan::Ended(JobEnd::Failed("disk full".into()));
         assert_eq!(ended(&mut m, Ok(())).0.unwrap(), ExitCode::FAILURE);
+        let mut m = scanning();
+        m.progress.scan = Scan::Ended(JobEnd::Cancelled(scan::Summary::default()));
+        assert_eq!(ended(&mut m, Ok(())).0.unwrap(), ExitCode::SUCCESS);
         let mut m = model::tests_support::sample();
         let (code, out, err) = ended(&mut m, Ok(()));
         assert_eq!(code.unwrap(), ExitCode::SUCCESS);
@@ -1104,10 +1108,10 @@ mod tests {
             findings: 0,
             lines: vec![],
         });
-        m.progress.scan = Scan::Ended(Ok(scan::Summary::default()));
+        m.progress.scan = Scan::Ended(JobEnd::Done(scan::Summary::default()));
         m.progress
             .start("r2", "subcheck scan --run r2 /m".into(), true);
-        m.progress.scan = Scan::Ended(Ok(scan::Summary::default()));
+        m.progress.scan = Scan::Ended(JobEnd::Done(scan::Summary::default()));
         assert_eq!(m.progress.failed, 0);
         assert_eq!(ended(&mut m, Ok(())).0.unwrap(), ExitCode::FAILURE);
     }
@@ -1125,7 +1129,7 @@ mod tests {
             text: String::new(),
             findings: vec![],
         });
-        m.progress.apply_ended(Ok(apply::Summary {
+        m.progress.apply_ended(JobEnd::Done(apply::Summary {
             failed: 1,
             ..apply::Summary::default()
         }));

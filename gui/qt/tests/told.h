@@ -93,6 +93,7 @@ inline QString told(const subcheck_ffi::Action &action) {
             [](const Action::kApply &a) {
                 return a.dry_run ? QStringLiteral("Apply dry") : QStringLiteral("Apply");
             },
+            [](const Action::kCancelJob &) { return QStringLiteral("CancelJob"); },
             [](const Action::kPlay &) { return QStringLiteral("Play"); },
             [](const Action::kSetFollowing &a) {
                 return a.on ? QStringLiteral("SetFollowing on")

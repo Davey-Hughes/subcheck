@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -37,6 +38,8 @@ pub struct Runner<T> {
     settings: Option<PathBuf>,
     /// Review's disk checks, off this thread, which a file on a dead share would hold for good.
     checks: Checks<T>,
+    /// Cooperative cancel flag for the currently active job, if any.
+    active_cancel: Option<Arc<AtomicBool>>,
     /// What `checks` was built with, so that a test's seam replaces one part and keeps the others.
     #[cfg(any(test, feature = "test-support"))]
     built: (Stat, ViewOf, Duration),
@@ -70,6 +73,7 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             state,
             tx,
             settings: None,
+            active_cancel: None,
         }
     }
 
@@ -81,10 +85,12 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             state,
             tx,
             settings,
+            active_cancel,
             ..
         } = self;
         Runner {
             settings,
+            active_cancel,
             ..Runner::checking(store, state, tx, stat, view_of, slow_after)
         }
     }
@@ -143,6 +149,7 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             state,
             tx,
             settings,
+            active_cancel,
             ..
         } = self;
         Some(match task {
@@ -206,30 +213,19 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                 Input::RunFound { path, found }
             }
             Task::Recheck { run, paths } => {
-                let (here, missing): (Vec<String>, Vec<String>) =
-                    paths.iter().cloned().partition(|p| Path::new(p).is_file());
-                let job = if here.is_empty() {
-                    Err("nothing to check".into())
-                } else {
-                    let files: Vec<PathBuf> = here.iter().map(PathBuf::from).collect();
-                    recheck(store, tx, settings.as_deref(), &run, &files)
-                };
-                Input::Started {
-                    job,
-                    missing,
-                    paths,
-                }
+                start_recheck(store, tx, settings.as_deref(), active_cancel, &run, paths)
             }
             Task::StartApply {
                 run,
                 dry_run,
                 karaoke,
-            } => Input::ApplyStarted(store.reopen().map_err(|e| e.to_string()).and_then(
-                |applying| {
-                    jobs::apply(run, dry_run, karaoke, applying, state.clone(), tx.clone())
-                        .map_err(|e| e.to_string())
-                },
-            )),
+            } => start_apply(store, state, tx, active_cancel, run, dry_run, karaoke),
+            Task::CancelJob => {
+                if let Some(flag) = active_cancel {
+                    flag.store(true, Ordering::Release);
+                }
+                return None;
+            }
             Task::Stamp(_)
             | Task::Note { .. }
             | Task::Switch { .. }
@@ -320,6 +316,69 @@ fn other_view(store: &Store, to: &Switch) -> anyhow::Result<Run> {
     }
 }
 
+/// Partition `paths` into existing and missing files, launch a recheck job for the existing
+/// files, and record its cancel flag on `active_cancel` when started.
+fn start_recheck<T: From<Input> + Send + 'static>(
+    store: &mut Store,
+    tx: &Sender<T>,
+    settings: Option<&Path>,
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+    run: &str,
+    paths: Vec<String>,
+) -> Input {
+    *active_cancel = None;
+    let (here, missing): (Vec<String>, Vec<String>) =
+        paths.iter().cloned().partition(|p| Path::new(p).is_file());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = if here.is_empty() {
+        Err("nothing to check".into())
+    } else {
+        let files: Vec<PathBuf> = here.iter().map(PathBuf::from).collect();
+        recheck(store, tx, settings, run, &files, Arc::clone(&cancel))
+    };
+    if job.is_ok() {
+        *active_cancel = Some(cancel);
+    }
+    Input::Started {
+        job,
+        missing,
+        paths,
+    }
+}
+
+/// Start `apply` (or a dry run) on a thread of its own, storing its cancel flag on `active_cancel`.
+fn start_apply<T: From<Input> + Send + 'static>(
+    store: &Store,
+    state: &Path,
+    tx: &Sender<T>,
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+    run: Run,
+    dry_run: bool,
+    karaoke: bool,
+) -> Input {
+    *active_cancel = None;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = store
+        .reopen()
+        .map_err(|e| e.to_string())
+        .and_then(|applying| {
+            jobs::apply_until(
+                run,
+                dry_run,
+                karaoke,
+                applying,
+                state.to_path_buf(),
+                tx.clone(),
+                Arc::clone(&cancel),
+            )
+            .map_err(|e| e.to_string())
+        });
+    if started.is_ok() {
+        *active_cancel = Some(cancel);
+    }
+    Input::ApplyStarted(started)
+}
+
 /// The options to check run `run`'s files again with: its backend and languages, and that
 /// backend's jobs and chunk size as `settings` have them now.
 fn recheck_options(
@@ -355,6 +414,7 @@ fn recheck<T: From<Input> + Send + 'static>(
     settings: Option<&Path>,
     run: &str,
     files: &[PathBuf],
+    cancel: Arc<AtomicBool>,
 ) -> Result<Job, String> {
     // Read each time, so an edit to the file reaches the next recheck.
     let settings = match settings {
@@ -371,7 +431,7 @@ fn recheck<T: From<Input> + Send + 'static>(
         return Err("nothing to check".into());
     };
     let scans = store.reopen().map_err(|e| e.to_string())?;
-    jobs::recheck(plan, opts, scans, tx.clone()).map_err(|e| e.to_string())?;
+    jobs::recheck_until(plan, opts, scans, tx.clone(), cancel).map_err(|e| e.to_string())?;
     Ok(Job {
         run: run.to_string(),
         resume: progress::again_command(run, files),
@@ -391,6 +451,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    use super::super::jobs::JobEnd;
     use crate::apply;
     use crate::llm;
     use crate::test_support::{
@@ -500,8 +561,10 @@ mod tests {
         let mut runner = runner.with_settings_at(dir.path().join("config.toml"));
         assert_eq!(started(runner.run(task)), Ok(run));
         let ended = loop {
-            if let Input::ScanEnded(ended) = rx.recv_timeout(Duration::from_mins(1)).unwrap() {
-                break ended.unwrap();
+            if let Input::ScanEnded(JobEnd::Done(ended)) =
+                rx.recv_timeout(Duration::from_mins(1)).unwrap()
+            {
+                break ended;
             }
         };
         // The fake LLM, the entry's command, finds the fixture's two typos.
@@ -543,8 +606,10 @@ mod tests {
             started.elapsed()
         );
         let summary = loop {
-            if let Input::ScanEnded(ended) = rx.recv_timeout(Duration::from_secs(60)).unwrap() {
-                break ended.unwrap();
+            if let Input::ScanEnded(JobEnd::Done(ended)) =
+                rx.recv_timeout(Duration::from_secs(60)).unwrap()
+            {
+                break ended;
             }
         };
         assert_eq!(summary.findings, 2);
@@ -584,7 +649,7 @@ mod tests {
         };
         assert!(job.is_ok(), "{job:?}");
         let inputs = until_ended(&rx);
-        let Some(Input::ScanEnded(Ok(summary))) = inputs.last() else {
+        let Some(Input::ScanEnded(JobEnd::Done(summary))) = inputs.last() else {
             panic!("{inputs:?}")
         };
         assert_eq!(summary.findings, 2);
@@ -612,7 +677,7 @@ mod tests {
         };
         assert!(job.is_ok(), "{job:?}");
         let inputs = until_ended(&rx);
-        let Some(Input::ScanEnded(Ok(summary))) = inputs.last() else {
+        let Some(Input::ScanEnded(JobEnd::Done(summary))) = inputs.last() else {
             panic!("{inputs:?}")
         };
         assert_eq!(summary.findings, 2);
@@ -670,7 +735,7 @@ mod tests {
             .collect();
         assert_eq!(warnings, [&warned]);
         assert!(
-            matches!(inputs.last(), Some(Input::ScanEnded(Ok(_)))),
+            matches!(inputs.last(), Some(Input::ScanEnded(JobEnd::Done(_)))),
             "{inputs:?}"
         );
     }
@@ -718,7 +783,7 @@ mod tests {
                     "srv: asking {closed} what it serves"
                 ))))),
                 Input::Scan(scan::Event::Waiting(None)),
-                Input::ScanEnded(Err(format!(
+                Input::ScanEnded(JobEnd::Failed(format!(
                     "srv@m: nothing answering at {closed}: is the server running?"
                 ))),
             ]
@@ -888,7 +953,235 @@ mod tests {
         // Nothing accepted: the apply ends at once, and says so from its thread.
         assert_eq!(
             rx.recv_timeout(Duration::from_mins(1)).unwrap(),
-            Input::ApplyEnded(Ok(apply::Summary::default()))
+            Input::ApplyEnded(JobEnd::Done(apply::Summary::default()))
         );
+    }
+
+    #[test]
+    fn runner_cancel_job_sets_flag_for_running_recheck_and_apply() {
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::test_support::{Reply, chat_reply, models_reply};
+
+        // 1. Recheck blocked on chunk 2: CancelJob flips flag, unblocks, ends Cancelled.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_server = Arc::clone(&gate);
+        let calls = AtomicUsize::new(0);
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("POST", "/v1/chat/completions") => {
+                if calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    let (lock, cvar) = &*gate_server;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
+                }
+                chat_reply("NONE")
+            }
+            _ => Reply::status(404, "{}"),
+        });
+        let settings = format!(
+            "[llm.srv]\nurl = \"{}\"\njobs = 1\nchunk_lines = 1\n",
+            server.url
+        );
+        let (_dir, mut runner, rx, recheck_task) = rechecking("srv@m", &settings);
+        assert_eq!(runner.run(Task::CancelJob), None);
+
+        let Some(Input::Started { job, .. }) = runner.run(recheck_task) else {
+            panic!()
+        };
+        assert!(job.is_ok(), "{job:?}");
+        loop {
+            let input = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            if matches!(
+                input,
+                Input::Scan(scan::Event::Asking {
+                    answered: 1,
+                    chunks: 4,
+                    ..
+                })
+            ) {
+                break;
+            }
+        }
+        assert_eq!(runner.run(Task::CancelJob), None);
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let scan_ended = loop {
+            if let Input::ScanEnded(ended) = rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                break ended;
+            }
+        };
+        assert!(
+            matches!(scan_ended, JobEnd::Cancelled(ref s) if s.checked == 0 && s.failed == 0),
+            "{scan_ended:?}"
+        );
+
+        // 2. StartApply + CancelJob flips flag and emits Cancelled or Done (never Failed).
+        let apply_dir = tempfile::tempdir().unwrap();
+        let run = accepted_apply_run(apply_dir.path(), 6);
+        let apply_store = Store::open_at(&apply_dir.path().join("subcheck.db")).unwrap();
+        let (tx3, rx3) = mpsc::channel::<Input>();
+        let mut runner3 = Runner::new(apply_store, apply_dir.path().join("state"), tx3);
+        let started = runner3.run(Task::StartApply {
+            run,
+            dry_run: true,
+            karaoke: false,
+        });
+        assert_eq!(started, Some(Input::ApplyStarted(Ok(()))));
+        assert_eq!(runner3.run(Task::CancelJob), None);
+        assert!(
+            runner3
+                .active_cancel
+                .as_ref()
+                .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::Acquire))
+        );
+        let apply_ended = loop {
+            if let Input::ApplyEnded(ended) = rx3.recv_timeout(Duration::from_secs(30)).unwrap() {
+                break ended;
+            }
+        };
+        assert!(
+            matches!(apply_ended, JobEnd::Cancelled(_) | JobEnd::Done(_)),
+            "{apply_ended:?}"
+        );
+    }
+
+    #[test]
+    fn runner_cancel_job_stops_recheck_during_ready_before_completions() {
+        use std::sync::Condvar;
+
+        use crate::test_support::{Reply, chat_reply, models_reply};
+
+        let ready_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let ready_server = Arc::clone(&ready_gate);
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => {
+                let (lock, cvar) = &*ready_server;
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
+                models_reply(&["m"])
+            }
+            ("POST", "/v1/chat/completions") => chat_reply("NONE"),
+            _ => Reply::status(404, "{}"),
+        });
+        let settings = format!(
+            "[llm.srv]\nurl = \"{}\"\njobs = 1\nchunk_lines = 1\n",
+            server.url
+        );
+        let (_dir, mut runner, rx, recheck_task) = rechecking("srv@m", &settings);
+        let Some(Input::Started { job, .. }) = runner.run(recheck_task) else {
+            panic!()
+        };
+        assert!(job.is_ok(), "{job:?}");
+        loop {
+            let input = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            if matches!(input, Input::Scan(scan::Event::Waiting(Some(_)))) {
+                break;
+            }
+        }
+        assert_eq!(runner.run(Task::CancelJob), None);
+        {
+            let (lock, cvar) = &*ready_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let scan_ended = loop {
+            if let Input::ScanEnded(ended) = rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                break ended;
+            }
+        };
+        assert!(matches!(scan_ended, JobEnd::Cancelled(_)), "{scan_ended:?}");
+        assert_eq!(server.completions().len(), 0);
+    }
+
+    #[test]
+    fn failed_start_recheck_and_apply_clear_stale_active_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        std::fs::create_dir(&db_dir).unwrap();
+        let store = Store::open_at(&db_dir.join("subcheck.db")).unwrap();
+        let (tx, _rx) = mpsc::channel::<Input>();
+        let mut runner = Runner::new(store, dir.path().join("state"), tx);
+
+        let stale_recheck = Arc::new(AtomicBool::new(false));
+        runner.active_cancel = Some(Arc::clone(&stale_recheck));
+        let input = runner.run(Task::Recheck {
+            run: "r".into(),
+            paths: vec![
+                dir.path()
+                    .join("missing.mkv")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+        });
+        assert!(matches!(input, Some(Input::Started { job: Err(_), .. })));
+        assert!(runner.active_cancel.is_none());
+        assert_eq!(runner.run(Task::CancelJob), None);
+        assert!(!stale_recheck.load(Ordering::Acquire));
+
+        let stale_apply = Arc::new(AtomicBool::new(false));
+        runner.active_cancel = Some(Arc::clone(&stale_apply));
+        std::fs::remove_dir_all(&db_dir).unwrap();
+        let input = runner.run(Task::StartApply {
+            run: Run::default(),
+            dry_run: true,
+            karaoke: false,
+        });
+        assert!(matches!(input, Some(Input::ApplyStarted(Err(_)))));
+        assert!(runner.active_cancel.is_none());
+        assert_eq!(runner.run(Task::CancelJob), None);
+        assert!(!stale_apply.load(Ordering::Acquire));
+    }
+
+    fn accepted_apply_run(dir: &Path, episodes: usize) -> Run {
+        let mut store = Store::open_at(&dir.join("subcheck.db")).unwrap();
+        let header = scan_row("claude", &["eng"]).header;
+        let mut files = Vec::new();
+        for i in 1..=episodes {
+            let file = dir.join(format!("E{i:02}.mkv"));
+            std::fs::copy(crate::test_support::fixture("typos.mkv"), &file).unwrap();
+            files.push(file);
+        }
+        let scan = store.begin_scan(&header, &files).unwrap();
+        let checked_with = crate::store::CheckedWith::new("claude", &["eng".into()], 1);
+        for file in &files {
+            let path = file.to_string_lossy().into_owned();
+            let finding = crate::store::Finding {
+                file: path.clone(),
+                ..model::tests_support::finding(0, 1, "befor", "before", 0)
+            };
+            let saved = store
+                .save(
+                    &crate::store::Attempt {
+                        scan: scan.id,
+                        path: &path,
+                        size: 1,
+                        mtime: jiff::Timestamp::UNIX_EPOCH,
+                        tracks: &[],
+                        truncated: None,
+                        at: jiff::Timestamp::UNIX_EPOCH,
+                    },
+                    vec![crate::store::Made {
+                        with: checked_with.clone(),
+                        lines: 4,
+                        findings: vec![finding],
+                    }],
+                )
+                .unwrap();
+            store
+                .decide(&[crate::store::Decision {
+                    finding: saved.findings[0].id,
+                    state: crate::store::State::Accepted,
+                    edited: None,
+                    layout: None,
+                    at: jiff::Timestamp::UNIX_EPOCH,
+                }])
+                .unwrap();
+        }
+        store.run_view(&scan).unwrap()
     }
 }

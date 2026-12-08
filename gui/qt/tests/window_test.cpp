@@ -1532,7 +1532,9 @@ QString menusMet(const Shown &w) {
         }
     }
     QStringList current;
-    for (int i = 0; i < 5; ++i) {
+    QObject *bar = w.window->property("menuBar").value<QObject *>();
+    const int barCount = bar ? bar->property("count").toInt() : 0;
+    for (int i = 0; i < barCount; ++i) {
         QQuickItem *entry = w.barEntry(i);
         if (entry && entry->property("highlighted").toBool()) {
             current << entry->property("text").toString();
@@ -1703,24 +1705,108 @@ void clickE01AtTheLeastSize(Shown &w) {
     QTRY_VERIFY(topInDetails(w, heading) >= detailsView(w)->height());
 }
 
+// An item inside `dialogName` (a Popup.Window dialog whose contentItem and footer parent inside
+// the popup window rather than Main.qml's scene).
+QQuickItem *popupDialogItem(const Shown &w, const char *dialogName, const char *name) {
+    QObject *dialog = w.find(dialogName);
+    if (!dialog) {
+        return nullptr;
+    }
+    for (const char *slot : {"contentItem", "footer"}) {
+        if (auto *part = dialog->property(slot).value<QQuickItem *>()) {
+            if (part->objectName() == QLatin1String(name)) {
+                return part;
+            }
+            if (QQuickItem *found = Shown::item(part, name)) {
+                return found;
+            }
+        }
+    }
+    return qobject_cast<QQuickItem *>(dialog->findChild<QObject *>(name));
+}
+
 // An item inside `questionDialog`, whether in its contentItem or its footer (which Popup.Window
 // parents inside the popup's window rather than Main.qml's scene).
 QQuickItem *dialogItem(const Shown &w, const char *name) {
     if (QQuickItem *direct = qobject_cast<QQuickItem *>(w.find(name))) {
         return direct;
     }
-    QObject *dialog = w.find("questionDialog");
-    if (!dialog) {
+    return popupDialogItem(w, "questionDialog", name);
+}
+
+QQuickItem *openReviewDelegate(const Shown &w, int row) {
+    QQuickItem *list = popupDialogItem(w, "openReviewDialog", "openReviewList");
+    if (!list) {
         return nullptr;
     }
-    for (const char *slot : {"contentItem", "footer"}) {
-        if (auto *part = dialog->property(slot).value<QQuickItem *>()) {
-            if (QQuickItem *found = Shown::item(part, name)) {
-                return found;
-            }
+    auto *content = list->property("contentItem").value<QQuickItem *>();
+    if (!content) {
+        return nullptr;
+    }
+    const QList<QQuickItem *> items = content->childItems();
+    for (QQuickItem *each : items) {
+        const QVariant index = each->property("index");
+        if (index.isValid() && index.toInt() == row) {
+            return each;
         }
     }
     return nullptr;
+}
+
+void verifyPopupDialogFits(const Shown &w, const char *dialogName,
+                           const QList<const char *> &buttonNames) {
+    QObject *dialog = w.find(dialogName);
+    QVERIFY2(dialog, dialogName);
+    const auto mismatch = [&]() -> QString {
+        const qreal dialogWidth = dialog->property("width").toReal();
+        const qreal dialogHeight = dialog->property("height").toReal();
+        if (dialogWidth > w.window->width() + 0.5) {
+            return QStringLiteral("%1 width=%2 windowWidth=%3")
+                .arg(dialogName)
+                .arg(dialogWidth)
+                .arg(w.window->width());
+        }
+        if (dialogHeight > w.window->height() + 0.5) {
+            return QStringLiteral("%1 height=%2 windowHeight=%3")
+                .arg(dialogName)
+                .arg(dialogHeight)
+                .arg(w.window->height());
+        }
+        QQuickItem *footer = dialog->property("footer").value<QQuickItem *>();
+        if (!footer) {
+            return QStringLiteral("%1 missing footer").arg(dialogName);
+        }
+        qreal prevRight = -0.5;
+        for (const char *name : buttonNames) {
+            QQuickItem *btn = popupDialogItem(w, dialogName, name);
+            if (!btn || !btn->isVisible()) {
+                return QStringLiteral("%1 missing or hidden").arg(name);
+            }
+            if (btn->implicitWidth() > btn->width() + 0.5) {
+                return QStringLiteral("%1 squeezed: implicitWidth=%2 width=%3 (dialogWidth=%4)")
+                    .arg(name)
+                    .arg(btn->implicitWidth())
+                    .arg(btn->width())
+                    .arg(dialogWidth);
+            }
+            const QPointF pos = btn->mapToItem(footer, QPointF(0, 0));
+            if (pos.x() < prevRight) {
+                return QStringLiteral("%1 overlaps left at x=%2 (prevRight=%3)")
+                    .arg(name)
+                    .arg(pos.x())
+                    .arg(prevRight);
+            }
+            if (pos.x() + btn->width() > footer->width() + 0.5) {
+                return QStringLiteral("%1 clipped at right=%2 (footerWidth=%3)")
+                    .arg(name)
+                    .arg(pos.x() + btn->width())
+                    .arg(footer->width());
+            }
+            prevRight = pos.x() + btn->width() - 0.5;
+        }
+        return {};
+    };
+    QTRY_VERIFY2(mismatch().isEmpty(), qPrintable(mismatch()));
 }
 
 // Temporarily redirects store, state and config env vars to an isolated test directory and restores
@@ -2579,8 +2665,8 @@ private slots:
 
         // The line-break item has its own seeded case.
         const std::vector<std::pair<const char *, int>> counts = {
-            {"&File", 8}, {"&Edit", 4},     {"&View", 8}, {"&Show", 4},
-            {"&Rows", 3}, {"F&inding", 11}, {"Vi&deo", 9}};
+            {"&File", 11}, {"&Edit", 4},     {"&View", 8},  {"&Show", 4},
+            {"&Rows", 3},  {"F&inding", 11}, {"Vi&deo", 9}, {"&Help", 2}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
             QVERIFY2(each, title);
@@ -2593,6 +2679,8 @@ private slots:
         QCOMPARE(w.find("edit")->property("shortcut").toString(), "E");
         QCOMPARE(copyLine->property("shortcut").toString(), "Ctrl+C");
         QCOMPARE(find->property("shortcut").toString(), "Ctrl+F");
+        QCOMPARE(w.find("openReview")->property("shortcut").toString(), "Ctrl+O");
+        QCOMPARE(w.find("keyboardShortcuts")->property("shortcut").toString(), "?");
     }
 
     // The Show menu checks the filter shown and no other, whichever that is, and choosing the one
@@ -2635,7 +2723,8 @@ private slots:
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
-        const QList<const char *> titles = {"&File", "&Edit", "&View", "F&inding", "Vi&deo"};
+        const QList<const char *> titles = {"&File",    "&Edit",  "&View",
+                                            "F&inding", "Vi&deo", "&Help"};
         const auto noneOpen = [&] {
             return std::none_of(titles.begin(), titles.end(), [&w](const char *title) {
                 return w.menu(title)->property("visible").toBool();
@@ -3186,7 +3275,11 @@ Window {
             {w.find("rowMenu"), [&w] { w.rightClick(w.delegate(0)); }, nullptr},
             {w.find("rowsMenu"), [&w, rowStyleButton] { w.click(rowStyleButton); }, nullptr},
         };
-        for (int i = 0; i < 5; ++i) {
+        QObject *bar = w.window->property("menuBar").value<QObject *>();
+        QVERIFY(bar);
+        const int barCount = bar->property("count").toInt();
+        QCOMPARE(barCount, 6);
+        for (int i = 0; i < barCount; ++i) {
             QQuickItem *entry = w.barEntry(i);
             QVERIFY(entry);
             menus.emplace_back(
@@ -3821,8 +3914,8 @@ Window {
             QTRY_VERIFY2(item->property("enabled").toBool(), name);
             w.click(item);
             QTRY_VERIFY2(!menu->property("visible").toBool(), name);
-            QVERIFY2(w.since(from) == QStringList{select} + actions,
-                     qPrintable(QString::fromLatin1(name) + ": " + w.since(from).join(" | ")));
+            QTRY_VERIFY2(w.since(from) == QStringList{select} + actions,
+                         qPrintable(QString::fromLatin1(name) + ": " + w.since(from).join(" | ")));
             then();
             if (QTest::currentTestFailed()) {
                 return;
@@ -8993,7 +9086,7 @@ Window {
         QTRY_VERIFY(rowEdit->property("enabled").toBool());
         w.click(rowEdit);
         QTRY_VERIFY(!menu->property("visible").toBool());
-        QCOMPARE(w.since(menuFrom), (QStringList{select, "Edit"}));
+        QTRY_COMPARE(w.since(menuFrom), (QStringList{select, "Edit"}));
         // The window manager gives the keys back to the window a menu drawn in a window of its own
         // was over, which offscreen has none to do.
         w.window->requestActivate();
@@ -9155,7 +9248,7 @@ Window {
             QTRY_VERIFY(w.find("accept")->property("enabled").toBool());
             QTest::keyClick(w.window, Qt::Key_A);
         }
-        QCOMPARE(w.since(from), QStringList{"Accept"});
+        QTRY_COMPARE(w.since(from), QStringList{"Accept"});
         QTRY_COMPARE(w.decision(0), "Accepted");
         QTest::keyClick(w.window, Qt::Key_U);
         QCOMPARE(w.since(from), (QStringList{"Accept", "Undo"}));
@@ -14783,16 +14876,20 @@ Window {
                                       Q_ARG(int, index));
             return at;
         };
-        QVERIFY(entry(0) && entry(1) && entry(2) && entry(3) && entry(4) && entry(5) && entry(6) &&
-                entry(7));
-        QCOMPARE(entry(0)->property("action").value<QObject *>(), w.find("recheckEpisode"));
-        QCOMPARE(entry(1)->property("action").value<QObject *>(), w.find("applyFixes"));
-        QCOMPARE(entry(2)->property("action").value<QObject *>(), w.find("previewFixes"));
-        QVERIFY(entry(3)->inherits("QQuickMenuSeparator"));
-        QCOMPARE(entry(4)->property("action").value<QObject *>(), w.find("settings"));
-        QVERIFY(entry(5)->inherits("QQuickMenuSeparator"));
-        QCOMPARE(entry(6)->property("action").value<QObject *>(), w.find("close"));
-        QCOMPARE(entry(7)->property("action").value<QObject *>(), w.find("quit"));
+        for (int i = 0; i <= 10; ++i) {
+            QVERIFY(entry(i));
+        }
+        QCOMPARE(entry(0)->property("action").value<QObject *>(), w.find("openReview"));
+        QVERIFY(entry(1)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(2)->property("action").value<QObject *>(), w.find("recheckEpisode"));
+        QCOMPARE(entry(3)->property("action").value<QObject *>(), w.find("applyFixes"));
+        QCOMPARE(entry(4)->property("action").value<QObject *>(), w.find("previewFixes"));
+        QCOMPARE(entry(5)->property("action").value<QObject *>(), w.find("cancelJob"));
+        QVERIFY(entry(6)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(7)->property("action").value<QObject *>(), w.find("settings"));
+        QVERIFY(entry(8)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(9)->property("action").value<QObject *>(), w.find("close"));
+        QCOMPARE(entry(10)->property("action").value<QObject *>(), w.find("quit"));
         QObject *item = w.find("settings");
         QCOMPARE(item->property("text").toString(), "&Settings…");
         QCOMPARE(item->property("shortcut").toString(), "Ctrl+,");
@@ -16125,7 +16222,7 @@ Window {
             subcheck_ffi::Job::kApplying{true, 0, 2,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E01", subcheck_ffi::ApplyStage::kPlan}),
-                                         subcheck_ffi::ApplySummary{}});
+                                         subcheck_ffi::ApplySummary{}, false});
         standIn.emitChanged(busy);
         QTRY_VERIFY(w.bridge.jobRunning());
         QVERIFY(!w.find("applyFixes")->property("enabled").toBool());
@@ -16169,7 +16266,7 @@ Window {
             subcheck_ffi::Job::kApplying{true, 1, 2,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E02", subcheck_ffi::ApplyStage::kRemux}),
-                                         subcheck_ffi::ApplySummary{}});
+                                         subcheck_ffi::ApplySummary{}, false});
         busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
             subcheck_ffi::Stopping::kApply{true, 1, 2,
                                            subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
@@ -16223,7 +16320,7 @@ Window {
             subcheck_ffi::Job::kApplying{false, 0, 1,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E01", subcheck_ffi::ApplyStage::kPlan}),
-                                         subcheck_ffi::ApplySummary{}});
+                                         subcheck_ffi::ApplySummary{}, false});
         standIn.emitChanged(busy);
         QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
         busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
@@ -16840,6 +16937,732 @@ Window {
         QVERIFY(w.bridge.editing());
         QVERIFY(field->hasActiveFocus());
         w.bridge.holding = false;
+    }
+
+    // Footer hides jobProgress and cancelJobButton when idle (preserving footer height and
+    // window.minimumHeight), drives determinate/indeterminate progress across scan and apply
+    // jobs, sends Action::kCancelJob from both the footer button and File ▸ Cancel Job, and updates
+    // button text/enablement and recheck actions while cancelling.
+    void footerShowsJobProgressAndCancelJobButtonAndMenu() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode1"));
+        standIn.holdQuiet();
+        const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+
+        QQuickItem *statusBar = qobject_cast<QQuickItem *>(w.find("statusBar"));
+        QQuickItem *statusLine = qobject_cast<QQuickItem *>(w.find("statusLine"));
+        QQuickItem *jobProgress = w.item("jobProgress");
+        QQuickItem *cancelJobButton = w.item("cancelJobButton");
+        QQuickItem *list = w.item("findings");
+        QObject *cancelAction = w.find("cancelJob");
+        QObject *recheckAction = w.find("recheckEpisode");
+        QObject *epMenu = w.find("episodeMenu");
+        QObject *rMenu = w.find("rowMenu");
+        QVERIFY(statusBar && statusLine && jobProgress && cancelJobButton && list && cancelAction &&
+                recheckAction && epMenu && rMenu);
+
+        // Idle baseline: progress and cancel button hidden, File ▸ Cancel Job disabled.
+        QVERIFY(!jobProgress->isVisible());
+        QVERIFY(!cancelJobButton->isVisible());
+        QVERIFY(!cancelAction->property("enabled").toBool());
+        QCOMPARE(cancelJobButton->property("focusPolicy").toInt(), int(Qt::NoFocus));
+        const qreal idleFooterHeight = statusBar->height();
+        const int idleMinHeight = w.window->minimumHeight();
+        const subcheck_ffi::Spent emptySpent{0, 0, 0, 0, 0, 0.0};
+
+        // Single-episode scan Asking 2/5 -> determinate 0.4.
+        subcheck_ffi::Summary busy = standIn.last->summary;
+        busy.busy = true;
+        busy.job = subcheck_ffi::Job(subcheck_ffi::Job::kScanning{
+            "r1",
+            true,
+            0,
+            1,
+            0,
+            0,
+            {subcheck_ffi::UnderWay{"E01",
+                                    subcheck_ffi::Checking(subcheck_ffi::Checking::kAsking{2, 5})}},
+            emptySpent,
+            false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(jobProgress->isVisible());
+        QVERIFY(cancelJobButton->isVisible());
+        QVERIFY(!jobProgress->property("indeterminate").toBool());
+        QCOMPARE(jobProgress->property("value").toReal(), 0.4);
+        QCOMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Cancel Job"));
+        QVERIFY(cancelJobButton->isEnabled());
+        QVERIFY(cancelAction->property("enabled").toBool());
+        QVERIFY(recheckAction->property("enabled").toBool());
+
+        // Multi-episode scan 1/4 -> determinate 0.25.
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kScanning{"r1", false, 1, 4, 0, 2, {}, emptySpent, false});
+        standIn.emitChanged(busy);
+        QTRY_COMPARE(jobProgress->property("value").toReal(), 0.25);
+        QVERIFY(!jobProgress->property("indeterminate").toBool());
+
+        // Open episodeMenu and rowMenu before scan cancelling transitions to true.
+        w.rightClick(w.item("episode1"));
+        QTRY_VERIFY(epMenu->property("opened").toBool());
+        QQuickItem *epRecheck = rowMenuItem(w, "episodeRecheck");
+        QVERIFY(epRecheck && epRecheck->property("enabled").toBool());
+
+        // Scan cancelling: Cancel Job reads "Cancelling…" and disables along with File ▸ Cancel
+        // Job, Check Episode Again…, and episodeRecheck.
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kScanning{"r1", false, 1, 4, 0, 2, {}, emptySpent, true});
+        standIn.emitChanged(busy);
+        QTRY_COMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Cancelling…"));
+        QVERIFY(!cancelJobButton->isEnabled());
+        QVERIFY(!cancelAction->property("enabled").toBool());
+        QVERIFY(!recheckAction->property("enabled").toBool());
+        QVERIFY(!epRecheck->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!epMenu->property("visible").toBool());
+
+        w.rightClick(w.delegate(0));
+        QTRY_VERIFY(rMenu->property("opened").toBool());
+        QQuickItem *rRecheck = rowMenuItem(w, "rowRecheck");
+        QVERIFY(rRecheck && !rRecheck->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!rMenu->property("visible").toBool());
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Apply queued=1 -> indeterminate; clicking Cancel Job sends CancelJob and leaves focus on
+        // the findings list.
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{false, 0, 1,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E01", subcheck_ffi::ApplyStage::kRemux}),
+                                         subcheck_ffi::ApplySummary{}, false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(jobProgress->property("indeterminate").toBool());
+        QCOMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Cancel Job"));
+        QVERIFY(cancelJobButton->isEnabled());
+        QVERIFY(cancelAction->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(list, "forceActiveFocus"));
+        QTRY_VERIFY(list->hasActiveFocus());
+        qsizetype from = w.bridge.sent.size();
+        w.click(cancelJobButton);
+        QCOMPARE(w.since(from), QStringList{"CancelJob"});
+        QVERIFY(list->hasActiveFocus());
+
+        // Apply queued=3, done=1 -> determinate 1/3; File ▸ Cancel Job sends CancelJob.
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{true, 1, 3,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E02", subcheck_ffi::ApplyStage::kPlan}),
+                                         subcheck_ffi::ApplySummary{}, false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!jobProgress->property("indeterminate").toBool());
+        QVERIFY(qAbs(jobProgress->property("value").toReal() - (1.0 / 3.0)) < 1e-6);
+        QObject *fileMenu = w.menu("&File");
+        QQuickItem *cancelMenuItem = actionItem(fileMenu, cancelAction);
+        QVERIFY(fileMenu && cancelMenuItem);
+        from = w.bridge.sent.size();
+        QVERIFY(QMetaObject::invokeMethod(fileMenu, "open"));
+        QTRY_VERIFY(fileMenu->property("opened").toBool());
+        w.click(cancelMenuItem);
+        QTRY_VERIFY(!fileMenu->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{"CancelJob"});
+
+        // Apply cancelling disables button/menu/recheck and shows "Cancelling…".
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{true, 1, 3,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E02", subcheck_ffi::ApplyStage::kPlan}),
+                                         subcheck_ffi::ApplySummary{}, true});
+        standIn.emitChanged(busy);
+        QTRY_COMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Cancelling…"));
+        QVERIFY(!cancelJobButton->isEnabled());
+        QVERIFY(!cancelAction->property("enabled").toBool());
+        QVERIFY(!recheckAction->property("enabled").toBool());
+
+        // Job ends -> footer collapses back to exact idle height and minimumHeight.
+        busy.busy = false;
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplyCancelled{true, subcheck_ffi::ApplySummary{1, 0, 0, 0, 0, 0}});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!jobProgress->isVisible());
+        QVERIFY(!cancelJobButton->isVisible());
+        QVERIFY(!cancelAction->property("enabled").toBool());
+        QTRY_COMPARE(statusBar->height(), idleFooterHeight);
+        QCOMPARE(w.window->minimumHeight(), idleMinHeight);
+    }
+
+    // File ▸ Open Review… (Ctrl+O) works in One by One (where the sidebar hides), pre-selects
+    // openRow(), navigates with Up/Down, cancels on Escape/Cancel, confirms with Return/Open/
+    // double-click, disables while editing or jobRunning, and shows an empty state when empty.
+    void openReviewDialogOpensFolderByKeyboardAndWorksInOneByOne() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        standIn.holdQuiet();
+        const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+
+        const std::vector<subcheck_ffi::FolderView> folders = {
+            {"/m/Show A", "Show A", 5, false},
+            {"/m/Show B", "Show B", 2, true},
+            {"/m/Show C", "Show C", 0, false},
+        };
+        standIn.emitChanged(standIn.last->summary, std::nullopt, std::nullopt, std::nullopt,
+                            std::nullopt, folders);
+        QTRY_COMPARE(w.bridge.folders()->rowCount(), 3);
+        QCOMPARE(w.bridge.folders()->openRow(), 1);
+
+        // Switch to One by One (Ctrl+2) where the sidebar is hidden.
+        QTest::keyClick(w.window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_VERIFY(w.window->property("oneByOne").toBool());
+        QVERIFY(!w.item("sidebar")->isVisible());
+
+        QObject *dialog = w.find("openReviewDialog");
+        QObject *openReviewAction = w.find("openReview");
+        QQuickItem *findings = w.item("findings");
+        QVERIFY(dialog && openReviewAction && findings);
+        QCOMPARE(dialog->property("popupType").toInt(), 1); // Popup.Window
+        QVERIFY(openReviewAction->property("enabled").toBool());
+
+        // Ctrl+O opens OpenReviewDialog pre-selected at openRow() (1), navigates Up/Down, Escape
+        // cancels without sending OpenFolder, and restores focus to findings list.
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(!w.window->property("keysToReview").toBool());
+        QQuickItem *reviewList = popupDialogItem(w, "openReviewDialog", "openReviewList");
+        QQuickItem *openBtn = popupDialogItem(w, "openReviewDialog", "openReviewOpen");
+        QQuickItem *cancelBtn = popupDialogItem(w, "openReviewDialog", "openReviewCancel");
+        QQuickItem *emptyLabel = popupDialogItem(w, "openReviewDialog", "openReviewEmpty");
+        QVERIFY(reviewList && openBtn && cancelBtn && emptyLabel);
+        QCOMPARE(reviewList->property("count").toInt(), 3);
+        QCOMPARE(reviewList->property("currentIndex").toInt(), 1);
+        QTRY_VERIFY(reviewList->hasActiveFocus());
+        QVERIFY(reviewList->property("activeFocusOnTab").toBool());
+        QVERIFY(openBtn->isEnabled());
+        QVERIFY(!emptyLabel->isVisible());
+
+        // Tab moves from the review list to Cancel, and Shift+Tab returns focus to the list.
+        QTest::keyClick(reviewList->window(), Qt::Key_Tab);
+        QTRY_VERIFY(cancelBtn->hasActiveFocus());
+        QTest::keyClick(cancelBtn->window(), Qt::Key_Backtab, Qt::ShiftModifier);
+        QTRY_VERIFY(reviewList->hasActiveFocus());
+
+        QTest::keyClick(reviewList->window(), Qt::Key_Up);
+        QCOMPARE(reviewList->property("currentIndex").toInt(), 0);
+        QTest::keyClick(reviewList->window(), Qt::Key_Down);
+        QTest::keyClick(reviewList->window(), Qt::Key_Down);
+        QCOMPARE(reviewList->property("currentIndex").toInt(), 2);
+        QTest::keyClick(reviewList->window(), Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList());
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(findings->hasActiveFocus());
+
+        // Reopen with Ctrl+O, move to row 2, confirm with Return -> sends OpenFolder /m/Show C.
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(reviewList->property("currentIndex").toInt(), 1);
+        QTRY_VERIFY(reviewList->hasActiveFocus());
+        QTest::keyClick(reviewList->window(), Qt::Key_Down);
+        QCOMPARE(reviewList->property("currentIndex").toInt(), 2);
+        QTest::keyClick(reviewList->window(), Qt::Key_Return);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{"OpenFolder /m/Show C"});
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(findings->hasActiveFocus());
+
+        // Open via File ▸ Open Review…, navigate Up to row 0, click Open button -> OpenFolder.
+        QObject *fileMenu = w.menu("&File");
+        QQuickItem *openMenuItem = actionItem(fileMenu, openReviewAction);
+        QVERIFY(fileMenu && openMenuItem);
+        from = w.bridge.sent.size();
+        QVERIFY(QMetaObject::invokeMethod(fileMenu, "open"));
+        QTRY_VERIFY(fileMenu->property("opened").toBool());
+        w.click(openMenuItem);
+        QTRY_VERIFY(!fileMenu->property("visible").toBool());
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTRY_VERIFY(reviewList->hasActiveFocus());
+        QTest::keyClick(reviewList->window(), Qt::Key_Up);
+        QCOMPARE(reviewList->property("currentIndex").toInt(), 0);
+        w.click(openBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{"OpenFolder /m/Show A"});
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+        // Double-click row 2 -> sends OpenFolder /m/Show C and closes.
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QQuickItem *row2 = openReviewDelegate(w, 2);
+        QVERIFY(row2);
+        QTest::mouseDClick(row2->window(), Qt::LeftButton, {}, w.middle(row2));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{"OpenFolder /m/Show C"});
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+        // Clicking Cancel closes without switching.
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        w.click(cancelBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList());
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+        // File ▸ Open Review… is disabled while bridge.editing is true.
+        subcheck_ffi::Summary editing = standIn.last->summary;
+        editing.edit = subcheck_ffi::Editing{w.bridge.findings()->at(0)->key, "before"};
+        standIn.emitChanged(editing);
+        QTRY_VERIFY(w.bridge.editing());
+        QVERIFY(!openReviewAction->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        QTest::qWait(50);
+        QVERIFY(!dialog->property("visible").toBool());
+        standIn.emitChanged(standIn.last->summary);
+        QTRY_VERIFY(!w.bridge.editing());
+
+        // File ▸ Open Review… is disabled while bridge.jobRunning is true.
+        subcheck_ffi::Summary busy = standIn.last->summary;
+        busy.busy = true;
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(w.bridge.jobRunning());
+        QVERIFY(!openReviewAction->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        QTest::qWait(50);
+        QVERIFY(!dialog->property("visible").toBool());
+        standIn.emitChanged(standIn.last->summary);
+        QTRY_VERIFY(!w.bridge.jobRunning());
+
+        // Empty folder list shows empty state and disables Open button.
+        standIn.emitChanged(standIn.last->summary, std::nullopt, std::nullopt, std::nullopt,
+                            std::nullopt, std::vector<subcheck_ffi::FolderView>{});
+        QTRY_COMPARE(w.bridge.folders()->rowCount(), 0);
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(emptyLabel->isVisible());
+        QVERIFY(!reviewList->property("activeFocusOnTab").toBool());
+        QVERIFY(!openBtn->isEnabled());
+        QTest::keyClick(cancelBtn->window(), Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+    }
+
+    // Help menu opens Keyboard Shortcuts (and ?) with native shortcut text and Help ▸ LLM Costs
+    // with empty state followed by live updates when Summary::spent changes.
+    void helpMenuOpensShortcutsAndLlmCostsDialogs() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        standIn.holdQuiet();
+        const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+
+        QObject *helpMenu = w.menu("&Help");
+        QObject *shortcutsAction = w.find("keyboardShortcuts");
+        QObject *costsAction = w.find("llmCosts");
+        QObject *shortcutsDialog = w.find("shortcutsDialog");
+        QObject *costsDialog = w.find("llmCostsDialog");
+        QQuickItem *findings = w.item("findings");
+        QVERIFY(helpMenu && shortcutsAction && costsAction && shortcutsDialog && costsDialog &&
+                findings);
+        QCOMPARE(shortcutsDialog->property("popupType").toInt(), 1);
+        QCOMPARE(costsDialog->property("popupType").toInt(), 1);
+
+        // Press ? -> opens shortcutsDialog, keysToReview false, Close focused, native shortcuts
+        // shown; Escape closes and restores focus to findings list.
+        QTest::keyClick(w.window, Qt::Key_Question);
+        QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+        QVERIFY(!w.window->property("keysToReview").toBool());
+        QQuickItem *shortcutsClose = popupDialogItem(w, "shortcutsDialog", "shortcutsClose");
+        QQuickItem *shortcutsBody = popupDialogItem(w, "shortcutsDialog", "shortcutsBody");
+        QVERIFY(shortcutsClose && shortcutsBody);
+        QTRY_VERIFY(shortcutsClose->hasActiveFocus());
+
+        const QStringList shortcutTexts = Shown::lines(shortcutsBody);
+        for (const QString &expected : {
+                 QStringLiteral("Navigation"),
+                 QStringLiteral("Decisions & Editing"),
+                 QStringLiteral("Video"),
+                 QStringLiteral("Reviews, View & Jobs"),
+                 w.bridge.nativeShortcut(QStringLiteral("Return")),
+                 w.bridge.nativeShortcut(QStringLiteral("Ctrl+O")),
+                 w.bridge.nativeShortcut(QStringLiteral("Shift+A")),
+                 QStringLiteral("?"),
+             }) {
+            QVERIFY2(shortcutTexts.contains(expected), qPrintable(expected));
+        }
+
+        QTest::keyClick(shortcutsClose->window(), Qt::Key_Escape);
+        QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(findings->hasActiveFocus());
+
+        // Trigger Help ▸ Keyboard Shortcuts from menu bar, then close via Close button.
+        QQuickItem *shortcutsItem = actionItem(helpMenu, shortcutsAction);
+        QVERIFY(shortcutsItem);
+        QVERIFY(QMetaObject::invokeMethod(helpMenu, "open"));
+        QTRY_VERIFY(helpMenu->property("opened").toBool());
+        w.click(shortcutsItem);
+        QTRY_VERIFY(!helpMenu->property("visible").toBool());
+        QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+        w.click(shortcutsClose);
+        QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(findings->hasActiveFocus());
+
+        // Trigger Help ▸ LLM Costs with empty spent -> shows empty state; emit Summary with spent
+        // populated -> updates reactively while open.
+        QQuickItem *costsItem = actionItem(helpMenu, costsAction);
+        QVERIFY(costsItem);
+        QVERIFY(QMetaObject::invokeMethod(helpMenu, "open"));
+        QTRY_VERIFY(helpMenu->property("opened").toBool());
+        w.click(costsItem);
+        QTRY_VERIFY(!helpMenu->property("visible").toBool());
+        QTRY_VERIFY(costsDialog->property("opened").toBool());
+        QVERIFY(!w.window->property("keysToReview").toBool());
+
+        QQuickItem *costsTitle = popupDialogItem(w, "llmCostsDialog", "llmCostsTitle");
+        QQuickItem *costsBody = popupDialogItem(w, "llmCostsDialog", "llmCostsBody");
+        QQuickItem *costsEmpty = popupDialogItem(w, "llmCostsDialog", "llmCostsEmpty");
+        QQuickItem *costsClose = popupDialogItem(w, "llmCostsDialog", "llmCostsClose");
+        QVERIFY(costsTitle && costsBody && costsEmpty && costsClose);
+        QTRY_VERIFY(costsClose->hasActiveFocus());
+        QCOMPARE(costsTitle->property("text").toString(), w.bridge.title());
+        QVERIFY(costsEmpty->isVisible());
+        QCOMPARE(costsEmpty->property("text").toString(),
+                 QStringLiteral("No LLM usage recorded for this review."));
+
+        subcheck_ffi::Summary withSpent = standIn.last->summary;
+        withSpent.spent = subcheck_ffi::Spent{3, 1, 12500, 340, 2, 0.042};
+        standIn.emitChanged(withSpent);
+        QTRY_VERIFY(!costsEmpty->isVisible());
+        QStringList visibleCostLines;
+        for (QQuickItem *child : costsBody->childItems()) {
+            if (child->isVisible() && child->property("text").isValid()) {
+                visibleCostLines << child->property("text").toString();
+            }
+        }
+        QCOMPARE(visibleCostLines,
+                 (QStringList{"3 calls (1 reported no usage)", "12.5k in / 340 out tokens",
+                              "at least $0.042 at API prices"}));
+
+        QTest::keyClick(costsClose->window(), Qt::Key_Return);
+        QTRY_VERIFY(!costsDialog->property("visible").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(findings->hasActiveFocus());
+    }
+
+    // Local dialogs hold QuestionDialog and lineBreakDialog, block keysToReview and Settings…,
+    // preserve editField focus when editing, close on fatal, fit cleanly at 24 pt on a narrow
+    // window (including footer progress + Cancel Job), and leave idle minimumHeight unchanged.
+    void localDialogsHoldQuestionsCloseOnFatalAndFitAt24Pt() {
+        {
+            Shown w({media()});
+            StandIn standIn(w);
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            standIn.holdQuiet();
+            const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+
+            QObject *shortcutsDialog = w.find("shortcutsDialog");
+            QObject *openReviewDialog = w.find("openReviewDialog");
+            QObject *costsDialog = w.find("llmCostsDialog");
+            QObject *questionDialog = w.find("questionDialog");
+            QObject *lineBreakDialog = w.find("lineBreakDialog");
+            QObject *settingsAction = w.find("settings");
+            QQuickItem *findField = w.item("findField");
+            QQuickItem *findings = w.item("findings");
+            QQuickItem *statusBar = qobject_cast<QQuickItem *>(w.find("statusBar"));
+            QQuickItem *statusLine = qobject_cast<QQuickItem *>(w.find("statusLine"));
+            QQuickItem *jobProgress = w.item("jobProgress");
+            QQuickItem *cancelJobButton = w.item("cancelJobButton");
+            QVERIFY(shortcutsDialog && openReviewDialog && costsDialog && questionDialog &&
+                    lineBreakDialog && settingsAction && findField && findings && statusBar &&
+                    statusLine && jobProgress && cancelJobButton);
+
+            // Populate folders and LLM spent for dialog layout and interaction checks.
+            std::vector<subcheck_ffi::FolderView> folders = manyReviews(3);
+            folders[0].open = true;
+            subcheck_ffi::Summary base = standIn.last->summary;
+            base.spent = subcheck_ffi::Spent{5, 2, 999'500, 31'240, 3, 3.21};
+            standIn.emitChanged(base, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                folders);
+            QTRY_COMPARE(w.bridge.folders()->rowCount(), 30);
+            QTRY_COMPARE(w.bridge.spentLines().size(), 3);
+
+            // Focus FindBox, verify ? types into FindBox rather than hijacking input, then open
+            // shortcutsDialog via Help ▸ Keyboard Shortcuts -> blocks keysToReview and Settings…,
+            // holds both QuestionDialog and lineBreakDialog until closed, then restores focus to
+            // findings list (releasing FindBox) once all held dialogs close.
+            QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+            QTRY_VERIFY(findField->hasActiveFocus());
+            QTest::keyClick(w.window, Qt::Key_Question);
+            QCOMPARE(findField->property("text").toString(), QStringLiteral("?"));
+            QVERIFY(!shortcutsDialog->property("visible").toBool());
+            findField->setProperty("text", QStringLiteral(""));
+            QVERIFY(QMetaObject::invokeMethod(w.find("keyboardShortcuts"), "trigger"));
+            QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+            QVERIFY(!w.window->property("keysToReview").toBool());
+            QVERIFY(!settingsAction->property("enabled").toBool());
+
+            const qsizetype blockedFrom = w.bridge.sent.size();
+            for (const Qt::Key key : {Qt::Key_A, Qt::Key_J, Qt::Key_K}) {
+                QTest::keyClick(w.window, key);
+            }
+            QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+            QTest::qWait(50);
+            QCOMPARE(w.since(blockedFrom), QStringList());
+
+            subcheck_ffi::Summary held = base;
+            held.question =
+                subcheck_ffi::Question(subcheck_ffi::Question::kRecheck{"E01", "fake-llm"});
+            held.line_break_preview = subcheck_ffi::LineBreakPreview{9, {"Row 1"}, {"Row-1"}, 1, 1};
+            standIn.emitChanged(held);
+            QTest::qWait(50);
+            QVERIFY(!questionDialog->property("visible").toBool());
+            QVERIFY(!lineBreakDialog->property("visible").toBool());
+
+            QTest::keyClick(popupDialogItem(w, "shortcutsDialog", "shortcutsClose")->window(),
+                            Qt::Key_Escape);
+            QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
+            QTRY_VERIFY(questionDialog->property("opened").toBool());
+            QVERIFY(!lineBreakDialog->property("visible").toBool());
+
+            w.click(dialogItem(w, "questionCancel"));
+            QTRY_VERIFY(!questionDialog->property("visible").toBool());
+            QVERIFY(!lineBreakDialog->property("visible").toBool());
+
+            held.question.reset();
+            standIn.emitChanged(held);
+            QTRY_VERIFY(lineBreakDialog->property("opened").toBool());
+
+            held.line_break_preview.reset();
+            standIn.emitChanged(held);
+            QTRY_VERIFY(!lineBreakDialog->property("visible").toBool());
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+            QTRY_VERIFY(!findField->hasActiveFocus());
+            QTRY_VERIFY(findings->hasActiveFocus());
+
+            // OpenReviewDialog and LlmCostsDialog also hold QuestionDialog and disable Settings….
+            for (const auto &[trigger, name] :
+                 {std::pair{std::function<void()>{[&w] {
+                                QVERIFY(QMetaObject::invokeMethod(w.find("openReview"), "trigger"));
+                            }},
+                            "openReviewDialog"},
+                  std::pair{std::function<void()>{[&w] {
+                                QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
+                            }},
+                            "llmCostsDialog"}}) {
+                trigger();
+                QObject *local = w.find(name);
+                QTRY_VERIFY2(local->property("opened").toBool(), name);
+                QVERIFY(!w.window->property("keysToReview").toBool());
+                QVERIFY(!settingsAction->property("enabled").toBool());
+                subcheck_ffi::Summary ask = base;
+                ask.question =
+                    subcheck_ffi::Question(subcheck_ffi::Question::kRecheck{"E01", "fake-llm"});
+                standIn.emitChanged(ask);
+                QTest::qWait(50);
+                QVERIFY(!questionDialog->property("visible").toBool());
+                QTest::keyClick(popupDialogItem(w, name,
+                                                qstrcmp(name, "openReviewDialog") == 0
+                                                    ? "openReviewList"
+                                                    : "llmCostsClose")
+                                    ->window(),
+                                Qt::Key_Escape);
+                QTRY_VERIFY(!local->property("visible").toBool());
+                QTRY_VERIFY(questionDialog->property("opened").toBool());
+                standIn.emitChanged(base);
+                QTRY_VERIFY(!questionDialog->property("visible").toBool());
+                w.window->requestActivate();
+                QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+            }
+
+            // Dismissing a local dialog while bridge.editing is true reactivates the main window
+            // without stealing active focus from editField.
+            subcheck_ffi::Summary editing = base;
+            editing.edit = subcheck_ffi::Editing{w.bridge.findings()->at(0)->key, "before"};
+            standIn.emitChanged(editing);
+            QQuickItem *field = inEdit(w, "editField");
+            QVERIFY(field);
+            QTRY_VERIFY(w.bridge.editing());
+            QTRY_VERIFY(field->hasActiveFocus());
+            QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
+            QTRY_VERIFY(costsDialog->property("opened").toBool());
+            w.click(popupDialogItem(w, "llmCostsDialog", "llmCostsClose"));
+            QTRY_VERIFY(!costsDialog->property("visible").toBool());
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+            QTRY_VERIFY(w.window->isActive());
+            QVERIFY(w.bridge.editing());
+            QVERIFY(field->hasActiveFocus());
+            standIn.emitChanged(base);
+            QTRY_VERIFY(!w.bridge.editing());
+            QTRY_VERIFY(!field->hasActiveFocus());
+
+            // At 24 pt text on the narrowest/shortest window, all three dialogs fit within window
+            // bounds without clipped buttons, shortcutsDialog scrolls with Up/Down, footer job
+            // progress + Cancel Job fits cleanly, and idle minimumHeight stays unchanged.
+            const int minBefore24 = w.window->minimumWidth();
+            QSignalSpy laidOut24(w.window, &QQuickWindow::afterAnimating);
+            w.settings.setWindowTextSize(24);
+            QTRY_VERIFY(!laidOut24.isEmpty());
+            QTRY_VERIFY(w.window->minimumWidth() > minBefore24);
+            toTheLeastWidth(w);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QTRY_VERIFY2(offAtTheLeast(w).isEmpty(), qPrintable(offAtTheLeast(w)));
+            QTRY_COMPARE(statusBar->height(), statusLine->implicitHeight());
+            const int idleWidth24 = w.window->minimumWidth();
+            const int idleHeight24 = w.window->minimumHeight();
+            const qreal idleFooter24 = statusBar->height();
+
+            // 1. OpenReviewDialog at 24 pt.
+            QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+            QTRY_VERIFY(openReviewDialog->property("opened").toBool());
+            verifyPopupDialogFits(w, "openReviewDialog", {"openReviewCancel", "openReviewOpen"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QQuickItem *openList = popupDialogItem(w, "openReviewDialog", "openReviewList");
+            QVERIFY(openList);
+            QTRY_VERIFY(openList->hasActiveFocus());
+            QTest::keyClick(openList->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!openReviewDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+            // 2. ShortcutsDialog at 24 pt (scrollable via Up/Down).
+            QTest::keyClick(w.window, Qt::Key_Question);
+            QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+            verifyPopupDialogFits(w, "shortcutsDialog", {"shortcutsClose"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QQuickItem *shortcutsScroll = popupDialogItem(w, "shortcutsDialog", "shortcutsScroll");
+            QQuickItem *shortcutsBar = popupDialogItem(w, "shortcutsDialog", "shortcutsScrollBar");
+            QQuickItem *shortcutsClose = popupDialogItem(w, "shortcutsDialog", "shortcutsClose");
+            QVERIFY(shortcutsScroll && shortcutsBar && shortcutsClose);
+            QTRY_VERIFY(shortcutsScroll->property("contentHeight").toReal() >
+                        shortcutsScroll->height());
+            QCOMPARE(shortcutsBar->property("position").toReal(), 0.0);
+            QTest::keyClick(shortcutsClose->window(), Qt::Key_Down);
+            QTRY_VERIFY(shortcutsBar->property("position").toReal() > 0.0);
+            QTest::keyClick(shortcutsClose->window(), Qt::Key_Up);
+            QTRY_COMPARE(shortcutsBar->property("position").toReal(), 0.0);
+            QTest::keyClick(shortcutsClose->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+            // 3. LlmCostsDialog at 24 pt.
+            QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
+            QTRY_VERIFY(costsDialog->property("opened").toBool());
+            verifyPopupDialogFits(w, "llmCostsDialog", {"llmCostsClose"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QQuickItem *costsClose = popupDialogItem(w, "llmCostsDialog", "llmCostsClose");
+            QVERIFY(costsClose);
+            QTRY_VERIFY(costsClose->hasActiveFocus());
+            QTest::keyClick(costsClose->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!costsDialog->property("visible").toBool());
+
+            // 4. Footer job progress + Cancel Job at 24 pt on the narrowest window.
+            subcheck_ffi::Summary busy24 = base;
+            busy24.busy = true;
+            busy24.job = subcheck_ffi::Job(
+                subcheck_ffi::Job::kScanning{"r1", false, 1, 4, 0, 2, {}, base.spent, false});
+            standIn.emitChanged(busy24);
+            QTRY_VERIFY(jobProgress->isVisible());
+            QVERIFY(cancelJobButton->isVisible());
+            QTRY_VERIFY(cancelJobButton->implicitWidth() <= cancelJobButton->width() + 0.5);
+            QCOMPARE(w.window->minimumWidth(), idleWidth24);
+            const auto footerLayoutError = [&]() -> QString {
+                const QPointF statusPos = statusLine->mapToItem(statusBar, QPointF(0, 0));
+                const QPointF progressPos = jobProgress->mapToItem(statusBar, QPointF(0, 0));
+                const QPointF cancelPos = cancelJobButton->mapToItem(statusBar, QPointF(0, 0));
+                if (statusPos.x() < -0.5) {
+                    return QStringLiteral("statusLine x=%1").arg(statusPos.x());
+                }
+                if (statusPos.x() + statusLine->width() > progressPos.x() + 0.5) {
+                    return QStringLiteral("statusLine overlaps jobProgress");
+                }
+                if (progressPos.x() + jobProgress->width() > cancelPos.x() + 0.5) {
+                    return QStringLiteral("jobProgress overlaps cancelJobButton");
+                }
+                if (cancelPos.x() + cancelJobButton->width() > statusBar->width() + 0.5) {
+                    return QStringLiteral("cancelJobButton clipped at %1 > %2")
+                        .arg(cancelPos.x() + cancelJobButton->width())
+                        .arg(statusBar->width());
+                }
+                return {};
+            };
+            QTRY_VERIFY2(footerLayoutError().isEmpty(), qPrintable(footerLayoutError()));
+
+            standIn.emitChanged(base);
+            QTRY_VERIFY(!jobProgress->isVisible());
+            QTRY_COMPARE(statusBar->height(), idleFooter24);
+            QCOMPARE(w.window->minimumHeight(), idleHeight24);
+            // OpenReviewDialog, ShortcutsDialog, and LlmCostsDialog close open menus on
+            // aboutToShow.
+            QObject *rMenu = w.find("rowMenu");
+            QObject *epMenu = w.find("episodeMenu");
+            QVERIFY(rMenu && epMenu);
+            w.rightClick(w.delegate(0));
+            QTRY_VERIFY(rMenu->property("opened").toBool());
+            QVERIFY(QMetaObject::invokeMethod(w.find("keyboardShortcuts"), "trigger"));
+            QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+            QTRY_VERIFY(!rMenu->property("visible").toBool());
+            QTRY_VERIFY(shortcutsClose->hasActiveFocus());
+            QTest::keyClick(shortcutsClose->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!shortcutsDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+            QTRY_VERIFY(w.item("episode0"));
+            w.rightClick(w.item("episode0"));
+            QTRY_VERIFY(epMenu->property("opened").toBool());
+            QVERIFY(QMetaObject::invokeMethod(w.find("openReview"), "trigger"));
+            QTRY_VERIFY(openReviewDialog->property("opened").toBool());
+            QTRY_VERIFY(!epMenu->property("visible").toBool());
+            QTRY_VERIFY(openList->hasActiveFocus());
+            QTest::keyClick(openList->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!openReviewDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        }
+
+        // Fatal error closes any open local dialog and shows the fatal dialog.
+        for (const char *name : {"openReviewDialog", "shortcutsDialog", "llmCostsDialog"}) {
+            Shown w({media()});
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            QObject *local = w.find(name);
+            QObject *fatalDialog = w.find("fatal");
+            QVERIFY(local && fatalDialog);
+            if (qstrcmp(name, "openReviewDialog") == 0) {
+                QVERIFY(QMetaObject::invokeMethod(w.find("openReview"), "trigger"));
+            } else if (qstrcmp(name, "shortcutsDialog") == 0) {
+                QVERIFY(QMetaObject::invokeMethod(w.find("keyboardShortcuts"), "trigger"));
+            } else {
+                QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
+            }
+            QTRY_VERIFY2(local->property("opened").toBool(), name);
+            emit w.bridge.eventArrived(
+                subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal failure"), {}}));
+            QTRY_VERIFY2(fatalDialog->property("opened").toBool(), name);
+            QTRY_VERIFY2(!local->property("visible").toBool(), name);
+        }
     }
 };
 

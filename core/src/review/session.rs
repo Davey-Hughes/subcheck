@@ -1049,6 +1049,7 @@ mod tests {
     use crate::list::Filter;
     use crate::player::{How, Moment, Playback};
     use crate::review::checks::{self, Stat, ViewOf};
+    use crate::review::jobs::JobEnd;
     use crate::review::model::tests_support::{self, finding, many, sample, with_timing};
     use crate::review::model::{Mark, Row, UndoRecord};
     use crate::review::progress::{ApplyAt, Counts, Scan};
@@ -1339,8 +1340,19 @@ mod tests {
         let cases = [
             (written(Ok(vec![])), true),
             (written(Err("locked".into())), false),
-            (Input::ScanEnded(Err("no LLM".into())), true),
-            (Input::ApplyEnded(Ok(apply::Summary::default())), true),
+            (Input::ScanEnded(JobEnd::Failed("no LLM".into())), true),
+            (
+                Input::ScanEnded(JobEnd::Cancelled(scan::Summary::default())),
+                true,
+            ),
+            (
+                Input::ApplyEnded(JobEnd::Done(apply::Summary::default())),
+                true,
+            ),
+            (
+                Input::ApplyEnded(JobEnd::Cancelled(apply::Summary::default())),
+                true,
+            ),
             (
                 Input::Switched {
                     asked: 1,
@@ -1902,14 +1914,19 @@ mod tests {
                 queued: 0,
                 at: ApplyAt::Starting,
                 so_far: apply::Summary::default(),
+                cancelling: false,
             })
         );
-        update::update(&mut m, Input::ApplyEnded(Err("no threads".into())), now());
+        update::update(
+            &mut m,
+            Input::ApplyEnded(JobEnd::Failed("no threads".into())),
+            now(),
+        );
         assert_eq!(
             changed(&mut sent, &m).1.job,
             Some(Job::Applied {
                 dry_run: true,
-                ended: Err("no threads".into()),
+                ended: JobEnd::Failed("no threads".into()),
             })
         );
     }
@@ -3320,9 +3337,9 @@ mod tests {
         let s = session(dir.path(), |review| {
             let p = &mut review.progress;
             p.start_apply(true, String::new());
-            p.apply_ended(Err("stopped".into()));
+            p.apply_ended(JobEnd::Failed("stopped".into()));
             p.adding = true;
-            p.scan = Scan::Ended(Ok(scan::Summary {
+            p.scan = Scan::Ended(JobEnd::Done(scan::Summary {
                 checked: usize::MAX,
                 failed: 1,
                 ..scan::Summary::default()
@@ -4150,7 +4167,7 @@ mod tests {
         };
         go(&mut review, &mut sent, Input::Scan(done), &mut held);
         assert!((1..all).contains(&turning(&held)), "{held:?}");
-        let failed = Input::ScanEnded(Err("the store is locked".into()));
+        let failed = Input::ScanEnded(JobEnd::Failed("the store is locked".into()));
         go(&mut review, &mut sent, failed, &mut held);
         assert_eq!(turning(&held), 0, "{held:?}");
         // A dry run of E02's fix: its file's stage and log, and its findings' marks.
@@ -4172,7 +4189,7 @@ mod tests {
         for event in dry {
             go(&mut review, &mut sent, Input::Apply(event), &mut held);
         }
-        let ended = Input::ApplyEnded(Ok(apply::Summary {
+        let ended = Input::ApplyEnded(JobEnd::Done(apply::Summary {
             fixed: 1,
             ..apply::Summary::default()
         }));
@@ -4214,11 +4231,11 @@ mod tests {
         for (state, input) in [
             (
                 State::Pending,
-                Input::ScanEnded(Ok(scan::Summary::default())),
+                Input::ScanEnded(JobEnd::Done(scan::Summary::default())),
             ),
             (
                 State::Rejected,
-                Input::ApplyEnded(Ok(apply::Summary::default())),
+                Input::ApplyEnded(JobEnd::Done(apply::Summary::default())),
             ),
         ] {
             let before = sent.shelf.clone();

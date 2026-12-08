@@ -10,7 +10,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use subcheck_core::review::{detail, model, progress, session, status, update};
+use subcheck_core::review::{detail, jobs::JobEnd, model, progress, session, status, update};
 use subcheck_core::{apply, group, list, llm, login_env, mkv, player, scan, store};
 
 uniffi::setup_scaffolding!();
@@ -685,9 +685,12 @@ pub enum Job {
         findings: u64,
         under_way: Vec<UnderWay>,
         spent: Spent,
+        cancelling: bool,
     },
     /// The last scan, done: its run is its summary's.
     ScanDone { adding: bool, summary: ScanSummary },
+    /// The last scan, cancelled with partial results: its run is its summary's.
+    ScanCancelled { adding: bool, summary: ScanSummary },
     /// The last scan, failed, and why.
     ScanFailed {
         run: String,
@@ -702,9 +705,15 @@ pub enum Job {
         queued: u64,
         at: ApplyAt,
         so_far: ApplySummary,
+        cancelling: bool,
     },
     /// The last apply or dry run, done.
     ApplyDone {
+        dry_run: bool,
+        summary: ApplySummary,
+    },
+    /// The last apply or dry run, cancelled with partial results.
+    ApplyCancelled {
         dry_run: bool,
         summary: ApplySummary,
     },
@@ -1107,6 +1116,8 @@ pub enum Action {
     Apply {
         dry_run: bool,
     },
+    /// Cooperatively cancel the active job between steps.
+    CancelJob,
     /// Open the selected entry's moment in the player.
     Play,
     /// The UI's setting of whether its video follows the selection, sent as review starts and at
@@ -1925,6 +1936,7 @@ impl From<progress::Job> for Job {
                 findings,
                 under_way,
                 spent,
+                cancelling,
             } => Job::Scanning {
                 run,
                 adding,
@@ -1934,20 +1946,29 @@ impl From<progress::Job> for Job {
                 findings: wide(findings),
                 under_way: under_way.into_iter().map(UnderWay::from).collect(),
                 spent: spent.into(),
+                cancelling,
             },
             // The run is named again in the summary, which a scan that ended keeps.
             progress::Job::Scanned {
                 run: _,
                 adding,
-                ended: Ok(summary),
+                ended: JobEnd::Done(summary),
             } => Job::ScanDone {
+                adding,
+                summary: summary.into(),
+            },
+            progress::Job::Scanned {
+                run: _,
+                adding,
+                ended: JobEnd::Cancelled(summary),
+            } => Job::ScanCancelled {
                 adding,
                 summary: summary.into(),
             },
             progress::Job::Scanned {
                 run,
                 adding,
-                ended: Err(error),
+                ended: JobEnd::Failed(error),
             } => Job::ScanFailed { run, adding, error },
             progress::Job::Applying {
                 dry_run,
@@ -1955,23 +1976,32 @@ impl From<progress::Job> for Job {
                 queued,
                 at,
                 so_far,
+                cancelling,
             } => Job::Applying {
                 dry_run,
                 done: wide(done),
                 queued: wide(queued),
                 at: at.into(),
                 so_far: so_far.into(),
+                cancelling,
             },
             progress::Job::Applied {
                 dry_run,
-                ended: Ok(summary),
+                ended: JobEnd::Done(summary),
             } => Job::ApplyDone {
                 dry_run,
                 summary: summary.into(),
             },
             progress::Job::Applied {
                 dry_run,
-                ended: Err(error),
+                ended: JobEnd::Cancelled(summary),
+            } => Job::ApplyCancelled {
+                dry_run,
+                summary: summary.into(),
+            },
+            progress::Job::Applied {
+                dry_run,
+                ended: JobEnd::Failed(error),
             } => Job::ApplyFailed { dry_run, error },
         }
     }
@@ -2324,6 +2354,7 @@ impl From<Action> for update::Action {
             Action::OpenView { selector } => update::Action::OpenView(selector),
             Action::OpenFolder { folder } => update::Action::OpenFolder(folder),
             Action::Apply { dry_run } => update::Action::Apply { dry_run },
+            Action::CancelJob => update::Action::CancelJob,
             Action::Play => update::Action::Play,
             Action::SetFollowing { on } => update::Action::SetFollowing(on),
             Action::ToggleFollowing => update::Action::ToggleFollowing,
@@ -2379,6 +2410,7 @@ impl From<update::Action> for Action {
             update::Action::OpenView(selector) => Action::OpenView { selector },
             update::Action::OpenFolder(folder) => Action::OpenFolder { folder },
             update::Action::Apply { dry_run } => Action::Apply { dry_run },
+            update::Action::CancelJob => Action::CancelJob,
             update::Action::Play => Action::Play,
             update::Action::SetFollowing(on) => Action::SetFollowing { on },
             update::Action::ToggleFollowing => Action::ToggleFollowing,
@@ -2694,6 +2726,7 @@ mod tests {
                         },
                     }],
                     spent: core_spent(),
+                    cancelling: false,
                 }),
                 file_selected: Some(6),
                 spent: llm::Spent {
@@ -2792,6 +2825,7 @@ mod tests {
                         },
                     }],
                     spent: spent(),
+                    cancelling: false,
                 }),
                 file_selected: Some(6),
                 spent: Spent {
@@ -3303,33 +3337,69 @@ mod tests {
             spent: core_spent(),
             paths: vec!["/m/K-On!".into(), "/m/E01 字幕.mkv".into()],
         };
+        let crossed_scan = ScanSummary {
+            run: "r".into(),
+            files: 12,
+            checked: 10,
+            failed: 1,
+            cached: 2,
+            findings: 31,
+            timing: 4,
+            spent: spent(),
+            paths: vec!["/m/K-On!".into(), "/m/E01 字幕.mkv".into()],
+        };
         for (core, ffi) in [
+            (
+                progress::Job::Scanning {
+                    run: "r".into(),
+                    adding: false,
+                    done: 2,
+                    queued: 5,
+                    failed: 0,
+                    findings: 3,
+                    under_way: vec![],
+                    spent: core_spent(),
+                    cancelling: true,
+                },
+                Job::Scanning {
+                    run: "r".into(),
+                    adding: false,
+                    done: 2,
+                    queued: 5,
+                    failed: 0,
+                    findings: 3,
+                    under_way: vec![],
+                    spent: spent(),
+                    cancelling: true,
+                },
+            ),
             (
                 progress::Job::Scanned {
                     run: "r".into(),
                     adding: false,
-                    ended: Ok(summary),
+                    ended: JobEnd::Done(summary.clone()),
                 },
                 Job::ScanDone {
                     adding: false,
-                    summary: ScanSummary {
-                        run: "r".into(),
-                        files: 12,
-                        checked: 10,
-                        failed: 1,
-                        cached: 2,
-                        findings: 31,
-                        timing: 4,
-                        spent: spent(),
-                        paths: vec!["/m/K-On!".into(), "/m/E01 字幕.mkv".into()],
-                    },
+                    summary: crossed_scan.clone(),
                 },
             ),
             (
                 progress::Job::Scanned {
                     run: "r".into(),
                     adding: true,
-                    ended: Err("the store is locked".into()),
+                    ended: JobEnd::Cancelled(summary),
+                },
+                Job::ScanCancelled {
+                    adding: true,
+                    summary: crossed_scan,
+                },
+            ),
+            (
+                progress::Job::Scanned {
+                    run: "r".into(),
+                    adding: true,
+                    ended: JobEnd::Failed("the store is locked".into()),
                 },
                 Job::ScanFailed {
                     run: "r".into(),
@@ -3344,6 +3414,7 @@ mod tests {
                     queued: 9,
                     at: progress::ApplyAt::Before { file: "E04".into() },
                     so_far,
+                    cancelling: false,
                 },
                 Job::Applying {
                     dry_run: false,
@@ -3351,12 +3422,31 @@ mod tests {
                     queued: 9,
                     at: ApplyAt::Before { file: "E04".into() },
                     so_far: crossed,
+                    cancelling: false,
+                },
+            ),
+            (
+                progress::Job::Applying {
+                    dry_run: true,
+                    done: 1,
+                    queued: 4,
+                    at: progress::ApplyAt::Finishing,
+                    so_far,
+                    cancelling: true,
+                },
+                Job::Applying {
+                    dry_run: true,
+                    done: 1,
+                    queued: 4,
+                    at: ApplyAt::Finishing,
+                    so_far: crossed,
+                    cancelling: true,
                 },
             ),
             (
                 progress::Job::Applied {
                     dry_run: true,
-                    ended: Ok(so_far),
+                    ended: JobEnd::Done(so_far),
                 },
                 Job::ApplyDone {
                     dry_run: true,
@@ -3366,7 +3456,17 @@ mod tests {
             (
                 progress::Job::Applied {
                     dry_run: false,
-                    ended: Err("mkvmerge not found".into()),
+                    ended: JobEnd::Cancelled(so_far),
+                },
+                Job::ApplyCancelled {
+                    dry_run: false,
+                    summary: crossed,
+                },
+            ),
+            (
+                progress::Job::Applied {
+                    dry_run: false,
+                    ended: JobEnd::Failed("mkvmerge not found".into()),
                 },
                 Job::ApplyFailed {
                     dry_run: false,
@@ -3706,6 +3806,7 @@ mod tests {
                 Action::Apply { dry_run: true },
                 update::Action::Apply { dry_run: true },
             ),
+            (Action::CancelJob, update::Action::CancelJob),
             (Action::Play, update::Action::Play),
             (
                 Action::SetFollowing { on: true },
@@ -3768,7 +3869,7 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 35, "core's actions");
+        assert_eq!(cases.len(), 36, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);

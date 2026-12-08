@@ -136,7 +136,10 @@ fn a_scan_on_the_screen_fills_the_list_and_passes_decisions_on() {
     );
     let stages: Vec<&Stage> = model.progress.files.iter().map(|f| &f.stage).collect();
     assert_eq!(stages, [&Stage::Done { findings: 2 }; 2]);
-    assert!(matches!(&model.progress.scan, Scan::Ended(Ok(s)) if s.findings == 4));
+    assert!(matches!(
+        &model.progress.scan,
+        Scan::Ended(jobs::JobEnd::Done(s)) if s.findings == 4
+    ));
 }
 
 #[test]
@@ -498,7 +501,10 @@ fn c_checks_a_file_again_and_a_decision_on_a_finding_that_comes_back_is_kept() {
             break;
         }
     }
-    assert!(matches!(&model.progress.scan, Scan::Ended(Ok(_))));
+    assert!(matches!(
+        &model.progress.scan,
+        Scan::Ended(jobs::JobEnd::Done(_))
+    ));
     let back = model
         .run
         .findings

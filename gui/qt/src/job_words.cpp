@@ -145,6 +145,62 @@ QString quitBody(const Stopping &stopping) {
         stopping.get_variant());
 }
 
+QString tokensWord(uint64_t n) {
+    if (n < 1'000) {
+        return QString::number(n);
+    }
+    uint64_t scale = 1'000'000'000;
+    QLatin1Char unit('G');
+    if (n < 999'500) {
+        scale = 1'000;
+        unit = QLatin1Char('k');
+    } else if (n < 999'500'000) {
+        scale = 1'000'000;
+        unit = QLatin1Char('M');
+    }
+    // Split n into quotient + remainder so n * 100 never overflows uint64_t.
+    const auto rounded = [n, scale](uint64_t ten) {
+        return (n / scale) * ten + ((n % scale) * ten + scale / 2) / scale;
+    };
+    const uint64_t hundredths = rounded(100);
+    if (hundredths < 1'000) {
+        return QStringLiteral("%1.%2%3")
+            .arg(hundredths / 100)
+            .arg(hundredths % 100, 2, 10, QLatin1Char('0'))
+            .arg(unit);
+    }
+    const uint64_t tenths = rounded(10);
+    if (tenths < 1'000) {
+        return QStringLiteral("%1.%2%3").arg(tenths / 10).arg(tenths % 10).arg(unit);
+    }
+    return QStringLiteral("%1%2").arg(rounded(1)).arg(unit);
+}
+
+qsizetype figureCount(const QString &s) {
+    qsizetype i = 0;
+    while (i < s.size() && (s[i] == QLatin1Char('0') || s[i] == QLatin1Char('.'))) {
+        ++i;
+    }
+    return s.size() - i;
+}
+
+QString dollarsWord(double x) {
+    if (x <= 0.0) {
+        return QStringLiteral("$0.00");
+    }
+    QString shown;
+    for (int decimals = 2; decimals <= 6; ++decimals) {
+        shown = QString::number(x, 'f', decimals);
+        if (figureCount(shown) >= 2) {
+            break;
+        }
+    }
+    if (figureCount(shown) == 0) {
+        return QStringLiteral("<$0.000001");
+    }
+    return QStringLiteral("$%1").arg(shown);
+}
+
 } // namespace
 
 QuestionWords questionWords(const Question &q) {
@@ -203,6 +259,12 @@ QString jobSummary(const Job &job) {
     return std::visit(
         Overloaded{
             [](const Job::kScanning &s) {
+                if (s.cancelling) {
+                    return s.queued > 1 ? QStringLiteral("Cancelling check… · %1/%2")
+                                              .arg(s.done)
+                                              .arg(s.queued)
+                                        : QStringLiteral("Cancelling check…");
+                }
                 QStringList active;
                 for (const UnderWay &u : s.under_way) {
                     active << QStringLiteral("%1 (%2)").arg(text(u.file), checkingWord(u.stage));
@@ -243,10 +305,30 @@ QString jobSummary(const Job &job) {
                 }
                 return parts.join(QStringLiteral(" · "));
             },
+            [](const Job::kScanCancelled &c) {
+                QStringList parts{QStringLiteral("Check cancelled")};
+                if (c.summary.checked > 0) {
+                    parts << QStringLiteral("Checked %1").arg(episodes(c.summary.checked));
+                    parts << findings(c.summary.findings);
+                }
+                if (c.summary.failed > 0) {
+                    parts << QStringLiteral("%1 failed").arg(c.summary.failed);
+                }
+                return parts.join(QStringLiteral(" · "));
+            },
             [](const Job::kScanFailed &f) {
                 return QStringLiteral("Check failed: %1").arg(text(f.error));
             },
             [](const Job::kApplying &a) {
+                if (a.cancelling) {
+                    const QString noun =
+                        a.dry_run ? QStringLiteral("preview") : QStringLiteral("apply");
+                    return a.queued > 0 ? QStringLiteral("Cancelling %1… · %2/%3")
+                                              .arg(noun)
+                                              .arg(a.done)
+                                              .arg(a.queued)
+                                        : QStringLiteral("Cancelling %1…").arg(noun);
+                }
                 const QString verb =
                     a.dry_run ? QStringLiteral("Previewing") : QStringLiteral("Applying");
                 QStringList parts;
@@ -292,6 +374,20 @@ QString jobSummary(const Job &job) {
                 appendApplyOutcomes(parts, d.summary);
                 return parts.join(QStringLiteral(" · "));
             },
+            [](const Job::kApplyCancelled &c) {
+                QStringList parts{c.dry_run ? QStringLiteral("Preview cancelled")
+                                            : QStringLiteral("Apply cancelled")};
+                if (c.dry_run) {
+                    if (c.summary.fixed > 0) {
+                        parts << QStringLiteral("%1 would apply").arg(c.summary.fixed);
+                    }
+                } else if (c.summary.fixed > 0 || c.summary.remuxed > 0) {
+                    parts << QStringLiteral("Applied %1 in %2")
+                                 .arg(fixes(c.summary.fixed), episodes(c.summary.remuxed));
+                }
+                appendApplyOutcomes(parts, c.summary);
+                return parts.join(QStringLiteral(" · "));
+            },
             [](const Job::kApplyFailed &f) {
                 return QStringLiteral("%1 failed: %2")
                     .arg(f.dry_run ? QStringLiteral("Preview") : QStringLiteral("Apply"),
@@ -313,4 +409,28 @@ QString entryMarksText(const std::vector<MarkCount> &marks, uint64_t shown) {
         parts << QStringLiteral("%1 %2").arg(markKindWord(m.kind)).arg(m.findings);
     }
     return parts.join(QStringLiteral(" · "));
+}
+
+QStringList spentLines(const Spent &spent) {
+    if (spent.calls == 0) {
+        return {};
+    }
+    QStringList lines;
+    const QString calls = counted(spent.calls, QStringLiteral("call"), QStringLiteral("calls"));
+    if (spent.unreported == 0) {
+        lines << calls;
+    } else if (spent.unreported == spent.calls) {
+        lines << QStringLiteral("%1 (none reported usage)").arg(calls);
+    } else {
+        lines << QStringLiteral("%1 (%2 reported no usage)").arg(calls).arg(spent.unreported);
+    }
+    if (spent.calls > spent.unreported) {
+        lines << QStringLiteral("%1 in / %2 out tokens")
+                     .arg(tokensWord(spent.input_tokens), tokensWord(spent.output_tokens));
+    }
+    if (spent.priced > 0) {
+        const QString floor = spent.priced < spent.calls ? QStringLiteral("at least ") : QString();
+        lines << QStringLiteral("%1%2 at API prices").arg(floor, dollarsWord(spent.cost_usd));
+    }
+    return lines;
 }

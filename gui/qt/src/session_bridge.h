@@ -139,7 +139,11 @@ class SessionBridge : public QObject {
     // Running or completed job status and command eligibility.
     Q_PROPERTY(bool jobRunning READ jobRunning NOTIFY summaryChanged)
     Q_PROPERTY(bool jobApplying READ jobApplying NOTIFY summaryChanged)
+    Q_PROPERTY(bool jobCancelling READ jobCancelling NOTIFY summaryChanged)
+    Q_PROPERTY(bool jobProgressIndeterminate READ jobProgressIndeterminate NOTIFY summaryChanged)
+    Q_PROPERTY(double jobProgressValue READ jobProgressValue NOTIFY summaryChanged)
     Q_PROPERTY(QString jobText READ jobText NOTIFY summaryChanged)
+    Q_PROPERTY(QStringList spentLines READ spentLines NOTIFY summaryChanged)
     Q_PROPERTY(QString toolbarSubtitle READ toolbarSubtitle NOTIFY summaryChanged)
     Q_PROPERTY(bool canRecheck READ canRecheck NOTIFY summaryChanged)
     Q_PROPERTY(bool canApply READ canApply NOTIFY summaryChanged)
@@ -219,7 +223,11 @@ public:
     bool questionCanPreview() const;
     bool jobRunning() const;
     bool jobApplying() const;
+    bool jobCancelling() const;
+    bool jobProgressIndeterminate() const;
+    double jobProgressValue() const;
     QString jobText() const;
+    QStringList spentLines() const;
     QString toolbarSubtitle() const;
     bool canRecheck() const;
     bool canApply() const;
@@ -258,6 +266,7 @@ public:
     Q_INVOKABLE void recheckPath(const QString &path);
     Q_INVOKABLE void applyFixes();
     Q_INVOKABLE void previewFixes();
+    Q_INVOKABLE void cancelJob();
     Q_INVOKABLE void answerQuestion(bool yes);
     Q_INVOKABLE void previewFromApplyQuestion();
     Q_INVOKABLE void openRowMenu(int row);
@@ -329,6 +338,9 @@ public:
     // Everything drawn in the palette's colours, drawn again in the one now chosen: the rows, the
     // details and the sample. Nothing else changes, so the selection and every scroll stay.
     Q_INVOKABLE void recolour();
+    // `sequence` in platform-native display form, honoring KeyNames on non-macOS platforms and
+    // native macOS symbols.
+    Q_INVOKABLE QString nativeShortcut(const QString &sequence) const;
 
 signals:
     // An event the pump read, for the GUI thread.

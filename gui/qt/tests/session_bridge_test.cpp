@@ -2,6 +2,7 @@
 // two members each, four findings pending. The tests share the run in turn, so each leaves it as
 // it found it.
 #include "fake_mpv.h"
+#include "key_names.h"
 #include "offscreen_main.h"
 #include "session_bridge.h"
 #include "told.h"
@@ -12,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QKeySequence>
 #include <QSignalSpy>
 #include <QTest>
 
@@ -3221,8 +3223,15 @@ private slots:
         const Spent emptySpent{0, 0, 0, 0, 0, 0.0};
         s.last->summary.busy = true;
         s.last->summary.accepted = 1;
-        s.last->summary.job = Job(Job::kScanning{
-            "r1", true, 0, 1, 0, 0, {UnderWay{"E01", Checking(Checking::kReading{})}}, emptySpent});
+        s.last->summary.job = Job(Job::kScanning{"r1",
+                                                 true,
+                                                 0,
+                                                 1,
+                                                 0,
+                                                 0,
+                                                 {UnderWay{"E01", Checking(Checking::kReading{})}},
+                                                 emptySpent,
+                                                 false});
         s.answer(count, file, 0);
         QTRY_VERIFY(s.bridge.jobRunning());
         QVERIFY(!s.bridge.jobApplying());
@@ -3244,7 +3253,7 @@ private slots:
 
         s.last->summary.busy = true;
         s.last->summary.job = Job(Job::kApplying{
-            false, 0, 1, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}), ApplySummary{}});
+            false, 0, 1, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}), ApplySummary{}, false});
         s.answer(count, file, 0);
         QTRY_VERIFY(s.bridge.jobApplying());
         QVERIFY(!s.bridge.canRecheck());
@@ -3608,6 +3617,200 @@ private slots:
             QCOMPARE(questionSpy.count(), 1);
             QCOMPARE(s.bridge.sent.last(), "Interrupt");
         }
+    }
+
+    // Job progress properties track scan/apply determinate fractions and indeterminate states,
+    // jobCancelling disables canRecheck and rowMenuCanRecheck with rowMenuChanged, spentLines
+    // reflects summary.spent, cancelJob guards !session and quitting, and nativeShortcut respects
+    // KeyNames.
+    void jobProgressCancelSpentLinesAndNativeShortcut() {
+        StandIn s;
+        QVERIFY(!s.bridge.jobCancelling());
+        QVERIFY(!s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+        QCOMPARE(s.bridge.spentLines(), QStringList{});
+
+        // cancelJob before start() is a no-op.
+        s.bridge.cancelJob();
+        QCOMPARE(s.bridge.sent, QStringList{});
+
+        // nativeShortcut uses QKeySequence::NativeText and KeyNames when installed.
+        {
+            const KeyNames keyNames;
+#ifdef Q_OS_MACOS
+            QCOMPARE(s.bridge.nativeShortcut("Return"), "↵");
+#else
+            QCOMPARE(s.bridge.nativeShortcut("Return"), "⏎");
+#endif
+            QCOMPARE(s.bridge.nativeShortcut("Ctrl+O"),
+                     QKeySequence(QStringLiteral("Ctrl+O")).toString(QKeySequence::NativeText));
+        }
+
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected);
+        const uint64_t file = *s.last->summary.file_selected;
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const Spent emptySpent{0, 0, 0, 0, 0, 0.0};
+
+        QSignalSpy summaryChanged(&s.bridge, &SessionBridge::summaryChanged);
+        const auto applySummary = [&](const Summary &next) {
+            const qsizetype before = summaryChanged.count();
+            s.last->summary = next;
+            s.answer(count, file, 0);
+            return QTest::qWaitFor([&] { return summaryChanged.count() > before; });
+        };
+
+        s.bridge.openRowMenu(0);
+        QVERIFY(s.bridge.rowMenuValid());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+        QSignalSpy rowMenuChanged(&s.bridge, &SessionBridge::rowMenuChanged);
+
+        // Busy without job detail is indeterminate.
+        Summary next = s.last->summary;
+        next.busy = true;
+        next.job.reset();
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+
+        // Single-episode scan Reading -> indeterminate.
+        next.job = Job(Job::kScanning{"r1",
+                                      true,
+                                      0,
+                                      1,
+                                      0,
+                                      0,
+                                      {UnderWay{"E01", Checking(Checking::kReading{})}},
+                                      emptySpent,
+                                      false});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobCancelling());
+        QVERIFY(s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+        QVERIFY(s.bridge.canRecheck());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+
+        // Single-episode scan Asking with zero chunks -> indeterminate.
+        next.job = Job(Job::kScanning{"r1",
+                                      true,
+                                      0,
+                                      1,
+                                      0,
+                                      0,
+                                      {UnderWay{"E01", Checking(Checking::kAsking{0, 0})}},
+                                      emptySpent,
+                                      false});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+
+        // Single-episode scan Asking {2, 5} -> determinate 0.4.
+        next.job = Job(Job::kScanning{"r1",
+                                      true,
+                                      0,
+                                      1,
+                                      0,
+                                      0,
+                                      {UnderWay{"E01", Checking(Checking::kAsking{2, 5})}},
+                                      emptySpent,
+                                      false});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.4);
+
+        // Multi-episode scan (queued: 4, done: 1) -> determinate 0.25.
+        next.job = Job(Job::kScanning{"r1", false, 1, 4, 0, 2, {}, emptySpent, false});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.25);
+        QVERIFY(s.bridge.canRecheck());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+
+        // Cancelling scan disables canRecheck and rowMenuCanRecheck (emitting rowMenuChanged).
+        rowMenuChanged.clear();
+        next.job = Job(Job::kScanning{"r1", false, 1, 4, 0, 2, {}, emptySpent, true});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobCancelling());
+        QVERIFY(rowMenuChanged.count() >= 1);
+        QVERIFY(!s.bridge.canRecheck());
+        QVERIFY(!s.bridge.rowMenuCanRecheck());
+        QVERIFY(!s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.25);
+
+        // Clamped above 1.0 when done exceeds queued.
+        next.job = Job(Job::kScanning{"r1", false, 5, 4, 0, 2, {}, emptySpent, true});
+        QVERIFY(applySummary(next));
+        QCOMPARE(s.bridge.jobProgressValue(), 1.0);
+
+        // ScanCancelled resets running/cancelling/progress and re-enables recheck.
+        next.busy = false;
+        next.job =
+            Job(Job::kScanCancelled{true, ScanSummary{"r1", 4, 1, 0, 0, 2, 0, emptySpent, {}}});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobRunning());
+        QVERIFY(!s.bridge.jobCancelling());
+        QVERIFY(!s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+        QVERIFY(s.bridge.canRecheck());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+        QVERIFY(s.bridge.toolbarSubtitle().startsWith("Check cancelled"));
+
+        // Single-episode apply (queued: 1, done: 0) -> indeterminate.
+        next.busy = true;
+        next.job = Job(Job::kApplying{false, 0, 1, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
+                                      ApplySummary{}, false});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+        QVERIFY(!s.bridge.jobCancelling());
+
+        // Multi-episode apply (queued: 3, done: 2) -> determinate 2.0 / 3.0.
+        next.job = Job(Job::kApplying{false, 2, 3, ApplyAt(ApplyAt::kOn{"E03", ApplyStage::kPlan}),
+                                      ApplySummary{}, false});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 2.0 / 3.0);
+        QVERIFY(!s.bridge.jobCancelling());
+
+        // Cancelling apply sets jobCancelling and keeps progress.
+        next.job = Job(Job::kApplying{true, 2, 3, ApplyAt(ApplyAt::kOn{"E03", ApplyStage::kPlan}),
+                                      ApplySummary{}, true});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobCancelling());
+        QVERIFY(!s.bridge.canRecheck());
+        QVERIFY(!s.bridge.rowMenuCanRecheck());
+        QCOMPARE(s.bridge.jobProgressValue(), 2.0 / 3.0);
+
+        // ApplyCancelled clears cancelling/progress and re-enables recheck.
+        next.busy = false;
+        next.job = Job(Job::kApplyCancelled{true, ApplySummary{1, 0, 0, 0, 0, 0}});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobRunning());
+        QVERIFY(!s.bridge.jobApplying());
+        QVERIFY(!s.bridge.jobCancelling());
+        QVERIFY(!s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+        QVERIFY(s.bridge.canRecheck());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+        QVERIFY(s.bridge.toolbarSubtitle().startsWith("Preview cancelled"));
+
+        // spentLines reflects summary.spent.
+        QCOMPARE(s.bridge.spentLines(), QStringList{});
+        next.spent = Spent{2, 0, 1500, 250, 2, 0.015};
+        QVERIFY(applySummary(next));
+        QCOMPARE(s.bridge.spentLines(),
+                 (QStringList{"2 calls", "1.50k in / 250 out tokens", "$0.015 at API prices"}));
+
+        // cancelJob sends CancelJob while active, and becomes a no-op once quitting.
+        const qsizetype beforeCancel = s.bridge.sent.size();
+        s.bridge.cancelJob();
+        QCOMPARE(s.bridge.sent.mid(beforeCancel), QStringList{"CancelJob"});
+        s.bridge.quit();
+        const qsizetype afterQuit = s.bridge.sent.size();
+        s.bridge.cancelJob();
+        QCOMPARE(s.bridge.sent.mid(afterQuit), QStringList{});
     }
 };
 

@@ -681,7 +681,12 @@ pub(crate) mod tests {
             failed: 1,
             ..subcheck_core::scan::Summary::default()
         };
-        send(&mut m, &mut s, Input::ScanEnded(Ok(summary)), now());
+        send(
+            &mut m,
+            &mut s,
+            Input::ScanEnded(subcheck_core::review::jobs::JobEnd::Done(summary)),
+            now(),
+        );
         assert_eq!(
             status(&m).as_deref(),
             Some(

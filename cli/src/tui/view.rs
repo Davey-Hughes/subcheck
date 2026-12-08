@@ -1822,7 +1822,9 @@ mod tests {
         send(
             &mut m,
             &mut s,
-            Input::ScanEnded(Ok(subcheck_core::scan::Summary::default())),
+            Input::ScanEnded(subcheck_core::review::jobs::JobEnd::Done(
+                subcheck_core::scan::Summary::default(),
+            )),
             now(),
         );
         let screen = render_on(&m, &s, 160, 20);

@@ -4,6 +4,7 @@
 
 #include <QTest>
 
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -142,7 +143,7 @@ private slots:
 
     void scanningJobSummaries() {
         const std::vector<std::pair<Job, QString>> cases = {
-            {Job(Job::kScanning{"r1", false, 0, 0, 0, 0, {}, emptySpent()}), "Checking…"},
+            {Job(Job::kScanning{"r1", false, 0, 0, 0, 0, {}, emptySpent(), false}), "Checking…"},
             {Job(Job::kScanning{"r1",
                                 false,
                                 0,
@@ -150,7 +151,8 @@ private slots:
                                 0,
                                 0,
                                 {UnderWay{"E02", Checking(Checking::kReading{})}},
-                                emptySpent()}),
+                                emptySpent(),
+                                false}),
              "Checking E02 (reading) · 0 findings"},
             {Job(Job::kScanning{"r1",
                                 false,
@@ -159,7 +161,8 @@ private slots:
                                 0,
                                 1,
                                 {UnderWay{"E01", Checking(Checking::kQueued{})}},
-                                emptySpent()}),
+                                emptySpent(),
+                                false}),
              "Checking E01 (queued) · 1 finding"},
             {Job(Job::kScanning{"r1",
                                 false,
@@ -168,7 +171,8 @@ private slots:
                                 0,
                                 2,
                                 {UnderWay{"E02", Checking(Checking::kAsking{2, 4})}},
-                                emptySpent()}),
+                                emptySpent(),
+                                false}),
              "Checking 1/3 · E02 (asking 2/4) · 2 findings"},
             {Job(Job::kScanning{"r1",
                                 true,
@@ -178,7 +182,8 @@ private slots:
                                 3,
                                 {UnderWay{"E03", Checking(Checking::kReading{})},
                                  UnderWay{"E04", Checking(Checking::kQueued{})}},
-                                emptySpent()}),
+                                emptySpent(),
+                                false}),
              "Checking 2/4 · E03 (reading), E04 (queued) · 3 findings · 1 failed"},
         };
         for (const auto &[job, expected] : cases) {
@@ -204,31 +209,31 @@ private slots:
 
     void applyingAndApplyDoneAndFailedSummaries() {
         QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 0, ApplyAt(ApplyAt::kStarting{}),
-                                               emptyApplySummary()})),
+                                               emptyApplySummary(), false})),
                  "Applying…");
         QCOMPARE(jobSummary(Job(Job::kApplying{true, 0, 0, ApplyAt(ApplyAt::kStarting{}),
-                                               emptyApplySummary()})),
+                                               emptyApplySummary(), false})),
                  "Previewing…");
         QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 2, ApplyAt(ApplyAt::kStarting{}),
-                                               emptyApplySummary()})),
+                                               emptyApplySummary(), false})),
                  "Applying 0/2 · starting");
         QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 2,
                                                ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
-                                               emptyApplySummary()})),
+                                               emptyApplySummary(), false})),
                  "Applying 1/2 · E01 (remux)");
-        QCOMPARE(
-            jobSummary(Job(Job::kApplying{
-                true, 1, 2, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kPlan}), emptyApplySummary()})),
-            "Previewing 1/2 · E01 (plan)");
+        QCOMPARE(jobSummary(
+                     Job(Job::kApplying{true, 1, 2, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kPlan}),
+                                        emptyApplySummary(), false})),
+                 "Previewing 1/2 · E01 (plan)");
         QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 3,
                                                ApplyAt(ApplyAt::kOn{"E02", ApplyStage::kCheck}),
-                                               ApplySummary{2, 1, 0, 0, 1, 0}})),
+                                               ApplySummary{2, 1, 0, 0, 1, 0}, false})),
                  "Applying 1/3 · E02 (check) · 2 applied · 1 already applied");
         QCOMPARE(jobSummary(Job(Job::kApplying{true, 1, 3, ApplyAt(ApplyAt::kBefore{"E03"}),
-                                               ApplySummary{2, 0, 1, 0, 0, 0}})),
+                                               ApplySummary{2, 0, 1, 0, 0, 0}, false})),
                  "Previewing 1/3 · before E03 · 2 would apply · 1 by hand");
         QCOMPARE(jobSummary(Job(Job::kApplying{false, 2, 2, ApplyAt(ApplyAt::kFinishing{}),
-                                               ApplySummary{1, 0, 0, 1, 1, 1}})),
+                                               ApplySummary{1, 0, 0, 1, 1, 1}, false})),
                  "Applying 2/2 · finishing · 1 applied · 1 not found · 1 failed");
 
         // ApplyDone (real)
@@ -286,6 +291,79 @@ private slots:
         QCOMPARE(
             entryMarksText({MarkCount{MarkKind::kApplied, 2}, MarkCount{MarkKind::kByHand, 1}}, 3),
             "Applied 2 · By hand 1");
+    }
+
+    void cancellingJobSummaryWords() {
+        QCOMPARE(jobSummary(Job(Job::kScanning{"r1", true, 0, 1, 0, 0, {}, emptySpent(), true})),
+                 "Cancelling check…");
+        QCOMPARE(jobSummary(Job(Job::kScanning{
+                     "r1",
+                     false,
+                     1,
+                     3,
+                     0,
+                     2,
+                     {UnderWay{"E02", Checking(Checking::kReading{})}},
+                     emptySpent(),
+                     true,
+                 })),
+                 "Cancelling check… · 1/3");
+        QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                               emptyApplySummary(), true})),
+                 "Cancelling apply…");
+        QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 3, ApplyAt(ApplyAt::kBefore{"E02"}),
+                                               emptyApplySummary(), true})),
+                 "Cancelling apply… · 1/3");
+        QCOMPARE(jobSummary(Job(Job::kApplying{true, 1, 2, ApplyAt(ApplyAt::kFinishing{}),
+                                               emptyApplySummary(), true})),
+                 "Cancelling preview… · 1/2");
+    }
+
+    void cancelledJobSummaryWords() {
+        const auto scanSummary = [](uint64_t checked, uint64_t failed, uint64_t findings) {
+            return ScanSummary{"r1", 3, checked, failed, 0, findings, 0, emptySpent(), {}};
+        };
+        QCOMPARE(jobSummary(Job(Job::kScanCancelled{false, scanSummary(0, 0, 0)})),
+                 "Check cancelled");
+        QCOMPARE(jobSummary(Job(Job::kScanCancelled{false, scanSummary(0, 2, 0)})),
+                 "Check cancelled · 2 failed");
+        QCOMPARE(jobSummary(Job(Job::kScanCancelled{false, scanSummary(2, 0, 3)})),
+                 "Check cancelled · Checked 2 episodes · 3 findings");
+        QCOMPARE(jobSummary(Job(Job::kScanCancelled{true, scanSummary(1, 1, 0)})),
+                 "Check cancelled · Checked 1 episode · 0 findings · 1 failed");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{false, emptyApplySummary()})),
+                 "Apply cancelled");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{false, ApplySummary{2, 0, 1, 0, 1, 0}})),
+                 "Apply cancelled · Applied 2 fixes in 1 episode · 1 by hand");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{true, emptyApplySummary()})),
+                 "Preview cancelled");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{true, ApplySummary{3, 1, 0, 0, 0, 0}})),
+                 "Preview cancelled · 3 would apply · 1 already applied");
+    }
+
+    void spentLinesFormatting() {
+        QCOMPARE(spentLines(emptySpent()), QStringList{});
+        QCOMPARE(spentLines(Spent{1, 0, 980, 42, 1, 0.0025}),
+                 (QStringList{"1 call", "980 in / 42 out tokens", "$0.0025 at API prices"}));
+        QCOMPARE(spentLines(Spent{4, 4, 0, 0, 0, 0.0}),
+                 (QStringList{"4 calls (none reported usage)"}));
+        QCOMPARE(spentLines(Spent{5, 2, 999'500, 31'240, 3, 3.21}),
+                 (QStringList{"5 calls (2 reported no usage)", "1.00M in / 31.2k out tokens",
+                              "at least $3.21 at API prices"}));
+        QCOMPARE(spentLines(Spent{1, 0, 1'234'000'000, 1, 1, 0.0}),
+                 (QStringList{"1 call", "1.23G in / 1 out tokens", "$0.00 at API prices"}));
+        QCOMPARE(spentLines(Spent{1, 0, 1, 1, 1, 1e-9}),
+                 (QStringList{"1 call", "1 in / 1 out tokens", "<$0.000001 at API prices"}));
+        QCOMPARE(spentLines(Spent{1, 0, 1, 1, 1, 0.10}),
+                 (QStringList{"1 call", "1 in / 1 out tokens", "$0.10 at API prices"}));
+        QCOMPARE(spentLines(Spent{1, 0, 1, 1, 1, 0.013}),
+                 (QStringList{"1 call", "1 in / 1 out tokens", "$0.013 at API prices"}));
+        QCOMPARE(spentLines(Spent{1, 0, 99'950, 999'499, 1, 0.0999}),
+                 (QStringList{"1 call", "100k in / 999k out tokens", "$0.10 at API prices"}));
+        QCOMPARE(spentLines(Spent{1, 0, std::numeric_limits<uint64_t>::max(), 1, 1, 0.00999}),
+                 (QStringList{"1 call", "18446744074G in / 1 out tokens", "$0.010 at API prices"}));
+        QCOMPARE(spentLines(Spent{1, 0, 1, 1, 1, 0.000003}),
+                 (QStringList{"1 call", "1 in / 1 out tokens", "$0.000003 at API prices"}));
     }
 };
 

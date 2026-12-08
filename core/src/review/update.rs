@@ -8,11 +8,12 @@ use std::collections::HashSet;
 
 use jiff::{SignedDuration, Timestamp};
 
+use super::jobs::JobEnd;
 use super::model::{
     Confirm, Edit, Entry, EntryKey, FindOutcome, LineBreakPhase, LineBreakRequest, Mark, OpenCheck,
     Pane, Review, UndoGuard, UndoRecord, UndoStep, note_for,
 };
-use super::progress::{Scan, Stage};
+use super::progress::Stage;
 use super::status::{Asked, Failure, Kept, Refusal, Status};
 use crate::apply;
 use crate::list::{self, Filter};
@@ -111,8 +112,8 @@ pub enum Input {
     Warned(String),
     /// What the scan under way just did.
     Scan(scan::Event),
-    /// The scan ended: its summary, or why it failed.
-    ScanEnded(Result<scan::Summary, String>),
+    /// The scan ended: finished, cancelled, or why it failed.
+    ScanEnded(JobEnd<scan::Summary>),
     /// Something the screen cannot go on without failed (a job's thread panicked, the terminal
     /// could not be read): it ends, with this error.
     Fatal(String),
@@ -120,8 +121,8 @@ pub enum Input {
     Apply(apply::Event),
     /// A [`Task::StartApply`] finished: apply's thread started, or why it could not.
     ApplyStarted(Result<(), String>),
-    /// Apply ended: its summary, or why it failed as a whole.
-    ApplyEnded(Result<apply::Summary, String>),
+    /// Apply ended: finished, cancelled, or why it failed as a whole.
+    ApplyEnded(JobEnd<apply::Summary>),
 }
 
 /// What a write was for, so its result can be applied.
@@ -255,6 +256,8 @@ pub enum Action {
     Apply {
         dry_run: bool,
     },
+    /// Cooperatively cancel the active scan/recheck or apply/dry-run job between steps.
+    CancelJob,
     /// Open the focused finding in mpv.
     Play,
     /// The UI's setting of whether its video follows the selection ([`Review::following`]), sent
@@ -393,6 +396,8 @@ pub enum Task {
         dry_run: bool,
         karaoke: bool,
     },
+    /// Ask the runner to flip the active job's cooperative cancellation flag.
+    CancelJob,
 }
 
 /// What `input` does to `m`, and the effects to run for it; then when the follow of the
@@ -542,21 +547,22 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             Vec::new()
         }
         Input::Scan(event) => scanned(m, event),
-        Input::ScanEnded(result) => {
-            m.progress.scan = Scan::Ended(result);
-            let effects = next_again(m);
+        Input::ScanEnded(end) => {
+            let cancelled = matches!(end, JobEnd::Cancelled(_));
+            m.progress.scan_ended(end);
+            let effects = if cancelled { Vec::new() } else { next_again(m) };
             settle_quit(m, &effects);
             effects
         }
         Input::Apply(event) => applied(m, event),
         Input::ApplyStarted(Ok(())) => Vec::new(),
-        Input::ApplyStarted(Err(e)) | Input::ApplyEnded(Err(e)) => {
-            m.progress.apply_ended(Err(e));
+        Input::ApplyStarted(Err(e)) => {
+            m.progress.apply_ended(JobEnd::Failed(e));
             settle_quit(m, &[]);
             Vec::new()
         }
-        Input::ApplyEnded(Ok(summary)) => {
-            m.progress.apply_ended(Ok(summary));
+        Input::ApplyEnded(end) => {
+            m.progress.apply_ended(end);
             settle_quit(m, &[]);
             Vec::new()
         }
@@ -663,6 +669,7 @@ fn perform(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
             | Action::CancelEdit
             | Action::PlayPause { .. }
             | Action::Playback(_)
+            | Action::CancelJob
     ) {
         None
     } else {
@@ -711,6 +718,7 @@ fn answers_later(action: &Action) -> bool {
         | Action::OpenView(_)
         | Action::OpenFolder(_)
         | Action::Apply { .. }
+        | Action::CancelJob
         | Action::Play
         | Action::SetFollowing(_)
         | Action::ToggleFollowing
@@ -775,6 +783,7 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::OpenView(words) => return open_view(m, words),
         Action::OpenFolder(folder) => return open_folder(m, folder),
         Action::Apply { dry_run } => return apply_key(m, dry_run),
+        Action::CancelJob => return cancel_job(m),
         Action::Play => return open(m, false),
         Action::ToggleFollowing => {
             let on = !m.following.unwrap_or(true);
@@ -887,7 +896,13 @@ fn answer(m: &mut Review, yes: bool) -> Vec<Effect> {
             m.should_quit = true;
             Vec::new()
         }
-        Confirm::Recheck { path, run, .. } => again(m, path, run),
+        Confirm::Recheck { path, run, .. } => {
+            if m.progress.scan_cancelling {
+                m.status = Some(Status::Refused(Refusal::ScanRunning));
+                return Vec::new();
+            }
+            again(m, path, run)
+        }
         Confirm::Apply => start_apply(m, false),
     }
 }
@@ -2277,6 +2292,16 @@ fn apply_key(m: &mut Review, dry_run: bool) -> Vec<Effect> {
     Vec::new()
 }
 
+/// Request cooperative cancellation when a job is running and not yet cancelling.
+fn cancel_job(m: &mut Review) -> Vec<Effect> {
+    if m.progress.request_cancel() {
+        m.status = None;
+        vec![Effect::Task(Task::CancelJob)]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Start apply (or a dry run) on the view as it stands: decisions made meanwhile count from the
 /// next. Running from here, so a `Quit` before its first step still asks.
 fn start_apply(m: &mut Review, dry_run: bool) -> Vec<Effect> {
@@ -2477,6 +2502,10 @@ fn refused_while_a_job_runs(m: &mut Review) -> bool {
 /// `Recheck` on the selected file: find the run it is checked again into, then ask. A file the scan
 /// is checking is being checked already, and one `Recheck` queued is queued already.
 fn recheck(m: &mut Review) -> Vec<Effect> {
+    if m.progress.scan_cancelling {
+        m.status = Some(Status::Refused(Refusal::ScanRunning));
+        return Vec::new();
+    }
     // A check would read a file apply may be remuxing or swapping.
     if m.progress.applying() {
         m.status = Some(Status::Refused(Refusal::ApplyRunning));
@@ -2496,6 +2525,10 @@ fn recheck(m: &mut Review) -> Vec<Effect> {
 /// `RecheckFile` (and `Recheck` after resolving `file_selected`): check `path` again into its
 /// run, validating that `path` belongs to the view and is not busy or already queued.
 fn recheck_path(m: &mut Review, path: String) -> Vec<Effect> {
+    if m.progress.scan_cancelling {
+        m.status = Some(Status::Refused(Refusal::ScanRunning));
+        return Vec::new();
+    }
     // A check would read a file apply may be remuxing or swapping.
     if m.progress.applying() {
         m.status = Some(Status::Refused(Refusal::ApplyRunning));
@@ -2545,6 +2578,10 @@ fn again(m: &mut Review, path: String, run: String) -> Vec<Effect> {
 /// The question is `Recheck`'s answer, and clears the line `Recheck` kept, so that a no leaves it
 /// blank, not with the message from before `Recheck`.
 fn run_found(m: &mut Review, path: String, found: Result<(String, String), String>) -> Vec<Effect> {
+    if m.progress.scan_cancelling {
+        m.status = Some(Status::Refused(Refusal::ScanRunning));
+        return Vec::new();
+    }
     match found {
         Ok((run, backend)) => {
             // A yes checks the file of the files view shown, into the run it names.
@@ -2881,7 +2918,7 @@ mod tests {
 
     use crate::apply::patch::Outcome;
     use crate::review::model::{FileNote, FindOutcome, Mark, Question};
-    use crate::review::progress::{ApplyAt, Stopping};
+    use crate::review::progress::{ApplyAt, Scan, Stopping};
 
     use super::tests_support::{
         FIXED, TYPO, decide_as, decided, not_saved, now, saved, scanning, states, taken,
@@ -3527,7 +3564,7 @@ mod tests {
         let mut m = scanning();
         update(
             &mut m,
-            Input::ScanEnded(Ok(crate::scan::Summary::default())),
+            Input::ScanEnded(JobEnd::Done(crate::scan::Summary::default())),
             now(),
         );
         act(&mut m, Action::Quit);
@@ -3577,6 +3614,7 @@ mod tests {
             Action::ShowPane(Pane::Files),
             Action::SwitchView,
             Action::Apply { dry_run: true },
+            Action::CancelJob,
             Action::Play,
             Action::ToggleFollowing,
             Action::ClosePlayer,
@@ -3689,7 +3727,7 @@ mod tests {
             checked: 2,
             ..crate::scan::Summary::default()
         };
-        update(&mut m, Input::ScanEnded(Ok(summary)), now());
+        update(&mut m, Input::ScanEnded(JobEnd::Done(summary)), now());
         // Nothing left to stop: the line gives the summary, and `Quit` quits at once.
         assert_eq!((&m.confirm, &m.status), (&None, &None));
         assert_eq!(
@@ -3716,7 +3754,7 @@ mod tests {
         act(&mut m, Action::Quit);
         let ended = update(
             &mut m,
-            Input::ScanEnded(Ok(scan::Summary::default())),
+            Input::ScanEnded(JobEnd::Done(scan::Summary::default())),
             now(),
         );
         assert_eq!(
@@ -3750,7 +3788,7 @@ mod tests {
         // r's batch ends and s's cannot start: nothing is left to stop, so the question goes.
         update(
             &mut m,
-            Input::ScanEnded(Ok(scan::Summary::default())),
+            Input::ScanEnded(JobEnd::Done(scan::Summary::default())),
             now(),
         );
         assert_eq!(m.confirm, Some(Confirm::Quit));
@@ -3789,7 +3827,7 @@ mod tests {
         act(&mut m, Action::Quit);
         update(
             &mut m,
-            Input::ScanEnded(Ok(scan::Summary::default())),
+            Input::ScanEnded(JobEnd::Done(scan::Summary::default())),
             now(),
         );
         let effects = update(
@@ -8018,7 +8056,7 @@ mod tests {
         assert_eq!(labels, ["queued again"; 3]);
         let ended = update(
             &mut m,
-            Input::ScanEnded(Ok(scan::Summary::default())),
+            Input::ScanEnded(JobEnd::Done(scan::Summary::default())),
             now(),
         );
         assert_eq!(
@@ -8091,7 +8129,7 @@ mod tests {
         }
         let ended = update(
             &mut m,
-            Input::ScanEnded(Ok(scan::Summary::default())),
+            Input::ScanEnded(JobEnd::Done(scan::Summary::default())),
             now(),
         );
         assert_eq!(
@@ -8812,7 +8850,7 @@ mod tests {
         // Apply ending lets the question go: nothing is left to stop.
         update(
             &mut m,
-            Input::ApplyEnded(Ok(apply::Summary::default())),
+            Input::ApplyEnded(JobEnd::Done(apply::Summary::default())),
             now(),
         );
         assert_eq!(m.confirm, None);
@@ -8884,7 +8922,7 @@ mod tests {
         assert_eq!(m.mark(2), Some("already applied"));
         update(
             &mut m,
-            Input::ApplyEnded(Ok(apply::Summary::default())),
+            Input::ApplyEnded(JobEnd::Done(apply::Summary::default())),
             now(),
         );
         // Then for real: E01's fix made, E02's left by hand.
@@ -8970,7 +9008,7 @@ mod tests {
         assert_eq!(m.mark(0), Some("would fail"));
         update(
             &mut m,
-            Input::ApplyEnded(Ok(apply::Summary::default())),
+            Input::ApplyEnded(JobEnd::Done(apply::Summary::default())),
             now(),
         );
         // Row 0 is the OP lyric (findings 1, 2 and 4): `Reject` rejects its pending 2 and 4, and a
@@ -9240,5 +9278,148 @@ mod tests {
         m.switch(m.run.clone());
         find(&mut m, "beta", false);
         assert_eq!((m.find_seq, m.last_find), (11, outcome(11, true)));
+    }
+
+    #[test]
+    fn cancel_job_while_idle_is_noop() {
+        let mut m = sample();
+        m.status = Some(Status::Closed);
+        let effects = act(&mut m, Action::CancelJob);
+        assert_eq!(effects, []);
+        assert_eq!(m.status, Some(Status::Closed));
+        assert!(!m.progress.busy());
+    }
+
+    #[test]
+    fn cancel_job_during_scan_emits_task_and_skips_next_again() {
+        let mut m = scanning();
+        m.progress.queue_again(&path(1), "r");
+        let effects = act(&mut m, Action::CancelJob);
+        assert_eq!(effects, [Effect::Task(Task::CancelJob)]);
+        assert!(matches!(
+            m.progress.job(&|p| m.label(p)),
+            Some(crate::review::progress::Job::Scanning {
+                cancelling: true,
+                ..
+            })
+        ));
+        assert_eq!(m.progress.again, vec![]);
+        assert_eq!(m.progress.files[0].stage, Stage::Done { findings: 1 });
+        assert_eq!(act(&mut m, Action::CancelJob), []);
+
+        let summary = scan::Summary {
+            run: "r".into(),
+            files: 2,
+            ..scan::Summary::default()
+        };
+        let ended = update(
+            &mut m,
+            Input::ScanEnded(super::super::jobs::JobEnd::Cancelled(summary.clone())),
+            now(),
+        );
+        assert_eq!(ended, []);
+        assert!(!m.progress.busy());
+        assert_eq!(
+            m.progress.scan,
+            Scan::Ended(super::super::jobs::JobEnd::Cancelled(summary))
+        );
+    }
+
+    #[test]
+    fn recheck_and_recheck_file_and_confirm_recheck_are_refused_while_scan_cancelling() {
+        let mut m = scanning();
+        assert_eq!(
+            act(&mut m, Action::CancelJob),
+            [Effect::Task(Task::CancelJob)]
+        );
+        assert!(m.progress.scan_cancelling);
+
+        act(&mut m, Action::ShowPane(Pane::Files));
+        m.file_selected = 0;
+        assert_eq!(act(&mut m, Action::Recheck), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ScanRunning)));
+        assert_eq!(m.progress.again, vec![]);
+
+        m.status = None;
+        assert_eq!(act(&mut m, Action::RecheckFile(path(1))), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ScanRunning)));
+        assert_eq!(m.progress.again, vec![]);
+
+        m.status = None;
+        let effects = update(
+            &mut m,
+            Input::RunFound {
+                path: path(1),
+                found: Ok(("r".into(), "claude".into())),
+            },
+            now(),
+        );
+        assert_eq!(effects, []);
+        assert_eq!(m.confirm, None);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ScanRunning)));
+        assert_eq!(m.progress.again, vec![]);
+
+        m.status = None;
+        m.confirm = Some(Confirm::Recheck {
+            path: path(1),
+            run: "r".into(),
+            backend: "claude".into(),
+        });
+        assert_eq!(act(&mut m, Action::Answer(true)), []);
+        assert_eq!(m.confirm, None);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ScanRunning)));
+        assert_eq!(m.progress.again, vec![]);
+    }
+
+    #[test]
+    fn cancel_job_followed_by_done_reports_done_and_clears_cancelling() {
+        let mut m = sample();
+        decide_as(&mut m, &[3], State::Accepted, None);
+        act(&mut m, Action::Apply { dry_run: true });
+        assert_eq!(
+            act(&mut m, Action::CancelJob),
+            [Effect::Task(Task::CancelJob)]
+        );
+        assert!(matches!(
+            m.progress.job(&|p| m.label(p)),
+            Some(crate::review::progress::Job::Applying {
+                cancelling: true,
+                ..
+            })
+        ));
+        let summary = apply::Summary {
+            fixed: 1,
+            ..apply::Summary::default()
+        };
+        let effects = update(
+            &mut m,
+            Input::ApplyEnded(super::super::jobs::JobEnd::Done(summary)),
+            now(),
+        );
+        assert_eq!(effects, []);
+        assert!(!m.progress.busy());
+        assert_eq!(
+            m.progress.job(&|p| m.label(p)),
+            Some(crate::review::progress::Job::Applied {
+                dry_run: true,
+                ended: super::super::jobs::JobEnd::Done(summary),
+            })
+        );
+    }
+
+    #[test]
+    fn cancel_job_dismisses_open_question_without_cancelling() {
+        let mut m = scanning();
+        m.confirm = Some(Confirm::Recheck {
+            path: path(1),
+            run: "r".into(),
+            backend: "claude".into(),
+        });
+        m.status = Some(Status::Opened { paused: true });
+        let effects = act(&mut m, Action::CancelJob);
+        assert_eq!(effects, []);
+        assert_eq!(m.confirm, None);
+        assert!(!m.progress.scan_cancelling);
+        assert_eq!(m.status, Some(Status::Opened { paused: true }));
     }
 }

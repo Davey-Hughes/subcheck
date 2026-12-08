@@ -128,6 +128,9 @@ private slots:
         QVERIFY2(!stuck, stuck);
         QVERIFY(o.bridge->jobRunning());
         QVERIFY(o.bridge->jobApplying());
+        QVERIFY(!o.bridge->jobCancelling());
+        QVERIFY(o.bridge->jobProgressIndeterminate());
+        QCOMPARE(o.bridge->jobProgressValue(), 0.0);
         QVERIFY(!o.bridge->canApply());
         QVERIFY(!o.bridge->canRecheck());
         QCOMPARE(o.bridge->questionKind(), "");
@@ -220,6 +223,29 @@ private slots:
         o.bridge.reset();
         saysHowToFinish(o.err.str());
         QCOMPARE(o.out.str(), "");
+    }
+
+    // Cancelling an active dry run sends Action::kCancelJob, marks jobCancelling true, updates the
+    // toolbar subtitle, and disables recheck while keeping the job running until it stops.
+    void cancellingADryRunSetsCancellingAndDisablesRecheck() {
+        Opened o;
+        const char *stuck = o.stalled();
+        QVERIFY2(!stuck, stuck);
+        QVERIFY(o.bridge->jobRunning());
+        QVERIFY(!o.bridge->jobCancelling());
+        QVERIFY(o.bridge->jobProgressIndeterminate());
+        QCOMPARE(o.bridge->jobProgressValue(), 0.0);
+
+        QSignalSpy summaryChanged(o.bridge.get(), &SessionBridge::summaryChanged);
+        o.bridge->cancelJob();
+        QTRY_VERIFY(o.bridge->jobCancelling());
+        QVERIFY(summaryChanged.count() >= 1);
+        QVERIFY2(o.bridge->toolbarSubtitle().startsWith("Cancelling preview…"),
+                 qPrintable(o.bridge->toolbarSubtitle()));
+        QVERIFY(!o.bridge->canRecheck());
+        QVERIFY(o.bridge->jobRunning());
+        QVERIFY(o.bridge->jobProgressIndeterminate());
+        QCOMPARE(o.bridge->jobProgressValue(), 0.0);
     }
 };
 

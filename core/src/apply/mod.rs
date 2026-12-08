@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
@@ -58,6 +59,13 @@ pub struct Summary {
     pub not_found: usize,
     pub remuxed: usize,
     pub failed: usize,
+}
+
+/// How [`run_until`] ended: every file finished, or cancellation stopped it between files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyEnd {
+    Done(Summary),
+    Cancelled(Summary),
 }
 
 /// A step of [`run`], for a caller that shows each file's progress: review's screen. The CLI's
@@ -176,7 +184,6 @@ pub fn backup_path(file: &Path) -> PathBuf {
 /// happens. A file swapped in keeps its checks: they move to the swapped file with its
 /// marks ([`Store::mark_applied`]).
 #[allow(clippy::too_many_arguments)] // the command's flags, and the screen's hook
-#[allow(clippy::too_many_lines)] // each file's job, its summary, then its event, in order
 pub fn run(
     run: &Run,
     store: &mut Store,
@@ -187,12 +194,45 @@ pub fn run(
     out: &mut impl Write,
     report: &dyn Fn(Event),
 ) -> anyhow::Result<Summary> {
+    match run_until(
+        run,
+        store,
+        state,
+        mode,
+        karaoke,
+        mkvmerge,
+        out,
+        report,
+        &AtomicBool::new(false),
+    )? {
+        ApplyEnd::Done(summary) | ApplyEnd::Cancelled(summary) => Ok(summary),
+    }
+}
+
+/// Make `run`'s accepted fixes as [`run`] does, stopping between files when `cancel` becomes
+/// `true`.
+#[allow(clippy::too_many_arguments)] // the command's flags, the screen's hook, and cancellation
+#[allow(clippy::too_many_lines)] // each file's job, its summary, then its event, in order
+pub fn run_until(
+    run: &Run,
+    store: &mut Store,
+    state: &Path,
+    mode: &Mode,
+    karaoke: bool,
+    mkvmerge: &OsStr,
+    out: &mut impl Write,
+    report: &dyn Fn(Event),
+    cancel: &AtomicBool,
+) -> anyhow::Result<ApplyEnd> {
+    let mut summary = Summary::default();
+    if cancel.load(Ordering::Acquire) {
+        return Ok(ApplyEnd::Cancelled(summary));
+    }
     let accepted = patch::fixes(run);
     let timing = shift::fixes(run);
-    let mut summary = Summary::default();
     if accepted.is_empty() && timing.is_empty() {
         writeln!(out, "No accepted fixes in {}.", run.called())?;
-        return Ok(summary);
+        return Ok(ApplyEnd::Done(summary));
     }
     // The check reads the original's languages as mkvmerge does.
     if matches!(mode, Mode::Apply { .. } | Mode::Check { .. }) {
@@ -209,6 +249,9 @@ pub fn run(
         kept: Vec::new(),
     };
     for (path, name) in paths.iter().zip(names) {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(ApplyEnd::Cancelled(summary));
+        }
         let mine: Vec<Fix> = accepted
             .iter()
             .filter(|f| f.finding.file == *path)
@@ -311,7 +354,7 @@ pub fn run(
             run.name
         )?;
     }
-    Ok(summary)
+    Ok(ApplyEnd::Done(summary))
 }
 
 /// The files with fixes, in the order the scan checked them.
@@ -2565,5 +2608,195 @@ mod tests {
         let file = Path::new("/m/K-On!! - E01.mkv");
         assert_eq!(remux_path(file), Path::new("/m/.K-On!! - E01.mkv.subcheck"));
         assert_eq!(backup_path(file), Path::new("/m/K-On!! - E01.mkv.orig"));
+    }
+
+    fn accepted_typos_run(files: &[&str]) -> (tempfile::TempDir, Store, Run) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let langs = vec!["eng".to_string()];
+        let mut paths = Vec::new();
+        for name in files {
+            let path = dir.path().join(name);
+            fs::copy(crate::test_support::fixture("typos.mkv"), &path).unwrap();
+            paths.push(path);
+        }
+        let scan = store
+            .begin_scan(
+                &store::RunHeader {
+                    started: Timestamp::now(),
+                    backend: "test".into(),
+                    command: vec![],
+                    prompt_version: 1,
+                    version: "0".into(),
+                    langs: langs.clone(),
+                },
+                &paths,
+            )
+            .unwrap();
+        let checked_with = store::CheckedWith::new("test", &langs, 1);
+        for path in &paths {
+            let (size, mtime) = file_stamp(path).unwrap();
+            let path_str = path.to_string_lossy().into_owned();
+            let attempt = store::Attempt {
+                scan: scan.id,
+                path: &path_str,
+                size,
+                mtime,
+                tracks: &[],
+                truncated: None,
+                at: Timestamp::now(),
+            };
+            let finding = Finding {
+                id: 0,
+                file: path_str.clone(),
+                style: "Default".into(),
+                original: "We should leave befor it rains.".into(),
+                suggestion: "We should leave before it rains.".into(),
+                reason: "typo".into(),
+                source: "llm".into(),
+                occurrences: vec![crate::text::Occurrence {
+                    track: 0,
+                    start_ms: 1000,
+                    end_ms: 3000,
+                }],
+                before: vec![],
+                after: vec![],
+                timing: None,
+            };
+            let saved = store
+                .save(
+                    &attempt,
+                    vec![store::Made {
+                        with: checked_with.clone(),
+                        lines: 4,
+                        findings: vec![finding],
+                    }],
+                )
+                .unwrap();
+            store
+                .decide(&[store::Decision {
+                    finding: saved.findings[0].id,
+                    state: store::State::Accepted,
+                    edited: None,
+                    layout: None,
+                    at: Timestamp::now(),
+                }])
+                .unwrap();
+        }
+        let run = store.run_view(&scan).unwrap();
+        (dir, store, run)
+    }
+
+    #[test]
+    fn run_until_stops_before_next_episode_when_cancelled() {
+        use std::cell::RefCell;
+
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv", "ep02.mkv"]);
+        let cancel = AtomicBool::new(false);
+        let events = RefCell::new(Vec::new());
+        let mut out = Vec::new();
+        let ended = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::DryRun,
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out,
+            &|e| {
+                if matches!(e, Event::File(_)) {
+                    cancel.store(true, Ordering::Release);
+                }
+                events.borrow_mut().push(e);
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ended,
+            ApplyEnd::Cancelled(Summary {
+                fixed: 1,
+                ..Summary::default()
+            })
+        );
+        let events = events.into_inner();
+        let file_events: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::File(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(file_events.len(), 1);
+        assert!(file_events[0].ends_with("ep01.mkv"), "{file_events:?}");
+    }
+
+    #[test]
+    fn run_until_returns_done_when_last_episode_finishes_before_next_check() {
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let ended = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::DryRun,
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out,
+            &|e| {
+                if matches!(e, Event::File(_)) {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ended,
+            ApplyEnd::Done(Summary {
+                fixed: 1,
+                ..Summary::default()
+            })
+        );
+    }
+
+    #[test]
+    fn run_until_returns_cancelled_immediately_if_pre_cancelled() {
+        use std::cell::RefCell;
+
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        for mode in [
+            Mode::DryRun,
+            Mode::Apply {
+                backup: true,
+                full: false,
+            },
+        ] {
+            let cancel = AtomicBool::new(true);
+            let events = RefCell::new(Vec::new());
+            let mut out = Vec::new();
+            let ended = run_until(
+                &run,
+                &mut store,
+                dir.path(),
+                &mode,
+                false,
+                OsStr::new("nonexistent-mkvmerge"),
+                &mut out,
+                &|e| events.borrow_mut().push(e),
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(ended, ApplyEnd::Cancelled(Summary::default()), "{mode:?}");
+            assert!(
+                !events.borrow().iter().any(|e| matches!(e, Event::File(_))),
+                "{mode:?}: {:?}",
+                events.borrow()
+            );
+            assert!(out.is_empty(), "{mode:?}");
+        }
     }
 }

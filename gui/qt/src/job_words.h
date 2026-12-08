@@ -4,6 +4,7 @@
 #include "subcheck_ffi.hpp"
 
 #include <QString>
+#include <QStringList>
 
 #include <cstdint>
 #include <vector>
@@ -25,6 +26,9 @@ QuestionWords questionWords(const subcheck_ffi::Question &q);
 
 // `job` in the window's words, for the toolbar subtitle while a job runs or after it finishes.
 QString jobSummary(const subcheck_ffi::Job &job);
+
+// `spent` formatted as lines (calls, token counts, API price estimate); empty when `calls == 0`.
+QStringList spentLines(const subcheck_ffi::Spent &spent);
 
 // An entry's marks as a findings row shows them, over the `shown` findings it stands for: the
 // mark alone when all of them share it, else each with its count; empty when none has a mark.

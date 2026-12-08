@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use super::jobs::JobEnd;
 use crate::apply::{self, patch::Outcome};
 use crate::list::shell_quote;
 use crate::llm::{Spent, Wait};
@@ -30,10 +31,25 @@ pub enum Stage {
     Failed(String),
 }
 
+/// A file's finished state before an active scan, recheck, or queued-again transition, kept so
+/// cancelling before finishing restores its progress and logs whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorFile {
+    pub stage: Stage,
+    pub lines: Option<usize>,
+    pub timing_only: bool,
+    pub log: Vec<String>,
+    pub applying: Option<ApplyStage>,
+    pub apply_log: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileProgress {
     pub path: String,
     pub stage: Stage,
+    /// Snapshot before the active scan, recheck, or queued-again transition, restored if cancelled
+    /// before finishing.
+    pub prior: Option<PriorFile>,
     /// Distinct lines checked, from its record.
     pub lines: Option<usize>,
     /// Checked for timing alone, with no LLM check to count lines for: by the scan, as the record
@@ -88,6 +104,42 @@ impl FileProgress {
         match &self.applying {
             Some(ApplyStage::Failed(e)) => failed_label(&short_paths(e, &self.path, name)),
             _ => self.label(spinner),
+        }
+    }
+
+    fn snapshot(&self) -> PriorFile {
+        PriorFile {
+            stage: self.stage.clone(),
+            lines: self.lines,
+            timing_only: self.timing_only,
+            log: self.log.clone(),
+            applying: self.applying.clone(),
+            apply_log: self.apply_log.clone(),
+        }
+    }
+
+    fn next_prior(&self) -> Option<PriorFile> {
+        self.prior.clone().or_else(|| {
+            matches!(self.stage, Stage::Done { .. } | Stage::Failed(_)).then(|| self.snapshot())
+        })
+    }
+
+    fn capture_prior(&mut self) {
+        if self.prior.is_none() {
+            self.prior = self.next_prior();
+        }
+    }
+
+    fn restore_prior(&mut self) {
+        if let Some(prior) = self.prior.take() {
+            self.stage = prior.stage;
+            self.lines = prior.lines;
+            self.timing_only = prior.timing_only;
+            self.log = prior.log;
+            self.applying = prior.applying;
+            self.apply_log = prior.apply_log;
+        } else {
+            self.stage = Stage::Done { findings: 0 };
         }
     }
 }
@@ -151,12 +203,13 @@ pub enum Job {
         findings: usize,
         under_way: Vec<UnderWay>,
         spent: Spent,
+        cancelling: bool,
     },
-    /// The last scan, ended: what it came to, or why it failed.
+    /// The last scan, ended: what it came to, cancelled, or why it failed.
     Scanned {
         run: String,
         adding: bool,
-        ended: Result<scan::Summary, String>,
+        ended: JobEnd<scan::Summary>,
     },
     /// Apply running, or with `dry_run` a dry run: the files done of those with fixes, where it is,
     /// and what the files done came to.
@@ -166,11 +219,12 @@ pub enum Job {
         queued: usize,
         at: ApplyAt,
         so_far: apply::Summary,
+        cancelling: bool,
     },
-    /// The last apply or dry run, ended: what it came to, or why it failed as a whole.
+    /// The last apply or dry run, ended: what it came to, cancelled, or why it failed as a whole.
     Applied {
         dry_run: bool,
-        ended: Result<apply::Summary, String>,
+        ended: JobEnd<apply::Summary>,
     },
 }
 
@@ -180,7 +234,7 @@ pub enum Scan {
     /// None was started: `review`.
     None,
     Running,
-    Ended(Result<scan::Summary, String>),
+    Ended(JobEnd<scan::Summary>),
 }
 
 /// What apply said of fixes (a file's, or all it did), counted.
@@ -308,14 +362,16 @@ pub struct Applying {
     pub remuxed: usize,
     /// The outcomes of the files done, counted.
     pub counts: Counts,
-    /// `None` while it runs; then its summary, or why it failed as a whole.
-    pub ended: Option<Result<apply::Summary, String>>,
+    /// `None` while it runs; then its summary, whether cancelled, or why it failed as a whole.
+    pub ended: Option<JobEnd<apply::Summary>>,
     /// The command that makes the rest should it stop: `subcheck apply <view>`, with its flags.
     pub resume: String,
     /// `<path>: failed: <error>` for each file that failed, in order. Kept here, not read off the
     /// files view, because a scan that checks a file again replaces its progress, and the outro
     /// must still say it failed.
     pub failures: Vec<String>,
+    /// Cooperative cancellation has been requested while this apply winds down.
+    pub cancelling: bool,
 }
 
 impl Applying {
@@ -341,20 +397,30 @@ impl Applying {
         }
     }
 
-    /// The status line's text: how far it is while it runs, then its summary line, or why it
-    /// failed.
+    /// The status line's text: how far it is while it runs, then its summary line, cancelled note,
+    /// or why it failed.
     fn line(&self) -> String {
         match &self.ended {
             None => {
-                let mut parts = vec![format!("{} {}/{}", self.verb(), self.done, self.queued)];
+                let head = if self.cancelling {
+                    format!("cancelling {} {}/{}", self.noun(), self.done, self.queued)
+                } else {
+                    format!("{} {}/{}", self.verb(), self.done, self.queued)
+                };
+                let mut parts = vec![head];
                 parts.extend(self.counts.parts(self.dry_run));
                 if self.failed > 0 {
                     parts.push(format!("{} failed", self.failed));
                 }
                 parts.join(" · ")
             }
-            Some(Ok(s)) => apply::summary_line(s, !self.dry_run),
-            Some(Err(e)) => format!("apply failed: {e}"),
+            Some(JobEnd::Done(s)) => apply::summary_line(s, !self.dry_run),
+            Some(JobEnd::Cancelled(s)) => format!(
+                "{} cancelled: {}",
+                self.noun(),
+                apply::summary_line(s, !self.dry_run)
+            ),
+            Some(JobEnd::Failed(e)) => format!("apply failed: {e}"),
         }
     }
 }
@@ -422,6 +488,8 @@ pub struct Progress {
     /// Files `Recheck` queued while a scan ran, each with the run it is checked into, in the order
     /// queued: they start when the scan ends, a scan for each run.
     pub again: Vec<(String, String)>,
+    /// Cooperative cancellation has been requested while the active scan winds down.
+    pub scan_cancelling: bool,
     /// The screen's apply or dry run, as it runs or as the last ended; `None` before the first
     /// since this view was shown.
     pub apply: Option<Applying>,
@@ -450,6 +518,7 @@ impl Progress {
                         Some(e) => Stage::Failed(e.clone()),
                         None => Stage::Done { findings },
                     },
+                    prior: None,
                     lines: r.error.is_none().then_some(r.lines),
                     timing_only: r.error.is_none() && !r.checks.contains(&Check::Llm),
                     queued: false,
@@ -474,6 +543,7 @@ impl Progress {
             earlier: Vec::new(),
             earlier_failed: false,
             again: Vec::new(),
+            scan_cancelling: false,
             apply: None,
             earlier_applies: Vec::new(),
             earlier_apply_failed: false,
@@ -491,9 +561,11 @@ impl Progress {
                 for p in paths {
                     let path = p.to_string_lossy().into_owned();
                     let old = self.files.iter().position(|f| f.path == path);
+                    let prior = old.and_then(|i| self.files[i].next_prior());
                     let fresh = FileProgress {
                         path,
                         stage: Stage::Queued,
+                        prior,
                         lines: None,
                         timing_only: false,
                         queued: true,
@@ -553,6 +625,7 @@ impl Progress {
                 };
                 if let Some(f) = self.file_mut(&path.to_string_lossy()) {
                     f.stage = stage;
+                    f.prior = None;
                     f.log.clone_from(lines);
                 }
             }
@@ -572,8 +645,10 @@ impl Progress {
         if matches!(self.scan, Scan::Ended(_)) {
             self.earlier = self.ended();
         }
-        self.earlier_failed |= self.failed > 0 || matches!(self.scan, Scan::Ended(Err(_)));
+        self.earlier_failed |=
+            self.failed > 0 || matches!(self.scan, Scan::Ended(JobEnd::Failed(_)));
         self.scan = Scan::Running;
+        self.scan_cancelling = false;
         self.apply_latest = false;
         // The last scan's wait is not this one's: it may have ended while waiting.
         self.waiting = None;
@@ -598,8 +673,9 @@ impl Progress {
             "`SwitchView`, `OpenView` and `OpenFolder` are refused while a job runs"
         );
         let earlier = self.ended();
-        let earlier_failed =
-            self.earlier_failed || self.failed > 0 || matches!(self.scan, Scan::Ended(Err(_)));
+        let earlier_failed = self.earlier_failed
+            || self.failed > 0
+            || matches!(self.scan, Scan::Ended(JobEnd::Failed(_)));
         let mut earlier_applies = std::mem::take(&mut self.earlier_applies);
         earlier_applies.extend(self.applied_lines());
         let earlier_apply_failed = self.apply_failed();
@@ -633,6 +709,7 @@ impl Progress {
             ended: None,
             resume,
             failures: Vec::new(),
+            cancelling: false,
         });
         self.apply_latest = true;
     }
@@ -691,15 +768,70 @@ impl Progress {
         }
     }
 
-    /// Apply ended: its summary, or why it failed as a whole.
-    pub fn apply_ended(&mut self, result: Result<apply::Summary, String>) {
+    /// Request cooperative cancellation of the active job, clearing any queued rechecks when
+    /// cancelling a scan. Returns `true` if a running non-cancelling job transitioned to
+    /// cancelling, or `false` if no job runs or cancellation was already requested.
+    pub fn request_cancel(&mut self) -> bool {
+        if let Some(a) = self.apply.as_mut().filter(|a| a.ended.is_none()) {
+            if a.cancelling {
+                return false;
+            }
+            a.cancelling = true;
+            return true;
+        }
+        if self.running() {
+            if self.scan_cancelling {
+                return false;
+            }
+            self.scan_cancelling = true;
+            self.again.clear();
+            for f in &mut self.files {
+                if f.stage == Stage::QueuedAgain {
+                    f.restore_prior();
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// The scan ended: finished, cancelled, or failed.
+    pub fn scan_ended(&mut self, end: JobEnd<scan::Summary>) {
+        self.scan_cancelling = false;
+        if matches!(end, JobEnd::Cancelled(_)) {
+            for f in &mut self.files {
+                if matches!(
+                    f.stage,
+                    Stage::Queued | Stage::Reading | Stage::Asking { .. } | Stage::QueuedAgain
+                ) {
+                    f.restore_prior();
+                    f.queued = false;
+                }
+            }
+        }
+        self.scan = Scan::Ended(end);
+    }
+
+    /// Apply ended: its summary, whether cancelled, or why it failed as a whole.
+    pub fn apply_ended(&mut self, result: JobEnd<apply::Summary>) {
         if let Some(a) = &mut self.apply {
-            if let Err(e) = &result {
-                for f in &mut self.files {
-                    if matches!(f.applying, Some(ApplyStage::At(_))) {
-                        f.applying = Some(ApplyStage::Failed(e.clone()));
+            a.cancelling = false;
+            match &result {
+                JobEnd::Failed(e) => {
+                    for f in &mut self.files {
+                        if matches!(f.applying, Some(ApplyStage::At(_))) {
+                            f.applying = Some(ApplyStage::Failed(e.clone()));
+                        }
                     }
                 }
+                JobEnd::Cancelled(_) => {
+                    for f in &mut self.files {
+                        if matches!(f.applying, Some(ApplyStage::Queued)) {
+                            f.applying = None;
+                        }
+                    }
+                }
+                JobEnd::Done(_) => {}
             }
             a.ended = Some(result);
         }
@@ -722,7 +854,7 @@ impl Progress {
             || self
                 .apply
                 .as_ref()
-                .is_some_and(|a| a.failed > 0 || matches!(a.ended, Some(Err(_))))
+                .is_some_and(|a| a.failed > 0 || matches!(a.ended, Some(JobEnd::Failed(_))))
     }
 
     /// What a quit would stop now: apply while it runs, with the file it is on (by `label`'s name
@@ -777,6 +909,7 @@ impl Progress {
         let Some(Applying {
             ended: Some(ended),
             dry_run,
+            resume,
             ..
         }) = &self.apply
         else {
@@ -784,9 +917,17 @@ impl Progress {
         };
         let mut lines = self.apply_failures();
         lines.push(match ended {
-            Ok(s) => apply::summary_line(s, !dry_run),
-            Err(e) => format!("apply failed: {e}"),
+            JobEnd::Done(s) => apply::summary_line(s, !dry_run),
+            JobEnd::Cancelled(s) => format!(
+                "{} cancelled: {}",
+                if *dry_run { "dry run" } else { "apply" },
+                apply::summary_line(s, !dry_run)
+            ),
+            JobEnd::Failed(e) => format!("apply failed: {e}"),
         });
+        if matches!(ended, JobEnd::Cancelled(_)) && !resume.is_empty() {
+            lines.push(format!("Finish it with: {resume}"));
+        }
         lines
     }
 
@@ -890,6 +1031,7 @@ impl Progress {
                     queued: a.queued,
                     at: self.whereabouts(label),
                     so_far: a.so_far(),
+                    cancelling: a.cancelling,
                 },
                 Some(ended) => Job::Applied {
                     dry_run: a.dry_run,
@@ -919,6 +1061,7 @@ impl Progress {
                     })
                     .collect(),
                 spent: self.spent.clone(),
+                cancelling: self.scan_cancelling,
             }),
             Scan::Ended(ended) => Some(Job::Scanned {
                 run: self.run.clone(),
@@ -941,6 +1084,7 @@ impl Progress {
     /// `Recheck` queued `path` to be checked again into run `run` when the scan ends.
     pub fn queue_again(&mut self, path: &str, run: &str) {
         if let Some(f) = self.file_mut(path) {
+            f.capture_prior();
             f.stage = Stage::QueuedAgain;
         }
         self.again.push((path.to_string(), run.to_string()));
@@ -962,6 +1106,7 @@ impl Progress {
     pub fn fail(&mut self, path: &str, why: &str) {
         if let Some(f) = self.file_mut(path) {
             f.stage = Stage::Failed(why.into());
+            f.prior = None;
             f.queued = false;
         }
     }
@@ -970,17 +1115,31 @@ impl Progress {
     /// `dry run 3/9 ⠙`. The char after the counts is `spinner`.
     pub fn title(&self, spinner: char) -> Option<String> {
         if self.running() {
-            return Some(format!("scanning {}/{} {spinner}", self.done, self.queued));
+            let verb = if self.scan_cancelling {
+                "cancelling scan"
+            } else {
+                "scanning"
+            };
+            return Some(format!("{verb} {}/{} {spinner}", self.done, self.queued));
         }
         let a = self.apply.as_ref().filter(|a| a.ended.is_none())?;
-        Some(format!("{} {}/{} {spinner}", a.verb(), a.done, a.queued))
+        if a.cancelling {
+            Some(format!(
+                "cancelling {} {}/{} {spinner}",
+                a.noun(),
+                a.done,
+                a.queued
+            ))
+        } else {
+            Some(format!("{} {}/{} {spinner}", a.verb(), a.done, a.queued))
+        }
     }
 
     /// The status line's own text: while the scan runs, how far it is (`scan 7/24 · 31 findings ·
     /// 1 failed · $0.84 at API prices`), a wait under way named in place of `scan 7/24`; once it
-    /// ends, the first line of `scan`'s summary, or why it failed, whatever wait it was left with.
-    /// `None` with no scan. Once apply has started (and no scan since), apply's instead (see
-    /// `Applying::line`).
+    /// ends, the first line of `scan`'s summary, cancelled counts, or why it failed, whatever wait
+    /// it was left with. `None` with no scan. Once apply has started (and no scan since), apply's
+    /// instead (see `Applying::line`).
     pub fn line(&self) -> Option<String> {
         if let Some(a) = self.latest_apply() {
             return Some(a.line());
@@ -988,9 +1147,12 @@ impl Progress {
         match &self.scan {
             Scan::None => None,
             Scan::Running => {
-                let head = match &self.waiting {
-                    Some(wait) => wait.line().to_string(),
-                    None => format!("scan {}/{}", self.done, self.queued),
+                let head = if self.scan_cancelling {
+                    format!("cancelling scan {}/{}", self.done, self.queued)
+                } else if let Some(wait) = &self.waiting {
+                    wait.line().to_string()
+                } else {
+                    format!("scan {}/{}", self.done, self.queued)
                 };
                 let mut parts = vec![head, findings_text(self.findings)];
                 if self.failed > 0 {
@@ -999,8 +1161,15 @@ impl Progress {
                 parts.extend(self.spent.price_part());
                 Some(parts.join(" · "))
             }
-            Scan::Ended(Ok(s)) => scan::summary_lines(s, self.adding).into_iter().next(),
-            Scan::Ended(Err(e)) => Some(format!("the scan failed: {e}")),
+            Scan::Ended(JobEnd::Done(s)) => scan::summary_lines(s, self.adding).into_iter().next(),
+            Scan::Ended(JobEnd::Cancelled(s)) => Some(format!(
+                "scan cancelled: {}/{} checked, {} failed; {}",
+                s.checked,
+                s.files,
+                s.failed,
+                findings_text(s.findings)
+            )),
+            Scan::Ended(JobEnd::Failed(e)) => Some(format!("the scan failed: {e}")),
         }
     }
 
@@ -1032,8 +1201,20 @@ impl Progress {
                 }),
         );
         match &self.scan {
-            Scan::Ended(Ok(s)) => lines.extend(scan::summary_lines(s, self.adding)),
-            Scan::Ended(Err(e)) => {
+            Scan::Ended(JobEnd::Done(s)) => lines.extend(scan::summary_lines(s, self.adding)),
+            Scan::Ended(JobEnd::Cancelled(s)) => {
+                lines.push(format!(
+                    "run {}: cancelled at {}/{} files, {} failed; {}",
+                    self.run,
+                    s.checked + s.failed,
+                    s.files,
+                    s.failed,
+                    findings_text(s.findings)
+                ));
+                lines.extend(s.spent.line(", "));
+                lines.push(format!("Finish it with: {}", self.resume));
+            }
+            Scan::Ended(JobEnd::Failed(e)) => {
                 lines.push(format!("the scan failed: {e}"));
                 lines.push(format!("Finish it with: {}", self.resume));
             }
@@ -1083,6 +1264,7 @@ impl Progress {
 
     fn set(&mut self, path: &Path, stage: Stage) {
         if let Some(f) = self.file_mut(&path.to_string_lossy()) {
+            f.capture_prior();
             f.stage = stage;
         }
     }
@@ -1227,7 +1409,7 @@ mod tests {
             p.line().as_deref(),
             Some("scan 0/2 · 0 findings · $3.21 at API prices")
         );
-        p.scan = Scan::Ended(Ok(scan::Summary {
+        p.scan = Scan::Ended(JobEnd::Done(scan::Summary {
             run: "r".into(),
             files: 2,
             checked: 2,
@@ -1240,7 +1422,7 @@ mod tests {
             )
         );
         assert_eq!(p.title('⠋'), None);
-        p.scan = Scan::Ended(Err("disk full".into()));
+        p.scan = Scan::Ended(JobEnd::Failed("disk full".into()));
         assert_eq!(p.line().as_deref(), Some("the scan failed: disk full"));
     }
 
@@ -1267,7 +1449,7 @@ mod tests {
     fn a_scan_that_ends_while_waiting_shows_how_it_ended_and_the_next_starts_without_the_wait() {
         let mut p = queued();
         p.scan_event(&key_command());
-        p.scan = Scan::Ended(Err("x".into()));
+        p.scan = Scan::Ended(JobEnd::Failed("x".into()));
         assert_eq!(p.line().as_deref(), Some("the scan failed: x"));
         p.start("r", String::new(), true);
         assert_eq!(p.line().as_deref(), Some("scan 0/0 · 0 findings"));
@@ -1335,7 +1517,7 @@ mod tests {
                 "Finish it with: subcheck scan --run r '/m/K-On! S1'",
             ]
         );
-        p.scan = Scan::Ended(Ok(scan::Summary {
+        p.scan = Scan::Ended(JobEnd::Done(scan::Summary {
             run: "r".into(),
             files: 2,
             checked: 1,
@@ -1479,7 +1661,7 @@ mod tests {
         p.scan_event(&Event::Queued(vec!["/m/E01.mkv".into()]));
         assert_eq!(p.checking("/m/E01.mkv"), Some(Checking::Queued));
         assert_eq!(p.checked(), HashSet::from(["/m/E01.mkv"]));
-        p.scan = Scan::Ended(Err("disk full".into()));
+        p.scan = Scan::Ended(JobEnd::Failed("disk full".into()));
         assert_eq!(p.checking("/m/E01.mkv"), None);
         assert!(p.checked().is_empty(), "{:?}", p.checked());
     }
@@ -1495,7 +1677,7 @@ mod tests {
             findings: 0,
             lines: vec![],
         });
-        p.scan = Scan::Ended(Err("disk full".into()));
+        p.scan = Scan::Ended(JobEnd::Failed("disk full".into()));
         p.start(
             "second",
             "subcheck scan --run second --force /m/E01.mkv".into(),
@@ -1560,7 +1742,7 @@ mod tests {
                 vec!["/m/K-On! E03.mkv".to_string(), "/m/E05.mkv".to_string()]
             ))
         );
-        p.scan = Scan::Ended(Ok(crate::scan::Summary::default()));
+        p.scan = Scan::Ended(JobEnd::Done(crate::scan::Summary::default()));
         p.start(
             "r",
             "subcheck scan --run r --force '/m/K-On! E03.mkv' '/m/E05.mkv'".into(),
@@ -1599,7 +1781,7 @@ mod tests {
             findings: 0,
             lines: vec![],
         });
-        p.scan = Scan::Ended(Ok(crate::scan::Summary::default()));
+        p.scan = Scan::Ended(JobEnd::Done(crate::scan::Summary::default()));
         let outro = p.outro();
         p.show(&Run::default());
         assert_eq!(p.scan, Scan::None);
@@ -1707,15 +1889,16 @@ mod tests {
                     },
                 ],
                 spent,
+                cancelling: false,
             })
         );
-        p.scan = Scan::Ended(Err("the store is locked".into()));
+        p.scan = Scan::Ended(JobEnd::Failed("the store is locked".into()));
         assert_eq!(
             p.job(&short),
             Some(Job::Scanned {
                 run: "r".into(),
                 adding: true,
-                ended: Err("the store is locked".into()),
+                ended: JobEnd::Failed("the store is locked".into()),
             })
         );
         p.start_apply(true, "subcheck apply r --dry-run".into());
@@ -1742,6 +1925,7 @@ mod tests {
                     fixed: 1,
                     ..Summary::default()
                 },
+                cancelling: false,
             })
         );
         let ended = Summary {
@@ -1749,12 +1933,12 @@ mod tests {
             by_hand: 2,
             ..Summary::default()
         };
-        p.apply_ended(Ok(ended));
+        p.apply_ended(JobEnd::Done(ended));
         assert_eq!(
             p.job(&short),
             Some(Job::Applied {
                 dry_run: true,
-                ended: Ok(ended),
+                ended: JobEnd::Done(ended),
             })
         );
         p.start("r", "subcheck scan --run r /m".into(), false);
@@ -1803,7 +1987,7 @@ mod tests {
             false,
         ));
         assert_eq!(p.files[1].label('⠙'), "✓ not remuxed · 1 already");
-        p.apply_ended(Ok(Summary {
+        p.apply_ended(JobEnd::Done(Summary {
             fixed: 2,
             already: 1,
             by_hand: 1,
@@ -1848,7 +2032,7 @@ mod tests {
             p.line().as_deref(),
             Some("dry run 2/2 · would apply 1 · 1 already · 1 not found")
         );
-        p.apply_ended(Ok(Summary {
+        p.apply_ended(JobEnd::Done(Summary {
             fixed: 1,
             already: 1,
             not_found: 1,
@@ -2079,7 +2263,7 @@ mod tests {
             findings: vec![],
         });
         p.apply_event(&done("/m/E02.mkv", vec![(1, Outcome::Patched)], true));
-        p.apply_ended(Ok(Summary {
+        p.apply_ended(JobEnd::Done(Summary {
             fixed: 1,
             remuxed: 1,
             failed: 1,
@@ -2102,7 +2286,7 @@ mod tests {
             "/m/E01.mkv".into(),
             apply::Stage::Remux,
         ));
-        p.apply_ended(Err("mkvmerge: killed".into()));
+        p.apply_ended(JobEnd::Failed("mkvmerge: killed".into()));
         assert_eq!(
             p.files[0].applying,
             Some(ApplyStage::Failed("mkvmerge: killed".into()))
@@ -2115,7 +2299,7 @@ mod tests {
     #[test]
     fn earlier_applies_are_kept_for_the_outro_across_another_apply_and_another_view() {
         let mut p = applying(true);
-        p.apply_ended(Err("mkvmerge: not found".into()));
+        p.apply_ended(JobEnd::Failed("mkvmerge: not found".into()));
         assert_eq!(
             p.line().as_deref(),
             Some("apply failed: mkvmerge: not found")
@@ -2124,7 +2308,7 @@ mod tests {
         assert_eq!(p.files[0].applying, None);
         p.apply_event(&apply::Event::Queued(vec!["/m/E01.mkv".into()]));
         p.apply_event(&done("/m/E01.mkv", vec![(1, Outcome::Patched)], true));
-        p.apply_ended(Ok(Summary {
+        p.apply_ended(JobEnd::Done(Summary {
             fixed: 1,
             remuxed: 1,
             ..Summary::default()
@@ -2145,12 +2329,326 @@ mod tests {
     #[test]
     fn the_status_line_speaks_of_the_job_that_started_last() {
         let mut p = applying(false);
-        p.apply_ended(Ok(Summary::default()));
+        p.apply_ended(JobEnd::Done(Summary::default()));
         assert!(p.line().unwrap().starts_with("applied 0"));
         p.start("r", "subcheck scan --run r /m".into(), true);
         p.scan_event(&Event::Queued(vec!["/m/E01.mkv".into()]));
         assert!(p.line().unwrap().starts_with("scan 0/1"));
-        p.scan = Scan::Ended(Err("disk full".into()));
+        p.scan = Scan::Ended(JobEnd::Failed("disk full".into()));
         assert_eq!(p.line().as_deref(), Some("the scan failed: disk full"));
+    }
+
+    #[test]
+    fn request_cancel_during_scan_sets_cancelling_and_restores_queued_again_stages() {
+        let mut p = Progress::of_run(&Run {
+            files: vec![
+                record("/m/E01.mkv", 400, None),
+                record("/m/E02.mkv", 410, None),
+            ],
+            findings: vec![
+                Finding {
+                    id: 1,
+                    file: "/m/E01.mkv".into(),
+                    style: String::new(),
+                    original: "x".into(),
+                    suggestion: "y".into(),
+                    reason: String::new(),
+                    source: "llm".into(),
+                    occurrences: vec![],
+                    before: vec![],
+                    after: vec![],
+                    timing: None,
+                },
+                Finding {
+                    id: 2,
+                    file: "/m/E02.mkv".into(),
+                    style: String::new(),
+                    original: "a".into(),
+                    suggestion: "b".into(),
+                    reason: String::new(),
+                    source: "llm".into(),
+                    occurrences: vec![],
+                    before: vec![],
+                    after: vec![],
+                    timing: None,
+                },
+                Finding {
+                    id: 3,
+                    file: "/m/E02.mkv".into(),
+                    style: String::new(),
+                    original: "c".into(),
+                    suggestion: "d".into(),
+                    reason: String::new(),
+                    source: "llm".into(),
+                    occurrences: vec![],
+                    before: vec![],
+                    after: vec![],
+                    timing: None,
+                },
+            ],
+            ..Run::default()
+        });
+        assert!(!p.request_cancel());
+        p.start("r", "subcheck scan --run r --force /m/E01.mkv".into(), true);
+        p.scan_event(&Event::Queued(vec!["/m/E01.mkv".into()]));
+        p.scan_event(&Event::Asking {
+            path: "/m/E01.mkv".into(),
+            answered: 1,
+            chunks: 3,
+        });
+        p.queue_again("/m/E02.mkv", "r");
+        assert_eq!(p.files[1].stage, Stage::QueuedAgain);
+
+        assert!(p.request_cancel());
+        assert!(matches!(
+            p.job(&short),
+            Some(Job::Scanning {
+                cancelling: true,
+                ..
+            })
+        ));
+        assert_eq!(p.again, vec![]);
+        assert_eq!(p.files[1].stage, Stage::Done { findings: 2 });
+        assert!(!p.request_cancel());
+
+        let summary = scan::Summary {
+            run: "r".into(),
+            files: 1,
+            checked: 0,
+            ..scan::Summary::default()
+        };
+        p.scan_ended(super::super::jobs::JobEnd::Cancelled(summary.clone()));
+        assert_eq!(p.files[0].stage, Stage::Done { findings: 1 });
+        assert_eq!(p.files[0].prior, None);
+        assert_eq!(p.files[0].lines, Some(400));
+        assert_eq!(p.files[0].log, ["400 lines, 1 finding"]);
+        assert_eq!(p.files[1].prior, None);
+        assert_eq!(p.files[1].lines, Some(410));
+        assert_eq!(p.files[1].log, ["410 lines, 2 findings"]);
+        assert!(!p.files[0].queued);
+        assert!(!p.scan_cancelling);
+        assert!(!p.busy());
+        assert_eq!(
+            p.job(&short),
+            Some(Job::Scanned {
+                run: "r".into(),
+                adding: true,
+                ended: super::super::jobs::JobEnd::Cancelled(summary),
+            })
+        );
+    }
+
+    #[test]
+    fn request_cancel_during_apply_clears_queued_files_on_cancel_and_keeps_finished_files() {
+        let mut p = applying(false);
+        p.apply_event(&done("/m/E01.mkv", vec![(1, Outcome::Patched)], true));
+        assert!(p.request_cancel());
+        assert!(matches!(
+            p.job(&short),
+            Some(Job::Applying {
+                cancelling: true,
+                done: 1,
+                queued: 2,
+                ..
+            })
+        ));
+        assert!(!p.request_cancel());
+
+        let summary = Summary {
+            fixed: 1,
+            remuxed: 1,
+            ..Summary::default()
+        };
+        p.apply_ended(super::super::jobs::JobEnd::Cancelled(summary));
+        assert!(matches!(
+            p.files[0].applying,
+            Some(ApplyStage::Done {
+                dry_run: false,
+                remuxed: true,
+                ..
+            })
+        ));
+        assert_eq!(p.files[1].applying, None);
+        assert!(!p.apply_failed());
+        assert!(!p.busy());
+        assert_eq!(
+            p.job(&short),
+            Some(Job::Applied {
+                dry_run: false,
+                ended: super::super::jobs::JobEnd::Cancelled(summary),
+            })
+        );
+    }
+
+    #[test]
+    fn cancelled_scan_and_apply_format_line_and_outro_without_failure() {
+        let mut p = Progress::of_run(&Run {
+            files: vec![record("/m/E01.mkv", 400, None)],
+            ..Run::default()
+        });
+        p.start("r", "subcheck scan --run r --force /m/E01.mkv".into(), true);
+        p.scan_event(&Event::Queued(vec!["/m/E01.mkv".into()]));
+        assert!(p.request_cancel());
+        let scan_summary = scan::Summary {
+            run: "r".into(),
+            files: 1,
+            checked: 0,
+            ..scan::Summary::default()
+        };
+        p.scan_ended(super::super::jobs::JobEnd::Cancelled(scan_summary));
+        assert!(p.line().unwrap().contains("cancelled"));
+        assert!(p.outro().iter().any(|l| l.contains("cancelled")));
+        assert!(p.outro().iter().any(|l| l.contains("Finish it with:")));
+        assert!(!p.earlier_failed);
+
+        let mut p = applying(true);
+        assert!(p.request_cancel());
+        let apply_summary = Summary {
+            fixed: 1,
+            ..Summary::default()
+        };
+        p.apply_ended(super::super::jobs::JobEnd::Cancelled(apply_summary));
+        assert!(!p.apply_failed());
+        assert!(p.line().unwrap().contains("cancelled"));
+        assert!(
+            p.apply_outro(&short)
+                .iter()
+                .any(|l| l.contains("cancelled"))
+        );
+    }
+
+    fn applied_three_files() -> Progress {
+        let mut timing_record = record("/m/E02.mkv", 0, None);
+        timing_record.checks = vec![Check::Timing];
+        let mut p = Progress::of_run(&Run {
+            files: vec![
+                record("/m/E01.mkv", 400, None),
+                timing_record,
+                record("/m/E03.mkv", 380, None),
+            ],
+            findings: vec![Finding {
+                id: 1,
+                file: "/m/E01.mkv".into(),
+                style: String::new(),
+                original: "a".into(),
+                suggestion: "b".into(),
+                reason: String::new(),
+                source: "llm".into(),
+                occurrences: vec![],
+                before: vec![],
+                after: vec![],
+                timing: None,
+            }],
+            ..Run::default()
+        });
+        p.start_apply(false, "subcheck apply r".into());
+        p.apply_event(&apply::Event::Queued(vec![
+            "/m/E01.mkv".into(),
+            "/m/E02.mkv".into(),
+            "/m/E03.mkv".into(),
+        ]));
+        p.apply_event(&done("/m/E01.mkv", vec![(1, Outcome::Patched)], true));
+        p.apply_event(&done(
+            "/m/E02.mkv",
+            vec![(2, Outcome::AlreadyApplied)],
+            false,
+        ));
+        p.apply_event(&done("/m/E03.mkv", vec![(3, Outcome::Patched)], true));
+        p.apply_ended(JobEnd::Done(Summary {
+            fixed: 2,
+            already: 1,
+            remuxed: 2,
+            ..Summary::default()
+        }));
+        p
+    }
+
+    fn assert_active_cleared(file: &FileProgress) {
+        assert_eq!(file.lines, None);
+        assert!(!file.timing_only);
+        assert_eq!(file.log, Vec::<String>::new());
+        assert_eq!(file.applying, None);
+        assert_eq!(file.apply_log, Vec::<String>::new());
+        assert!(file.prior.is_some());
+    }
+
+    fn assert_restored(file: &FileProgress, expected: &PriorFile) {
+        assert_eq!(file.snapshot(), *expected);
+        assert_eq!(file.prior, None);
+        assert!(!file.queued);
+    }
+
+    #[test]
+    fn cancelling_recheck_restores_full_snapshot_for_active_and_queued_again_files() {
+        let mut p = applied_three_files();
+        let e01 = p.files[0].snapshot();
+        let e02 = p.files[1].snapshot();
+        let e03 = p.files[2].snapshot();
+
+        // Active recheck on E01; E02 (timing_only) and E03 queued behind it.
+        p.start("r", "subcheck scan --run r --force /m/E01.mkv".into(), true);
+        p.scan_event(&Event::Queued(vec!["/m/E01.mkv".into()]));
+        assert_active_cleared(&p.files[0]);
+
+        p.scan_event(&Event::Asking {
+            path: "/m/E01.mkv".into(),
+            answered: 1,
+            chunks: 2,
+        });
+        p.queue_again("/m/E02.mkv", "r");
+        p.queue_again("/m/E03.mkv", "r");
+        assert_eq!(p.files[1].stage, Stage::QueuedAgain);
+        assert!(p.files[1].prior.is_some());
+
+        // Cancelling immediately restores QueuedAgain files across every snapshot field.
+        assert!(p.request_cancel());
+        assert_restored(&p.files[1], &e02);
+        assert_restored(&p.files[2], &e03);
+
+        // Ending cancelled restores the actively checking file's full snapshot too.
+        p.scan_ended(JobEnd::Cancelled(scan::Summary {
+            run: "r".into(),
+            files: 1,
+            ..scan::Summary::default()
+        }));
+        assert_restored(&p.files[0], &e01);
+    }
+
+    #[test]
+    fn cancelling_queued_again_batch_after_it_starts_restores_pre_job_snapshot() {
+        let mut p = applied_three_files();
+        let e02 = p.files[1].snapshot();
+
+        p.start("r", "subcheck scan --run r --force /m/E01.mkv".into(), true);
+        p.scan_event(&Event::Queued(vec!["/m/E01.mkv".into()]));
+        p.queue_again("/m/E02.mkv", "r");
+        p.scan_event(&Event::Appended(vec![Record::File(record(
+            "/m/E01.mkv",
+            405,
+            None,
+        ))]));
+        p.scan_event(&Event::Finished {
+            path: "/m/E01.mkv".into(),
+            error: None,
+            findings: 0,
+            lines: vec!["[1/1] E01.mkv: 405 lines, 0 findings".into()],
+        });
+        assert_eq!(p.files[0].prior, None);
+        p.scan_ended(JobEnd::Done(scan::Summary::default()));
+
+        let (_run, batch) = p.next_batch().unwrap();
+        assert_eq!(batch, ["/m/E02.mkv"]);
+        p.start("r", "subcheck scan --run r --force /m/E02.mkv".into(), true);
+        p.scan_event(&Event::Queued(vec!["/m/E02.mkv".into()]));
+        assert_eq!(p.files[1].stage, Stage::Queued);
+        assert_active_cleared(&p.files[1]);
+
+        assert!(p.request_cancel());
+        p.scan_ended(JobEnd::Cancelled(scan::Summary {
+            run: "r".into(),
+            files: 1,
+            ..scan::Summary::default()
+        }));
+        assert_restored(&p.files[1], &e02);
     }
 }

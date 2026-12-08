@@ -8,6 +8,7 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QGuiApplication>
+#include <QKeySequence>
 
 #include <algorithm>
 #include <chrono>
@@ -82,6 +83,47 @@ Detail sampleFinding() {
         .reason = {},
         .kind = Kind(Kind::kLine{{}, {}}),
     };
+}
+
+struct JobProgress {
+    bool cancelling = false;
+    bool indeterminate = false;
+    double value = 0.0;
+};
+
+double clampedRatio(uint64_t num, uint64_t den) {
+    // Callers ensure den > 0.
+    return std::clamp(static_cast<double>(num) / static_cast<double>(den), 0.0, 1.0);
+}
+
+JobProgress jobProgress(const std::optional<Job> &job, bool busy) {
+    if (!job) {
+        return {false, busy, 0.0};
+    }
+    return std::visit(Overloaded{
+                          [](const Job::kScanning &s) -> JobProgress {
+                              if (s.queued == 1 && s.under_way.size() == 1) {
+                                  if (const auto *asking = std::get_if<Checking::kAsking>(
+                                          &s.under_way[0].stage.get_variant());
+                                      asking && asking->chunks > 0) {
+                                      return {s.cancelling, false,
+                                              clampedRatio(asking->answered, asking->chunks)};
+                                  }
+                              }
+                              if (s.queued > 1) {
+                                  return {s.cancelling, false, clampedRatio(s.done, s.queued)};
+                              }
+                              return {s.cancelling, true, 0.0};
+                          },
+                          [](const Job::kApplying &a) -> JobProgress {
+                              if (a.queued > 1) {
+                                  return {a.cancelling, false, clampedRatio(a.done, a.queued)};
+                              }
+                              return {a.cancelling, true, 0.0};
+                          },
+                          [](const auto &) -> JobProgress { return {false, false, 0.0}; },
+                      },
+                      job->get_variant());
 }
 
 } // namespace
@@ -391,9 +433,23 @@ bool SessionBridge::jobApplying() const {
     return summary.job && std::holds_alternative<Job::kApplying>(summary.job->get_variant());
 }
 
+bool SessionBridge::jobCancelling() const {
+    return jobProgress(summary.job, summary.busy).cancelling;
+}
+
+bool SessionBridge::jobProgressIndeterminate() const {
+    return jobProgress(summary.job, summary.busy).indeterminate;
+}
+
+double SessionBridge::jobProgressValue() const {
+    return jobProgress(summary.job, summary.busy).value;
+}
+
 QString SessionBridge::jobText() const {
     return summary.job ? jobSummary(*summary.job) : QString();
 }
+
+QStringList SessionBridge::spentLines() const { return ::spentLines(summary.spent); }
 
 QString SessionBridge::toolbarSubtitle() const {
     if (!opened) {
@@ -410,7 +466,8 @@ QString SessionBridge::toolbarSubtitle() const {
 }
 
 bool SessionBridge::canRecheck() const {
-    return !quitting && opened && !editing() && !jobApplying() && !currentEpisodePath().empty();
+    return !quitting && opened && !editing() && !jobApplying() && !jobCancelling() &&
+           !currentEpisodePath().empty();
 }
 
 bool SessionBridge::canApply() const {
@@ -444,7 +501,7 @@ bool SessionBridge::rowMenuCanCopy() const {
 }
 
 bool SessionBridge::rowMenuCanRecheck() const {
-    return menuEntry() != nullptr && !editing() && !quitting && !jobApplying();
+    return menuEntry() != nullptr && !editing() && !quitting && !jobApplying() && !jobCancelling();
 }
 
 void SessionBridge::select(int row) {
@@ -569,6 +626,14 @@ void SessionBridge::applyFixes() {
 void SessionBridge::previewFixes() {
     pendingMenu.reset();
     send(Action(Action::kApply{true}));
+}
+
+void SessionBridge::cancelJob() {
+    if (!session || quitting) {
+        return;
+    }
+    pendingMenu.reset();
+    send(Action(Action::kCancelJob{}));
 }
 
 void SessionBridge::answerQuestion(bool yes) {
@@ -840,6 +905,10 @@ void SessionBridge::recolour() {
     list.recolour();
     emit details.changed();
     emit example.changed();
+}
+
+QString SessionBridge::nativeShortcut(const QString &sequence) const {
+    return QKeySequence(sequence).toString(QKeySequence::NativeText);
 }
 
 void SessionBridge::apply(const Event &event) {

@@ -45,8 +45,10 @@ ApplicationWindow {
 
     // A transient modal can leave this window active, so its keys could still match this window's
     // shortcuts. A menu bar outside the window could also run its items by key or click.
+    readonly property bool localDialogOpen: openReviewDialog.visible || shortcutsDialog.visible
+                                            || llmCostsDialog.visible
     readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
-                                         && !questionDialog.visible
+                                         && !questionDialog.visible && !window.localDialogOpen
 
     // Whether Accept, Reject, Edit Wording… and Back to Undecided have a finding to act on, by
     // menu, key or the buttons under the video alike: one shown, and not a greyed episode's log in
@@ -243,6 +245,14 @@ ApplicationWindow {
             font: window.font
 
             Action {
+                objectName: "openReview"
+                enabled: window.keysToReview && !window.bridge.editing && !window.bridge.jobRunning
+                text: qsTr("&Open Review…")
+                shortcut: "Ctrl+O"
+                onTriggered: openReviewDialog.openPicker()
+            }
+            MenuSeparator {}
+            Action {
                 objectName: "recheckEpisode"
                 enabled: window.keysToReview && window.bridge.canRecheck
                 text: qsTr("Check Episode &Again…")
@@ -263,6 +273,13 @@ ApplicationWindow {
                 shortcut: "Shift+D"
                 onTriggered: window.bridge.previewFixes()
             }
+            Action {
+                objectName: "cancelJob"
+                enabled: window.keysToReview && window.bridge.jobRunning
+                         && !window.bridge.jobCancelling
+                text: qsTr("Ca&ncel Job")
+                onTriggered: window.bridge.cancelJob()
+            }
             MenuSeparator {}
             // Not StandardKey.Preferences, which some platforms leave with no key. Enabled while
             // Settings is open, so that where a menu bar still offers it, it brings Settings to
@@ -272,7 +289,7 @@ ApplicationWindow {
             Action {
                 objectName: "settings"
                 enabled: window.bridge.fatal === "" && !lineBreakDialog.visible
-                         && !questionDialog.visible
+                         && !questionDialog.visible && !window.localDialogOpen
                 text: qsTr("&Settings…")
                 shortcut: "Ctrl+,"
                 onTriggered: settingsWindow.open()
@@ -642,6 +659,25 @@ ApplicationWindow {
                 text: qsTr("&Close Video")
                 shortcut: "Shift+O"
                 onTriggered: window.bridge.closePlayer()
+            }
+        }
+        WholeMenu {
+            title: qsTr("&Help")
+            popupType: Popup.Window
+            font: window.font
+
+            Action {
+                objectName: "keyboardShortcuts"
+                enabled: window.keysToReview
+                text: qsTr("&Keyboard Shortcuts")
+                shortcut: "?"
+                onTriggered: shortcutsDialog.openSheet()
+            }
+            Action {
+                objectName: "llmCosts"
+                enabled: window.keysToReview
+                text: qsTr("&LLM Costs")
+                onTriggered: llmCostsDialog.openSheet()
             }
         }
     }
@@ -1197,13 +1233,67 @@ ApplicationWindow {
         onPopAsked: window.videoOut ? window.popIn() : window.popOut()
     }
 
-    footer: Label {
-        objectName: "statusLine"
-        padding: 4
-        leftPadding: 8
-        elide: Text.ElideRight
-        text: window.bridge.statusLine
-        textFormat: Text.PlainText
+    footer: Control {
+        id: statusBar
+
+        objectName: "statusBar"
+        leftPadding: 0
+        rightPadding: 0
+        topPadding: 0
+        bottomPadding: 0
+        implicitHeight: window.bridge.jobRunning
+                        ? Math.max(statusLine.implicitHeight, statusRow.implicitHeight)
+                        : statusLine.implicitHeight
+
+        contentItem: RowLayout {
+            id: statusRow
+
+            spacing: 8
+
+            Label {
+                id: statusLine
+
+                objectName: "statusLine"
+                padding: 4
+                leftPadding: 8
+                elide: Text.ElideRight
+                text: window.bridge.statusLine
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+            }
+            ProgressBar {
+                id: jobProgress
+
+                objectName: "jobProgress"
+                visible: window.bridge.jobRunning
+                indeterminate: window.bridge.jobProgressIndeterminate
+                from: 0
+                to: 1
+                value: window.bridge.jobProgressValue
+                Layout.preferredWidth: 120
+                Layout.maximumWidth: 140
+                Layout.alignment: Qt.AlignVCenter
+                Accessible.name: window.bridge.jobText !== "" ? window.bridge.jobText
+                                                              : qsTr("Job progress")
+                Accessible.ignored: !visible
+            }
+            Button {
+                id: cancelJobButton
+
+                objectName: "cancelJobButton"
+                visible: window.bridge.jobRunning
+                text: window.bridge.jobCancelling ? qsTr("Cancelling…") : qsTr("Cancel Job")
+                enabled: window.keysToReview && !window.bridge.jobCancelling
+                focusPolicy: Qt.NoFocus
+                Layout.rightMargin: 8
+                Layout.topMargin: 2
+                Layout.bottomMargin: 2
+                Layout.alignment: Qt.AlignVCenter
+                Accessible.ignored: !visible
+                onClicked: window.bridge.cancelJob()
+            }
+        }
     }
 
     // Where the right-click menus open from: a pixel square, moved to each click before the menu
@@ -1340,7 +1430,8 @@ ApplicationWindow {
             objectName: "episodeRecheck"
             text: qsTr("Check Episode &Again…")
             enabled: window.keysToReview && !window.bridge.editing
-                     && !window.bridge.jobApplying && episodeMenu.path !== ""
+                     && !window.bridge.jobApplying && !window.bridge.jobCancelling
+                     && episodeMenu.path !== ""
             onTriggered: window.bridge.recheckPath(episodeMenu.path)
         }
     }
@@ -1402,6 +1493,8 @@ ApplicationWindow {
         objectName: "lineBreakDialog"
         readonly property string currentId: window.bridge.fatal === "" && !settingsWindow.visible
                                             && !questionDialog.visible
+                                            && window.bridge.questionKind === ""
+                                            && !window.localDialogOpen
                                             ? window.bridge.lineBreakPreviewId : ""
         property string offeredId: ""
         property bool restoreActivation: false
@@ -1448,7 +1541,8 @@ ApplicationWindow {
         // The popup window can still be relinquishing focus when it emits closed.
         onClosed: Qt.callLater(() => {
             if (!lineBreakDialog.visible && !questionDialog.visible && !window.bridge.editing
-                    && !settingsWindow.visible && window.bridge.fatal === "") {
+                    && !settingsWindow.visible && !window.localDialogOpen
+                    && window.bridge.fatal === "") {
                 if (lineBreakDialog.restoreActivation) {
                     window.requestActivate();
                 }
@@ -1527,8 +1621,65 @@ ApplicationWindow {
 
         bridge: window.bridge
         parentWindow: window
-        settingsOpen: settingsWindow.visible
+        settingsOpen: settingsWindow.visible || window.localDialogOpen
         lineBreakOpen: lineBreakDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: {
+            findBox.release();
+            list.forceActiveFocus();
+        }
+    }
+
+    OpenReviewDialog {
+        id: openReviewDialog
+
+        bridge: window.bridge
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || shortcutsDialog.visible
+                          || llmCostsDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: {
+            findBox.release();
+            list.forceActiveFocus();
+        }
+    }
+
+    ShortcutsDialog {
+        id: shortcutsDialog
+
+        bridge: window.bridge
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || openReviewDialog.visible
+                          || llmCostsDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: {
+            findBox.release();
+            list.forceActiveFocus();
+        }
+    }
+
+    LlmCostsDialog {
+        id: llmCostsDialog
+
+        bridge: window.bridge
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || openReviewDialog.visible
+                          || shortcutsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1561,6 +1712,9 @@ ApplicationWindow {
             settingsWindow.close();
             lineBreakDialog.close();
             questionDialog.close();
+            openReviewDialog.close();
+            shortcutsDialog.close();
+            llmCostsDialog.close();
         }
         onClosed: window.bridge.dismiss()
 

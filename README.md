@@ -152,17 +152,19 @@ the next and previous episode, V switches between a check and its folders, O (Sh
 the selected finding in the video pane as the terminal's `o` does in mpv, playing on if the pane
 plays and paused if not, and Shift+O (Close Video) closes the video, leaving the pane black and
 review open; Space does what Play/Pause does (below), Left and Right (← and → on macOS) seek 5 s,
-`,` and `.` 1 s, and `[` and `]` step a frame; Ctrl+Z undoes, Ctrl+1 and Ctrl+2 choose List and One
-by One, and Ctrl+W and Ctrl+Q quit (⌘Z, ⌘1, ⌘2, ⌘W and ⌘Q on macOS), but Ctrl+W typed in the
-popped-out video (below) puts the video back. No menu shows the others: J and K (or Down and Up)
-move, Home or G goes to the first finding, End or Shift+G to the last, PgUp and PgDn move by the
-rows the list shows at once (the terminal's page is 10), F steps through the filters, U undoes and Q
-quits; none of these acts while a text field has the keys. No key in the window does what the
-terminal's Tab or `?` does. Accept, Reject, Back to Undecided, Undo and Close Video
-leave the status line's message until their own takes its place, saying what they did or why not
-(`Not saved: …`). A view shows its rows at once: the details panel's word on an episode's file
-(`This episode's file is missing`, or `This episode changed since it was checked`) comes once that
-file's check answers, so a share that is slow or does not answer holds up no row. Another view, by V
+`,` and `.` 1 s, and `[` and `]` step a frame; Ctrl+O opens a review picker, Ctrl+Z undoes, Ctrl+1
+and Ctrl+2 choose List and One by One, and Ctrl+W and Ctrl+Q quit (⌘O, ⌘Z, ⌘1, ⌘2, ⌘W and ⌘Q on
+macOS), but Ctrl+W typed in the popped-out video (below) puts the video back. No menu shows the
+others: J and K (or Down and Up) move, Home or G goes to the first finding, End or Shift+G to the
+last, PgUp and PgDn move by the rows the list shows at once (the terminal's page is 10), F steps
+through the filters, U undoes and Q quits; none of these acts while a text field has the keys. No
+key in the window does what the terminal's Tab does. Help ▸ Keyboard Shortcuts (?) shows a reference
+of the window's keys, and Help ▸ LLM Costs shows what the open review's LLM calls used and cost.
+Accept, Reject, Back to Undecided, Undo and Close Video leave the status line's message until their
+own takes its place, saying what they did or why not (`Not saved: …`). A view shows its rows at
+once: the details panel's word on an episode's file (`This episode's file is missing`, or
+`This episode changed since it was checked`) comes once that file's check answers, so a share
+that is slow or does not answer holds up no row. Another view, by V
 or a review in the sidebar, takes the place of the one shown once it has been read
 (`Opening the view…`), and until then the view shown stays and works. Show in Video (O) checks its
 file each time, so a file that has come back opens, and the word on it comes up to date. From the
@@ -232,9 +234,14 @@ many are already in their files), noting that `.orig` backups are kept beside mo
 that you can keep reviewing while it runs, with Cancel focused by default, Preview Only to run a
 dry-run preview without changing any file, and Apply Fixes to write the changes; File ▸ Preview
 Fixes (Shift+D, ⇧D on macOS) starts that dry-run preview directly. Both wait when no finding is
-accepted, while an edit is open, or while another job is running. Quitting (Ctrl+Q, Ctrl+W, Q or
-closing the window) while a check, apply or preview job is running opens the Stop and Quit
-confirmation sheet, which updates live with the job's progress and states what is kept or left
+accepted, while an edit is open, or while another job is running. While a check, apply or preview
+job is running, the footer beside the status line shows a progress bar and a Cancel Job button;
+clicking Cancel Job or choosing File ▸ Cancel Job stops the job without closing the window
+(changing to `Cancelling…` until it ends, and keeping any answered files or swapped episodes).
+File ▸ Open Review… (Ctrl+O, ⌘O on macOS) opens a review picker listing the store's reviews with
+the open one pre-selected, and waits while an edit is open or a job is running. Quitting (Ctrl+Q,
+Ctrl+W, Q or closing the window) while a check, apply or preview job is running opens the Stop and
+Quit confirmation sheet, which updates live with the job's progress and states what is kept or left
 untouched, with Keep Working focused by default and Stop and Quit to end; Esc or the cancel button
 dismisses any confirmation sheet without running its action.
 

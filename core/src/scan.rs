@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -82,6 +83,13 @@ pub struct Summary {
     pub spent: Spent,
     /// The paths the scan was given, absolute: what `subcheck review` takes to show their files.
     pub paths: Vec<PathBuf>,
+}
+
+/// How [`execute_until`] ended: every planned file finished, or cancellation stopped it early.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecuteEnd {
+    Done(Summary),
+    Cancelled(Summary),
 }
 
 /// What a scan tells the hook [`execute`] is given, as it goes: enough for review's screen to show
@@ -588,6 +596,7 @@ struct FileJob {
 enum Msg {
     File(Box<FileJob>),
     Chunk(ChunkDone),
+    Usage(Vec<LlmCall>),
 }
 
 /// One chunk through the LLM: its suggestions, and each call made for it to count, in the order
@@ -614,11 +623,13 @@ fn ask(
     lines: &[Line],
     budget: Option<llm::Budget>,
     waits: Waits<'_>,
-) -> (Result<Vec<Suggestion>, String>, Vec<Call>) {
+    cancel: &AtomicBool,
+) -> (Option<Result<Vec<Suggestion>, String>>, Vec<Call>) {
     let mut asker = Asker {
         backend,
         budget,
         waits,
+        cancel,
         calls: Vec::new(),
     };
     let result = asker.part(lines, true);
@@ -634,19 +645,27 @@ struct Asker<'a> {
     budget: Option<llm::Budget>,
     /// Where each call reports what it waits on.
     waits: Waits<'a>,
+    cancel: &'a AtomicBool,
     /// Each call made so far, in the order they went.
     calls: Vec<Call>,
 }
 
 impl Asker<'_> {
     /// `lines`, a chunk or part of one, through the LLM; a reply cut off halves them only when
-    /// `may_split_reply`.
-    fn part(&mut self, lines: &[Line], may_split_reply: bool) -> Result<Vec<Suggestion>, String> {
+    /// `may_split_reply`. Returns `None` when cancelled before a call.
+    fn part(
+        &mut self,
+        lines: &[Line],
+        may_split_reply: bool,
+    ) -> Option<Result<Vec<Suggestion>, String>> {
         let several = lines.len() > 1;
         let refs: Vec<&Line> = lines.iter().collect();
         let prompt = llm::prompt(&refs);
         let mut last = String::new();
         for _ in 0..2 {
+            if self.cancel.load(Ordering::Acquire) {
+                return None;
+            }
             let Answer {
                 reply,
                 used,
@@ -667,16 +686,20 @@ impl Asker<'_> {
                     return self.halves(lines, false);
                 }
                 (_, reply) => match reply.and_then(|reply| llm::parse(&reply, &refs)) {
-                    Ok(parsed) => return Ok(parsed.suggestions),
+                    Ok(parsed) => return Some(Ok(parsed.suggestions)),
                     Err(e) => last = e,
                 },
             }
         }
-        Err(last)
+        Some(Err(last))
     }
 
     /// `lines` as two halves, the first sent first ([`Asker::in_pieces`]).
-    fn halves(&mut self, lines: &[Line], may_split_reply: bool) -> Result<Vec<Suggestion>, String> {
+    fn halves(
+        &mut self,
+        lines: &[Line],
+        may_split_reply: bool,
+    ) -> Option<Result<Vec<Suggestion>, String>> {
         let mid = lines.len() / 2;
         self.in_pieces(lines, vec![0..mid, mid..lines.len()], may_split_reply)
     }
@@ -688,17 +711,20 @@ impl Asker<'_> {
         lines: &[Line],
         pieces: Vec<Range<usize>>,
         may_split_reply: bool,
-    ) -> Result<Vec<Suggestion>, String> {
+    ) -> Option<Result<Vec<Suggestion>, String>> {
         let mut found = Vec::new();
         for piece in pieces {
             let start = piece.start;
-            let suggestions = self.part(&lines[piece], may_split_reply)?;
+            let suggestions = match self.part(&lines[piece], may_split_reply)? {
+                Ok(suggestions) => suggestions,
+                Err(e) => return Some(Err(e)),
+            };
             found.extend(suggestions.into_iter().map(|s| Suggestion {
                 index: s.index + start,
                 ..s
             }));
         }
-        Ok(found)
+        Some(Ok(found))
     }
 }
 
@@ -710,15 +736,22 @@ fn work(
     queue: &Mutex<mpsc::Receiver<Queued>>,
     out: &mpsc::Sender<Msg>,
     report: &(dyn Fn(Event) + Sync),
+    cancel: &AtomicBool,
 ) {
     let waits = |wait| report(Event::Waiting(wait));
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         let next = queue.lock().map(|rx| rx.recv());
         let Ok(Ok(Queued { chunk, file })) = next else {
             return;
         };
-        let (result, made) = ask(backend, &chunk.lines, budget, &waits);
-        let calls = made
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let (outcome, made) = ask(backend, &chunk.lines, budget, &waits, cancel);
+        let calls: Vec<LlmCall> = made
             .into_iter()
             .map(|(lines, usage)| LlmCall {
                 file: file.to_string(),
@@ -726,14 +759,20 @@ fn work(
                 usage,
             })
             .collect();
-        if out
-            .send(Msg::Chunk(ChunkDone {
+        let msg = if let Some(result) = outcome {
+            Msg::Chunk(ChunkDone {
                 id: chunk.id,
                 result,
                 calls,
-            }))
-            .is_err()
-        {
+            })
+        } else {
+            // Keep partial usage from attempts before cancel, without posting a fake error.
+            if calls.is_empty() {
+                return;
+            }
+            Msg::Usage(calls)
+        };
+        if out.send(msg).is_err() {
             return;
         }
     }
@@ -746,9 +785,13 @@ fn read(
     queue: &mpsc::SyncSender<Queued>,
     out: &mpsc::Sender<Msg>,
     report: &(dyn Fn(Event) + Sync),
+    cancel: &AtomicBool,
 ) {
     let mut chunker = Chunker::new(opts.lines_per_chunk());
     for (path, checks) in todo {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         report(Event::Reading(path.clone()));
         let prepared = prepare(path, &opts.langs, checks);
         let (refs, chunks) = if prepared.error.is_none() {
@@ -758,10 +801,16 @@ fn read(
         };
         let file: Arc<str> = path.to_string_lossy().into();
         for chunk in chunks {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let file = Arc::clone(&file);
             if queue.send(Queued { chunk, file }).is_err() {
                 return;
             }
+        }
+        if prepared.error.is_some() && cancel.load(Ordering::Acquire) {
+            return;
         }
         if out
             .send(Msg::File(Box::new(FileJob { prepared, refs })))
@@ -940,10 +989,29 @@ pub fn execute(
     log: &mut dyn Write,
     report: &(dyn Fn(Event) + Sync),
 ) -> anyhow::Result<Summary> {
+    match execute_until(plan, opts, store, log, report, &AtomicBool::new(false))? {
+        ExecuteEnd::Done(summary) | ExecuteEnd::Cancelled(summary) => Ok(summary),
+    }
+}
+
+/// Run `plan` as [`execute`] does, stopping early when `cancel` becomes `true`. Finished files
+/// stay saved; unfinished files are dropped without marking them failed while keeping completed
+/// LLM call usage.
+pub fn execute_until(
+    plan: Plan,
+    opts: &Options,
+    store: &mut Store,
+    log: &mut dyn Write,
+    report: &(dyn Fn(Event) + Sync),
+    cancel: &AtomicBool,
+) -> anyhow::Result<ExecuteEnd> {
     let Plan {
         start: Start { todo, scan },
         summary,
     } = plan;
+    if cancel.load(Ordering::Acquire) && !todo.is_empty() {
+        return Ok(ExecuteEnd::Cancelled(summary));
+    }
     report(Event::Queued(todo.iter().map(|(p, _)| p.clone()).collect()));
     let mut collector = Collector {
         store,
@@ -966,13 +1034,22 @@ pub fn execute(
         for _ in 0..opts.jobs.max(1) {
             let queue_rx = Arc::clone(&queue_rx);
             let msg_tx = msg_tx.clone();
-            scope.spawn(move || work(&opts.backend, budget, &queue_rx, &msg_tx, report));
+            scope.spawn(move || {
+                work(&opts.backend, budget, &queue_rx, &msg_tx, report, cancel);
+            });
         }
+        // Drop the caller's queue handle so all workers exiting on cancel closes queue_rx
+        // and unblocks a reader waiting on a full channel.
+        drop(queue_rx);
         let todo = &todo;
-        scope.spawn(move || read(todo, opts, &queue_tx, &msg_tx, report));
-        collector.collect(&msg_rx, log)
+        scope.spawn(move || read(todo, opts, &queue_tx, &msg_tx, report, cancel));
+        collector.collect(&msg_rx, log, cancel)
     })?;
-    Ok(collector.summary)
+    if cancel.load(Ordering::Acquire) && collector.done < collector.total {
+        Ok(ExecuteEnd::Cancelled(collector.summary))
+    } else {
+        Ok(ExecuteEnd::Done(collector.summary))
+    }
 }
 
 /// What `scan` says when it is done, line by line (each to stderr): of a new run, or with
@@ -1072,44 +1149,46 @@ struct Collector<'a> {
 
 impl Collector<'_> {
     /// Runs until the reader and every worker have hung up.
-    fn collect(&mut self, rx: &mpsc::Receiver<Msg>, log: &mut dyn Write) -> anyhow::Result<()> {
+    fn collect(
+        &mut self,
+        rx: &mpsc::Receiver<Msg>,
+        log: &mut dyn Write,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<()> {
         while let Ok(msg) = rx.recv() {
             match msg {
                 Msg::File(job) => {
-                    let (answered, chunks) = self.asked(&job.refs);
-                    if chunks > 0 {
-                        (self.report)(Event::Asking {
-                            path: job.prepared.path.clone(),
-                            answered,
-                            chunks,
-                        });
+                    if !cancel.load(Ordering::Acquire) {
+                        let (answered, chunks) = self.asked(&job.refs);
+                        if chunks > 0 {
+                            (self.report)(Event::Asking {
+                                path: job.prepared.path.clone(),
+                                answered,
+                                chunks,
+                            });
+                        }
                     }
                     self.waiting.push(*job);
                 }
+                Msg::Usage(calls) => self.record_calls(calls)?,
                 Msg::Chunk(c) => {
                     // Saved as they come, so a scan cut short still says what it used.
-                    if !c.calls.is_empty() {
-                        for call in &c.calls {
-                            self.summary.spent.add(call.usage.as_ref());
-                        }
-                        self.store.add_usage(self.scan.id, &c.calls)?;
-                        (self.report)(Event::Appended(
-                            c.calls.into_iter().map(Record::Usage).collect(),
-                        ));
-                    }
+                    self.record_calls(c.calls)?;
                     let id = c.id;
                     self.answers.insert(id, c.result);
-                    for job in self
-                        .waiting
-                        .iter()
-                        .filter(|j| j.refs.iter().any(|&(chunk, _)| chunk == id))
-                    {
-                        let (answered, chunks) = self.asked(&job.refs);
-                        (self.report)(Event::Asking {
-                            path: job.prepared.path.clone(),
-                            answered,
-                            chunks,
-                        });
+                    if !cancel.load(Ordering::Acquire) {
+                        for job in self
+                            .waiting
+                            .iter()
+                            .filter(|j| j.refs.iter().any(|&(chunk, _)| chunk == id))
+                        {
+                            let (answered, chunks) = self.asked(&job.refs);
+                            (self.report)(Event::Asking {
+                                path: job.prepared.path.clone(),
+                                answered,
+                                chunks,
+                            });
+                        }
                     }
                 }
             }
@@ -1122,6 +1201,10 @@ impl Collector<'_> {
                 let done = self.finish(job, log)?;
                 (self.report)(done);
             }
+        }
+        if cancel.load(Ordering::Acquire) {
+            self.waiting.clear();
+            return Ok(());
         }
         for job in std::mem::take(&mut self.waiting) {
             let p = job.prepared;
@@ -1145,6 +1228,20 @@ impl Collector<'_> {
                 lines: said,
             });
         }
+        Ok(())
+    }
+
+    fn record_calls(&mut self, calls: Vec<LlmCall>) -> anyhow::Result<()> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        for call in &calls {
+            self.summary.spent.add(call.usage.as_ref());
+        }
+        self.store.add_usage(self.scan.id, &calls)?;
+        (self.report)(Event::Appended(
+            calls.into_iter().map(Record::Usage).collect(),
+        ));
         Ok(())
     }
 
@@ -1368,6 +1465,16 @@ mod tests {
         prompt_lines, scan_row,
     };
     use crate::text::Occurrence;
+
+    fn ask(
+        backend: &Backend,
+        lines: &[Line],
+        budget: Option<llm::Budget>,
+        waits: Waits<'_>,
+    ) -> (Result<Vec<Suggestion>, String>, Vec<Call>) {
+        let (result, calls) = super::ask(backend, lines, budget, waits, &AtomicBool::new(false));
+        (result.expect("not cancelled"), calls)
+    }
 
     fn line(text: &str) -> Line {
         Line {
@@ -2510,5 +2617,384 @@ mod tests {
         // A file named through `..` is recorded at its clean path.
         let file = mkv_files(&[d.join("x/../Show/a.mkv")]).unwrap().0;
         assert_eq!(file, [d.join("Show/a.mkv")]);
+    }
+
+    #[test]
+    fn execute_until_stops_between_files_and_leaves_unstarted_files_untouched() {
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::store::Selector;
+
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let media = tempfile::tempdir().unwrap();
+        let ep1 = media.path().join("ep01.mkv");
+        let ep2 = media.path().join("ep02.mkv");
+        std::fs::copy(fixture("typos.mkv"), &ep1).unwrap();
+        // Distinct English subtitle lines so Chunker assigns separate chunks to ep02.
+        std::fs::copy(fixture("srt.mkv"), &ep2).unwrap();
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_server = Arc::clone(&gate);
+        let calls = AtomicUsize::new(0);
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("POST", "/v1/chat/completions") => {
+                // ep01 (typos.mkv) has 4 chunks at chunk_lines = 1; hold ep02 until ep01 finishes.
+                if calls.fetch_add(1, Ordering::SeqCst) >= 4 {
+                    let (lock, cvar) = &*gate_server;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
+                }
+                completion("NONE", "stop", 600)
+            }
+            _ => Reply::status(404, "{}"),
+        });
+        let opts = through(&server, "", 1, Some(1));
+        let Planned::Scan(ready) = plan(
+            &[media.path().to_path_buf()],
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("nothing to check");
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_hook = Arc::clone(&cancel);
+        let gate_hook = Arc::clone(&gate);
+        let finished = Mutex::new(Vec::new());
+        let ended = execute_until(
+            ready,
+            &opts,
+            &mut store,
+            &mut io::sink(),
+            &|e| {
+                if let Event::Finished { path, .. } = &e {
+                    finished.lock().unwrap().push(path.clone());
+                    cancel_hook.store(true, Ordering::Release);
+                    let (lock, cvar) = &*gate_hook;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        let ExecuteEnd::Cancelled(summary) = ended else {
+            panic!("expected ExecuteEnd::Cancelled, got {ended:?}");
+        };
+        assert_eq!(summary.checked, 1);
+        assert_eq!(summary.failed, 0);
+        assert!(server.completions().len() <= 5);
+        assert_eq!(finished.into_inner().unwrap(), vec![ep1.clone()]);
+        assert_eq!(
+            store.file_view(&ep2.to_string_lossy()).unwrap().files,
+            [] as [FileRecord; 0],
+            "second file should have no saved or failed record in store"
+        );
+        let run = store.view(&Selector::Run(summary.run)).unwrap();
+        assert_eq!(run.files.len(), 1);
+        assert_eq!(run.files[0].path, ep1.to_string_lossy());
+        assert_eq!(run.files[0].error, None);
+    }
+
+    #[test]
+    fn execute_until_drops_unfinished_waiting_file_without_marking_failed_while_keeping_usage() {
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let (_media, file) = copied("typos.mkv");
+
+        let chunk_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_server = Arc::clone(&chunk_gate);
+        let calls = AtomicUsize::new(0);
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("POST", "/v1/chat/completions") => {
+                if calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    let (lock, cvar) = &*gate_server;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
+                }
+                completion("NONE", "stop", 600)
+            }
+            _ => Reply::status(404, "{}"),
+        });
+        let opts = through(&server, "", 1, Some(1));
+        let Planned::Scan(ready) = plan(
+            std::slice::from_ref(&file),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("nothing to check");
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_hook = Arc::clone(&cancel);
+        let gate_hook = Arc::clone(&chunk_gate);
+        let ended = execute_until(
+            ready,
+            &opts,
+            &mut store,
+            &mut io::sink(),
+            &|e| {
+                if matches!(
+                    e,
+                    Event::Asking {
+                        answered: 1,
+                        chunks: 4,
+                        ..
+                    }
+                ) {
+                    cancel_hook.store(true, Ordering::Release);
+                    let (lock, cvar) = &*gate_hook;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        let ExecuteEnd::Cancelled(summary) = ended else {
+            panic!("expected ExecuteEnd::Cancelled, got {ended:?}");
+        };
+        assert_eq!(summary.checked, 0);
+        assert_eq!(summary.failed, 0);
+        assert!(
+            (1..=2).contains(&summary.spent.calls),
+            "{:?}",
+            summary.spent
+        );
+        assert_eq!(server.completions().len(), summary.spent.calls);
+        assert_eq!(
+            store.file_view(&file.to_string_lossy()).unwrap().files,
+            [] as [FileRecord; 0],
+            "unfinished waiting file must not be marked failed in store"
+        );
+    }
+
+    #[test]
+    fn execute_until_saves_file_and_returns_done_when_final_in_flight_chunk_answers_after_cancel() {
+        use std::sync::Condvar;
+
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let (_media, file) = copied("typos.mkv");
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let allow_reply = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_server = Arc::clone(&entered);
+        let allow_server = Arc::clone(&allow_reply);
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("POST", "/v1/chat/completions") => {
+                {
+                    let (lock, cvar) = &*entered_server;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                let (lock, cvar) = &*allow_server;
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
+                completion("NONE", "stop", 600)
+            }
+            _ => Reply::status(404, "{}"),
+        });
+        let opts = through(&server, "", 1, None);
+        let Planned::Scan(ready) = plan(
+            std::slice::from_ref(&file),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("nothing to check");
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ended = thread::scope(|scope| {
+            let cancel_setter = Arc::clone(&cancel);
+            scope.spawn(move || {
+                let (lock, cvar) = &*entered;
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |hit| !*hit);
+                cancel_setter.store(true, Ordering::Release);
+                let (lock, cvar) = &*allow_reply;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            });
+            execute_until(ready, &opts, &mut store, &mut io::sink(), &|_| {}, &cancel).unwrap()
+        });
+
+        let ExecuteEnd::Done(summary) = ended else {
+            panic!("expected ExecuteEnd::Done, got {ended:?}");
+        };
+        assert_eq!(summary.checked, 1);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.spent.calls, 1);
+        let saved = store.file_view(&file.to_string_lossy()).unwrap().files;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].error, None);
+    }
+
+    #[test]
+    fn execute_until_records_partial_usage_and_drops_file_when_cancelled_before_chunk_retry() {
+        use std::sync::Condvar;
+
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let (_media, file) = copied("typos.mkv");
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let allow_reply = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_server = Arc::clone(&entered);
+        let allow_server = Arc::clone(&allow_reply);
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("POST", "/v1/chat/completions") => {
+                {
+                    let (lock, cvar) = &*entered_server;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                let (lock, cvar) = &*allow_server;
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
+                Reply::status(500, "{}")
+            }
+            _ => Reply::status(404, "{}"),
+        });
+        let opts = through(&server, "", 1, None);
+        let Planned::Scan(ready) = plan(
+            std::slice::from_ref(&file),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("nothing to check");
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ended = thread::scope(|scope| {
+            let cancel_setter = Arc::clone(&cancel);
+            scope.spawn(move || {
+                let (lock, cvar) = &*entered;
+                let guard = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |hit| !*hit);
+                cancel_setter.store(true, Ordering::Release);
+                let (lock, cvar) = &*allow_reply;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            });
+            execute_until(ready, &opts, &mut store, &mut io::sink(), &|_| {}, &cancel).unwrap()
+        });
+
+        let ExecuteEnd::Cancelled(summary) = ended else {
+            panic!("expected ExecuteEnd::Cancelled, got {ended:?}");
+        };
+        assert_eq!(summary.checked, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.spent.calls, 1);
+        assert_eq!(server.completions().len(), 1);
+        assert_eq!(
+            store.file_view(&file.to_string_lossy()).unwrap().files,
+            [] as [FileRecord; 0],
+            "cancelled retry must not save a failed file record"
+        );
+    }
+
+    #[test]
+    fn execute_until_returns_done_when_cancel_is_set_after_all_files_finish() {
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let (_media, file) = copied("typos.mkv");
+
+        let server = FakeServer::llm(&["m"]);
+        let opts = through(&server, "", 1, None);
+        let Planned::Scan(ready) = plan(
+            std::slice::from_ref(&file),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("nothing to check");
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_hook = Arc::clone(&cancel);
+        let ended = execute_until(
+            ready,
+            &opts,
+            &mut store,
+            &mut io::sink(),
+            &|e| {
+                if matches!(e, Event::Finished { .. }) {
+                    cancel_hook.store(true, Ordering::Release);
+                }
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        let ExecuteEnd::Done(summary) = ended else {
+            panic!("expected ExecuteEnd::Done, got {ended:?}");
+        };
+        assert_eq!(summary.checked, 1);
+        assert_eq!(summary.failed, 0);
+    }
+
+    #[test]
+    fn execute_until_returns_cancelled_immediately_if_pre_cancelled() {
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let (_media, file) = copied("typos.mkv");
+
+        let server = FakeServer::llm(&["m"]);
+        let opts = through(&server, "", 1, None);
+        let Planned::Scan(ready) = plan(
+            std::slice::from_ref(&file),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("nothing to check");
+        };
+
+        let cancel = AtomicBool::new(true);
+        let events = Mutex::new(Vec::new());
+        let ended = execute_until(
+            ready,
+            &opts,
+            &mut store,
+            &mut io::sink(),
+            &|e| events.lock().unwrap().push(e),
+            &cancel,
+        )
+        .unwrap();
+
+        let ExecuteEnd::Cancelled(summary) = ended else {
+            panic!("expected ExecuteEnd::Cancelled, got {ended:?}");
+        };
+        assert_eq!(summary.checked, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.spent.calls, 0);
+        assert_eq!(server.completions().len(), 0);
+        assert_eq!(events.into_inner().unwrap(), [] as [Event; 0]);
+        assert_eq!(
+            store.file_view(&file.to_string_lossy()).unwrap().files,
+            [] as [FileRecord; 0]
+        );
     }
 }
