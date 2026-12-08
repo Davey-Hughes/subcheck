@@ -9,7 +9,8 @@ use std::collections::HashSet;
 use jiff::{SignedDuration, Timestamp};
 
 use super::model::{
-    Confirm, Edit, Entry, EntryKey, Mark, OpenCheck, Pane, Review, UndoStep, note_for,
+    Confirm, Edit, Entry, EntryKey, LineBreakPhase, LineBreakRequest, Mark, OpenCheck, Pane,
+    Review, UndoGuard, UndoRecord, UndoStep, note_for,
 };
 use super::progress::{Scan, Stage};
 use super::status::{Asked, Failure, Kept, Refusal, Status};
@@ -17,7 +18,22 @@ use crate::apply;
 use crate::list::{self, Filter};
 use crate::player::{self, How, Moment, Opened, PlayState, Playback, PlayerCommand, PlayerError};
 use crate::scan;
-use crate::store::{Decided, Decision, Record, Run, State};
+use crate::store::{AssLayout, Decided, Decision, Finding, Record, Run, State};
+
+pub(super) const FRESH_LINE_BREAK: &str = "make a fresh line-break preview";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineBreakReadError {
+    FindingChanged,
+    DecisionChanged,
+    Unavailable(String),
+}
+
+impl From<String> for LineBreakReadError {
+    fn from(reason: String) -> Self {
+        Self::Unavailable(reason)
+    }
+}
 
 /// What `update` takes: an action, or what a job or an effect has to say.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +51,15 @@ pub enum Input {
     ReadBack {
         path: String,
         view: Result<Run, String>,
+        layout_replacements: HashSet<u64>,
+    },
+    LayoutConflictReadBack {
+        path: String,
+        view: Result<Run, String>,
+    },
+    LineBreakRead {
+        id: u64,
+        result: Result<AssLayout, LineBreakReadError>,
     },
     /// A [`Task::FindRun`] finished: the run's name and backend, or why there is none.
     RunFound {
@@ -111,9 +136,12 @@ pub enum WriteFor {
         from_edit: bool,
     },
     Undo,
+    UndoLayout {
+        paths: Vec<String>,
+    },
     /// New findings taking their rows' decisions (see [`inherit`]).
     Inherit {
-        before: UndoStep,
+        path: String,
     },
 }
 
@@ -123,8 +151,16 @@ impl WriteFor {
     /// inherits moves nothing of the user's. Each kind is named, so that a new one has to say.
     fn moves_selection(&self) -> bool {
         match self {
-            WriteFor::Decide { .. } | WriteFor::Undo => true,
+            WriteFor::Decide { .. } | WriteFor::Undo | WriteFor::UndoLayout { .. } => true,
             WriteFor::Inherit { .. } => false,
+        }
+    }
+
+    fn is_layout_write(&self, decisions: &[Decision]) -> bool {
+        match self {
+            Self::Decide { before, .. } => has_layout(before, decisions),
+            Self::UndoLayout { .. } => true,
+            _ => false,
         }
     }
 }
@@ -172,6 +208,16 @@ pub enum Action {
     /// Accept the edit's findings ([`Edit::findings`]) with this wording.
     Reword(String),
     CancelEdit,
+    /// Read the selected finding's source to see whether a safe split can be offered.
+    PreviewLineBreak,
+    /// Re-read the source before saving the offer named by this ID.
+    UseLineBreak {
+        preview: u64,
+    },
+    /// Discard the offer, including any confirmation read still under way.
+    CancelLineBreak {
+        preview: u64,
+    },
     ShowPane(Pane),
     /// Open the other view of the screen's findings.
     SwitchView,
@@ -277,9 +323,18 @@ pub enum Task {
     Write {
         purpose: WriteFor,
         decisions: Vec<Decision>,
+        expected: Option<Vec<Option<Decision>>>,
     },
     /// Read a file back from the store, as it is now ([`Input::ReadBack`]).
     ReadBack(String),
+    /// A guarded write conflict refreshes the file without synthesizing any new decisions.
+    ReadBackAfterLayoutConflict(String),
+    ReadLineBreak {
+        id: u64,
+        finding: Finding,
+        decision: Option<Decision>,
+        approval: Option<AssLayout>,
+    },
     /// Find the run `Recheck` checks a file again into: `run`, the one the screen shows, or with
     /// none (a paths view) the newest that named the file ([`Input::RunFound`]).
     FindRun { path: String, run: Option<String> },
@@ -320,6 +375,38 @@ pub enum Task {
 #[allow(clippy::too_many_lines)] // one arm per input, each its rule or the call that has it
 pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
     m.kept_from = None;
+    // Replies and dialog actions can already be queued when the preview is invalidated.
+    match &input {
+        Input::LineBreakRead { id, .. }
+            if !m.line_break.as_ref().is_some_and(|r| {
+                r.id == *id
+                    && !matches!(r.phase, LineBreakPhase::Offered(_))
+                    && m.line_break_is_current(r)
+            }) =>
+        {
+            return Vec::new();
+        }
+        Input::Action(Action::UseLineBreak { preview })
+            if !m.line_break.as_ref().is_some_and(|r| {
+                r.id == *preview
+                    && matches!(r.phase, LineBreakPhase::Offered(_))
+                    && m.line_break_is_current(r)
+            }) =>
+        {
+            return Vec::new();
+        }
+        Input::Action(Action::CancelLineBreak { preview })
+            if !m.line_break.as_ref().is_some_and(|r| match r.phase {
+                LineBreakPhase::Confirming {
+                    preview: offered, ..
+                } => offered == *preview,
+                _ => r.id == *preview,
+            }) =>
+        {
+            return Vec::new();
+        }
+        _ => {}
+    }
     let before = Before::of(m);
     let effects = match input {
         // After `perform`, so that none of its early returns skips the check. `Reword` moves
@@ -343,14 +430,25 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             decisions,
             result,
         } => {
-            let moved = result.is_ok() && purpose.moves_selection();
+            let moved = purpose.moves_selection()
+                && result.as_ref().is_ok_and(|outcomes| {
+                    !outcomes.contains(&Decided::Changed)
+                        && (!purpose.is_layout_write(&decisions)
+                            || outcomes.iter().all(|o| *o == Decided::Written))
+                });
             let effects = written(m, purpose, &decisions, result);
             if moved {
                 end_edit_left_behind(m);
             }
             effects
         }
-        Input::ReadBack { path, view } => read_back(m, &path, view, now),
+        Input::ReadBack {
+            path,
+            view,
+            layout_replacements,
+        } => read_back(m, &path, view, Some((&layout_replacements, now))),
+        Input::LayoutConflictReadBack { path, view } => read_back(m, &path, view, None),
+        Input::LineBreakRead { result, .. } => line_break_read(m, result, now),
         Input::RunFound { path, found } => run_found(m, path, found),
         Input::Started {
             job,
@@ -441,6 +539,12 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             Vec::new()
         }
     };
+    if m.line_break
+        .as_ref()
+        .is_some_and(|r| !m.line_break_is_current(r))
+    {
+        m.invalidate_line_break();
+    }
     settle(m, &before, now);
     effects
 }
@@ -569,6 +673,9 @@ fn answers_later(action: &Action) -> bool {
         | Action::Edit
         | Action::Reword(_)
         | Action::CancelEdit
+        | Action::PreviewLineBreak
+        | Action::UseLineBreak { .. }
+        | Action::CancelLineBreak { .. }
         | Action::ShowPane(_)
         | Action::SwitchView
         | Action::OpenView(_)
@@ -628,6 +735,9 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::Edit => open_editor(m),
         Action::Reword(text) => return reword(m, &text, now),
         Action::CancelEdit => m.editing = None,
+        Action::PreviewLineBreak => return preview_line_break(m),
+        Action::UseLineBreak { preview } => return confirm_line_break(m, preview),
+        Action::CancelLineBreak { .. } => m.invalidate_line_break(),
         Action::ShowPane(pane) => m.pane = pane,
         Action::SwitchView => return switch_view(m),
         Action::OpenView(words) => return open_view(m, words),
@@ -709,7 +819,20 @@ fn move_by(m: &mut Review, by: i32) {
 /// status line says so.
 fn select_file(m: &mut Review, path: &str) {
     match m.progress.files.iter().position(|f| f.path == path) {
-        Some(at) => m.file_selected = at,
+        Some(at) => {
+            // A log can hide the finding without moving its row. An explicit confirmation
+            // still belongs to that finding.
+            if m.line_break.as_ref().is_some_and(|r| {
+                r.finding.file != path
+                    && matches!(
+                        r.phase,
+                        LineBreakPhase::Reading | LineBreakPhase::Offered(_)
+                    )
+            }) {
+                m.invalidate_line_break();
+            }
+            m.file_selected = at;
+        }
         None => {
             m.status = Some(Status::Refused(Refusal::NotInView {
                 label: m.label(path),
@@ -781,6 +904,157 @@ fn reword(m: &mut Review, text: &str, now: Timestamp) -> Vec<Effect> {
     effects
 }
 
+fn line_break_status(m: &mut Review, message: impl Into<String>) {
+    m.status = Some(Status::LineBreak {
+        message: message.into(),
+    });
+}
+
+fn preview_line_break(m: &mut Review) -> Vec<Effect> {
+    m.invalidate_line_break();
+    let finding = match m.line_break_target() {
+        Ok((_, finding)) => finding.clone(),
+        Err(reason) => {
+            line_break_status(m, reason);
+            return Vec::new();
+        }
+    };
+    let decision = m.run.decisions.get(&finding.id).cloned();
+    ask_line_break(m, finding, decision, LineBreakPhase::Reading)
+}
+
+fn confirm_line_break(m: &mut Review, preview: u64) -> Vec<Effect> {
+    let Some(LineBreakRequest {
+        finding,
+        decision,
+        phase: LineBreakPhase::Offered(layout),
+        ..
+    }) = m.line_break.take()
+    else {
+        return Vec::new();
+    };
+    ask_line_break(
+        m,
+        finding,
+        decision,
+        LineBreakPhase::Confirming { preview, layout },
+    )
+}
+
+fn ask_line_break(
+    m: &mut Review,
+    finding: Finding,
+    decision: Option<Decision>,
+    phase: LineBreakPhase,
+) -> Vec<Effect> {
+    m.line_break_id += 1;
+    let id = m.line_break_id;
+    let (approval, message) = match &phase {
+        LineBreakPhase::Confirming { layout, .. } => {
+            (Some(layout.clone()), "Checking the line-break preview…")
+        }
+        _ => (None, "Reading the file for a line-break preview…"),
+    };
+    m.line_break = Some(LineBreakRequest {
+        id,
+        finding: finding.clone(),
+        decision: decision.clone(),
+        phase,
+    });
+    line_break_status(m, message);
+    vec![Effect::Task(Task::ReadLineBreak {
+        id,
+        finding,
+        decision,
+        approval,
+    })]
+}
+
+fn line_break_read(
+    m: &mut Review,
+    result: Result<AssLayout, LineBreakReadError>,
+    now: Timestamp,
+) -> Vec<Effect> {
+    let Some(mut request) = m.line_break.take() else {
+        return Vec::new();
+    };
+    let layout = match result {
+        Ok(layout) => layout,
+        Err(error) => {
+            let what = match error {
+                LineBreakReadError::FindingChanged => "The finding changed",
+                LineBreakReadError::DecisionChanged => "The current decision changed",
+                LineBreakReadError::Unavailable(reason) => {
+                    line_break_status(m, reason);
+                    return Vec::new();
+                }
+            };
+            line_break_status(m, format!("{what}; {FRESH_LINE_BREAK}"));
+            return vec![Effect::Task(Task::ReadBackAfterLayoutConflict(
+                request.finding.file,
+            ))];
+        }
+    };
+    match request.phase {
+        LineBreakPhase::Reading => {
+            if matches!(m.status, Some(Status::LineBreak { .. })) {
+                m.status = None;
+            }
+            request.phase = LineBreakPhase::Offered(layout);
+            m.line_break = Some(request);
+            Vec::new()
+        }
+        LineBreakPhase::Confirming {
+            layout: offered, ..
+        } => {
+            if offered != layout {
+                line_break_status(m, format!("The source changed; {FRESH_LINE_BREAK}"));
+                return Vec::new();
+            }
+            let Ok((entry, finding)) = m.line_break_target() else {
+                return Vec::new();
+            };
+            let id = finding.id;
+            let decision = Decision {
+                finding: id,
+                state: State::Accepted,
+                edited: request.decision.as_ref().and_then(|d| d.edited.clone()),
+                layout: Some(layout),
+                at: now,
+            };
+            decision_write(entry, vec![(id, request.decision)], vec![decision], false)
+        }
+        LineBreakPhase::Offered(_) => Vec::new(),
+    }
+}
+
+fn has_layout(before: &UndoStep, decisions: &[Decision]) -> bool {
+    before
+        .iter()
+        .filter_map(|(_, d)| d.as_ref())
+        .chain(decisions)
+        .any(|d| d.layout.is_some())
+}
+
+fn decision_write(
+    entry: Entry,
+    before: UndoStep,
+    decisions: Vec<Decision>,
+    from_edit: bool,
+) -> Vec<Effect> {
+    let expected = has_layout(&before, &decisions)
+        .then(|| before.iter().map(|(_, prior)| prior.clone()).collect());
+    vec![Effect::Task(Task::Write {
+        purpose: WriteFor::Decide {
+            entry,
+            before,
+            from_edit,
+        },
+        decisions,
+        expected,
+    })]
+}
+
 /// Decisions putting each of `findings` at `state` with that wording, but those that already are;
 /// and what each had before, for `Undo`.
 fn changes(
@@ -795,7 +1069,9 @@ fn changes(
     for i in findings {
         let id = m.finding(i).id;
         let current = m.run.decisions.get(&id);
-        if current.is_some_and(|d| d.state == state && d.edited.as_deref() == edited) {
+        if current.is_some_and(|d| {
+            d.state == state && d.edited.as_deref() == edited && d.layout.is_none()
+        }) {
             continue;
         }
         before.push((id, current.cloned()));
@@ -803,6 +1079,7 @@ fn changes(
             finding: id,
             state,
             edited: edited.map(str::to_string),
+            layout: None,
             at: now,
         });
     }
@@ -826,14 +1103,7 @@ fn decide(
         m.status = Some(Status::Refused(Refusal::Already { state }));
         return Vec::new();
     }
-    vec![Effect::Task(Task::Write {
-        purpose: WriteFor::Decide {
-            entry,
-            before,
-            from_edit,
-        },
-        decisions,
-    })]
+    decision_write(entry, before, decisions, from_edit)
 }
 
 /// `Clear`: each finding `entry` stands for back to pending, but those that are.
@@ -848,14 +1118,7 @@ fn clear(m: &mut Review, entry: Entry, now: Timestamp) -> Vec<Effect> {
         m.status = Some(Status::Refused(Refusal::NothingToClear));
         return Vec::new();
     }
-    vec![Effect::Task(Task::Write {
-        purpose: WriteFor::Decide {
-            entry,
-            before,
-            from_edit: false,
-        },
-        decisions,
-    })]
+    decision_write(entry, before, decisions, false)
 }
 
 /// Decisions that put back what the last decision of this session changed.
@@ -865,17 +1128,33 @@ fn undo(m: &mut Review, now: Timestamp) -> Vec<Effect> {
         return Vec::new();
     };
     let decisions = step
+        .before
         .iter()
-        .map(|(id, before)| Decision {
-            finding: *id,
-            state: before.as_ref().map_or(State::Pending, |d| d.state),
-            edited: before.as_ref().and_then(|d| d.edited.clone()),
-            at: now,
+        .map(|(id, before)| {
+            let mut restored = before.clone().unwrap_or(Decision {
+                finding: *id,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                at: now,
+            });
+            restored.at = now;
+            restored.finding = *id;
+            restored
         })
         .collect();
+    let (purpose, expected) = step.guard.as_ref().map_or((WriteFor::Undo, None), |guard| {
+        (
+            WriteFor::UndoLayout {
+                paths: guard.paths.clone(),
+            },
+            Some(guard.expected.iter().cloned().map(Some).collect()),
+        )
+    });
     vec![Effect::Task(Task::Write {
-        purpose: WriteFor::Undo,
+        purpose,
         decisions,
+        expected,
     })]
 }
 
@@ -890,7 +1169,43 @@ fn written(
     decisions: &[Decision],
     result: Result<Vec<Decided>, String>,
 ) -> Vec<Effect> {
+    let guarded_paths = match &purpose {
+        WriteFor::Decide { before, .. } if has_layout(before, decisions) => {
+            Some(decision_paths(m, decisions))
+        }
+        WriteFor::UndoLayout { paths } => Some(paths.clone()),
+        _ => None,
+    };
+    let result = match (&purpose, result) {
+        (WriteFor::Inherit { path }, Ok(outcomes)) => {
+            return inherited(m, path, decisions, &outcomes);
+        }
+        (_, result) => result,
+    };
     let outcomes = match result {
+        Ok(outcomes) if purpose == WriteFor::Undo && outcomes.contains(&Decided::Changed) => {
+            line_break_status(m, "A current line-break approval prevented Undo");
+            return refresh_layout_conflicts(decision_paths(m, decisions));
+        }
+        Ok(outcomes)
+            if guarded_paths.is_some()
+                && outcomes
+                    .iter()
+                    .any(|o| matches!(o, Decided::Changed | Decided::Gone)) =>
+        {
+            if matches!(purpose, WriteFor::UndoLayout { .. }) {
+                // The step's expected findings and decisions are no longer current.
+                m.undo.pop();
+            }
+            line_break_status(
+                m,
+                format!("The finding or decision changed; {FRESH_LINE_BREAK}"),
+            );
+            return refresh_layout_conflicts(guarded_paths.into_iter().flatten());
+        }
+        Ok(outcomes) if outcomes.contains(&Decided::Changed) => {
+            return replaced(m, decisions, &outcomes);
+        }
         Ok(outcomes) => outcomes,
         Err(e) => {
             m.status = Some(Status::Failed {
@@ -952,37 +1267,20 @@ fn written(
                     }),
                 }
             });
-            m.undo.push(before);
+            m.undo.push(UndoRecord {
+                before,
+                guard: guarded_paths.map(|paths| UndoGuard {
+                    expected: decisions.to_vec(),
+                    paths,
+                }),
+            });
             advance(m, entry, old, &shown);
         }
-        WriteFor::Inherit { before } => {
-            m.undo.push(before);
-            // The decision can hide a row the new member showed under the filter, or show the
-            // member under an expanded row: the selection stays on the entry it was on, wherever
-            // that is in the list now, and `kept_from` says where it was.
-            if let Some(at) = shown
-                .get(old)
-                .and_then(|e| m.entries().iter().position(|n| n == e))
-            {
-                m.kept_from = Some(old);
-                m.selected = at;
+        WriteFor::Inherit { .. } => unreachable!(),
+        WriteFor::Undo | WriteFor::UndoLayout { .. } => {
+            if let Some(step) = m.undo.pop() {
+                retime_undo_guards(&mut m.undo, &step.before, decisions, &outcomes);
             }
-            let first = &decisions[0];
-            let file = m
-                .run
-                .findings
-                .iter()
-                .find(|f| f.id == first.finding)
-                .map(|f| f.file.clone())
-                .unwrap_or_default();
-            m.status = Some(Status::Inherited {
-                label: m.label(&file),
-                findings: n,
-                state: first.state,
-            });
-        }
-        WriteFor::Undo => {
-            m.undo.pop();
             // Name the episodes taken back, since the undone step may be a late join in a file
             // the user is not looking at.
             m.status = Some(Status::Undone {
@@ -1008,8 +1306,92 @@ fn written(
     replaced(m, decisions, &outcomes)
 }
 
-/// The files whose findings a write found replaced: the store put each decision on its finding's
-/// new one, or on none. Each is read back, and the status line says which happened.
+fn inherited(
+    m: &mut Review,
+    path: &str,
+    decisions: &[Decision],
+    outcomes: &[Decided],
+) -> Vec<Effect> {
+    let old = m.selected;
+    let selected = m.selected_entry();
+    let mut before = UndoStep::new();
+    let mut state = None;
+    for (d, outcome) in decisions.iter().zip(outcomes) {
+        if *outcome == Decided::Written {
+            m.take_decision(d);
+            if m.marks.get(&d.finding).is_some_and(Mark::dry_run) {
+                m.marks.remove(&d.finding);
+            }
+            state.get_or_insert(d.state);
+            before.push((d.finding, None));
+        }
+    }
+    if let Some(state) = state {
+        m.status = Some(Status::Inherited {
+            label: m.label(path),
+            findings: before.len(),
+            state,
+        });
+        m.undo.push(before.into());
+        // Inheritance can hide an entry under the filter. Keep the selection where possible.
+        if let Some(at) = m.entries().iter().position(|e| Some(*e) == selected) {
+            m.kept_from = Some(old);
+            m.selected = at;
+        }
+        m.clamp();
+    }
+    if outcomes.iter().any(|o| *o != Decided::Written) {
+        return refresh_layout_conflicts([path.to_string()]);
+    }
+    Vec::new()
+}
+
+fn decision_paths(m: &Review, decisions: &[Decision]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    decisions
+        .iter()
+        .filter_map(|d| {
+            m.run
+                .findings
+                .iter()
+                .find(|f| f.id == d.finding)
+                .map(|f| &f.file)
+        })
+        .filter(|path| seen.insert(*path))
+        .cloned()
+        .collect()
+}
+
+fn refresh_layout_conflicts(paths: impl IntoIterator<Item = String>) -> Vec<Effect> {
+    paths
+        .into_iter()
+        .map(|path| Effect::Task(Task::ReadBackAfterLayoutConflict(path)))
+        .collect()
+}
+
+fn retime_undo_guards(
+    undo: &mut [UndoRecord],
+    before: &UndoStep,
+    restored: &[Decision],
+    outcomes: &[Decided],
+) {
+    // Undo writes a new decision. Only a guard for the exact snapshot just restored may
+    // follow that write; a guard already invalidated by an outside decision must stay so.
+    for (((_, prior), decision), outcome) in before.iter().zip(restored).zip(outcomes) {
+        if *outcome != Decided::Written {
+            continue;
+        }
+        for guard in undo.iter_mut().filter_map(|step| step.guard.as_mut()) {
+            for expected in &mut guard.expected {
+                if prior.as_ref() == Some(expected) {
+                    expected.at = decision.at;
+                }
+            }
+        }
+    }
+}
+
+/// Read back files whose findings or decisions changed while review had them open.
 fn replaced(m: &mut Review, decisions: &[Decision], outcomes: &[Decided]) -> Vec<Effect> {
     let mut files: Vec<String> = Vec::new();
     let mut gone = false;
@@ -1027,9 +1409,16 @@ fn replaced(m: &mut Review, decisions: &[Decision], outcomes: &[Decided]) -> Vec
     let Some(first) = files.first() else {
         return Vec::new();
     };
-    m.status = Some(Status::Replaced {
-        label: m.label(first),
-        gone,
+    m.status = Some(if outcomes.contains(&Decided::Changed) {
+        Status::Failed {
+            what: Failure::Save,
+            error: "the current decision changed".into(),
+        }
+    } else {
+        Status::Replaced {
+            label: m.label(first),
+            gone,
+        }
     });
     files
         .into_iter()
@@ -1493,7 +1882,8 @@ fn of_the_video(status: &Status) -> bool {
             | Refusal::BeingChecked { .. }
             | Refusal::NoFindingsShown { .. } => false,
         },
-        Status::Decided { .. }
+        Status::LineBreak { .. }
+        | Status::Decided { .. }
         | Status::Cleared { .. }
         | Status::Undone { .. }
         | Status::Inherited { .. }
@@ -1790,6 +2180,9 @@ fn applied(m: &mut Review, event: apply::Event) -> Vec<Effect> {
             restamped,
             ..
         } => {
+            if !dry_run {
+                m.invalidate_line_break_for(&path);
+            }
             for (id, outcome) in &outcomes {
                 match Mark::of(outcome, dry_run) {
                     Some(mark) => {
@@ -1815,8 +2208,14 @@ fn applied(m: &mut Review, event: apply::Event) -> Vec<Effect> {
             }
         }
         apply::Event::Failed {
-            error, findings, ..
+            path,
+            error,
+            findings,
+            ..
         } => {
+            if !dry_run {
+                m.invalidate_line_break_for(&path);
+            }
             for id in findings {
                 if m.run.applied.contains(&id) {
                     m.marks.remove(&id);
@@ -2109,6 +2508,7 @@ fn scanned(m: &mut Review, event: scan::Event) -> Vec<Effect> {
     for r in records {
         match r {
             Record::File(f) if f.error.is_none() => {
+                m.invalidate_line_break_for(&f.path);
                 effects.push(Effect::Task(Task::ReadBack(f.path)));
             }
             r @ (Record::File(_) | Record::Usage(_)) => m.run.add(r),
@@ -2121,11 +2521,21 @@ fn scanned(m: &mut Review, event: scan::Event) -> Vec<Effect> {
 
 /// A file read back from the store: its findings swapped in ([`Review::refresh`]), and the new ones
 /// taking their rows' decisions ([`inherit`]).
-fn read_back(m: &mut Review, path: &str, view: Result<Run, String>, now: Timestamp) -> Vec<Effect> {
+fn read_back(
+    m: &mut Review,
+    path: &str,
+    view: Result<Run, String>,
+    scan: Option<(&HashSet<u64>, Timestamp)>,
+) -> Vec<Effect> {
     match view {
         Ok(view) => {
-            let new = m.refresh(path, view);
-            inherit(m, &new, now)
+            if let Some((layout_replacements, now)) = scan {
+                let new = m.refresh(path, view);
+                inherit(m, path, &new, layout_replacements, now)
+            } else {
+                m.refresh_from_store(path, view);
+                Vec::new()
+            }
         }
         Err(error) => {
             let label = m.label(path);
@@ -2143,17 +2553,33 @@ fn read_back(m: &mut Review, path: &str, view: Result<Run, String>, now: Timesta
 /// timing finding takes none: each episode's fix can differ. Nor does one that came with a
 /// decision carried over from the file's earlier check of the same line and fix. One undo step for
 /// them all.
-fn inherit(m: &Review, new: &[usize], now: Timestamp) -> Vec<Effect> {
-    let mut before = Vec::new();
+fn inherit(
+    m: &Review,
+    path: &str,
+    new: &[usize],
+    layout_replacements: &HashSet<u64>,
+    now: Timestamp,
+) -> Vec<Effect> {
     let mut decisions = Vec::new();
     for &i in new {
         let f = m.finding(i);
-        if f.timing.is_some() || m.run.decisions.contains_key(&f.id) {
+        if f.timing.is_some()
+            || m.run.decisions.contains_key(&f.id)
+            || layout_replacements.contains(&f.id)
+        {
             continue;
         }
         let Some(row) = m.rows.iter().find(|r| r.members.contains(&i)) else {
             continue;
         };
+        if row.members.iter().any(|&j| {
+            m.run
+                .decisions
+                .get(&m.finding(j).id)
+                .is_some_and(|d| d.layout.is_some())
+        }) {
+            continue;
+        }
         let mut others = row
             .members
             .iter()
@@ -2162,17 +2588,17 @@ fn inherit(m: &Review, new: &[usize], now: Timestamp) -> Vec<Effect> {
         let Some(Some(first)) = others.next() else {
             continue;
         };
-        let alike =
-            others.all(|d| d.is_some_and(|d| d.state == first.state && d.edited == first.edited));
-        if first.state == State::Pending || !alike {
+        if first.state == State::Pending
+            || !others
+                .all(|d| d.is_some_and(|d| d.state == first.state && d.edited == first.edited))
+        {
             continue;
         }
-        let id = m.finding(i).id;
-        before.push((id, None));
         decisions.push(Decision {
-            finding: id,
+            finding: f.id,
             state: first.state,
             edited: first.edited.clone(),
+            layout: None,
             at: now,
         });
     }
@@ -2180,8 +2606,9 @@ fn inherit(m: &Review, new: &[usize], now: Timestamp) -> Vec<Effect> {
         return Vec::new();
     }
     vec![Effect::Task(Task::Write {
-        purpose: WriteFor::Inherit { before },
+        purpose: WriteFor::Inherit { path: path.into() },
         decisions,
+        expected: None,
     })]
 }
 
@@ -2189,6 +2616,7 @@ fn inherit(m: &Review, new: &[usize], now: Timestamp) -> Vec<Effect> {
 /// the `test-support` feature, as they do `crate::test_support`.
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests_support {
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     use jiff::Timestamp;
@@ -2205,8 +2633,11 @@ pub mod tests_support {
 
     /// The one [`Task::Write`] `effects` holds.
     fn the_write(effects: Vec<Effect>) -> (WriteFor, Vec<Decision>) {
-        let [Effect::Task(Task::Write { purpose, decisions })] =
-            <[Effect; 1]>::try_from(effects).unwrap()
+        let [
+            Effect::Task(Task::Write {
+                purpose, decisions, ..
+            }),
+        ] = <[Effect; 1]>::try_from(effects).unwrap()
         else {
             panic!("expected one write");
         };
@@ -2249,6 +2680,7 @@ pub mod tests_support {
         Input::ReadBack {
             path: path(ep),
             view: Ok(tests_support::read_back(m, ep, findings)),
+            layout_replacements: HashSet::new(),
         }
     }
 
@@ -2263,6 +2695,7 @@ pub mod tests_support {
                     finding: id,
                     state,
                     edited: edited.map(Into::into),
+                    layout: None,
                     at: now(),
                 },
             );
@@ -2306,6 +2739,386 @@ mod tests {
     /// `action` done to `m`: the effects it asks for.
     fn act(m: &mut Review, action: Action) -> Vec<Effect> {
         update(m, Input::Action(action), now())
+    }
+
+    fn approve_layout(m: &mut Review, id: u64, edited: Option<&str>) -> Decision {
+        let decision = Decision {
+            finding: id,
+            state: State::Accepted,
+            edited: edited.map(str::to_string),
+            layout: Some(crate::store::AssLayout {
+                source_rows: vec!["Grape".into(), "fruit".into()],
+                result_rows: vec!["Grape-".into(), "fruit".into()],
+                events: vec![],
+            }),
+            at: now(),
+        };
+        m.take_decision(&decision);
+        decision
+    }
+
+    #[test]
+    fn ass_line_break_plain_accept_removes_layout_and_undo_restores_it() {
+        let mut m = sample();
+        m.selected = 1;
+        let approved = approve_layout(&mut m, 3, None);
+        let effects = act(&mut m, Action::Accept);
+        assert_eq!(decided(&effects), [(3, State::Accepted, None)]);
+        written(&mut m, effects);
+        assert!(m.run.decisions[&3].layout.is_none());
+        let effects = act(&mut m, Action::Undo);
+        written(&mut m, effects);
+        assert_eq!(m.run.decisions[&3].layout, approved.layout);
+    }
+
+    #[test]
+    fn ass_line_break_edit_replaces_wording_and_undo_restores_layout() {
+        let mut m = sample();
+        m.selected = 1;
+        let approved = approve_layout(&mut m, 3, Some("Earlier wording"));
+        act(&mut m, Action::Edit);
+        let effects = act(&mut m, Action::Reword("Different wording".into()));
+        assert_eq!(
+            decided(&effects),
+            [(3, State::Accepted, Some("Different wording"))]
+        );
+        written(&mut m, effects);
+        assert!(m.run.decisions[&3].layout.is_none());
+        let effects = act(&mut m, Action::Undo);
+        written(&mut m, effects);
+        assert_eq!(m.run.decisions[&3], approved);
+    }
+
+    #[test]
+    fn ass_line_break_guarded_undo_does_not_follow_a_replacement() {
+        let mut m = sample();
+        m.selected = 1;
+        approve_layout(&mut m, 3, Some("Earlier wording"));
+        let effects = act(&mut m, Action::Accept);
+        written(&mut m, effects);
+        let original = m.run.findings.iter().find(|f| f.id == 3).unwrap();
+        let file = original.file.clone();
+        let replacement = crate::store::Finding {
+            id: 9,
+            ..original.clone()
+        };
+        m.refresh(
+            &file,
+            Run {
+                findings: vec![replacement],
+                ..Run::default()
+            },
+        );
+        let effects = act(&mut m, Action::Undo);
+        assert_eq!(
+            decided(&effects),
+            [(3, State::Accepted, Some("Earlier wording"))]
+        );
+    }
+
+    #[test]
+    fn ass_line_break_mixed_layout_row_does_not_inherit_acceptance() {
+        for id in [1, 4] {
+            let mut m = sample();
+            decide_as(&mut m, &[1, 2, 4], State::Accepted, None);
+            approve_layout(&mut m, id, None);
+            let joined = saved(&m, 5, vec![finding(5, 5, TYPO, FIXED, 0)]);
+            assert_eq!(update(&mut m, joined, now()), []);
+            assert_eq!(m.state(m.run.findings.len() - 1), State::Pending);
+        }
+    }
+
+    #[test]
+    fn ass_line_break_replaced_approval_does_not_inherit_but_fresh_peers_do() {
+        for suggestion in [FIXED, "The beat gets through to us"] {
+            let mut run = tests_support::run();
+            run.findings
+                .iter_mut()
+                .find(|f| f.id == 2)
+                .unwrap()
+                .suggestion = suggestion.into();
+            run.findings
+                .push(finding(10, 4, "Many snaacks", "Many snacks", 2000));
+            let mut m = Review::new(run, HashMap::new());
+            decide_as(&mut m, &[2, 4, 10], State::Accepted, None);
+            approve_layout(&mut m, 1, Some("Explicit wording"));
+            let replacement = finding(8, 1, TYPO, suggestion, 0);
+            let fresh = finding(9, 1, "Many snaacks", "Many snacks", 2000);
+            let path = path(1);
+            let view = Run {
+                findings: vec![replacement, fresh],
+                ..Run::default()
+            };
+            let effects = update(
+                &mut m,
+                Input::ReadBack {
+                    path,
+                    view: Ok(view),
+                    layout_replacements: [8].into(),
+                },
+                now(),
+            );
+            assert_eq!(decided(&effects), [(9, State::Accepted, None)]);
+            written(&mut m, effects);
+            assert_eq!(m.run.state_of(8), State::Pending);
+        }
+    }
+
+    #[test]
+    fn ass_line_break_gone_guarded_undo_releases_earlier_history() {
+        guarded_undo_releases_earlier_history(Decided::Gone);
+    }
+
+    #[test]
+    fn ass_line_break_changed_guarded_undo_releases_earlier_history() {
+        guarded_undo_releases_earlier_history(Decided::Changed);
+    }
+
+    fn guarded_undo_releases_earlier_history(conflict: Decided) {
+        let mut m = sample();
+        let ordinary = act(&mut m, Action::Accept);
+        written(&mut m, ordinary);
+        m.selected = 1;
+        approve_layout(&mut m, 3, Some("Earlier wording"));
+        let remove = act(&mut m, Action::Accept);
+        written(&mut m, remove);
+        let undo = act(&mut m, Action::Undo);
+        let failed = not_saved(undo.clone(), "could not write");
+        assert_eq!(update(&mut m, failed, now()), []);
+        let retry = act(&mut m, Action::Undo);
+        assert_eq!(retry, undo);
+        let Input::Written {
+            purpose, decisions, ..
+        } = taken(retry)
+        else {
+            unreachable!()
+        };
+        let refused = Input::Written {
+            purpose,
+            decisions,
+            result: Ok(vec![conflict]),
+        };
+        let before = m.run.decisions.clone();
+        let reads = update(&mut m, refused, now());
+        assert_eq!(m.run.decisions, before);
+        assert!(matches!(
+            reads.as_slice(),
+            [Effect::Task(Task::ReadBackAfterLayoutConflict(_))]
+        ));
+        let undo = act(&mut m, Action::Undo);
+        assert_eq!(
+            decided(&undo),
+            [
+                (1, State::Pending, None),
+                (2, State::Pending, None),
+                (4, State::Pending, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn ass_line_break_ignored_reply_clears_only_the_scroll_adjustment() {
+        let mut m = sample();
+        m.selected = 1;
+        let (id, approval) = offer_line_break(&mut m);
+        for result in [Ok(approval), Err(LineBreakReadError::FindingChanged)] {
+            let saved = saved(&m, 4, vec![]);
+            assert_eq!(update(&mut m, saved, now()), []);
+            assert!(m.kept_from.is_some());
+            let before = (
+                m.selected,
+                m.status.clone(),
+                m.line_break_preview(),
+                m.run.clone(),
+            );
+            assert_eq!(
+                update(&mut m, Input::LineBreakRead { id: id + 1, result }, now()),
+                []
+            );
+            assert_eq!(
+                (
+                    m.selected,
+                    m.status.clone(),
+                    m.line_break_preview(),
+                    m.run.clone()
+                ),
+                before
+            );
+            assert_eq!(m.kept_from, None);
+        }
+    }
+
+    fn request_line_break(m: &mut Review, action: Action) -> (u64, u64) {
+        let effects = act(m, action);
+        let [Effect::Task(Task::ReadLineBreak { id, finding, .. })] = effects.as_slice() else {
+            panic!("expected one layout read, got {effects:?}");
+        };
+        (*id, finding.id)
+    }
+
+    fn offer_line_break(m: &mut Review) -> (u64, AssLayout) {
+        let (id, finding) = request_line_break(m, Action::PreviewLineBreak);
+        assert_eq!(finding, 3);
+        let approval = AssLayout {
+            source_rows: vec!["Grape".into(), "fruit".into(), "water".into()],
+            result_rows: vec!["Grape-".into(), "fruit".into()],
+            events: vec![],
+        };
+        assert_eq!(
+            update(
+                m,
+                Input::LineBreakRead {
+                    id,
+                    result: Ok(approval.clone())
+                },
+                now()
+            ),
+            []
+        );
+        assert_eq!(m.line_break_preview().unwrap().id, id);
+        (id, approval)
+    }
+
+    #[test]
+    fn ass_line_break_filtered_group_requires_selecting_a_member() {
+        let mut m = sample();
+        decide_as(&mut m, &[2, 4], State::Rejected, None);
+        act(&mut m, Action::SetFilter(Filter::Only(State::Pending)));
+        assert!(!m.can_preview_line_break());
+        assert_eq!(act(&mut m, Action::PreviewLineBreak), []);
+        act(&mut m, Action::Toggle);
+        act(&mut m, Action::Move(1));
+        assert!(m.can_preview_line_break());
+        assert_eq!(request_line_break(&mut m, Action::PreviewLineBreak).1, 1);
+    }
+
+    #[test]
+    fn ass_line_break_stale_reply_never_changes_review() {
+        for phase in [false, true] {
+            for change in 0..5 {
+                let mut m = sample();
+                m.selected = 1;
+                let (id, approval) = offer_line_break(&mut m);
+                let id = if phase {
+                    request_line_break(&mut m, Action::UseLineBreak { preview: id }).0
+                } else {
+                    request_line_break(&mut m, Action::PreviewLineBreak).0
+                };
+                let finding = m.run.findings.iter().find(|f| f.id == 3).unwrap().clone();
+                match change {
+                    0 => {
+                        act(&mut m, Action::Move(-1));
+                        act(&mut m, Action::Move(1));
+                    }
+                    1 => {
+                        decide_as(&mut m, &[3], State::Rejected, None);
+                    }
+                    2 => m.switch(m.run.clone()),
+                    3 => {
+                        let file = finding.file.clone();
+                        m.refresh(
+                            &file,
+                            Run {
+                                findings: vec![crate::store::Finding { id: 9, ..finding }],
+                                ..Run::default()
+                            },
+                        );
+                    }
+                    _ => {
+                        act(&mut m, Action::ShowPane(Pane::Files));
+                        act(&mut m, Action::ShowPane(Pane::Findings));
+                    }
+                }
+                let status = m.status.clone();
+                let decisions = m.run.decisions.clone();
+                let effects = update(
+                    &mut m,
+                    Input::LineBreakRead {
+                        id,
+                        result: Ok(approval),
+                    },
+                    now(),
+                );
+                assert!(effects.is_empty(), "{effects:?}");
+                assert!(m.line_break_preview().is_none());
+                assert_eq!(m.status, status);
+                assert_eq!(m.run.decisions, decisions);
+            }
+        }
+    }
+
+    #[test]
+    fn ass_line_break_confirm_compares_the_read_again_and_cancel_writes_nothing() {
+        let mut m = sample();
+        m.selected = 1;
+        let (preview, layout) = offer_line_break(&mut m);
+        assert_eq!(act(&mut m, Action::CancelLineBreak { preview }), []);
+        assert!(m.line_break_preview().is_none());
+        assert_eq!(act(&mut m, Action::UseLineBreak { preview }), []);
+        let (newer, _) = offer_line_break(&mut m);
+        assert_eq!(act(&mut m, Action::CancelLineBreak { preview }), []);
+        assert_eq!(m.line_break_preview().unwrap().id, newer);
+        let (id, _) = request_line_break(&mut m, Action::UseLineBreak { preview: newer });
+        assert_eq!(act(&mut m, Action::CancelLineBreak { preview: newer }), []);
+        assert_eq!(
+            update(
+                &mut m,
+                Input::LineBreakRead {
+                    id,
+                    result: Ok(layout.clone())
+                },
+                now()
+            ),
+            []
+        );
+        for result in [
+            Ok(AssLayout {
+                result_rows: vec!["Different".into()],
+                ..layout
+            }),
+            Err(LineBreakReadError::Unavailable(
+                "the subtitle file cannot be read".into(),
+            )),
+        ] {
+            let (preview, _) = offer_line_break(&mut m);
+            let (id, finding) = request_line_break(&mut m, Action::UseLineBreak { preview });
+            assert!(id > preview);
+            assert_eq!(finding, 3);
+            assert_eq!(
+                update(&mut m, Input::LineBreakRead { id, result }, now()),
+                []
+            );
+            assert!(m.line_break_preview().is_none());
+            assert!(
+                matches!(&m.status, Some(Status::LineBreak { message }) if message.contains("fresh") || message.contains("cannot be read"))
+            );
+            assert!(m.run.decisions.is_empty());
+            assert_eq!(m.undo, []);
+        }
+    }
+
+    #[test]
+    fn ass_line_break_confirm_and_undo_keep_full_decisions() {
+        let mut m = sample();
+        m.selected = 1;
+        let before = approve_layout(&mut m, 3, Some("Earlier wording"));
+        let (preview, approval) = offer_line_break(&mut m);
+        let (id, _) = request_line_break(&mut m, Action::UseLineBreak { preview });
+        assert_eq!(m.run.decisions[&3], before);
+        let effects = update(
+            &mut m,
+            Input::LineBreakRead {
+                id,
+                result: Ok(approval.clone()),
+            },
+            now(),
+        );
+        written(&mut m, effects);
+        assert_eq!(m.run.decisions[&3].edited, before.edited);
+        assert_eq!(m.run.decisions[&3].layout, Some(approval));
+        let effects = act(&mut m, Action::Undo);
+        written(&mut m, effects);
+        assert_eq!(m.run.decisions[&3], before);
     }
 
     /// The message after `findings` findings were put at `state`.
@@ -2403,6 +3216,7 @@ mod tests {
             finding: 5,
             state: State::Rejected,
             edited: None,
+            layout: None,
             at: now(),
         };
         let mut view = tests_support::read_back(&m, 4, vec![finding(5, 4, TYPO, FIXED, 165_060)]);
@@ -2412,6 +3226,7 @@ mod tests {
             Input::ReadBack {
                 path: path(4),
                 view: Ok(view),
+                layout_replacements: HashSet::new(),
             },
             now(),
         );
@@ -2487,7 +3302,7 @@ mod tests {
         let effects = update(&mut m, msg, now());
         written(&mut m, effects);
         // One step taking back findings of E05 and E04 at once.
-        m.undo.push(vec![(6, None), (5, None)]);
+        m.undo.push(vec![(6, None), (5, None)].into());
         let effects = act(&mut m, Action::Undo);
         written(&mut m, effects);
         assert_eq!(
@@ -2668,6 +3483,7 @@ mod tests {
             Input::ReadBack {
                 path: path(2),
                 view: Err("database is locked".into()),
+                layout_replacements: HashSet::new(),
             },
             Input::Switched {
                 asked: 1,
@@ -2943,6 +3759,7 @@ mod tests {
                     finding: id,
                     state: State::Rejected,
                     edited: None,
+                    layout: None,
                     at: now(),
                 },
             );
@@ -3426,6 +4243,7 @@ mod tests {
         act(&mut m, Action::Edit);
         let back = Input::ReadBack {
             path: path(2),
+            layout_replacements: HashSet::new(),
             view: Ok(Run {
                 files: vec![tests_support::file(2)],
                 findings: vec![
@@ -3493,8 +4311,9 @@ mod tests {
     #[test]
     fn a_failed_write_changes_nothing() {
         let mut m = sample();
-        let Some(Effect::Task(Task::Write { purpose, decisions })) =
-            act(&mut m, Action::Accept).pop()
+        let Some(Effect::Task(Task::Write {
+            purpose, decisions, ..
+        })) = act(&mut m, Action::Accept).pop()
         else {
             panic!("expected a write");
         };
@@ -3540,6 +4359,7 @@ mod tests {
             finding: id,
             state: State::Accepted,
             edited: None,
+            layout: None,
             at: now(),
         };
         let opened = |ids: &[u64]| {
@@ -5942,6 +6762,7 @@ mod tests {
                     finding: 1,
                     state: State::Accepted,
                     edited: None,
+                    layout: None,
                     at: now(),
                 },
             );
@@ -6400,8 +7221,9 @@ mod tests {
         );
         // Not saved is an answer too.
         let mut m = sample();
-        let Some(Effect::Task(Task::Write { purpose, decisions })) =
-            acted(&mut m, Action::Accept).pop()
+        let Some(Effect::Task(Task::Write {
+            purpose, decisions, ..
+        })) = acted(&mut m, Action::Accept).pop()
         else {
             panic!("expected a write");
         };
@@ -6535,6 +7357,7 @@ mod tests {
             Input::ReadBack {
                 path: path(2),
                 view: Ok(view),
+                layout_replacements: HashSet::new(),
             },
             now(),
         );
@@ -6589,8 +7412,11 @@ mod tests {
         let mut m = sample();
         m.selected = 1;
         let effects = act(&mut m, Action::Accept);
-        let [Effect::Task(Task::Write { purpose, decisions })] =
-            <[Effect; 1]>::try_from(effects).unwrap()
+        let [
+            Effect::Task(Task::Write {
+                purpose, decisions, ..
+            }),
+        ] = <[Effect; 1]>::try_from(effects).unwrap()
         else {
             panic!("expected one write");
         };
@@ -6636,6 +7462,7 @@ mod tests {
             Input::ReadBack {
                 path: path(2),
                 view: Err("database is locked".into()),
+                layout_replacements: HashSet::new(),
             },
             now(),
         );
@@ -7500,6 +8327,7 @@ mod tests {
                     finding: id,
                     state: State::Accepted,
                     edited: None,
+                    layout: None,
                     at: now(),
                 },
             );

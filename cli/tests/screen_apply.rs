@@ -6,6 +6,8 @@
 use subcheck_core::test_support as common;
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -44,10 +46,14 @@ struct Tui {
 
 impl Tui {
     fn key(&mut self, c: char) {
+        self.send(Msg::Key(KeyCode::Char(c)));
+    }
+
+    fn send(&mut self, msg: Msg) {
         send(
             &mut self.m,
             &mut self.screen,
-            Msg::Key(KeyCode::Char(c)),
+            msg,
             &mut self.runner,
             &mut self.player,
         );
@@ -61,13 +67,7 @@ impl Tui {
                 .recv_timeout(Duration::from_mins(1))
                 .expect("apply goes on");
             let ended = matches!(msg, Msg::Input(Input::ApplyEnded(_)));
-            send(
-                &mut self.m,
-                &mut self.screen,
-                msg,
-                &mut self.runner,
-                &mut self.player,
-            );
+            self.send(msg);
             if ended {
                 return;
             }
@@ -80,6 +80,162 @@ impl Tui {
             .map(|i| self.m.mark(i))
             .collect()
     }
+}
+
+fn ass_line_break_episode(dir: &Path, file: &Path) -> (Tui, Decision) {
+    let db = dir.join("subcheck.db");
+    let state = dir.join("state");
+    std::fs::copy(common::fixture("ass-line-break.mkv"), file).unwrap();
+    let scanned = Command::new(env!("CARGO_BIN_EXE_subcheck"))
+        .arg("scan")
+        .arg(file)
+        .arg("--llm-cmd")
+        .arg(format!("'{}'", common::fake_llm().display()))
+        .env("XDG_STATE_HOME", &state)
+        .env("SUBCHECK_DB", &db)
+        .env("SUBCHECK_CONFIG", dir.join("config.toml"))
+        .env("FAKE_LLM_REPLY", "L1\tGrapefruit\tJoin the word")
+        .env("FAKE_LLM_LOG", dir.join("llm-calls.log"))
+        .output()
+        .unwrap();
+    assert!(
+        scanned.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&scanned.stdout),
+        String::from_utf8_lossy(&scanned.stderr)
+    );
+    let mut store = Store::open_at(&db).unwrap();
+    let run = store.view(&Selector::Newest).unwrap();
+    let [finding] = run.findings.as_slice() else {
+        panic!("expected one finding, got {:?}", run.findings);
+    };
+    assert_eq!(finding.style, "Sign");
+    let prior = Decision {
+        finding: finding.id,
+        state: State::Rejected,
+        edited: None,
+        layout: None,
+        at: jiff::Timestamp::now(),
+    };
+    store.decide(std::slice::from_ref(&prior)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let tui = Tui {
+        m: Review::new(store.view(&Selector::Newest).unwrap(), HashMap::new()),
+        screen: Screen::default(),
+        runner: Runner::new(store.reopen().unwrap(), state, tx),
+        store,
+        player: Player::new(dir.join("no-mpv"), dir.join("mpv.sock")),
+        rx,
+    };
+    (tui, prior)
+}
+
+#[test]
+fn ass_line_break_from_terminal_review() {
+    if !common::have_mkvmerge() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Show - E07.mkv");
+    let (mut s, prior) = ass_line_break_episode(dir.path(), &file);
+    s.send(Msg::Resize(100, 20));
+
+    let read_layout = |s: &mut Tui| {
+        let msg = s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(msg, Msg::Input(Input::LineBreakRead { .. })));
+        s.send(msg);
+    };
+    let open_preview = |s: &mut Tui| {
+        s.key('l');
+        assert_eq!(
+            screen::status(&s.m).as_deref(),
+            Some("Reading the file for a line-break preview…")
+        );
+        read_layout(s);
+        let preview = s.m.line_break_preview().expect("a real layout offer");
+        assert_eq!((preview.events, preview.tracks), (28, 2));
+        assert_eq!(preview.source_rows, ["Grape", "fruit", "water"]);
+        assert_eq!(preview.result_rows, ["Grape-", "fruit"]);
+        preview.id
+    };
+    let stored =
+        |s: &Tui| s.store.view(&Selector::Newest).unwrap().decisions[&prior.finding].clone();
+
+    let cancelled = open_preview(&mut s);
+    s.send(Msg::Key(KeyCode::Esc));
+    assert!(s.m.line_break_preview().is_none());
+    assert_eq!(stored(&s), prior);
+
+    let confirm = |s: &mut Tui, previous| {
+        let offer = open_preview(s);
+        assert_ne!(offer, previous);
+        s.key('y');
+        assert!(s.m.line_break_preview().is_none());
+        assert_eq!(stored(s).state, State::Rejected);
+        read_layout(s);
+        let saved = stored(s);
+        assert_eq!((saved.state, saved.edited), (State::Accepted, None));
+        let layout = saved
+            .layout
+            .expect("the decision stores the approved layout");
+        (offer, layout)
+    };
+    let (confirmed, accepted) = confirm(&mut s, cancelled);
+    assert_eq!(accepted.source_rows, ["Grape", "fruit", "water"]);
+    assert_eq!(accepted.result_rows, ["Grape-", "fruit"]);
+    assert_eq!(accepted.events.len(), 28);
+    s.key('u');
+    let undone = stored(&s);
+    assert_eq!(
+        (undone.state, undone.edited, undone.layout),
+        (prior.state, None, None)
+    );
+    assert_eq!(confirm(&mut s, confirmed).1, accepted);
+
+    let original = std::fs::read(&file).unwrap();
+    let tracks = [1, 2].map(|id| ass_track(&file, id));
+    s.key('D');
+    s.until_applied();
+    assert_eq!(s.marks(), [Some("would apply")]);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert!(s.store.view(&Selector::Newest).unwrap().applied.is_empty());
+    assert!(!subcheck_core::apply::backup_path(&file).exists());
+
+    s.key('A');
+    assert_eq!(
+        screen::status(&s.m).as_deref(),
+        Some("apply 1 fix in 1 file, keeping each .orig? y/n")
+    );
+    s.key('y');
+    s.until_applied();
+    assert_eq!(s.marks(), [Some("applied")]);
+    assert_ne!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(
+        std::fs::read(subcheck_core::apply::backup_path(&file)).unwrap(),
+        original
+    );
+    assert_eq!(s.store.view(&Selector::Newest).unwrap().applied.len(), 1);
+    for (id, before) in [1, 2].into_iter().zip(tracks) {
+        let raw = r"Grape\Nfruit \Nwater";
+        assert_eq!(before.matches(raw).count(), 14);
+        assert_eq!(
+            dialogue(&ass_track(&file, id)),
+            dialogue(&before.replace(raw, r"Grape-\Nfruit")),
+        );
+    }
+}
+
+fn ass_track(file: &Path, id: usize) -> String {
+    let (mkv, layout) = subcheck_core::mkv::open(file).unwrap();
+    let mut out = Vec::new();
+    subcheck_core::subs::extract(&mkv, &layout, &layout.tracks[id], false, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn dialogue(ass: &str) -> Vec<&str> {
+    ass.lines()
+        .filter(|line| line.starts_with("Dialogue: "))
+        .collect()
 }
 
 #[test]
@@ -122,6 +278,7 @@ fn d_then_a_on_the_screen() {
             finding: f.id,
             state: State::Accepted,
             edited: None,
+            layout: None,
             at: jiff::Timestamp::now(),
         })
         .collect();

@@ -11,6 +11,8 @@ use crate::store::State;
 /// The status message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
+    /// The ASS line-break preview's progress, or why an offer could not be used.
+    LineBreak { message: String },
     /// `Accept`, `Reject` or `Reword` put `findings` findings at `state`: of them `replaced` had
     /// the user's wording, which `Accept`'s suggestion replaced (`Undo` brings it back); `kept`,
     /// the row's members the decision left as they were: decided otherwise, or, for an edit,

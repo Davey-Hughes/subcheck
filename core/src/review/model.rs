@@ -12,7 +12,7 @@ use crate::apply::patch::Outcome;
 use crate::list::{self, Filter};
 use crate::mkv;
 use crate::player::Moment;
-use crate::store::{Decision, Finding, Run, State, TrackRecord};
+use crate::store::{AssLayout, Decision, Finding, Run, State, TrackRecord};
 use crate::timing::frame_count;
 
 /// How review ends now, whichever UI ends it ([`Review::ending`]).
@@ -261,6 +261,50 @@ pub fn marks_text(marks: &[(MarkKind, usize)], shown: usize) -> Option<String> {
 /// What one `Undo` takes back: each finding a decision changed, with the decision it had before.
 pub type UndoStep = Vec<(u64, Option<Decision>)>;
 
+#[derive(Debug, PartialEq, Default)]
+pub struct UndoRecord {
+    pub(super) before: UndoStep,
+    pub(super) guard: Option<UndoGuard>,
+}
+
+impl From<UndoStep> for UndoRecord {
+    fn from(before: UndoStep) -> Self {
+        Self {
+            before,
+            guard: None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct UndoGuard {
+    pub(super) expected: Vec<Decision>,
+    pub(super) paths: Vec<String>,
+}
+
+/// The rows and extent of one exact file finding's offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineBreakPreview {
+    pub id: u64,
+    pub source_rows: Vec<String>,
+    pub result_rows: Vec<String>,
+    pub events: usize,
+    pub tracks: usize,
+}
+
+pub(super) enum LineBreakPhase {
+    Reading,
+    Offered(AssLayout),
+    Confirming { preview: u64, layout: AssLayout },
+}
+
+pub(super) struct LineBreakRequest {
+    pub(super) id: u64,
+    pub(super) finding: Finding,
+    pub(super) decision: Option<Decision>,
+    pub(super) phase: LineBreakPhase,
+}
+
 /// An entry by its findings' IDs, which outlast a remake of the rows ([`Review::refresh`]): a row
 /// by every member's, so that any one still there finds it; a member by its own. A UI names an
 /// entry by its key (`Action::Select`), since a scan can remake the rows before review takes it.
@@ -310,7 +354,9 @@ pub struct Review {
     /// re-check that only hides the entry does not end the edit.
     pub editing: Option<Edit>,
     /// Decisions made in this session, oldest first.
-    pub undo: Vec<UndoStep>,
+    pub undo: Vec<UndoRecord>,
+    pub(super) line_break: Option<LineBreakRequest>,
+    pub(super) line_break_id: u64,
     /// Files with findings that are not as they were scanned, by path.
     pub notes: HashMap<String, FileNote>,
     /// The status message, for each UI to word.
@@ -543,6 +589,8 @@ impl Review {
             selected: 0,
             editing: None,
             undo: Vec::new(),
+            line_break: None,
+            line_break_id: 0,
             notes,
             status: None,
             should_quit: false,
@@ -595,8 +643,18 @@ impl Review {
     /// that was empty, the selection goes to the first row with a pending finding, as on opening.
     /// Where it was is kept in `kept_from`, for a screen to keep it on its line. Returns the new
     /// findings' indexes.
-    #[allow(clippy::too_many_lines)] // the swap, then each thing that pointed at the file, in order
     pub fn refresh(&mut self, path: &str, view: Run) -> Vec<usize> {
+        let new = self.refresh_from_store(path, view);
+        // The scan read the file on disk more recently than the view's check.
+        self.notes.remove(path);
+        self.fresh.insert(path.to_string());
+        new
+    }
+
+    /// Refresh after a decision conflict. The store says nothing new about the file on disk.
+    #[allow(clippy::too_many_lines)] // the swap, then each thing that pointed at the file, in order
+    pub(super) fn refresh_from_store(&mut self, path: &str, view: Run) -> Vec<usize> {
+        self.invalidate_line_break_for(path);
         let was_at = self.selected;
         let selected = self.selected_key();
         let expanded: Vec<EntryKey> = self
@@ -657,10 +715,6 @@ impl Review {
                 None => self.run.files.push(record),
             }
         }
-        // The store has just read it as it is on disk: newer than the view's check, should that
-        // answer later.
-        self.notes.remove(path);
-        self.fresh.insert(path.to_string());
         let (rows, tracks) = group(&self.run);
         self.rows = rows;
         self.tracks = tracks;
@@ -710,12 +764,15 @@ impl Review {
             }
         }
         for step in &mut self.undo {
-            *step = std::mem::take(step)
-                .into_iter()
-                .flat_map(|(id, prior)| carry(id).into_iter().map(move |n| (n, prior.clone())))
-                .collect();
+            // An approval's payload and compare-and-write guard belong to the original IDs.
+            if step.guard.is_none() {
+                step.before = std::mem::take(&mut step.before)
+                    .into_iter()
+                    .flat_map(|(id, prior)| carry(id).into_iter().map(move |n| (n, prior.clone())))
+                    .collect();
+            }
         }
-        self.undo.retain(|step| !step.is_empty());
+        self.undo.retain(|step| !step.before.is_empty());
 
         let entries = self.entries();
         let shown = |e: Entry| entries.iter().position(|&n| n == e);
@@ -747,6 +804,7 @@ impl Review {
     /// loaded stay. The files view shows the new view's files, the selected file kept where it is
     /// one of them.
     pub fn switch(&mut self, view: Run) {
+        self.invalidate_line_break();
         let selected = self.selected_key();
         let expanded: Vec<EntryKey> = self
             .expanded
@@ -788,9 +846,16 @@ impl Review {
             .map(Entry::row)
             .collect();
         for step in &mut self.undo {
-            step.retain(|(id, _)| index.contains_key(id));
+            if step.guard.is_none() {
+                step.before.retain(|(id, _)| index.contains_key(id));
+            }
         }
-        self.undo.retain(|step| !step.is_empty());
+        // A guarded batch must stay intact for its compare-and-write to be atomic.
+        self.undo.retain(|step| {
+            !step.before.is_empty()
+                && (step.guard.is_none()
+                    || step.before.iter().all(|(id, _)| index.contains_key(id)))
+        });
         let entries = self.entries();
         let shown = |e: Entry| entries.iter().position(|&n| n == e);
         self.selected = selected
@@ -811,6 +876,7 @@ impl Review {
     /// The decisions written before it are in the store its read finds; those written from here on
     /// are kept for the view it brings (`take_decision`).
     pub fn ask_switch(&mut self) -> u64 {
+        self.invalidate_line_break();
         self.switches += 1;
         self.switching = Some(self.switches);
         self.decided_meanwhile.clear();
@@ -820,6 +886,16 @@ impl Review {
     /// Decision `d`, written to the store: the view shows it, and while a view switch is under way
     /// so will the view the switch brings, whenever its read was ([`Review::switch`]).
     pub fn take_decision(&mut self, d: &Decision) {
+        if let Some(request) = &self.line_break
+            && self.run.decisions.get(&d.finding) != Some(d)
+            && self.run.findings.iter().any(|f| {
+                f.id == d.finding
+                    && (f.id == request.finding.id
+                        || f.timing.is_some() && f.file == request.finding.file)
+            })
+        {
+            self.invalidate_line_break();
+        }
         self.run.decisions.insert(d.finding, d.clone());
         if self.switching.is_some() {
             self.decided_meanwhile.insert(d.finding, d.clone());
@@ -1083,6 +1159,96 @@ impl Review {
 
     pub fn selected_entry(&self) -> Option<Entry> {
         self.entries().get(self.selected).copied()
+    }
+
+    /// Whether the selection can ask for an offer without reading its file yet.
+    pub fn can_preview_line_break(&self) -> bool {
+        self.line_break_target().is_ok()
+    }
+
+    /// The outstanding offer; its ID is all the UI needs to use it or cancel it.
+    pub fn line_break_preview(&self) -> Option<LineBreakPreview> {
+        let request = self.line_break.as_ref()?;
+        let LineBreakPhase::Offered(layout) = &request.phase else {
+            return None;
+        };
+        if !self.line_break_is_current(request) {
+            return None;
+        }
+        Some(LineBreakPreview {
+            id: request.id,
+            source_rows: layout.source_rows.clone(),
+            result_rows: layout.result_rows.clone(),
+            events: layout.events.len(),
+            tracks: layout
+                .events
+                .iter()
+                .map(|e| e.occurrence.track)
+                .collect::<HashSet<_>>()
+                .len(),
+        })
+    }
+
+    pub(super) fn line_break_target(&self) -> Result<(Entry, &Finding), &'static str> {
+        let select = "Select one wording finding to preview an ASS line break";
+        if self.pane != Pane::Findings || self.question_or_edit_open() || self.should_quit {
+            return Err(select);
+        }
+        let entry = self.selected_entry().ok_or(select)?;
+        let i = match entry {
+            Entry::Member(_, i) => i,
+            Entry::Row(r) => {
+                let [i] = self.rows[r].members.as_slice() else {
+                    return Err(
+                        "Expand the group and select one file finding to preview a line break",
+                    );
+                };
+                *i
+            }
+        };
+        let finding = self.finding(i);
+        if finding.timing.is_some() {
+            return Err(select);
+        }
+        if self.switching.is_some()
+            || self.progress.checking(&finding.file).is_some()
+            || self.progress.apply.as_ref().is_some_and(|apply| {
+                apply.ended.is_none()
+                    && !apply.dry_run
+                    && apply
+                        .order
+                        .as_ref()
+                        .is_none_or(|paths| paths.contains(&finding.file))
+            })
+        {
+            return Err(
+                "Wait for the view or file to finish updating before previewing a line break",
+            );
+        }
+        Ok((entry, finding))
+    }
+
+    pub(super) fn line_break_is_current(&self, request: &LineBreakRequest) -> bool {
+        self.line_break_target().is_ok_and(|(_, f)| {
+            *f == request.finding && self.run.decisions.get(&f.id) == request.decision.as_ref()
+        })
+    }
+
+    pub(super) fn invalidate_line_break_for(&mut self, path: &str) {
+        if self
+            .line_break
+            .as_ref()
+            .is_some_and(|r| r.finding.file == path)
+        {
+            self.invalidate_line_break();
+        }
+    }
+
+    pub(super) fn invalidate_line_break(&mut self) {
+        if self.line_break.take().is_some() && matches!(self.status, Some(Status::LineBreak { .. }))
+        {
+            self.status = None;
+        }
     }
 
     /// The finding the detail pane shows and `Play` opens: the selected member, or the selected
@@ -2133,7 +2299,7 @@ mod tests {
             entry: m.entry_key(Entry::Row(1)),
             findings: vec![3],
         });
-        m.undo = vec![vec![(2, None), (3, None)]];
+        m.undo = vec![vec![(2, None), (3, None)].into()];
         m.notes.insert(path(2), FileNote::Changed);
         // E02 checked again: the lyric comes back as 5, the snacks line does not, and a new line
         // early in the episode is 6.
@@ -2168,7 +2334,7 @@ mod tests {
                 label: "E02".into()
             })
         );
-        assert_eq!(m.undo, [vec![(5, None)]]);
+        assert_eq!(m.undo, [UndoRecord::from(vec![(5, None)])]);
         assert_eq!(m.notes.get(&path(2)), None, "just checked as it is");
     }
 
@@ -2290,7 +2456,7 @@ mod tests {
             .iter()
             .position(|&e| e == Entry::Member(0, 3))
             .unwrap();
-        m.undo = vec![vec![(3, None), (4, None)], vec![(2, None)]];
+        m.undo = vec![vec![(3, None), (4, None)].into(), vec![(2, None)].into()];
         let other = without_e02(&m);
         m.switch(other);
         assert!(m.run.of_paths);
@@ -2304,7 +2470,7 @@ mod tests {
         assert!(m.expanded.contains(&0));
         assert_eq!(m.selected_entry(), Some(Entry::Member(0, 1)));
         assert_eq!(m.filter, Filter::Only(State::Pending));
-        assert_eq!(m.undo, [vec![(4, None)]]);
+        assert_eq!(m.undo, [UndoRecord::from(vec![(4, None)])]);
         assert_eq!(m.progress.files.len(), 2);
         // A selection whose finding the view does not show goes to the first row with a pending
         // finding.

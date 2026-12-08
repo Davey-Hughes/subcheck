@@ -43,12 +43,9 @@ ApplicationWindow {
     // text at 20% alpha stands in for the style's, and follows light and dark with it.
     readonly property color separator: Qt.alpha(palette.windowText, 0.2)
 
-    // Whether the window's keys reach review: not while Settings is open. Qt counts this window
-    // active while Settings, which is transient for it, has the keys, so that a key typed into
-    // Settings matches this window's shortcuts and menu items too; and a menu bar outside the
-    // window, where one still offers its items, could run them by key or click. Disabled, an item
-    // or a shortcut runs on neither.
-    readonly property bool keysToReview: !settingsWindow.visible
+    // A transient modal can leave this window active, so its keys could still match this window's
+    // shortcuts. A menu bar outside the window could also run its items by key or click.
+    readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
 
     // Whether Accept, Reject, Edit Wording… and Back to Undecided have a finding to act on, by
     // menu, key or the buttons under the video alike: one shown, and not a greyed episode's log in
@@ -251,7 +248,7 @@ ApplicationWindow {
             // OK and Escape.
             Action {
                 objectName: "settings"
-                enabled: window.bridge.fatal === ""
+                enabled: window.bridge.fatal === "" && !lineBreakDialog.visible
                 text: qsTr("&Settings…")
                 shortcut: "Ctrl+,"
                 onTriggered: settingsWindow.open()
@@ -470,12 +467,8 @@ ApplicationWindow {
             popupType: Popup.Window
             font: window.font
 
-            // These six, and the keypad's Enter, wait while a greyed episode's view shows: review
-            // still has the finding selected, but the panel shows the episode's log in its place,
-            // so a key would act on a finding not in view. The first four wait too while no finding
-            // shows or an edit is open, as canDecide says; Edit Wording… while the selected entry's
-            // wording cannot be edited; and Show Each Episode while the selected entry is neither a
-            // row of several nor one of its members.
+            // A greyed episode's log leaves the finding selected but out of view, so these keys
+            // wait. Wording, layout and ordinary decisions also need a finding that can be decided.
             Action {
                 id: acceptAction
 
@@ -508,6 +501,13 @@ ApplicationWindow {
                     details.cursorAt = -1;
                     window.bridge.edit();
                 }
+            }
+            Action {
+                objectName: "keepLineBreak"
+                enabled: window.canDecide && window.bridge.canPreviewLineBreak
+                text: qsTr("Keep the &line break…")
+                shortcut: "L"
+                onTriggered: window.bridge.previewLineBreak()
             }
             Action {
                 id: clearAction
@@ -1274,6 +1274,174 @@ ApplicationWindow {
         settings: window.settings
         bridge: window.bridge
         separator: window.separator
+    }
+
+    component SubtitleRows: ColumnLayout {
+        id: section
+
+        required property string heading
+        required property list<string> rows
+
+        spacing: 4
+
+        Label {
+            objectName: "lineBreakHeading"
+            text: section.heading
+            font.bold: true
+            Layout.fillWidth: true
+        }
+        Repeater {
+            model: section.rows
+            delegate: RowLayout {
+                id: row
+
+                required property int index
+                required property string modelData
+
+                objectName: "lineBreakRow"
+                Layout.fillWidth: true
+
+                // Number the subtitle rows so that a wrapped continuation can't look like a break.
+                Label {
+                    text: qsTr("%1.").arg(row.index + 1)
+                    Layout.alignment: Qt.AlignTop
+                    Accessible.ignored: true
+                }
+                Label {
+                    objectName: "lineBreakRowText"
+                    text: row.modelData
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Row %1: %2").arg(row.index + 1).arg(row.modelData)
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: lineBreakDialog
+
+        objectName: "lineBreakDialog"
+        readonly property string currentId: window.bridge.fatal === "" && !settingsWindow.visible
+                                            ? window.bridge.lineBreakPreviewId : ""
+        property string offeredId: ""
+        property bool restoreActivation: false
+
+        title: qsTr("Keep the line break")
+        anchors.centerIn: parent
+        width: Math.min(window.width - 40, 540)
+        height: Math.min(window.height - 40, implicitHeight)
+        // The video's own window would draw over an item popup.
+        popupType: Popup.Window
+        modal: true
+        focus: true
+        font: window.font
+        closePolicy: Popup.CloseOnEscape
+
+        onCurrentIdChanged: {
+            if (lineBreakDialog.offeredId !== "" && lineBreakDialog.offeredId !== currentId) {
+                // Withdrawal may be the start of confirmation. Dismiss without answering it.
+                lineBreakDialog.offeredId = "";
+                lineBreakDialog.close();
+            }
+            if (currentId !== "") {
+                lineBreakDialog.offeredId = currentId;
+                if (window.videoOut) {
+                    window.requestActivate();
+                }
+                lineBreakDialog.open();
+            }
+        }
+        onOpened: {
+            const scroll = layoutScroll.contentItem as Flickable;
+            scroll.contentY = scroll.originY;
+            cancelLayout.forceActiveFocus();
+        }
+        onAboutToHide: {
+            // Qt clears the popup item's focus before the popup window gives up the keys.
+            lineBreakDialog.restoreActivation = window.active;
+            const preview = lineBreakDialog.offeredId;
+            lineBreakDialog.offeredId = "";
+            if (preview !== "") {
+                window.bridge.cancelLineBreak(preview);
+            }
+        }
+        // The popup window can still be relinquishing focus when it emits closed.
+        onClosed: Qt.callLater(() => {
+            if (!lineBreakDialog.visible && !window.bridge.editing
+                    && !settingsWindow.visible && window.bridge.fatal === "") {
+                if (lineBreakDialog.restoreActivation) {
+                    window.requestActivate();
+                }
+                findBox.release();
+                list.forceActiveFocus();
+            }
+        })
+
+        contentItem: ScrollView {
+            id: layoutScroll
+
+            clip: true
+            implicitHeight: layoutsBody.implicitHeight
+            contentHeight: layoutsBody.implicitHeight
+            contentWidth: availableWidth
+            activeFocusOnTab: contentHeight > availableHeight
+            Keys.onUpPressed: rowsBar.decrease()
+            Keys.onDownPressed: rowsBar.increase()
+            ScrollBar.vertical: ScrollBar { id: rowsBar }
+
+            ColumnLayout {
+                id: layoutsBody
+
+                width: layoutScroll.availableWidth - rowsBar.implicitWidth
+                spacing: 12
+
+                SubtitleRows {
+                    objectName: "lineBreakSource"
+                    heading: qsTr("Original")
+                    rows: window.bridge.lineBreakSourceRows
+                    Layout.fillWidth: true
+                }
+                SubtitleRows {
+                    objectName: "lineBreakResult"
+                    heading: qsTr("Keep the line break")
+                    rows: window.bridge.lineBreakResultRows
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "lineBreakCoverage"
+                    text: window.bridge.lineBreakCoverage
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+            }
+        }
+        footer: RowLayout {
+            Item { Layout.fillWidth: true }
+            Button {
+                id: cancelLayout
+
+                objectName: "cancelLineBreak"
+                text: qsTr("Cancel")
+                Layout.bottomMargin: 8
+                onClicked: lineBreakDialog.close()
+            }
+            Button {
+                objectName: "useLineBreak"
+                text: qsTr("Use this layout")
+                enabled: lineBreakDialog.offeredId !== ""
+                Layout.rightMargin: 8
+                Layout.bottomMargin: 8
+                onClicked: {
+                    const preview = lineBreakDialog.offeredId;
+                    lineBreakDialog.offeredId = "";
+                    window.bridge.useLineBreak(preview);
+                    lineBreakDialog.close();
+                }
+            }
+        }
     }
 
     // What ended review in an error; closing it ends the program. Drawn in the window's scene,

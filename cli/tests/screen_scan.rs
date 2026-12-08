@@ -349,6 +349,7 @@ fn scanned_and_rejected(store: &mut Store, file: &Path) -> subcheck_core::store:
             finding: first.id,
             state: State::Rejected,
             edited: None,
+            layout: None,
             at: jiff::Timestamp::now(),
         }])
         .unwrap();

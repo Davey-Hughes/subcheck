@@ -344,6 +344,8 @@ pub struct Summary {
     pub pane: Pane,
     /// The edit under way; none once it ends, or when what it edits has gone.
     pub edit: Option<Editing>,
+    pub can_preview_line_break: bool,
+    pub line_break_preview: Option<LineBreakPreview>,
     /// The open question, which `Answer` answers.
     pub question: Option<Question>,
     /// The job under way, or the last to end, kept until the next starts, or the view changes.
@@ -360,6 +362,16 @@ pub struct Summary {
     /// answered, by the first event to carry its count: a change, or `Event::Answered` when
     /// nothing else changed.
     pub answered: u64,
+}
+
+/// The rows and extent of one exact file finding's offer.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct LineBreakPreview {
+    pub id: u64,
+    pub source_rows: Vec<String>,
+    pub result_rows: Vec<String>,
+    pub events: u64,
+    pub tracks: u64,
 }
 
 /// An edit under way ([`session::Editing`]).
@@ -451,6 +463,8 @@ pub enum Status {
     Failed { what: Failure, error: String },
     /// What a scan warned of as it planned: the first warning, and how many more.
     Warned { first: String, more: u64 },
+    /// Preview progress or why a layout could not be used.
+    LineBreak { message: String },
 }
 
 /// The members a row's decision left as they were ([`status::Kept`]): how many, and the decision
@@ -1044,6 +1058,13 @@ pub enum Action {
         wording: String,
     },
     CancelEdit,
+    PreviewLineBreak,
+    UseLineBreak {
+        preview: u64,
+    },
+    CancelLineBreak {
+        preview: u64,
+    },
     ShowPane {
         pane: Pane,
     },
@@ -1497,6 +1518,8 @@ impl From<session::Summary> for Summary {
             filter,
             pane,
             edit,
+            can_preview_line_break,
+            line_break_preview,
             question,
             job,
             file_selected,
@@ -1526,12 +1549,26 @@ impl From<session::Summary> for Summary {
             filter: filter.into(),
             pane: pane.into(),
             edit: edit.map(Editing::from),
+            can_preview_line_break,
+            line_break_preview: line_break_preview.map(LineBreakPreview::from),
             question: question.map(Question::from),
             job: job.map(Job::from),
             file_selected: file_selected.map(wide),
             spent: spent.into(),
             of_paths,
             answered,
+        }
+    }
+}
+
+impl From<model::LineBreakPreview> for LineBreakPreview {
+    fn from(preview: model::LineBreakPreview) -> Self {
+        Self {
+            id: preview.id,
+            source_rows: preview.source_rows,
+            result_rows: preview.result_rows,
+            events: wide(preview.events),
+            tracks: wide(preview.tracks),
         }
     }
 }
@@ -1549,6 +1586,7 @@ impl From<session::Editing> for Editing {
 impl From<status::Status> for Status {
     fn from(status: status::Status) -> Status {
         match status {
+            status::Status::LineBreak { message } => Status::LineBreak { message },
             status::Status::Decided {
                 state,
                 findings,
@@ -2243,6 +2281,9 @@ impl From<Action> for update::Action {
             Action::Edit => update::Action::Edit,
             Action::Reword { wording } => update::Action::Reword(wording),
             Action::CancelEdit => update::Action::CancelEdit,
+            Action::PreviewLineBreak => update::Action::PreviewLineBreak,
+            Action::UseLineBreak { preview } => update::Action::UseLineBreak { preview },
+            Action::CancelLineBreak { preview } => update::Action::CancelLineBreak { preview },
             Action::ShowPane { pane } => update::Action::ShowPane(pane.into()),
             Action::SwitchView => update::Action::SwitchView,
             Action::OpenView { selector } => update::Action::OpenView(selector),
@@ -2292,6 +2333,9 @@ impl From<update::Action> for Action {
             update::Action::Edit => Action::Edit,
             update::Action::Reword(wording) => Action::Reword { wording },
             update::Action::CancelEdit => Action::CancelEdit,
+            update::Action::PreviewLineBreak => Action::PreviewLineBreak,
+            update::Action::UseLineBreak { preview } => Action::UseLineBreak { preview },
+            update::Action::CancelLineBreak { preview } => Action::CancelLineBreak { preview },
             update::Action::ShowPane(pane) => Action::ShowPane { pane: pane.into() },
             update::Action::SwitchView => Action::SwitchView,
             update::Action::OpenView(selector) => Action::OpenView { selector },
@@ -2499,6 +2543,8 @@ mod tests {
             filter: list::Filter::All,
             pane: model::Pane::Findings,
             edit: None,
+            can_preview_line_break: false,
+            line_break_preview: None,
             question: None,
             job: None,
             file_selected: None,
@@ -2506,6 +2552,47 @@ mod tests {
             of_paths: false,
             answered: 0,
         }
+    }
+
+    #[test]
+    fn ass_line_break_converts_review_data() {
+        let action = Action::UseLineBreak { preview: u64::MAX };
+        assert_eq!(Action::from(update::Action::from(action.clone())), action);
+        let message = "E07 changed; make a fresh line-break preview";
+        let source_rows = vec!["Grape".into(), "fruit".into(), "water".into()];
+        let result_rows = vec!["Grape-".into(), "fruit".into()];
+        let converted = Summary::from(session::Summary {
+            title: "E07".into(),
+            status: Some(status::Status::LineBreak {
+                message: message.into(),
+            }),
+            can_preview_line_break: true,
+            line_break_preview: Some(model::LineBreakPreview {
+                id: u64::MAX,
+                source_rows: source_rows.clone(),
+                result_rows: result_rows.clone(),
+                events: 28,
+                tracks: 2,
+            }),
+            ..core_summary_with_nothing_set()
+        });
+        assert!(converted.can_preview_line_break);
+        assert_eq!(
+            converted.status,
+            Some(Status::LineBreak {
+                message: message.into()
+            })
+        );
+        assert_eq!(
+            converted.line_break_preview,
+            Some(LineBreakPreview {
+                id: u64::MAX,
+                source_rows,
+                result_rows,
+                events: 28,
+                tracks: 2,
+            })
+        );
     }
 
     #[test]
@@ -2546,6 +2633,8 @@ mod tests {
                     entry: model::EntryKey::Member(9),
                     wording: "My own, 字幕.".into(),
                 }),
+                can_preview_line_break: false,
+                line_break_preview: None,
                 question: Some(model::Question::Recheck {
                     label: "E02".into(),
                     backend: "claude".into(),
@@ -2638,6 +2727,8 @@ mod tests {
                     entry: EntryKey::Member(9),
                     wording: "My own, 字幕.".into(),
                 }),
+                can_preview_line_break: false,
+                line_break_preview: None,
                 question: Some(Question::Recheck {
                     label: "E02".into(),
                     backend: "claude".into(),
@@ -4153,6 +4244,7 @@ mod tests {
             finding: 5,
             state: store::State::Accepted,
             edited: None,
+            layout: None,
             at: jiff::Timestamp::UNIX_EPOCH,
         };
         store.decide(&[accepted]).unwrap();

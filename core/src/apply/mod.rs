@@ -4,6 +4,7 @@
 
 pub mod exact;
 pub mod karaoke;
+mod line_break;
 pub mod patch;
 pub mod remux;
 pub mod shift;
@@ -13,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use jiff::Timestamp;
 
@@ -23,7 +26,7 @@ use crate::list::shell_quote;
 use crate::mkv::{self, Layout, Track};
 use crate::review::model::changed;
 use crate::scan::file_stamp;
-use crate::store::{self, Applied, Finding, Run, Store, Swapped};
+use crate::store::{self, Applied, AssLayout, Finding, Run, Store, Swapped};
 use crate::subs::{self, Kind};
 use crate::text::{timestamp, timestamp_ms};
 use patch::{Fix, Outcome};
@@ -452,12 +455,200 @@ fn stored(
     Ok(found)
 }
 
-/// The original file, and the blocks read of its `S_TEXT` tracks ([`exact::rewritten`]), by track
-/// ID.
-struct Original<'a> {
-    r: &'a crate::ebml::Reader,
-    layout: &'a Layout,
-    read: &'a BTreeMap<usize, &'a [Block]>,
+/// Preview a wording finding from the current file, with timing decisions from its file view.
+pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String> {
+    let path = Path::new(&finding.file);
+    let before = SourceStamp::read(path).map_err(|e| e.to_string())?;
+    let ids: BTreeSet<_> = finding.occurrences.iter().map(|o| o.track).collect();
+    let timing: Vec<_> = shift::fixes(run)
+        .into_iter()
+        .filter(|f| f.file == finding.file && ids.contains(&timing_fix(f).track))
+        .collect();
+    let fix = Fix {
+        finding,
+        text: patch::wording(finding, run.decisions.get(&finding.id)),
+        layout: None,
+    };
+    let source = Source::open(path, Some(before))?;
+    let chosen = source.chosen(&ids)?;
+    let mut views = source.views(&chosen);
+    let mut known = Vec::new();
+    prepare_timing(
+        &timing,
+        std::slice::from_ref(&fix),
+        &mut views,
+        &source,
+        &mut known,
+    )?;
+    let offered = patch::offer_layout(&views, finding, &fix.text);
+    source.check_stamp(path, Some(before))?;
+    offered
+}
+
+const SOURCE_CHANGED: &str = "the source changed; make a fresh line-break preview";
+
+/// Only compared within an operation. The recorded scan stamp and the approval's event match
+/// serve different purposes: a remux completed before this operation can still match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceStamp {
+    inode: (u64, u64),
+    size: u64,
+    modified: SystemTime,
+    changed: (i64, i64),
+    links: u64,
+}
+
+impl SourceStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(&fs::metadata(path)?)
+    }
+
+    fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            inode: (meta.dev(), meta.ino()),
+            size: meta.len(),
+            modified: meta.modified()?,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            links: meta.nlink(),
+        })
+    }
+
+    fn scan_stamp(self) -> Option<(u64, Timestamp)> {
+        Some((self.size, Timestamp::try_from(self.modified).ok()?))
+    }
+
+    /// Our own link or unlink changes ctime. Require the same inode, size and mtime, and exactly
+    /// our link-count change. Resume full comparisons from the new ctime.
+    fn after_link_change(self, path: &Path, delta: i64) -> Result<Self, String> {
+        let after = Self::read(path).map_err(|_| SOURCE_CHANGED)?;
+        let expected = Self {
+            changed: if delta == 0 {
+                self.changed
+            } else {
+                after.changed
+            },
+            links: after.links,
+            ..self
+        };
+        if expected != after || self.links.checked_add_signed(delta) != Some(after.links) {
+            return Err(SOURCE_CHANGED.into());
+        }
+        Ok(after)
+    }
+
+    fn linked(self, file: &Path, link: &Path, is_symlink: bool) -> Result<Self, String> {
+        // A hard link to a symlink leaves the target's metadata alone.
+        let after = self.after_link_change(link, i64::from(!is_symlink))?;
+        check_layout_source(file, Some(after))?;
+        Ok(after)
+    }
+}
+
+fn check_layout_source(path: &Path, before: Option<SourceStamp>) -> Result<(), String> {
+    if let Some(before) = before
+        && SourceStamp::read(path).ok() != Some(before)
+    {
+        return Err(SOURCE_CHANGED.into());
+    }
+    Ok(())
+}
+
+fn check_layout_reader(r: &crate::ebml::Reader, before: Option<SourceStamp>) -> Result<(), String> {
+    if let Some(before) = before
+        && r.metadata()
+            .and_then(|meta| SourceStamp::from_metadata(&meta))
+            .ok()
+            != Some(before)
+    {
+        return Err(SOURCE_CHANGED.into());
+    }
+    Ok(())
+}
+
+/// Read all the subtitle tracks a remux can rewrite, even if only some have fixes.
+struct Source {
+    r: crate::ebml::Reader,
+    layout: Layout,
+    read: BTreeMap<usize, Vec<Block>>,
+    preserve: BTreeSet<usize>,
+    writable: Result<(), exact::Unwritable>,
+}
+
+impl Source {
+    fn check_stamp(&self, path: &Path, stamp: Option<SourceStamp>) -> Result<(), String> {
+        check_layout_reader(&self.r, stamp)?;
+        check_layout_source(path, stamp)
+    }
+
+    fn open(path: &Path, stamp: Option<SourceStamp>) -> Result<Self, String> {
+        let opened = mkv::open(path);
+        check_layout_source(path, stamp)?;
+        let (r, layout) = opened.map_err(|e| e.to_string())?;
+        check_layout_reader(&r, stamp)?;
+        if let Some(t) = layout.truncated {
+            return Err(format!("{t}: replace this copy first"));
+        }
+        let wanted: Vec<_> = layout
+            .tracks
+            .iter()
+            .filter(|t| exact::rewritten(t))
+            .collect();
+        let numbers: Vec<_> = wanted.iter().map(|t| t.number).collect();
+        let walk = verify::must_walk(&layout, &wanted);
+        let blocks = blocks::read_tracks(&r, &layout, &numbers, walk);
+        check_layout_reader(&r, stamp)?;
+        check_layout_source(path, stamp)?;
+        let blocks = blocks.map_err(|e| e.to_string())?;
+        let mut preserve = BTreeSet::new();
+        let read: BTreeMap<_, _> = wanted
+            .iter()
+            .zip(blocks)
+            .map(|(track, mut read)| {
+                if exact::preserve_lavf_ass_zeroes(
+                    layout.writing_app.as_deref(),
+                    track,
+                    &mut read.blocks,
+                ) {
+                    preserve.insert(track.id);
+                }
+                (track.id, read.blocks)
+            })
+            .collect();
+        let writable = exact::remuxable(wanted.iter().map(|t| (*t, read[&t.id].as_slice())));
+        Ok(Self {
+            r,
+            layout,
+            read,
+            preserve,
+            writable,
+        })
+    }
+
+    fn chosen(&self, ids: &BTreeSet<usize>) -> Result<Vec<(&Track, Vec<u8>)>, String> {
+        self.layout
+            .tracks
+            .iter()
+            .filter(|t| ids.contains(&t.id) && t.is_text_subtitle())
+            .map(|t| Ok((t, subtitle_header(t)?)))
+            .collect()
+    }
+
+    fn views<'a>(&'a self, chosen: &'a [(&Track, Vec<u8>)]) -> Vec<patch::Track<'a>> {
+        chosen
+            .iter()
+            .map(|(track, header)| self.view(track, header))
+            .collect()
+    }
+
+    fn view<'a>(&'a self, track: &Track, header: &'a [u8]) -> patch::Track<'a> {
+        track_view(
+            track,
+            header,
+            &self.read[&track.id],
+            self.layout.timestamp_scale,
+            self.writable,
+        )
+    }
 }
 
 /// A replacement track: the original's header, its blocks as patched, and how early its written times
@@ -524,76 +715,53 @@ impl Job<'_> {
         ));
     }
 
-    /// Plan, report, then act as the mode says. An error leaves the file as it was.
+    /// Plan, report, then act as the mode says.
     #[allow(clippy::too_many_lines)] // plan, report, then act, in the order it happens
     fn run(&self, out: &mut impl Write) -> Result<Done, String> {
         self.stage(Stage::Plan);
         // The file as apply reads it: a swap moves the checks made of it to the swapped file.
-        let before = file_stamp(self.path).ok();
-        let (r, layout) = mkv::open(self.path).map_err(|e| e.to_string())?;
-        if let Some(t) = layout.truncated {
-            return Err(format!("{t}: replace this copy first"));
-        }
+        let (before, candidate_stamp) = if self.fixes.iter().any(|fix| fix.layout.is_some()) {
+            let stamp = SourceStamp::read(self.path).map_err(|e| e.to_string())?;
+            (stamp.scan_stamp(), Some(stamp))
+        } else {
+            (file_stamp(self.path).ok(), None)
+        };
         let ids: BTreeSet<usize> = self
             .fixes
             .iter()
             .flat_map(|f| f.finding.occurrences.iter().map(|o| o.track))
             .chain(self.timing.iter().map(|f| timing_fix(f).track))
             .collect();
-        let chosen: Vec<&Track> = layout
-            .tracks
-            .iter()
-            .filter(|t| ids.contains(&t.id) && t.is_text_subtitle())
-            .collect();
-        // Read once, for the plan and the check alike: every track whose lines a remux rewrites
-        // where they are not UTF-8 (any S_TEXT track), so the plan looks at them all.
-        let wanted: Vec<&Track> = layout
-            .tracks
-            .iter()
-            .filter(|t| exact::rewritten(t))
-            .collect();
-        let numbers: Vec<u64> = wanted.iter().map(|t| t.number).collect();
-        let walk = verify::must_walk(&layout, &wanted);
-        let mut read =
-            blocks::read_tracks(&r, &layout, &numbers, walk).map_err(|e| e.to_string())?;
-        let mut preserve = BTreeSet::new();
-        for (track, read) in wanted.iter().zip(&mut read) {
-            if exact::preserve_lavf_ass_zeroes(
-                layout.writing_app.as_deref(),
-                track,
-                &mut read.blocks,
-            ) {
-                preserve.insert(track.id);
-            }
-        }
-        let read: BTreeMap<usize, &[Block]> = wanted
-            .iter()
-            .zip(&read)
-            .map(|(t, b)| (t.id, b.blocks.as_slice()))
-            .collect();
-        let file = exact::remuxable(wanted.iter().map(|t| (*t, read[&t.id])));
-        let headers: Vec<Vec<u8>> = chosen
-            .iter()
-            .map(|t| subtitle_header(t))
-            .collect::<Result<_, _>>()?;
-        let mut views: Vec<patch::Track> = chosen
-            .iter()
-            .zip(&headers)
-            .map(|(t, header)| track_view(t, header, read[&t.id], layout.timestamp_scale, file))
-            .collect();
+        let source = Source::open(self.path, candidate_stamp)?;
+        let chosen = source.chosen(&ids)?;
+        let mut views = source.views(&chosen);
         let mut known = Vec::new();
-        let (plan, grid) = self.plan(&mut views, &r, &layout, file, &mut known)?;
+        let (plan, grid) = self.plan(&mut views, &source, &mut known)?;
+        // The stamp covers this operation only. A remux before it is safe if its events match.
+        let layout_stamp = if self
+            .fixes
+            .iter()
+            .zip(&plan.outcomes)
+            .any(|(fix, (_, outcome))| {
+                fix.layout.is_some()
+                    && matches!(outcome, Outcome::Patched | Outcome::AlreadyApplied)
+            }) {
+            candidate_stamp
+        } else {
+            None
+        };
+        source.check_stamp(self.path, layout_stamp)?;
         self.report(&plan, &views, grid.as_ref(), out)
             .map_err(|e| e.to_string())?;
         let mut fixed: Vec<Fixed> = chosen
             .iter()
             .zip(&views)
-            .filter_map(|(t, view)| {
+            .filter_map(|((t, _), view)| {
                 let edits = plan.edits.get(&t.id)?;
                 Some(Fixed {
                     track: t,
                     kind: view.kind,
-                    patched: patch::edited(view.kind, read[&t.id], edits),
+                    patched: patch::edited(view.kind, view.blocks, edits),
                     early: view
                         .writable
                         .expect("a track is edited only where it can be written"),
@@ -604,12 +772,14 @@ impl Job<'_> {
         if !fixed.is_empty() {
             // An unedited track must keep its original times, even if a rejected timing fix
             // would have made it unwritable.
-            for t in wanted
+            for t in source
+                .layout
+                .tracks
                 .iter()
-                .filter(|t| preserve.contains(&t.id) && !plan.edits.contains_key(&t.id))
+                .filter(|t| source.preserve.contains(&t.id) && !plan.edits.contains_key(&t.id))
             {
                 let header = subtitle_header(t)?;
-                let view = track_view(t, &header, read[&t.id], layout.timestamp_scale, file);
+                let view = source.view(t, &header);
                 fixed.push(Fixed {
                     track: t,
                     kind: view.kind,
@@ -620,23 +790,22 @@ impl Job<'_> {
             }
             fixed.sort_by_key(|f| f.track.id);
         }
-        note_tags(&r, &layout, &fixed, out)?;
-        for f in fixed.iter().filter(|f| preserve.contains(&f.track.id)) {
+        note_tags(&source.r, &source.layout, &fixed, out)?;
+        for f in fixed
+            .iter()
+            .filter(|f| source.preserve.contains(&f.track.id))
+        {
             say(
                 out,
                 &format!("track {}: preserving zero-length ASS events", f.track.id),
             )?;
         }
         note_early(&fixed, out)?;
-        let original = Original {
-            r: &r,
-            layout: &layout,
-            read: &read,
-        };
+        source.check_stamp(self.path, layout_stamp)?;
         let remuxed = if fixed.is_empty() {
             false
         } else {
-            self.act(&original, &fixed, out)?
+            self.act(&source, &fixed, layout_stamp, out)?
         };
         // Only a swap (the default mode's remux) changes the file.
         let stamps = if remuxed {
@@ -651,73 +820,13 @@ impl Job<'_> {
         })
     }
 
-    /// Both kinds of fix: the timing fixes first, as a track remuxed with its timing fix has its
-    /// typos at their times shifted. And the file's frame grid, where it has timing fixes and one.
-    /// `file`: whether the file can be remuxed as it is ([`exact::remuxable`]). `known` holds the
-    /// stored times the file gives the frames the keyframes leave at either of two: the
-    /// keyframes' own, in the Cues, and those the fixes turn on, read from `r`.
     fn plan<'v>(
         &'v self,
         views: &mut [patch::Track<'v>],
-        r: &crate::ebml::Reader,
-        layout: &Layout,
-        file: Result<(), exact::Unwritable>,
+        source: &Source,
         known: &'v mut Vec<(i128, i128)>,
     ) -> Result<(patch::Plan, Option<Grid<'v>>), String> {
-        if self.timing.is_empty() {
-            return Ok((patch::plan(views, self.fixes, self.karaoke), None));
-        }
-        let video = crate::timing::frames(layout);
-        let fit = video
-            .as_ref()
-            .map_err(String::clone)
-            .and_then(|v| Grid::fit(v, layout.timestamp_scale));
-        if let (Ok(video), Ok(grid)) = (&video, &fit) {
-            *known = grid.cued(video);
-        }
-        let cued = fit.clone().map(|g| g.knowing(known));
-        let mut shifted = self.shift(views, &cued);
-        let unsure = self.unsure(views, &cued, &shifted);
-        let read = match &cued {
-            Ok(grid) if !unsure.is_empty() => stored(r, layout, grid, &unsure)?,
-            _ => Vec::new(),
-        };
-        let again = !read.is_empty();
-        known.extend(read);
-        known.sort_unstable();
-        let known: &'v Vec<(i128, i128)> = known;
-        let grid = fit.map(|g| g.knowing(known));
-        if again {
-            shifted = self.shift(views, &grid);
-        }
-        // A track its timing fix moves is written at the new times. One that cannot be written out
-        // exactly so gets neither the shift nor (as its view says) its typo fixes.
-        for (f, p) in self.timing.iter().zip(&mut shifted) {
-            let Some(view) = views.iter_mut().find(|v| v.id == timing_fix(f).track) else {
-                continue;
-            };
-            let moved = p.times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
-            view.writable = exact::writable(view, &moved, file);
-            if let (Err(why), Outcome::Shifted { .. }) = (view.writable, &p.outcome) {
-                p.outcome = Outcome::ByHand(why.to_string());
-                p.times.clear();
-            }
-        }
-        // Where each track's typos are, by where its timing fix's lines are.
-        for view in views.iter_mut() {
-            let mut mine = self.timing.iter().zip(&shifted);
-            let Some((f, p)) = mine.find(|(f, _)| timing_fix(f).track == view.id) else {
-                continue;
-            };
-            let fix = timing_fix(f);
-            view.timing = match (p.lines, &grid) {
-                (Lines::AsScanned, _) => patch::Timing::AsScanned,
-                (Lines::Moved, Ok(grid)) => {
-                    patch::Timing::Moved(Shifts::new(fix, *grid, view.kind))
-                }
-                _ => patch::Timing::Unsure(fix),
-            };
-        }
+        let (shifted, grid) = prepare_timing(self.timing, self.fixes, views, source, known)?;
         let mut plan = patch::plan(views, self.fixes, self.karaoke);
         for (f, p) in self.timing.iter().zip(shifted) {
             // A track with nothing to change gets no edits: they would remux it.
@@ -727,101 +836,198 @@ impl Job<'_> {
             }
             plan.outcomes.push((f.id, p.outcome));
         }
-        Ok((plan, grid.ok()))
+        Ok((plan, grid))
     }
+}
 
-    /// The frames whose stored times, read from the file, may settle the timing fixes: those
-    /// their plans name, and those of the lines a typo is on, on a track its timing fix moved or
-    /// may read as moved once they are read, where it is looked for at the line's times shifted.
-    fn unsure(
-        &self,
-        views: &[patch::Track],
-        grid: &Result<Grid, String>,
-        shifted: &[shift::Plan],
-    ) -> BTreeSet<i128> {
-        let Ok(grid) = grid else {
-            return BTreeSet::new();
+/// Resolve where wording findings' events are now, and plan any timing edits still to make.
+/// `known` combines the stored frame times from the Cues and the frames the fixes turn on.
+fn prepare_timing<'v>(
+    timing: &[&'v Finding],
+    fixes: &[Fix<'_>],
+    views: &mut [patch::Track<'v>],
+    source: &Source,
+    known: &'v mut Vec<(i128, i128)>,
+) -> Result<(Vec<shift::Plan>, Option<Grid<'v>>), String> {
+    if timing.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let layout = &source.layout;
+    let video = crate::timing::frames(layout);
+    let fit = video
+        .as_ref()
+        .map_err(String::clone)
+        .and_then(|v| Grid::fit(v, layout.timestamp_scale));
+    if let (Ok(video), Ok(grid)) = (&video, &fit) {
+        *known = grid.cued(video);
+    }
+    let cued = fit.clone().map(|g| g.knowing(known));
+    let mut shifted = timing_shifts(timing, views, &cued);
+    let unsure = unsure_frames(timing, fixes, views, &cued, &shifted);
+    let read = match &cued {
+        Ok(grid) if !unsure.is_empty() => stored(&source.r, layout, grid, &unsure)?,
+        _ => Vec::new(),
+    };
+    let again = !read.is_empty();
+    known.extend(read);
+    known.sort_unstable();
+    let known: &'v Vec<(i128, i128)> = known;
+    let grid = fit.map(|g| g.knowing(known));
+    if again {
+        shifted = timing_shifts(timing, views, &grid);
+    }
+    // A track its timing fix moves is written at the new times. One that cannot be written out
+    // exactly so gets neither the shift nor (as its view says) its typo fixes.
+    for (f, p) in timing.iter().zip(&mut shifted) {
+        let Some(view) = views.iter_mut().find(|v| v.id == timing_fix(f).track) else {
+            continue;
         };
-        let mut frames: BTreeSet<i128> = shifted.iter().flat_map(|p| p.unsure.clone()).collect();
-        for (f, p) in self.timing.iter().zip(shifted) {
+        let moved = p.times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
+        view.writable = exact::writable(view, &moved, source.writable);
+        if let (Err(why), Outcome::Shifted { .. }) = (view.writable, &p.outcome) {
+            p.outcome = Outcome::ByHand(why.to_string());
+            p.times.clear();
+        }
+    }
+    // Where each track's typos are, by where its timing fix's lines are.
+    for view in views.iter_mut() {
+        let mut mine = timing.iter().zip(&shifted);
+        let Some((f, p)) = mine.find(|(f, _)| timing_fix(f).track == view.id) else {
+            continue;
+        };
+        let fix = timing_fix(f);
+        view.timing = match (p.lines, &grid) {
+            (Lines::AsScanned, _) => patch::Timing::AsScanned,
+            (Lines::Moved, Ok(grid)) => patch::Timing::Moved(Shifts::new(fix, *grid, view.kind)),
+            _ => patch::Timing::Unsure(fix),
+        };
+    }
+    Ok((shifted, grid.ok()))
+}
+
+/// The frames whose stored times, read from the file, may settle the timing fixes: those
+/// their plans name, and those of the lines a typo is on, on a track its timing fix moved or
+/// may read as moved once they are read, where it is looked for at the line's times shifted.
+fn unsure_frames(
+    timing: &[&Finding],
+    fixes: &[Fix<'_>],
+    views: &[patch::Track],
+    grid: &Result<Grid, String>,
+    shifted: &[shift::Plan],
+) -> BTreeSet<i128> {
+    let Ok(grid) = grid else {
+        return BTreeSet::new();
+    };
+    let mut frames: BTreeSet<i128> = shifted.iter().flat_map(|p| p.unsure.clone()).collect();
+    for (f, p) in timing.iter().zip(shifted) {
+        let fix = timing_fix(f);
+        let Some(view) = views.iter().find(|v| v.id == fix.track) else {
+            continue;
+        };
+        let moved = match p.lines {
+            Lines::Moved => true,
+            Lines::Unsure => !p.unsure.is_empty(),
+            Lines::AsScanned => false,
+        };
+        if !moved {
+            continue;
+        }
+        let shifts = Shifts::new(fix, *grid, view.kind);
+        let typos = fixes.iter().flat_map(|x| &x.finding.occurrences);
+        for o in typos.filter(|o| o.track == fix.track) {
+            frames.extend(shifts.times(o.start_ms, o.end_ms).err().unwrap_or_default());
+        }
+    }
+    frames
+}
+
+/// Each timing fix's plan on its track, on the file's frame grid (or why it has none).
+fn timing_shifts(
+    timing: &[&Finding],
+    views: &[patch::Track],
+    grid: &Result<Grid, String>,
+) -> Vec<shift::Plan> {
+    // Not looked at: where its lines are is not known.
+    let none = |outcome| shift::Plan {
+        outcome,
+        times: Vec::new(),
+        lines: Lines::Unsure,
+        unsure: Vec::new(),
+    };
+    timing
+        .iter()
+        .map(|f| {
             let fix = timing_fix(f);
             let Some(view) = views.iter().find(|v| v.id == fix.track) else {
-                continue;
+                return none(Outcome::NotFound);
             };
-            let moved = match p.lines {
-                Lines::Moved => true,
-                Lines::Unsure => !p.unsure.is_empty(),
-                Lines::AsScanned => false,
-            };
-            if !moved {
-                continue;
+            let on_track = timing.iter().filter(|g| timing_fix(g).track == fix.track);
+            if on_track.count() > 1 {
+                return none(Outcome::ByHand("two timing fixes on one track".into()));
             }
-            let shifts = Shifts::new(fix, *grid, view.kind);
-            let typos = self.fixes.iter().flat_map(|x| &x.finding.occurrences);
-            for o in typos.filter(|o| o.track == fix.track) {
-                frames.extend(shifts.times(o.start_ms, o.end_ms).err().unwrap_or_default());
+            match grid {
+                Ok(grid) => shift::plan(fix, view, grid),
+                // Where its lines are needs no grid where they are as the scan found them.
+                Err(why) => shift::Plan {
+                    lines: shift::lines_without_grid(fix, view),
+                    ..none(Outcome::ByHand(why.clone()))
+                },
             }
-        }
-        frames
-    }
+        })
+        .collect()
+}
 
-    /// Each timing fix's plan on its track, on the file's frame grid (or why it has none).
-    fn shift(&self, views: &[patch::Track], grid: &Result<Grid, String>) -> Vec<shift::Plan> {
-        // Not looked at: where its lines are is not known.
-        let none = |outcome| shift::Plan {
-            outcome,
-            times: Vec::new(),
-            lines: Lines::Unsure,
-            unsure: Vec::new(),
-        };
-        self.timing
-            .iter()
-            .map(|f| {
-                let fix = timing_fix(f);
-                let Some(view) = views.iter().find(|v| v.id == fix.track) else {
-                    return none(Outcome::NotFound);
-                };
-                let on_track = self
-                    .timing
-                    .iter()
-                    .filter(|g| timing_fix(g).track == fix.track);
-                if on_track.count() > 1 {
-                    return none(Outcome::ByHand("two timing fixes on one track".into()));
-                }
-                match grid {
-                    Ok(grid) => shift::plan(fix, view, grid),
-                    // Where its lines are needs no grid where they are as the scan found them.
-                    Err(why) => shift::Plan {
-                        lines: shift::lines_without_grid(fix, view),
-                        ..none(Outcome::ByHand(why.clone()))
-                    },
-                }
-            })
-            .collect()
-    }
-
+impl Job<'_> {
     /// What the mode does with a file that has fixes to make; whether it was remuxed.
-    fn act(&self, o: &Original, fixed: &[Fixed], out: &mut impl Write) -> Result<bool, String> {
+    fn act(
+        &self,
+        o: &Source,
+        fixed: &[Fixed],
+        layout_stamp: Option<SourceStamp>,
+        out: &mut impl Write,
+    ) -> Result<bool, String> {
         match self.mode {
             // What apply checks before it writes, for the apply that keeps a backup: --dry-run does
             // not go with --no-backup, and the screen's apply always keeps one.
-            Mode::DryRun => self.preflight(true).map(|()| false),
+            Mode::DryRun => {
+                self.preflight(true)?;
+                o.check_stamp(self.path, layout_stamp)?;
+                Ok(false)
+            }
             Mode::TracksOnly(dir) => {
-                // The files are what was asked for, and stay. Until the last is written a signal
-                // removes those written, as a failure does.
-                let Written { files, removing } = self.write_tracks(dir, o, fixed)?;
-                drop(removing);
-                for f in &files {
-                    for written in std::iter::once(&f.file).chain(&f.tags) {
-                        say(out, &format!("wrote {}", written.display()))?;
+                let guarded = layout_stamp.is_some();
+                let Written { files, removing } = self.write_tracks(dir, o, fixed, guarded)?;
+                let mut report_written = || {
+                    for f in &files {
+                        for written in std::iter::once(&f.file).chain(&f.tags) {
+                            say(out, &format!("wrote {}", written.display()))?;
+                        }
                     }
-                }
+                    Ok::<(), String>(())
+                };
+                let pending = if guarded {
+                    Some(removing)
+                } else {
+                    drop(removing);
+                    report_written()?;
+                    None
+                };
                 // Read as mkvmerge reads them, as `--check` will, where mkvmerge is here to ask;
                 // else each goes as the file has it.
                 let languages = remux::languages(self.mkvmerge, self.path).unwrap_or_default();
+                // Identification opens the source again, so keep the exports tentative until
+                // we know the command still refers to the source they were planned from.
+                if let Some(removing) = pending {
+                    if let Err(e) = o.check_stamp(self.path, layout_stamp) {
+                        remove_written(removing);
+                        return Err(e);
+                    }
+                    drop(removing);
+                    report_written()?;
+                }
                 let args = remux::args(
                     self.path,
-                    o.layout,
+                    &o.layout,
                     &files,
                     &languages,
                     &remux_path(self.path),
@@ -838,8 +1044,10 @@ impl Job<'_> {
                 if !remuxed.exists() {
                     return Err(format!("not built yet: {}", remuxed.display()));
                 }
-                let languages = remux::languages(self.mkvmerge, self.path)?;
-                let diffs = verify(o, &remuxed, fixed, *full, &languages)?;
+                let diffs = remux::languages(self.mkvmerge, self.path)
+                    .and_then(|languages| verify(o, &remuxed, fixed, *full, &languages));
+                o.check_stamp(self.path, layout_stamp)?;
+                let diffs = diffs?;
                 if !diffs.is_empty() {
                     return Err(differs(&remuxed, &diffs));
                 }
@@ -855,7 +1063,7 @@ impl Job<'_> {
             }
             Mode::Apply { backup, full } => {
                 let full = *full || !backup;
-                let kept = self.apply(o, fixed, *backup, full)?;
+                let kept = self.apply(o, fixed, *backup, full, layout_stamp)?;
                 say(
                     out,
                     &format!(
@@ -980,9 +1188,15 @@ impl Job<'_> {
     /// as `<name>.track<ID>.tags.xml` when it has any. Each file is registered with `group` as it
     /// is created, so a signal that ends subcheck removes it until its guard is dropped. A failure
     /// removes what it wrote, a file cut short by it too.
-    fn write_tracks(&self, dir: &Path, o: &Original, fixed: &[Fixed]) -> Result<Written, String> {
+    fn write_tracks(
+        &self,
+        dir: &Path,
+        o: &Source,
+        fixed: &[Fixed],
+        exclusive: bool,
+    ) -> Result<Written, String> {
         let mut removing = Vec::new();
-        match self.write_each(dir, o, fixed, &mut removing) {
+        match self.write_each(dir, o, fixed, exclusive, &mut removing) {
             Ok(files) => Ok(Written { files, removing }),
             Err(e) => {
                 remove_written(removing);
@@ -996,19 +1210,21 @@ impl Job<'_> {
     fn write_each(
         &self,
         dir: &Path,
-        o: &Original,
+        o: &Source,
         fixed: &[Fixed],
+        exclusive: bool,
         written: &mut Vec<(PathBuf, group::Removing)>,
     ) -> Result<Vec<Replacement>, String> {
         fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        let tags = tags_data(o.r, o.layout)?;
+        let tags = tags_data(&o.r, &o.layout)?;
         // A file is ours to remove once it is created (a write cut short leaves part of it); one
         // that could not even be created is someone else's, and is not registered.
         let mut write = |path: PathBuf, bytes: &[u8], preservation_only: bool| {
             let fail = |e: io::Error| format!("writing {}: {e}", path.display());
             let mut created = None;
             let guard = group::create_removing(&path, |p| {
-                created = Some(if preservation_only {
+                // Guarded exports may still be rolled back after identification.
+                created = Some(if exclusive || preservation_only {
                     fs::File::create_new(p)?
                 } else {
                     fs::File::create(p)?
@@ -1095,12 +1311,14 @@ impl Job<'_> {
     /// Remux beside the original, check it, and swap it in. The backup's path when one is kept.
     fn apply(
         &self,
-        o: &Original,
+        o: &Source,
         fixed: &[Fixed],
         backup: bool,
         full: bool,
+        mut layout_stamp: Option<SourceStamp>,
     ) -> Result<Option<PathBuf>, String> {
         self.preflight(backup)?;
+        o.check_stamp(self.path, layout_stamp)?;
         let kept = backup_path(self.path);
         let dir = dir_of(self.path);
         let remuxed = remux_path(self.path);
@@ -1118,32 +1336,33 @@ impl Job<'_> {
                 }
             };
         // And the original can be linked as the backup: a refusal (a filesystem without links,
-        // or an original another user owns) says so now, not after the remux. The probe's name
-        // is ours: one left by an interrupted run is removed first.
+        // or an original another user owns) says so now, not after the remux.
         if backup {
             let mut probe = remuxed.as_os_str().to_owned();
             probe.push(".link");
             let probe = PathBuf::from(probe);
-            let _ = fs::remove_file(&probe);
-            let linked = group::create_removing(&probe, |probe| fs::hard_link(self.path, probe))
-                .map(|removing| {
-                    let _ = removing.forget_after(|| fs::remove_file(&probe));
-                });
-            if let Err(e) = linked {
-                let _ = fs::remove_file(&remuxed);
-                return Err(format!(
-                    "cannot keep the original as a backup: {e} (--no-backup swaps without one)"
-                ));
-            }
+            layout_stamp =
+                probe_backup(self.path, &probe, layout_stamp, link_source).inspect_err(|_| {
+                    let _ = fs::remove_file(&remuxed);
+                })?;
         }
         // mkvmerge's reading of the languages goes into the remux and its check: read before the
         // remux, so a file it cannot read is told before many GB are written, not after.
         self.stage(Stage::Remux);
-        let result = remux::languages(self.mkvmerge, self.path)
-            .and_then(|languages| self.remux_and_check(o, fixed, &remuxed, &languages, full))
+        let result = check_layout_source(self.path, layout_stamp)
+            .and_then(|()| remux::languages(self.mkvmerge, self.path))
+            .and_then(|languages| {
+                self.remux_and_check(o, fixed, &remuxed, &languages, full, layout_stamp)
+            })
             .and_then(|()| {
                 self.stage(Stage::Swap);
-                swap(self.path, &remuxed, backup.then_some(kept.as_path()))
+                swap(
+                    self.path,
+                    &remuxed,
+                    backup.then_some(kept.as_path()),
+                    layout_stamp,
+                    link_source,
+                )
             });
         if result.is_err() {
             let _ = fs::remove_file(&remuxed);
@@ -1153,18 +1372,23 @@ impl Job<'_> {
 
     fn remux_and_check(
         &self,
-        o: &Original,
+        o: &Source,
         fixed: &[Fixed],
         remuxed: &Path,
         languages: &Languages,
         full: bool,
+        layout_stamp: Option<SourceStamp>,
     ) -> Result<(), String> {
         let tracks = self.state.join("apply");
-        let Written { files, removing } = self.write_tracks(&tracks, o, fixed)?;
-        let args = remux::args(self.path, o.layout, &files, languages, remuxed);
-        let ran = remux::run(self.mkvmerge, &args);
+        check_layout_source(self.path, layout_stamp)?;
+        let Written { files, removing } = self.write_tracks(&tracks, o, fixed, false)?;
+        let args = remux::args(self.path, &o.layout, &files, languages, remuxed);
+        let ran = o
+            .check_stamp(self.path, layout_stamp)
+            .and_then(|()| remux::run(self.mkvmerge, &args));
         // Each removed before it is forgotten: a signal finds it either way.
         remove_written(removing);
+        o.check_stamp(self.path, layout_stamp)?;
         // To the hook, not stderr: review's screen draws on the terminal.
         if let Some(warnings) = ran? {
             (self.report)(Event::Warned {
@@ -1173,7 +1397,10 @@ impl Job<'_> {
             });
         }
         self.stage(Stage::Check);
-        let diffs = verify(o, remuxed, fixed, full, languages)?;
+        o.check_stamp(self.path, layout_stamp)?;
+        let diffs = verify(o, remuxed, fixed, full, languages);
+        o.check_stamp(self.path, layout_stamp)?;
+        let diffs = diffs?;
         if !diffs.is_empty() {
             return Err(differs(remuxed, &diffs));
         }
@@ -1181,48 +1408,146 @@ impl Job<'_> {
     }
 }
 
+fn probe_backup(
+    file: &Path,
+    probe: &Path,
+    stamp: Option<SourceStamp>,
+    link: impl FnOnce(&Path, &Path, Option<SourceStamp>) -> io::Result<()>,
+) -> Result<Option<SourceStamp>, String> {
+    let backup_error = |e: io::Error| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            format!("backup probe {} exists; left untouched", probe.display())
+        } else {
+            format!(
+                "cannot keep the original as a backup: {}: {e} (--no-backup swaps without one)",
+                probe.display()
+            )
+        }
+    };
+    if let Some(stamp) = stamp {
+        let linked = guarded_backup_link(file, probe, stamp, link, backup_error)?;
+        fs::remove_file(probe)
+            .map_err(|e| format!("removing backup probe {}: {e}", probe.display()))?;
+        let link_delta = -i64::from(stamp.links != linked.links);
+        return linked.after_link_change(file, link_delta).map(Some);
+    }
+
+    // Legacy apply can clear the probe left by an interrupted run.
+    let _ = fs::remove_file(probe);
+    let removing = group::create_removing(probe, |probe| link(file, probe, None)).map_err(|e| {
+        format!("cannot keep the original as a backup: {e} (--no-backup swaps without one)")
+    })?;
+    removing.forget_after(|| {
+        let _ = fs::remove_file(probe);
+    });
+    Ok(None)
+}
+
+fn link_source(file: &Path, link: &Path, stamp: Option<SourceStamp>) -> io::Result<()> {
+    check_layout_source(file, stamp).map_err(io::Error::other)?;
+    fs::hard_link(file, link)
+}
+
+#[derive(PartialEq, Eq)]
+struct BackupEntry {
+    inode: (u64, u64),
+    is_symlink: bool,
+}
+
+impl BackupEntry {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
+            inode: (meta.dev(), meta.ino()),
+            is_symlink: meta.is_symlink(),
+        })
+    }
+
+    fn check(&self, path: &Path) -> Result<(), String> {
+        if Self::read(path).as_ref().ok() != Some(self) {
+            return Err(format!(
+                "{SOURCE_CHANGED}; could not verify ownership of {}; left untouched",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn guarded_backup_link(
+    file: &Path,
+    dest: &Path,
+    stamp: SourceStamp,
+    link: impl FnOnce(&Path, &Path, Option<SourceStamp>) -> io::Result<()>,
+    backup_error: impl Fn(io::Error) -> String,
+) -> Result<SourceStamp, String> {
+    let source = BackupEntry::read(file).map_err(&backup_error)?;
+    // A pathname alone isn't safe to register for signal cleanup. A conflict or interruption
+    // can leave a link behind; removing an occupant that we did not link would lose peer data.
+    link(file, dest, Some(stamp)).map_err(backup_error)?;
+    source.check(dest)?;
+    let result = stamp.linked(file, dest, source.is_symlink);
+    source.check(dest)?;
+    result.map_err(|e| format!("{e}; {} left untouched", dest.display()))
+}
+
 /// Put `remuxed` in `file`'s place with `file`'s permissions, keeping the original at `kept` when
 /// there is one. The original is linked there first and the remux then renamed over it, so `file`
 /// is never missing: a backup needs a filesystem with hard links. One that is there already is never
-/// replaced. A failure leaves `file` as it was.
-fn swap(file: &Path, remuxed: &Path, kept: Option<&Path>) -> Result<(), String> {
+/// replaced. The stamp check is a checkpoint; `rename` does not lock out other writers.
+fn swap(
+    file: &Path,
+    remuxed: &Path,
+    kept: Option<&Path>,
+    stamp: Option<SourceStamp>,
+    link: impl FnOnce(&Path, &Path, Option<SourceStamp>) -> io::Result<()>,
+) -> Result<(), String> {
+    check_layout_source(file, stamp)?;
     let perms = fs::metadata(file).map_err(|e| e.to_string())?.permissions();
     fs::set_permissions(remuxed, perms).map_err(|e| e.to_string())?;
     let swapped = |e| format!("swapping in the remux: {e}");
     let Some(kept) = kept else {
+        check_layout_source(file, stamp)?;
         return fs::rename(remuxed, file).map_err(swapped);
     };
+    let backup_error = |e: io::Error| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            format!(
+                "{} exists: an earlier backup is never overwritten",
+                kept.display()
+            )
+        } else {
+            format!(
+                "keeping the original as {}: {e} (--no-backup swaps without one)",
+                kept.display()
+            )
+        }
+    };
+    if let Some(stamp) = stamp {
+        guarded_backup_link(file, kept, stamp, link, backup_error)?;
+        return fs::rename(remuxed, file)
+            .map_err(|e| format!("{}; {} left untouched", swapped(e), kept.display()));
+    }
+
     // Until the rename, a signal removes the link too: left behind, it would stop every later run
     // as an earlier backup. Linked and registered as one, and renamed (or, failing that, removed)
     // before it is forgotten, with no signal between: after the rename, the link is the only
     // original.
     let unlinking =
-        group::create_removing(kept, |kept| fs::hard_link(file, kept)).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                format!(
-                    "{} exists: an earlier backup is never overwritten",
-                    kept.display()
-                )
-            } else {
-                format!(
-                    "keeping the original as {}: {e} (--no-backup swaps without one)",
-                    kept.display()
-                )
-            }
-        })?;
-    unlinking
-        .forget_after(|| {
-            fs::rename(remuxed, file).inspect_err(|_| {
+        group::create_removing(kept, |kept| link(file, kept, None)).map_err(backup_error)?;
+    unlinking.forget_after(|| {
+        fs::rename(remuxed, file)
+            .inspect_err(|_| {
                 let _ = fs::remove_file(kept);
             })
-        })
-        .map_err(swapped)
+            .map_err(swapped)
+    })
 }
 
 /// `remuxed` against the original, with `fixed` in place of its tracks, and the original's
 /// `languages` as mkvmerge reads them.
 fn verify(
-    o: &Original,
+    o: &Source,
     remuxed: &Path,
     fixed: &[Fixed],
     full: bool,
@@ -1234,17 +1559,22 @@ fn verify(
         .iter()
         .map(|f| (f.track.id, f.patched.as_slice()))
         .collect();
+    let read = o
+        .read
+        .iter()
+        .map(|(&id, blocks)| (id, blocks.as_slice()))
+        .collect();
     verify::compare(
         verify::File {
-            r: o.r,
-            layout: o.layout,
+            r: &o.r,
+            layout: &o.layout,
         },
         verify::File {
             r: &r2,
             layout: &layout2,
         },
         &patched,
-        o.read,
+        &read,
         languages,
         full,
     )
@@ -1542,6 +1872,7 @@ mod tests {
         let typos = [Fix {
             finding: &run.findings[0],
             text: String::new(),
+            layout: None,
         }];
         let timing = [&run.findings[1], &run.findings[2]];
         assert_eq!(
@@ -1655,10 +1986,12 @@ mod tests {
             Fix {
                 finding: &two_tracks,
                 text: "go trough".into(),
+                layout: None,
             },
             Fix {
                 finding: &one_track,
                 text: "go far".into(),
+                layout: None,
             },
         ];
         let plan = patch::Plan {
@@ -1731,7 +2064,7 @@ mod tests {
         std::fs::write(&file, "original").unwrap();
         std::fs::write(&remuxed, "remux").unwrap();
         std::fs::write(&kept, "an earlier backup").unwrap();
-        let err = swap(&file, &remuxed, Some(&kept)).unwrap_err();
+        let err = swap(&file, &remuxed, Some(&kept), None, link_source).unwrap_err();
         assert!(
             err.ends_with("exists: an earlier backup is never overwritten"),
             "{err}"
@@ -1740,10 +2073,99 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "an earlier backup");
         // Without one there, the original is kept and the remux takes its place.
         std::fs::remove_file(&kept).unwrap();
-        swap(&file, &remuxed, Some(&kept)).unwrap();
+        swap(&file, &remuxed, Some(&kept), None, link_source).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "remux");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "original");
         assert!(!remuxed.exists());
+    }
+
+    #[test]
+    fn guarded_backup_keeps_a_peer_replacement_without_swapping() {
+        guarded_backup_preserves_substitution(false);
+    }
+
+    #[test]
+    fn guarded_backup_keeps_a_peer_symlink_to_the_same_source() {
+        guarded_backup_preserves_substitution(true);
+    }
+
+    fn guarded_backup_preserves_substitution(symlink: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        let remuxed = remux_path(&file);
+        let kept = backup_path(&file);
+        fs::write(&file, "original").unwrap();
+        fs::write(&remuxed, "remux").unwrap();
+        let stamp = SourceStamp::read(&file).unwrap();
+        let displaced = dir.path().join("displaced");
+        let err = swap(
+            &file,
+            &remuxed,
+            Some(&kept),
+            Some(stamp),
+            |file, link, stamp| {
+                link_source(file, link, stamp)?;
+                fs::rename(link, &displaced)?;
+                if symlink {
+                    std::os::unix::fs::symlink(file, link)
+                } else {
+                    fs::write(link, "peer backup")
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original", "{err}");
+        assert_eq!(fs::read_to_string(&remuxed).unwrap(), "remux", "{err}");
+        assert!(err.contains("could not verify ownership"), "{err}");
+        if symlink {
+            assert_eq!(
+                fs::read_link(&kept).expect("peer symlink was removed"),
+                file
+            );
+        } else {
+            assert_eq!(
+                fs::read_to_string(&kept).expect("peer backup was removed"),
+                "peer backup"
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_backup_probe_keeps_a_peer_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        let probe = dir.path().join(".a.mkv.subcheck.link");
+        fs::write(&file, "original").unwrap();
+        let stamp = SourceStamp::read(&file).unwrap();
+        let Err(err) = probe_backup(&file, &probe, Some(stamp), |file, link, stamp| {
+            link_source(file, link, stamp)?;
+            fs::rename(link, dir.path().join("displaced"))?;
+            fs::write(link, "peer probe")
+        }) else {
+            panic!("expected the substituted probe to be rejected");
+        };
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original", "{err}");
+        assert!(err.contains("could not verify ownership"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&probe).expect("peer probe was removed"),
+            "peer probe"
+        );
+    }
+
+    #[test]
+    fn guarded_backup_probe_refuses_a_preexisting_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        let probe = dir.path().join(".a.mkv.subcheck.link");
+        fs::write(&file, "original").unwrap();
+        fs::write(&probe, "peer probe").unwrap();
+        let stamp = SourceStamp::read(&file).unwrap();
+        assert!(
+            probe_backup(&file, &probe, Some(stamp), link_source).is_err(),
+            "a guarded probe must not take over its occupied destination"
+        );
+        assert_eq!(fs::read_to_string(&probe).unwrap(), "peer probe");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
     }
 
     #[test]

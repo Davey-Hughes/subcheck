@@ -59,6 +59,13 @@ inline QString told(const subcheck_ffi::Action &action) {
             [](const Action::kEdit &) { return QStringLiteral("Edit"); },
             [&](const Action::kReword &a) { return QStringLiteral("Reword ") + q(a.wording); },
             [](const Action::kCancelEdit &) { return QStringLiteral("CancelEdit"); },
+            [](const Action::kPreviewLineBreak &) { return QStringLiteral("PreviewLineBreak"); },
+            [](const Action::kUseLineBreak &a) {
+                return QStringLiteral("UseLineBreak %1").arg(a.preview);
+            },
+            [](const Action::kCancelLineBreak &a) {
+                return QStringLiteral("CancelLineBreak %1").arg(a.preview);
+            },
             [](const Action::kShowPane &a) {
                 return a.pane == Pane::kFiles ? QStringLiteral("ShowPane Files")
                                               : QStringLiteral("ShowPane Findings");

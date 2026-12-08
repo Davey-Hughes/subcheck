@@ -10,12 +10,12 @@ use super::state_dir_from;
 
 /// The schema this subcheck makes and reads, kept in the database's `user_version`. A later
 /// change is a migration keyed on the number.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// How long a writer waits for another's transaction before it gives up.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Version 1. A nested value is JSON, written by the serde type the rest of subcheck has for it;
+/// A nested value is JSON, written by the serde type the rest of subcheck has for it;
 /// a time is a `jiff::Timestamp` as text. `check`, `before` and `after` are quoted because SQLite
 /// reads them as keywords: `CHECK` starts a constraint, `BEFORE` and `AFTER` belong to triggers.
 ///
@@ -78,7 +78,8 @@ CREATE TABLE decisions (
     finding INTEGER NOT NULL REFERENCES findings(id),
     state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'rejected')),
     edited TEXT,
-    at TEXT NOT NULL
+    at TEXT NOT NULL,
+    ass_layout TEXT
 );
 CREATE INDEX decisions_finding ON decisions(finding);
 CREATE TABLE applied (
@@ -218,27 +219,8 @@ impl Store {
             }
         }
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        match version {
-            0 => {
-                // In one transaction, so a database is either made whole or left as it was: two
-                // subchecks making it at once cannot both make the tables, and the one that
-                // loses finds the other's schema in place.
-                let foreign = Store::make_schema(&mut conn).or_else(|e| {
-                    // The other one made it meanwhile.
-                    let now: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-                    if now == SCHEMA_VERSION {
-                        Ok(false)
-                    } else {
-                        Err(e)
-                    }
-                })?;
-                if foreign {
-                    bail!("not a subcheck database");
-                }
-            }
-            SCHEMA_VERSION => {}
-            v if v > SCHEMA_VERSION => bail!("subcheck.db was made by a later subcheck"),
-            v => bail!("subcheck.db has schema version {v}, which no subcheck made"),
+        if version != SCHEMA_VERSION {
+            Store::make_schema(&mut conn)?;
         }
         Ok(Store {
             conn,
@@ -254,22 +236,22 @@ impl Store {
         })
     }
 
-    /// Make the tables in a file with a `user_version` of 0. `true` when the file has tables
-    /// already and is not subcheck's, which is left as it was. Everything is read inside the
-    /// write lock: a second subcheck that read a 0 before the first committed finds the
-    /// first's schema here, and takes it as made, not as foreign.
-    fn make_schema(conn: &mut Connection) -> rusqlite::Result<bool> {
+    /// Create or migrate the schema under the write lock: concurrent opens may have read
+    /// the same version, but only the first one needs to change it.
+    fn make_schema(conn: &mut Connection) -> anyhow::Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version == SCHEMA_VERSION {
-            return Ok(false);
+        match version {
+            SCHEMA_VERSION => return Ok(()),
+            0 if Store::has_tables(&tx)? => bail!("not a subcheck database"),
+            0 => tx.execute_batch(SCHEMA)?,
+            1 => tx.execute_batch("ALTER TABLE decisions ADD COLUMN ass_layout TEXT")?,
+            v if v > SCHEMA_VERSION => bail!("subcheck.db was made by a later subcheck"),
+            v => bail!("subcheck.db has schema version {v}, which no subcheck made"),
         }
-        if Store::has_tables(&tx)? {
-            return Ok(true);
-        }
-        tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
-        Ok(false)
+        Ok(())
     }
 
     /// Another connection to the same database, for another thread.
@@ -321,7 +303,7 @@ mod tests {
                 })
                 .unwrap()
         };
-        assert_eq!(pragma("user_version"), "1");
+        assert_eq!(pragma("user_version"), SCHEMA_VERSION.to_string());
         assert_eq!(pragma("journal_mode"), "wal");
         assert_eq!(pragma("foreign_keys"), "1");
         assert_eq!(pragma("busy_timeout"), "5000");

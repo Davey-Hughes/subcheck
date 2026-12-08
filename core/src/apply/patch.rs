@@ -6,9 +6,10 @@ use std::ops::Range;
 
 use super::exact::{Early, Unwritable};
 use super::karaoke::{self, Align, Letter, Widths};
+use super::line_break::{self, EventLayout};
 use super::shift::{self, Shifts};
 use crate::blocks::Block;
-use crate::store::{Finding, LineRef, Run, State, TimingFix};
+use crate::store::{AssLayout, AssLayoutEvent, Decision, Finding, LineRef, Run, State, TimingFix};
 use crate::subs::{self, Kind};
 use crate::text::{self, Event, Occurrence};
 
@@ -17,6 +18,12 @@ use crate::text::{self, Event, Occurrence};
 pub struct Fix<'a> {
     pub finding: &'a Finding,
     pub text: String,
+    pub layout: Option<&'a AssLayout>,
+}
+
+pub fn wording(finding: &Finding, decision: Option<&Decision>) -> String {
+    let edited = decision.and_then(|d| d.edited.as_deref());
+    text::collapse(edited.unwrap_or(&finding.suggestion))
 }
 
 /// The run's accepted findings, in run order, each with the reviewer's wording where they reworded
@@ -27,10 +34,11 @@ pub fn fixes(run: &Run) -> Vec<Fix<'_>> {
         .iter()
         .filter(|f| run.state_of(f.id) == State::Accepted && f.timing.is_none())
         .map(|f| {
-            let edited = run.decisions.get(&f.id).and_then(|d| d.edited.as_deref());
+            let decision = run.decisions.get(&f.id);
             Fix {
                 finding: f,
-                text: text::collapse(edited.unwrap_or(&f.suggestion)),
+                text: wording(f, decision),
+                layout: decision.and_then(|d| d.layout.as_ref()),
             }
         })
         .collect()
@@ -235,20 +243,9 @@ struct Context<'a> {
 /// Find the events of each fix among `tracks`, and their new payloads. `karaoke`: re-space
 /// per-letter karaoke rows rather than leave them for a hand fix.
 pub fn plan(tracks: &[Track], fixes: &[Fix], karaoke: bool) -> Plan {
-    let events = tracks
-        .iter()
-        .map(|t| {
-            let events = t
-                .blocks
-                .iter()
-                .map(|b| text::event(t.id, t.kind, b, t.scale, t.default_duration))
-                .collect();
-            (t.id, events)
-        })
-        .collect();
     let mut cx = Context {
         tracks,
-        events,
+        events: track_events(tracks),
         karaoke,
         aligns: HashMap::new(),
         widths: HashMap::new(),
@@ -302,9 +299,28 @@ pub fn plan(tracks: &[Track], fixes: &[Fix], karaoke: bool) -> Plan {
     out
 }
 
+fn track_events(tracks: &[Track]) -> HashMap<usize, Vec<Option<Event>>> {
+    tracks
+        .iter()
+        .map(|t| {
+            let events = t
+                .blocks
+                .iter()
+                .map(|b| text::event(t.id, t.kind, b, t.scale, t.default_duration))
+                .collect();
+            (t.id, events)
+        })
+        .collect()
+}
+
 impl Context<'_> {
     /// What one fix changes: nothing when it is in already.
     fn one(&mut self, fix: &Fix) -> Result<Change, Outcome> {
+        if let Some(layout) = fix.layout {
+            return self
+                .line_break(fix, layout)
+                .map_err(|why| Outcome::ByHand(format!("{why}; make a fresh line-break preview")));
+        }
         let f = fix.finding;
         let mut change = Change::default();
         // Reworded back to the line itself: nothing to change, so nothing to remux.
@@ -323,7 +339,7 @@ impl Context<'_> {
                 return Err(Outcome::ByHand("the fix has markup characters".into()));
             }
             let events = &self.events[&track.id];
-            let here = occurrence(events, track, o, fix)?;
+            let here = occurrence(events, track, o, f).map_err(Outcome::ByHand)?;
             let original: Vec<usize> = here
                 .iter()
                 .filter(|(_, e)| e.text == f.original)
@@ -345,7 +361,7 @@ impl Context<'_> {
                     }
                     return Err(Outcome::NotFound);
                 }
-                writable(track)?;
+                writable(track).map_err(Outcome::ByHand)?;
                 let align = *self
                     .aligns
                     .entry((track.id, f.style.clone()))
@@ -386,7 +402,7 @@ impl Context<'_> {
                 }
                 continue;
             }
-            writable(track)?;
+            writable(track).map_err(Outcome::ByHand)?;
             for i in original {
                 let new = patch_event(track, i, &f.original, &fix.text)?;
                 change
@@ -400,14 +416,39 @@ impl Context<'_> {
         }
         Ok(change)
     }
+
+    fn line_break(&self, fix: &Fix, approved: &AssLayout) -> Result<Change, String> {
+        let slots = layout_slots(self.tracks, &self.events, fix.finding)?;
+        let candidates = layout_candidates(&slots, fix.finding, approved)?;
+        let mut change = Change::default();
+        if candidates.matches(approved, |e| &e.result) {
+            return Ok(change);
+        }
+        if !candidates.matches(approved, |e| &e.source)
+            || infer_layout(&slots, fix.finding, &fix.text)? != *approved
+        {
+            return Err("ASS events no longer match the approved layout".into());
+        }
+
+        for event in &approved.events {
+            let track = event.occurrence.track;
+            let &(block, read_order) = &candidates.0[&(event.occurrence, event.source.as_str())];
+            let payload = [read_order.as_bytes(), event.result.as_bytes()].concat();
+            change
+                .edits
+                .entry(track)
+                .or_default()
+                .changed
+                .insert(block, payload);
+            change.owned.insert((track, block));
+        }
+        Ok(change)
+    }
 }
 
 /// Nothing, where `track` can be written out exactly; else its fixes' outcome, a hand fix.
-fn writable(track: &Track) -> Result<(), Outcome> {
-    match track.writable {
-        Ok(_) => Ok(()),
-        Err(why) => Err(Outcome::ByHand(why.to_string())),
-    }
+fn writable(track: &Track) -> Result<(), String> {
+    track.writable.map(|_| ()).map_err(|why| why.to_string())
 }
 
 /// The events of `track` at occurrence `o`'s time, in its fix's style: the line is among them. In a
@@ -418,9 +459,8 @@ fn occurrence<'e>(
     events: &'e [Option<Event>],
     track: &Track,
     o: &Occurrence,
-    fix: &Fix,
-) -> Result<Vec<(usize, &'e Event)>, Outcome> {
-    let f = fix.finding;
+    f: &Finding,
+) -> Result<Vec<(usize, &'e Event)>, String> {
     let at = |start_ms: i64, end_ms: i64| -> Vec<(usize, &Event)> {
         events
             .iter()
@@ -430,10 +470,7 @@ fn occurrence<'e>(
             .collect()
     };
     let recorded = (o.start_ms, o.end_ms);
-    let unknown = || {
-        let why = "its track's timing fix leaves its time unknown";
-        Err(Outcome::ByHand(why.into()))
-    };
+    let unknown = || Err("its track's timing fix leaves its time unknown".into());
     let (start, end) = match track.timing {
         Timing::Moved(s) => match s.times(o.start_ms, o.end_ms) {
             Ok(times) => times.unwrap_or(recorded),
@@ -444,6 +481,174 @@ fn occurrence<'e>(
         Timing::AsScanned | Timing::Unsure(_) => recorded,
     };
     Ok(at(start, end))
+}
+
+/// Offer one layout only when it describes every original event of this file finding.
+pub fn offer_layout(
+    tracks: &[Track<'_>],
+    finding: &Finding,
+    wording: &str,
+) -> Result<AssLayout, String> {
+    let events = track_events(tracks);
+    let slots = layout_slots(tracks, &events, finding)?;
+    let approval = infer_layout(&slots, finding, wording)?;
+    let candidates = layout_candidates(&slots, finding, &approval)?;
+    if !candidates.matches(&approval, |e| &e.source) {
+        return Err("an ASS occurrence already contains a result lookalike".into());
+    }
+    Ok(approval)
+}
+
+struct LayoutSlot<'a> {
+    at: Occurrence,
+    track: &'a Track<'a>,
+    here: Vec<(usize, &'a Event)>,
+}
+
+fn layout_slots<'a>(
+    tracks: &'a [Track<'a>],
+    events: &'a HashMap<usize, Vec<Option<Event>>>,
+    finding: &Finding,
+) -> Result<Vec<LayoutSlot<'a>>, String> {
+    if finding.timing.is_some() || finding.occurrences.is_empty() {
+        return Err("no ASS text occurrences to approve".into());
+    }
+    let distinct: BTreeSet<_> = finding.occurrences.iter().copied().collect();
+    distinct
+        .into_iter()
+        .map(|at| {
+            let mut same_id = tracks.iter().filter(|t| t.id == at.track);
+            let track = same_id
+                .next()
+                .ok_or("an ASS occurrence's track is missing")?;
+            if track.kind != Kind::Ass || same_id.next().is_some() {
+                return Err("an occurrence does not identify one ASS track".into());
+            }
+            let here = occurrence(&events[&track.id], track, &at, finding)?;
+            Ok(LayoutSlot { at, track, here })
+        })
+        .collect()
+}
+
+fn layout_payload<'a>(track: &'a Track, block: usize) -> Result<&'a str, String> {
+    std::str::from_utf8(subs::c_bytes(&track.blocks[block].payload))
+        .map_err(|_| "an ASS event is not UTF-8".into())
+}
+
+fn infer_layout(
+    slots: &[LayoutSlot],
+    finding: &Finding,
+    wording: &str,
+) -> Result<AssLayout, String> {
+    let mut rows = None;
+    let mut events = Vec::new();
+    let mut sources = BTreeSet::new();
+    let mut results = BTreeSet::new();
+    for slot in slots {
+        writable(slot.track)?;
+        let before = events.len();
+        for &(block, _) in slot.here.iter().filter(|(_, e)| e.text == finding.original) {
+            let payload = layout_payload(slot.track, block)?;
+            let raw = text::raw(Kind::Ass, payload);
+            let at = text::text_field(Kind::Ass, payload).expect("an ASS event has a text field");
+            let raw_start = payload.len() - raw.len();
+            let EventLayout {
+                source_rows,
+                result_rows,
+                patched,
+            } = line_break::infer(&payload[at..], &finding.original, wording)?;
+            let result = format!("{}{patched}", &payload[raw_start..at]);
+            if !sources.insert((slot.at, raw)) || !results.insert((slot.at, result.clone())) {
+                return Err("an ASS occurrence has indistinguishable events".into());
+            }
+            let this_rows = (source_rows, result_rows);
+            match &rows {
+                Some(first) if *first != this_rows => {
+                    return Err("ASS occurrences have different visible rows".into());
+                }
+                Some(_) => {}
+                None => rows = Some(this_rows),
+            }
+            events.push(AssLayoutEvent {
+                occurrence: slot.at,
+                source: raw.into(),
+                result,
+            });
+        }
+        if events.len() == before {
+            return Err("an ASS occurrence no longer reads the original".into());
+        }
+    }
+    let (source_rows, result_rows) = rows.ok_or("no ASS events to approve")?;
+    events.sort_by(|a, b| {
+        (a.occurrence, &a.source, &a.result).cmp(&(b.occurrence, &b.source, &b.result))
+    });
+    Ok(AssLayout {
+        source_rows,
+        result_rows,
+        events,
+    })
+}
+
+/// Candidate payloads keyed by recorded slot and exact bytes, with the current block and ReadOrder.
+struct LayoutCandidates<'a>(BTreeMap<(Occurrence, &'a str), (usize, &'a str)>);
+
+impl LayoutCandidates<'_> {
+    fn matches(&self, approved: &AssLayout, payload: impl Fn(&AssLayoutEvent) -> &str) -> bool {
+        let expected: BTreeSet<_> = approved
+            .events
+            .iter()
+            .map(|e| (e.occurrence, payload(e)))
+            .collect();
+        expected.len() == approved.events.len() && self.0.keys().copied().eq(expected)
+    }
+}
+
+fn layout_candidates<'a>(
+    slots: &[LayoutSlot<'a>],
+    finding: &Finding,
+    approved: &AssLayout,
+) -> Result<LayoutCandidates<'a>, String> {
+    let mut lookalikes: BTreeMap<Occurrence, BTreeSet<String>> = BTreeMap::new();
+    for e in &approved.events {
+        // Layer-through-Text has seven commas before Text, since ReadOrder was left out.
+        let raw = e
+            .result
+            .splitn(8, ',')
+            .nth(7)
+            .ok_or("invalid approved ASS payload")?;
+        lookalikes
+            .entry(e.occurrence)
+            .or_default()
+            .insert(text::cleaned(raw, Kind::Ass).text);
+    }
+    let mut candidates = BTreeMap::new();
+    let mut owned = BTreeSet::new();
+    for slot in slots {
+        let lookalikes = lookalikes
+            .get(&slot.at)
+            .ok_or("an ASS occurrence is missing from the approval")?;
+        let before = candidates.len();
+        for &(block, e) in &slot.here {
+            if e.text != finding.original && !lookalikes.contains(&e.text) {
+                continue;
+            }
+            let payload = layout_payload(slot.track, block)?;
+            let raw = text::raw(Kind::Ass, payload);
+            let read_order = &payload[..payload.len() - raw.len()];
+            if !owned.insert((slot.at.track, block))
+                || candidates
+                    .insert((slot.at, raw), (block, read_order))
+                    .is_some()
+            {
+                return Err("an ASS occurrence has ambiguous events".into());
+            }
+        }
+        if candidates.len() == before {
+            return Err("an approved ASS occurrence is missing".into());
+        }
+    }
+    Ok(LayoutCandidates(candidates))
 }
 
 /// Block `i` of `track` (an ordinary line reading `original`) with the change to `fixed` made in
@@ -825,7 +1030,7 @@ fn respace_row(
 /// Whether an event has three letters or more and half or more of them have override tags of their
 /// own: a sign set along a curve, each letter rotated and spaced for where it sits. A letter added
 /// or removed would move the ones after it out of their places.
-fn per_letter(raw: &str, kind: Kind) -> bool {
+pub(super) fn per_letter(raw: &str, kind: Kind) -> bool {
     if kind == Kind::Srt {
         return false;
     }
@@ -1139,6 +1344,170 @@ mod tests {
         String::from_utf8(p.edits[&track].changed[&block].clone()).unwrap()
     }
 
+    const LAYOUT_SOURCE: &str = r"{\be2}Grape\Nfruit\Nwater";
+    const LAYOUT_RESULT: &str = r"{\be2}Grape-\Nfruit";
+    const LAYOUT_WORDING: &str = "Grapefruit";
+
+    fn layout_fix<'a>(finding: &'a Finding, approved: &'a AssLayout) -> Fix<'a> {
+        Fix {
+            finding,
+            text: LAYOUT_WORDING.into(),
+            layout: Some(approved),
+        }
+    }
+
+    fn needs_layout_preview(p: &Plan) {
+        assert!(
+            matches!(&p.outcomes[..], [(1, Outcome::ByHand(why))]
+            if why.contains("fresh line-break preview")),
+            "{:?}",
+            p.outcomes
+        );
+        assert!(p.edits.is_empty());
+    }
+
+    #[test]
+    fn ass_line_break_checks_every_occurrence() {
+        let mut first = [block(1000, 0, "D", LAYOUT_SOURCE)];
+        first[0].payload[0] = b'8';
+        first[0].payload.extend_from_slice(b"\0pad");
+        let second = [
+            block(1000, 0, "D", r"{\bord3}Grape\Nfruit\Nwater"),
+            block(1000, 1, "D", r"{\bord0}Grape\Nfruit\Nwater"),
+            block(1000, 1, "D", "unrelated sibling"),
+        ];
+        let f = finding(
+            1,
+            "D",
+            "Grape fruit water",
+            &[(0, 1000), (1, 1000), (1, 1000)],
+        );
+        let tracks = [track(0, &first), track(1, &second)];
+        let approved = offer_layout(&tracks, &f, LAYOUT_WORDING).unwrap();
+        assert_eq!(approved.source_rows, ["Grape", "fruit", "water"]);
+        assert_eq!(approved.result_rows, ["Grape-", "fruit"]);
+        assert_eq!(approved.events.len(), 3);
+        let fix = layout_fix(&f, &approved);
+        let p = plan(&tracks, std::slice::from_ref(&fix), false);
+        assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
+        assert_eq!(payload(&p, 0, 0), format!("8,0,D,,0,0,0,,{LAYOUT_RESULT}"));
+        assert_eq!(payload(&p, 1, 0), r"0,0,D,,0,0,0,,{\bord3}Grape-\Nfruit");
+        assert_eq!(payload(&p, 1, 1), r"0,1,D,,0,0,0,,{\bord0}Grape-\Nfruit");
+        assert_eq!(p.edits[&1].changed.len(), 2);
+
+        for changed in [
+            vec![block(1000, 0, "D", r"{\be1}Grape\Nfruit\Nwater")],
+            vec![],
+            vec![first[0].clone(), block(1000, 2, "D", LAYOUT_SOURCE)],
+            vec![block(1000, 0, "D", LAYOUT_RESULT)],
+            vec![first[0].clone(), block(1000, 2, "D", r"Grape-\N\Nfruit")],
+        ] {
+            needs_layout_preview(&plan(
+                &[track(0, &changed), track(1, &second)],
+                std::slice::from_ref(&fix),
+                false,
+            ));
+        }
+        let mut lossy = block(1000, 0, "D", LAYOUT_SOURCE);
+        let override_start = lossy.payload.iter().position(|&b| b == b'{').unwrap();
+        lossy.payload.insert(override_start + 1, 0xff);
+        for unsupported in [
+            vec![block(1000, 0, "D", r"Grape\nfruit\Nwater")],
+            vec![first[0].clone(), first[0].clone()],
+            vec![block(1000, 0, "D", r"Grape\Nfruit\N\Nwater")],
+            vec![first[0].clone(), block(1000, 1, "D", LAYOUT_RESULT)],
+            vec![lossy],
+        ] {
+            assert!(
+                offer_layout(&[track(0, &unsupported), tracks[1]], &f, LAYOUT_WORDING).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn ass_line_break_retry_requires_exact_payloads() {
+        let f = finding(1, "D", "Grape fruit water", &[(0, 1000)]);
+        let source = [block(1000, 0, "D", LAYOUT_SOURCE)];
+        let approved = offer_layout(&[track(0, &source)], &f, LAYOUT_WORDING).unwrap();
+        let run = Run {
+            findings: vec![f],
+            decisions: [(
+                1,
+                Decision {
+                    finding: 1,
+                    state: State::Accepted,
+                    edited: Some("  Grapefruit ".into()),
+                    layout: Some(approved),
+                    at: jiff::Timestamp::UNIX_EPOCH,
+                },
+            )]
+            .into(),
+            ..Run::default()
+        };
+        let fixes = fixes(&run);
+        assert_eq!(fixes[0].text, LAYOUT_WORDING);
+        let mut result = block(1000, 0, "D", LAYOUT_RESULT);
+        result.payload[0] = b'7';
+        let p = plan(&[track(0, &[result.clone()])], &fixes, false);
+        assert_eq!(p.outcomes, [(1, Outcome::AlreadyApplied)]);
+        assert!(p.edits.is_empty());
+        needs_layout_preview(&plan(
+            &[track(0, &[block(1000, 0, "D", r"{\be2}Grape-\N\Nfruit")])],
+            &fixes,
+            false,
+        ));
+        needs_layout_preview(&plan(
+            &[track(0, &[result, source[0].clone()])],
+            &fixes,
+            false,
+        ));
+    }
+
+    #[test]
+    fn ass_line_break_matches_shifted_time() {
+        use crate::store::{Basis, FixStretch};
+        use crate::timing::Video;
+        let video = Video::unjudged(40_000_000, (0..=10).map(|i| i * 2_000_000_000).collect());
+        let grid = super::super::shift::Grid::fit(&video, 1_000_000).unwrap();
+        let shift = TimingFix {
+            track: 0,
+            frame_ns: 40_000_000,
+            stretches: vec![FixStretch {
+                from_ms: None,
+                to_ms: None,
+                frames: 1,
+                first: None,
+                last: None,
+                frame_ms: None,
+            }],
+            unshifted: vec![],
+            basis: Basis::Cuts {
+                times: 2,
+                agreeing: 0,
+                windows: 0,
+            },
+        };
+        let f = finding(1, "D", "Grape fruit water", &[(0, 2040)]);
+        let source = [block(2040, 0, "D", LAYOUT_SOURCE)];
+        let approved = offer_layout(&[track(0, &source)], &f, LAYOUT_WORDING).unwrap();
+        let fix = layout_fix(&f, &approved);
+        let plan_on = |raw| {
+            let blocks = [block(2040, 0, "D", LAYOUT_SOURCE), block(2000, 0, "D", raw)];
+            let t = Track {
+                timing: Timing::Moved(Shifts::new(&shift, grid, Kind::Ass)),
+                ..track(0, &blocks)
+            };
+            plan(&[t], std::slice::from_ref(&fix), false)
+        };
+        let p = plan_on(LAYOUT_SOURCE);
+        assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
+        assert_eq!(p.edits[&0].changed.keys().collect::<Vec<_>>(), [&1]);
+        assert_eq!(payload(&p, 0, 1), format!("0,0,D,,0,0,0,,{LAYOUT_RESULT}"));
+        let p = plan_on(LAYOUT_RESULT);
+        assert_eq!(p.outcomes, [(1, Outcome::AlreadyApplied)]);
+        assert!(p.edits.is_empty());
+    }
+
     #[test]
     fn every_event_of_every_occurrence_is_patched() {
         // A sign on two layers in track 3, and a song line in tracks 2 and 3.
@@ -1154,10 +1523,12 @@ mod tests {
             Fix {
                 finding: &sign,
                 text: "Library".into(),
+                layout: None,
             },
             Fix {
                 finding: &song,
                 text: "We happen to share".into(),
+                layout: None,
             },
         ];
         let p = plan(&[track(2, &full), track(3, &signs)], &fixes, false);
@@ -1181,6 +1552,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "We leave before it rains.".into(),
+            layout: None,
         };
         let p = plan(&[track(0, &blocks)], &[fix], false);
         assert_eq!(p.outcomes, [(1, Outcome::AlreadyApplied)]);
@@ -1216,6 +1588,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "the end".into(),
+            layout: None,
         };
         let plan_on = |blocks: &[Block]| {
             let t = Track {
@@ -1248,6 +1621,7 @@ mod tests {
         let karaoke_fix = Fix {
             finding: &song,
             text: "go through".into(),
+            layout: None,
         };
         let p = plan(&[t], &[karaoke_fix], true);
         let told = RespacedRow {
@@ -1308,6 +1682,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "the end".into(),
+            layout: None,
         };
         let blocks = [block(1160, 0, "D", "teh end")];
         let plan_on = |grid| {
@@ -1336,6 +1711,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "the end".into(),
+            layout: None,
         };
         let p = plan(
             &[track(0, &a), track(1, &b)],
@@ -1349,6 +1725,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "the end".into(),
+            layout: None,
         };
         assert_eq!(
             plan(&[track(0, &a)], &[fix], false).outcomes,
@@ -1380,6 +1757,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: fixed.into(),
+            layout: None,
         };
         plan(tracks, &[fix], karaoke)
     }
@@ -1879,10 +2257,12 @@ mod tests {
             Fix {
                 finding: &f1,
                 text: "go through".into(),
+                layout: None,
             },
             Fix {
                 finding: &f2,
                 text: "so trough".into(),
+                layout: None,
             },
         ];
         let p = plan(&[track(0, &letters)], &fixes, true);
@@ -1979,6 +2359,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "Souven".into(),
+            layout: None,
         };
         assert_eq!(
             plan(&[track(0, &blocks)], &[fix], false).outcomes,
@@ -1998,6 +2379,7 @@ mod tests {
         let fixes = [Fix {
             finding: &f,
             text: "Nighthawk".into(),
+            layout: None,
         }];
         let p = plan(&[track(0, &blocks)], &fixes, false);
         assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
@@ -2022,6 +2404,7 @@ mod tests {
         let fixes = [Fix {
             finding: &f,
             text: "Nighthawk".into(),
+            layout: None,
         }];
         let p = plan(&[track(0, &blocks)], &fixes, false);
         assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
@@ -2034,6 +2417,7 @@ mod tests {
         let fixes = [Fix {
             finding: &f,
             text: "Nighthawk".into(),
+            layout: None,
         }];
         for tag in [
             r"\move(10,50,200,50,0,750)",
@@ -2061,6 +2445,7 @@ mod tests {
         let fixes = [Fix {
             finding: &f,
             text: "Nighthawk".into(),
+            layout: None,
         }];
         for raw in [
             format!(r"{{\p1 }}{SHEARED_SIGN}"),
@@ -2084,6 +2469,7 @@ mod tests {
         let fixes = [Fix {
             finding: &f,
             text: "abXcd".into(),
+            layout: None,
         }];
         for (left, right, inserted) in [
             ("0.001", "0", r"{\fax0.001}X"),
@@ -2154,6 +2540,7 @@ mod tests {
             let fixes = [Fix {
                 finding: &f,
                 text: fixed.into(),
+                layout: None,
             }];
             let p = plan(
                 &[Track {
@@ -2185,6 +2572,7 @@ mod tests {
         let fixes = [Fix {
             finding: &f,
             text: "abXcd".into(),
+            layout: None,
         }];
         let p = plan(&[track(0, &eligible), track(1, &animated)], &fixes, false);
         assert_eq!(
@@ -2203,10 +2591,12 @@ mod tests {
             Fix {
                 finding: &f1,
                 text: "the cat sat on teh mat".into(),
+                layout: None,
             },
             Fix {
                 finding: &f2,
                 text: "teh cat sat on the mat".into(),
+                layout: None,
             },
         ];
         let p = plan(&[track(0, &blocks)], &fixes, false);
@@ -2222,6 +2612,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: r"a\Nb".into(),
+            layout: None,
         };
         assert_eq!(
             plan(&[track(0, &blocks)], &[fix], false).outcomes,
@@ -2243,6 +2634,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "the end".into(),
+            layout: None,
         };
         for why in [FINER, Unwritable::NotUtf8 { track: 1 }] {
             let t = Track {
@@ -2275,10 +2667,12 @@ mod tests {
             Fix {
                 finding: &in_already,
                 text: "the end".into(),
+                layout: None,
             },
             Fix {
                 finding: &gone,
                 text: "the middle".into(),
+                layout: None,
             },
         ];
         assert_eq!(
@@ -2295,6 +2689,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "We happen to share".into(),
+            layout: None,
         };
         let refused = Track {
             writable: Err(FINER),
@@ -2325,6 +2720,7 @@ mod tests {
         let fix = Fix {
             finding: &f,
             text: "the end".into(),
+            layout: None,
         };
         let p = plan(&[track(0, std::slice::from_ref(&b))], &[fix], false);
         assert_eq!(p.edits[&0].changed[&0], b"0,0,D,,0,0,0,,the end");
@@ -2343,6 +2739,7 @@ mod tests {
             finding,
             state,
             edited: edited.map(Into::into),
+            layout: None,
             at: jiff::Timestamp::UNIX_EPOCH,
         };
         run.decisions.insert(1, decide(1, State::Accepted, None));
@@ -2381,6 +2778,7 @@ mod tests {
                 finding: 1,
                 state: State::Accepted,
                 edited: None,
+                layout: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
             },
         );

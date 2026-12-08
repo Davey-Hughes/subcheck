@@ -301,7 +301,24 @@ pub struct Decision {
     pub state: State,
     /// The reviewer's own wording, when it replaces the suggestion.
     pub edited: Option<String>,
+    /// Explicit approval of the ASS changes to these events.
+    pub layout: Option<AssLayout>,
     pub at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssLayout {
+    pub source_rows: Vec<String>,
+    pub result_rows: Vec<String>,
+    pub events: Vec<AssLayoutEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssLayoutEvent {
+    pub occurrence: Occurrence,
+    /// The Layer-through-Text fields, independent of remuxed ReadOrder.
+    pub source: String,
+    pub result: String,
 }
 
 /// A finding's fix, made in its file by `apply` (or found there already).

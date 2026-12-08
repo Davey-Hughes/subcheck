@@ -338,6 +338,7 @@ mod tests {
                 finding: 2,
                 state: State::Accepted,
                 edited: Some("Before it".into()),
+                layout: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
             },
         );

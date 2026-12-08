@@ -103,6 +103,7 @@ QString failed(const Failure &what, const std::string &error) {
 QString statusWords(const Status &status) {
     return std::visit(
         Overloaded{
+            [](const Status::kLineBreak &p) { return text(p.message); },
             [](const Status::kDecided &d) {
                 QString said =
                     QStringLiteral("%1 %2").arg(stateName(d.state), findings(d.findings));

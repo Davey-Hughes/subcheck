@@ -8,6 +8,7 @@ use subcheck_core::text::timestamp_ms;
 /// `status` as the status line says it.
 pub fn words(status: &Status) -> String {
     match status {
+        Status::LineBreak { message } => message.clone(),
         Status::Decided {
             state,
             findings,

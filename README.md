@@ -208,6 +208,12 @@ Episode, Copy Subtitle Line and Show File in Folder; the last asks the file mana
 file, which it does in Finder and in a Linux file manager that answers on the session bus (Plasma's
 does), and otherwise opens the file's folder.
 
+Finding ▸ Keep the line break… (L) previews an ASS layout for one wording finding. Expand a group
+and select one file's finding first. The dialog shows the original and proposed subtitle rows and
+how many events and tracks the layout covers. Use this layout accepts that finding with the
+proposed layout; Esc or Cancel leaves the decision as it was. Undo can reverse the acceptance.
+Apply saved decisions through the CLI as usual.
+
 Edit Wording… (E, the Finding menu or the right-click menu), or a click on the `+ With the fix`
 block, which shows a text cursor under the pointer while it can be reworded, turns its line into a
 field holding the wording, its cursor at the character nearest the click (at the end otherwise); a
@@ -521,6 +527,8 @@ filter, to the next row).
 | `a` `r` | accept or reject (a row: the pending episodes the filter shows, or all it shows when none is pending; an episode decided on its own keeps its decision) |
 | `x` | clear: back to pending (a row: every episode the filter shows) |
 | `e` | reword, then accept |
+| `l` | findings: preview **Keep the line break…** for one file's ASS wording finding (expand grouped rows and select a file first); scroll with ↑/↓, `j`/`k`, or the wheel |
+| `y`, Esc / `n` | in the line-break preview: **Use this layout** (`y`) or **Cancel** (Esc or `n`) |
 | `u` | undo this session's last decision or clear |
 | `f` | filter: all, pending, accepted, rejected |
 | `Tab` | the files, or back to the findings |

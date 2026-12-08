@@ -2,9 +2,8 @@
 //! it, for as long as the share is gone, and no thread stuck there can be ended. So each kind of
 //! check runs on a [`Lane`] of its own, off review's thread, and holds at most one thread however
 //! often it is asked; [`SlowWord`] says when a check has gone too long unanswered. [`Checks`] is
-//! review's three, as the runner hands them their tasks.
+//! review's lanes, as the runner hands them their tasks.
 
-use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -15,10 +14,10 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 
 use super::jobs::panic_text;
-use super::update::{Input, Switch, Task};
+use super::update::{Input, LineBreakReadError, Switch, Task};
 use crate::player::Moment;
 use crate::scan;
-use crate::store::Run;
+use crate::store::{AssLayout, Decision, Finding, Run};
 
 /// How a lane reads a file's size and modification time, `None` when it cannot. On a share that
 /// stops answering this is the call that blocks, so tests put in one that blocks chosen paths.
@@ -34,12 +33,25 @@ pub fn disk_stat() -> Stat {
 /// tests put in one that blocks on a word of theirs.
 pub type ViewOf = Arc<dyn Fn(&Switch) -> anyhow::Result<Run> + Send + Sync>;
 
+/// The selected file's ASS layout, read through a connection of the layout lane's own.
+pub type LineBreakOf = Arc<
+    dyn Fn(&Finding, Option<&Decision>, Option<&AssLayout>) -> Result<AssLayout, LineBreakReadError>
+        + Send
+        + Sync,
+>;
+
+struct LineBreakCheck {
+    id: u64,
+    finding: Finding,
+    decision: Option<Decision>,
+    approval: Option<AssLayout>,
+}
+
 /// How long a check of `o`'s file goes unanswered before review says the share is not answering.
 pub const SLOW_AFTER: Duration = Duration::from_secs(3);
 
-/// Review's three kinds of disk check, each on a [`Lane`] of its own, so that one stuck on a dead
-/// share holds neither review nor the other two: a view's file notes ([`Task::Note`]), `Play`'s
-/// check of its file ([`Task::Stamp`]) and a view switch's read ([`Task::Switch`]). Each answer
+/// Review's disk checks, each on a [`Lane`] of its own, so that one stuck on a dead share holds
+/// neither review nor another check. Each answer
 /// comes as an [`Input`] on the channel review's inputs come in on, as a job's do, and so does a
 /// check that panics, as `Input::Fatal`: its lane would otherwise be left marked running, and
 /// every later check of its kind would wait for good. Dropping this never waits for a lane: a check
@@ -48,17 +60,23 @@ pub struct Checks<T> {
     notes: Lane<(u64, Vec<String>)>,
     stamp: Lane<Moment>,
     switch: Lane<(u64, Switch)>,
+    line_break: Lane<LineBreakCheck>,
     /// Told of each `Play` check as it is asked, by `take`, and as it answers, by the stamp lane.
     slow: Arc<SlowWord>,
-    /// The lanes send `T`s, through the senders their runs hold.
-    sends: PhantomData<fn(T)>,
+    tx: Sender<T>,
 }
 
 impl<T: From<Input> + Send + 'static> Checks<T> {
     /// Lanes that read a file's size and mtime with `stat` and a view with `view_of`, and send
     /// their answers to `tx`; a `Play` check unanswered for `slow_after` is said to be
     /// ([`Input::StillChecking`]).
-    pub fn new(stat: Stat, view_of: ViewOf, slow_after: Duration, tx: Sender<T>) -> Checks<T> {
+    pub fn new(
+        stat: Stat,
+        view_of: ViewOf,
+        line_break_of: LineBreakOf,
+        slow_after: Duration,
+        tx: Sender<T>,
+    ) -> Checks<T> {
         let said = tx.clone();
         let slow = Arc::new(SlowWord::new(slow_after, move |moment| {
             let _ = said.send(Input::StillChecking { moment }.into());
@@ -93,19 +111,45 @@ impl<T: From<Input> + Send + 'static> Checks<T> {
                 let _ = tx.send(stamped.into());
             })
         };
+        let switched_tx = tx.clone();
         let switch = Lane::new("view switch", move |(asked, to): (u64, Switch)| {
             let switched = caught("a view switch", || Input::Switched {
                 asked,
                 result: view_of(&to).map_err(|e| format!("{e:#}")),
             });
-            let _ = tx.send(switched.into());
+            let _ = switched_tx.send(switched.into());
+        });
+        let read_tx = tx.clone();
+        let line_break = Lane::new("ASS line break", move |check: LineBreakCheck| {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                line_break_of(
+                    &check.finding,
+                    check.decision.as_ref(),
+                    check.approval.as_ref(),
+                )
+            }))
+            .unwrap_or_else(|panic| {
+                Err(format!(
+                    "The line-break reader failed: {}",
+                    panic_text(panic.as_ref())
+                )
+                .into())
+            });
+            let _ = read_tx.send(
+                Input::LineBreakRead {
+                    id: check.id,
+                    result,
+                }
+                .into(),
+            );
         });
         Checks {
             notes,
             stamp,
             switch,
+            line_break,
             slow,
-            sends: PhantomData,
+            tx,
         }
     }
 
@@ -120,6 +164,32 @@ impl<T: From<Input> + Send + 'static> Checks<T> {
                 self.stamp.ask(moment);
             }
             Task::Switch { asked, to } => self.switch.ask((asked, to)),
+            Task::ReadLineBreak {
+                id,
+                finding,
+                decision,
+                approval,
+            } => {
+                self.line_break.ask_or_else(
+                    LineBreakCheck {
+                        id,
+                        finding,
+                        decision,
+                        approval,
+                    },
+                    |check| {
+                        let _ = self.tx.send(
+                            Input::LineBreakRead {
+                                id: check.id,
+                                result: Err(LineBreakReadError::Unavailable(
+                                    "Could not start the line-break preview reader".into(),
+                                )),
+                            }
+                            .into(),
+                        );
+                    },
+                );
+            }
             other => return Some(other),
         }
         None
@@ -172,6 +242,10 @@ impl<Q: Send + 'static> Lane<Q> {
     /// it waits, in place of any request still waiting, or starts the lane's thread when none
     /// runs. When no thread can be spawned, it runs here, as it would with no lane.
     pub fn ask(&self, request: Q) {
+        self.ask_or_else(request, |request| (self.run)(request));
+    }
+
+    fn ask_or_else(&self, request: Q, spawn_failed: impl Fn(Q)) {
         {
             let mut slot = lock(&self.slot);
             if slot.running {
@@ -194,7 +268,7 @@ impl<Q: Send + 'static> Lane<Q> {
             Ok(_) => {
                 let _ = hand.send(request);
             }
-            Err(_) => drain(request, &self.slot, &*self.run),
+            Err(_) => drain(request, &self.slot, &spawn_failed),
         }
     }
 }
@@ -544,7 +618,14 @@ mod tests {
         slow_after: Duration,
     ) -> (Checks<Input>, Receiver<Input>) {
         let (tx, rx) = mpsc::channel();
-        (Checks::new(stat, view_of, slow_after, tx), rx)
+        let unused_layout_read =
+            Arc::new(|_: &Finding, _: Option<&Decision>, _: Option<&AssLayout>| {
+                unreachable!("no ASS line-break read was requested")
+            });
+        (
+            Checks::new(stat, view_of, unused_layout_read, slow_after, tx),
+            rx,
+        )
     }
 
     /// A view switch's read that finds a folder's view by its path, and nothing else.
@@ -612,6 +693,82 @@ mod tests {
         let other = Task::ReadBack("/m/E01.mkv".into());
         assert_eq!(checks.take(other.clone()), Some(other));
         assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn ass_line_break_lane_keeps_latest_while_blocked() {
+        let (start, started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let line_break_of: LineBreakOf = Arc::new(move |finding, _, _| {
+            start.send(finding.id).unwrap();
+            if finding.id == 1 {
+                lock(&released).recv_timeout(LIMIT).unwrap();
+            }
+            Err(format!("could not read {}", finding.id).into())
+        });
+        let (tx, rx) = mpsc::channel();
+        let checks = Checks::new(Arc::new(|_| None), folders_only(), line_break_of, LIMIT, tx);
+        let mut review = crate::review::model::tests_support::many(3);
+        for id in 1..=3 {
+            let effects = super::super::update::update(
+                &mut review,
+                Input::Action(super::super::update::Action::PreviewLineBreak),
+                Timestamp::UNIX_EPOCH,
+            );
+            let [super::super::update::Effect::Task(task @ Task::ReadLineBreak { id: actual, .. })] =
+                effects.as_slice()
+            else {
+                panic!("{effects:?}")
+            };
+            assert_eq!(*actual, id);
+            assert_eq!(checks.take(task.clone()), None);
+            if id == 1 {
+                assert_eq!(started.recv_timeout(LIMIT), Ok(1));
+            }
+            if id != 3 {
+                super::super::update::update(
+                    &mut review,
+                    Input::Action(super::super::update::Action::Move(1)),
+                    Timestamp::UNIX_EPOCH,
+                );
+            }
+        }
+        assert_eq!(checks.take(Task::Stamp(moment("/m/E01.mkv"))), None);
+        assert!(matches!(rx.recv_timeout(LIMIT), Ok(Input::Stamped { .. })));
+        assert_eq!(
+            checks.take(Task::Note {
+                view: 1,
+                paths: vec![]
+            }),
+            None
+        );
+        assert!(matches!(rx.recv_timeout(LIMIT), Ok(Input::Noted { .. })));
+        assert_eq!(
+            checks.take(Task::Switch {
+                asked: 1,
+                to: Switch::Folder("/m".into())
+            }),
+            None
+        );
+        assert!(matches!(rx.recv_timeout(LIMIT), Ok(Input::Switched { .. })));
+        release.send(()).unwrap();
+        assert_eq!(started.recv_timeout(LIMIT), Ok(3));
+        for id in [1, 3] {
+            assert_eq!(
+                rx.recv_timeout(LIMIT),
+                Ok(Input::LineBreakRead {
+                    id,
+                    result: Err(format!("could not read {id}").into()),
+                })
+            );
+        }
+        let Checks { line_break, .. } = checks;
+        drop(line_break);
+        assert_eq!(
+            started.recv_timeout(LIMIT),
+            Err(RecvTimeoutError::Disconnected)
+        );
     }
 
     // A check that panics ends review, as a job's panic does, rather than wedge its lane: the lane

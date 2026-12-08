@@ -1,7 +1,7 @@
 # `cmake -D SUBCHECK=<subcheck> -D REPO_ROOT=<repo> -D DIR=<dir> [-D FIXTURE=<name>]
-# [-D COPIES=<n>] [-D CLEAN=1] -P seed.cmake`: a store in DIR holding one run, made by the real
-# `subcheck scan` over core's fixture FIXTURE (typos.mkv unless named) copied into DIR/media, with
-# core's fake LLM. Made afresh each time, so that every test run opens the same run. Two copies or
+# [-D COPIES=<n>] [-D CLEAN=1] [-D REPLY=<reply>] -P seed.cmake`: a store in DIR holding one run,
+# made by the real `subcheck scan` over core's fixture FIXTURE (typos.mkv unless named) copied into
+# DIR/media, with core's fake LLM. Made afresh so every test run opens the same run. Two copies or
 # more are named as a show's episodes, whose like findings group into rows of a member per copy;
 # one copy keeps the fixture's name. CLEAN adds a second run to the store: a copy of typos.mkv in
 # DIR/clean that the fake LLM finds nothing in, so that its folder is a view with no findings.
@@ -39,9 +39,13 @@ else()
         file(COPY_FILE "${fixture}" "${DIR}/media/${show} - E${n}.mkv")
     endforeach()
 endif()
+set(reply_env)
+if(DEFINED REPLY)
+    list(APPEND reply_env "FAKE_LLM_REPLY=${REPLY}")
+endif()
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env "SUBCHECK_DB=${DIR}/subcheck.db" "XDG_STATE_HOME=${DIR}/state"
-            "SUBCHECK_CONFIG=${DIR}/config.toml"
+            "SUBCHECK_CONFIG=${DIR}/config.toml" ${reply_env}
             "${SUBCHECK}" scan --no-tui --llm-cmd "'${REPO_ROOT}/core/tests/fake-llm.sh'"
             "${DIR}/media"
     COMMAND_ERROR_IS_FATAL ANY)

@@ -1766,6 +1766,200 @@ private slots:
         QTest::failOnWarning(QRegularExpression(QStringLiteral("^QUnifiedTimer::")));
     }
 
+    void assLineBreakShowsRowsAndConfirmsOnlyOneFinding() {
+        if (!qEnvironmentVariableIsSet("SUBCHECK_TEST_ASS_LINE_BREAK")) {
+            QSKIP("requires the dedicated ASS line-break seed");
+        }
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 1);
+        const auto *group = w.bridge.findings()->at(0);
+        QCOMPARE(group->total, 2);
+        QCOMPARE(QString::fromStdString(group->original), "Grape fruit water");
+        QVERIFY(QDir(QString::fromStdString(media())).exists("ass-line-break - E01.mkv"));
+
+        QObject *action = w.find("keepLineBreak");
+        QVERIFY2(action, "Finding menu has no Keep the line break action");
+        QVERIFY(!action->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_L);
+        QVERIFY(!w.bridge.sent.contains("PreviewLineBreak"));
+
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 3);
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTRY_VERIFY(action->property("enabled").toBool());
+
+        QObject *dialog = w.find("lineBreakDialog");
+        QVERIFY(dialog);
+        const auto opened = [dialog] { return dialog->property("opened").toBool(); };
+        const auto previewId = [&w] { return w.bridge.property("lineBreakPreviewId").toString(); };
+        QTest::keyClick(w.window, Qt::Key_L);
+        QTRY_VERIFY(opened());
+        QVERIFY(!previewId().isEmpty());
+        const QStringList sourceRows{"Grape", "fruit", "water"};
+        const QStringList resultRows{"Grape-", "fruit"};
+        QCOMPARE(w.bridge.property("lineBreakSourceRows").toStringList(), sourceRows);
+        QCOMPARE(w.bridge.property("lineBreakResultRows").toStringList(), resultRows);
+        const auto drawnRows = [](QQuickItem *section) {
+            QStringList rows;
+            for (QQuickItem *row : section->childItems()) {
+                if (row->objectName() == "lineBreakRow") {
+                    rows << Shown::text(row, "lineBreakRowText");
+                }
+            }
+            return rows;
+        };
+        auto *source = qobject_cast<QQuickItem *>(w.find("lineBreakSource"));
+        auto *result = qobject_cast<QQuickItem *>(w.find("lineBreakResult"));
+        QVERIFY(source && result);
+        QCOMPARE(Shown::text(source, "lineBreakHeading"), "Original");
+        QCOMPARE(Shown::text(result, "lineBreakHeading"), "Keep the line break");
+        QCOMPARE(drawnRows(source), sourceRows);
+        QCOMPARE(drawnRows(result), resultRows);
+        QObject *coverage = w.find("lineBreakCoverage");
+        QVERIFY(coverage);
+        QCOMPARE(coverage->property("text").toString(), "28 events across 2 tracks");
+        auto *use = qobject_cast<QQuickItem *>(w.find("useLineBreak"));
+        auto *cancel = qobject_cast<QQuickItem *>(w.find("cancelLineBreak"));
+        QVERIFY(use && cancel);
+        QCOMPARE(use->property("text").toString(), "Use this layout");
+        QCOMPARE(cancel->property("text").toString(), "Cancel");
+
+        const QString escaped = previewId();
+        QTRY_VERIFY(cancel->hasActiveFocus());
+        QTest::keyClick(cancel->window(), Qt::Key_Tab);
+        QTRY_VERIFY(use->hasActiveFocus());
+        QTest::keyClick(cancel->window(), Qt::Key_A);
+        QVERIFY(opened());
+        QVERIFY(!w.bridge.sent.contains("Accept"));
+        QTest::keyClick(cancel->window(), Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(previewId().isEmpty());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(w.item("findings")->hasActiveFocus());
+        QVERIFY(w.bridge.sent.contains("CancelLineBreak " + escaped));
+        QCOMPARE(w.decision(1), "To review");
+        QCOMPARE(w.decision(2), "To review");
+
+        w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
+        QTest::keyClick(w.window, Qt::Key_L);
+        QTRY_VERIFY(opened());
+        const QString cancelled = previewId();
+        w.click(cancel);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(previewId().isEmpty());
+        QVERIFY(w.bridge.sent.contains("CancelLineBreak " + cancelled));
+        QCOMPARE(w.decision(1), "To review");
+        QCOMPARE(w.decision(2), "To review");
+
+        QTest::keyClick(w.window, Qt::Key_L);
+        QTRY_VERIFY(opened());
+        const QString withdrawn = previewId();
+        w.bridge.select(2);
+        QTRY_COMPARE(w.bridge.selected(), 2);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY(previewId().isEmpty());
+        QVERIFY(!w.bridge.sent.contains("CancelLineBreak " + withdrawn));
+        QVERIFY(!w.bridge.sent.contains("UseLineBreak " + withdrawn));
+        QCOMPARE(w.decision(1), "To review");
+        QCOMPARE(w.decision(2), "To review");
+
+        QTest::keyClick(w.window, Qt::Key_L);
+        QTRY_VERIFY(opened());
+        const QString confirmed = previewId();
+        QVERIFY(confirmed != withdrawn);
+        w.click(use);
+        QTRY_COMPARE(w.decision(2), "Accepted");
+        QCOMPARE(w.decision(1), "To review");
+        QVERIFY(w.bridge.sent.contains("UseLineBreak " + confirmed));
+        QVERIFY(!w.bridge.sent.contains("CancelLineBreak " + confirmed));
+
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(1), "To review");
+        QTRY_COMPARE(w.decision(2), "To review");
+    }
+
+    void assLineBreakWaitsOutAQuietEpisodeClick() {
+        if (!qEnvironmentVariableIsSet("SUBCHECK_TEST_ASS_LINE_BREAK")) {
+            QSKIP("requires the dedicated ASS line-break seed");
+        }
+        using namespace subcheck_ffi;
+        std::optional<Summary> last;
+        Shown w({clean(), media()});
+        connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge, [&last](const Event &event) {
+            if (const auto *change = std::get_if<Event::kChanged>(&event.get_variant())) {
+                last = change->summary;
+            }
+        });
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.item("episode0") && w.item("episode1"));
+        QCOMPARE(w.bridge.episodes()
+                     ->data(w.bridge.episodes()->index(0, 0), EpisodesModel::PathRole)
+                     .toString(),
+                 noFindingsFile());
+        w.click(w.item("episode1"));
+        QTRY_COMPARE(w.bridge.episodeName(), "E01");
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 3);
+        QTest::keyClick(w.window, Qt::Key_J);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTRY_VERIFY(last && last->selected == 1 && last->file_selected &&
+                    last->can_preview_line_break);
+        QCOMPARE(QString::fromStdString(w.bridge.findings()->at(1)->original), "Grape fruit water");
+        QObject *dialog = w.find("lineBreakDialog");
+        QVERIFY(dialog);
+        QSignalSpy shown(dialog, SIGNAL(aboutToShow()));
+        QVERIFY(shown.isValid());
+        w.bridge.holding = true;
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_L);
+        w.click(w.item("episode0"));
+        QTest::keyClick(w.window, Qt::Key_L);
+        QCOMPARE(w.since(from),
+                 (QStringList{"PreviewLineBreak", "SelectFile " + noFindingsFile()}));
+
+        const Summary finding = *last;
+        Summary reply = finding;
+        ++reply.answered;
+        reply.line_break_preview =
+            LineBreakPreview{42, {"Grape", "fruit", "water"}, {"Grape-", "fruit"}, 28, 2};
+        const auto deliver = [&w](Summary summary, std::optional<FileLogs> logs = std::nullopt) {
+            emit w.bridge.eventArrived(
+                Event(Event::kChanged{.rows = std::nullopt,
+                                      .summary = summary,
+                                      .detail = std::nullopt,
+                                      .files = std::nullopt,
+                                      .logs = logs ? std::optional{LogsNow{*logs}} : std::nullopt,
+                                      .folders = std::nullopt}));
+            QCoreApplication::sendPostedEvents(&w.bridge, QEvent::MetaCall);
+        };
+        deliver(reply);
+        QVERIFY(!w.bridge.showingEpisode());
+        QCOMPARE(shown.count(), 0);
+
+        ++reply.answered;
+        reply.file_selected = 0;
+        deliver(reply, FileLogs{{"No findings"}, {}});
+        QVERIFY(w.bridge.showingEpisode());
+        QCOMPARE(w.bridge.selected(), 1);
+        QCOMPARE(shown.count(), 0);
+        QVERIFY(!w.bridge.canPreviewLineBreak());
+        w.bridge.useLineBreak("42");
+
+        reply.line_break_preview.reset();
+        deliver(reply);
+        w.bridge.select(1);
+        ++reply.answered;
+        deliver(reply);
+        QVERIFY(!w.bridge.showingEpisode());
+        QVERIFY(w.bridge.canPreviewLineBreak());
+        QCOMPARE(shown.count(), 0);
+        QCOMPARE(w.since(from), (QStringList{"PreviewLineBreak", "SelectFile " + noFindingsFile(),
+                                             selecting(w, 1)}));
+        QCOMPARE(w.decision(1), "To review");
+    }
+
     void theKeysAndAClickDriveReview() {
         Shown w({media()});
         QSignalSpy finished(&w.bridge, &SessionBridge::finished);
@@ -2135,10 +2329,10 @@ private slots:
         QCOMPARE(w.since(from), QStringList());
         QTRY_VERIFY(w.item("findField")->hasActiveFocus());
 
-        // What each menu holds: the items above, and only those.
+        // The line-break item has its own seeded case.
         const std::vector<std::pair<const char *, int>> counts = {
             {"&File", 4}, {"&Edit", 4},     {"&View", 8}, {"&Show", 4},
-            {"&Rows", 3}, {"F&inding", 10}, {"Vi&deo", 9}};
+            {"&Rows", 3}, {"F&inding", 11}, {"Vi&deo", 9}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
             QVERIFY2(each, title);

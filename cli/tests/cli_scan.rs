@@ -1147,7 +1147,10 @@ fn a_relative_subcheck_db_is_refused_and_a_later_ones_database_named() {
         "subcheck: SUBCHECK_DB must be an absolute path\n"
     );
     drop(env.store());
-    env.sql("PRAGMA user_version = 2");
+    env.sql(&format!(
+        "PRAGMA user_version = {}",
+        store::SCHEMA_VERSION + 1
+    ));
     let out = env.subcheck(&["list"], &[]);
     assert_eq!(
         stderr(&out),

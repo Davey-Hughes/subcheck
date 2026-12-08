@@ -11,7 +11,10 @@ use rusqlite::{ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavi
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::view::{FINDING_COLUMNS, finding};
+use super::view::{
+    FINDING_COLUMNS, LAYOUT_VERSION, LayoutRecord, decision as decision_row, finding,
+    layout_replacements,
+};
 use super::{
     Applied, CarryKey, Check, CheckedWith, Decision, Finding, LlmCall, RunHeader, State, Store,
     TrackRecord,
@@ -235,9 +238,10 @@ pub enum Decided {
     /// Its finding's check was replaced since: written instead on these findings of the file's
     /// current check of that kind, of the same [`CarryKey`].
     Followed(Vec<u64>),
-    /// Its finding's check was replaced, and the current one has no finding of its key: not
-    /// written.
+    /// Its finding's check was replaced, and the decision could not follow it: not written.
     Gone,
+    /// A guarded write found a different current decision: nothing in the batch was written.
+    Changed,
 }
 
 impl Store {
@@ -291,7 +295,7 @@ impl Store {
                 saved.findings.push(Finding { id: finding, ..f });
             }
             if let Some(old) = old {
-                saved.carried.extend(carry(&tx, old, id)?);
+                saved.carried.extend(carry(&tx, a.path, old, id)?);
             }
         }
         tx.commit()?;
@@ -319,38 +323,128 @@ impl Store {
     /// one: an undo, or a `Clear`, is a row too. A decision on a finding whose check another scan
     /// has replaced since review read it follows the finding: it goes on the findings of the same
     /// [`CarryKey`] in the file's current check of that kind, however many checks came between,
-    /// and on none when there are none. Returns what became of each, in order.
+    /// and on none when there are none. A layout approval cannot follow: its payloads belong to
+    /// the reviewed finding. Returns what became of each, in order.
     pub fn decide(&mut self, decisions: &[Decision]) -> rusqlite::Result<Vec<Decided>> {
+        self.write_decisions(decisions, false)
+    }
+
+    /// A row's inferred decision applies only to the still-current finding it was inferred for,
+    /// and only if it has no decision. Uncontested siblings still inherit.
+    pub(crate) fn inherit(&mut self, decisions: &[Decision]) -> rusqlite::Result<Vec<Decided>> {
+        let tx = self.write()?;
+        let outcomes = {
+            let mut eligible = tx.prepare_cached(
+                r#"SELECT EXISTS (SELECT 1 FROM decisions WHERE finding = f.id)
+                   FROM findings f JOIN checks c ON c.id = f."check"
+                   WHERE f.id = ?1 AND c.replaced_by IS NULL"#,
+            )?;
+            decisions
+                .iter()
+                .map(
+                    |d| match eligible.query_row([d.finding], |r| r.get(0)).optional()? {
+                        None => Ok(Decided::Gone),
+                        Some(true) => Ok(Decided::Changed),
+                        Some(false) => {
+                            insert_decision(&tx, d)?;
+                            Ok(Decided::Written)
+                        }
+                    },
+                )
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
+    /// Undo a layout-free step. An approval another review saved takes precedence over this
+    /// history, even where the step follows a replacement finding.
+    pub(crate) fn undo_without_layout(
+        &mut self,
+        decisions: &[Decision],
+    ) -> rusqlite::Result<Vec<Decided>> {
+        self.write_decisions(decisions, true)
+    }
+
+    fn write_decisions(
+        &mut self,
+        decisions: &[Decision],
+        protect_layout: bool,
+    ) -> rusqlite::Result<Vec<Decided>> {
         let tx = self.write()?;
         let mut outcomes = Vec::new();
         for d in decisions {
             let outcome = match replaced(&tx, d.finding)? {
-                None => {
-                    insert_decision(&tx, d)?;
-                    Decided::Written
-                }
-                Some(f) => {
-                    let ids = current_of_key(&tx, &f)?;
-                    for &id in &ids {
-                        insert_decision(
-                            &tx,
-                            &Decision {
-                                finding: id,
-                                ..d.clone()
-                            },
-                        )?;
-                    }
-                    if ids.is_empty() {
-                        Decided::Gone
-                    } else {
-                        Decided::Followed(ids)
-                    }
-                }
+                None => Decided::Written,
+                Some(_) if d.layout.is_some() => Decided::Gone,
+                Some(f) => match current_of_key(&tx, &f)? {
+                    ids if ids.is_empty() => Decided::Gone,
+                    ids => Decided::Followed(ids),
+                },
             };
+            let targets = match &outcome {
+                Decided::Written => std::slice::from_ref(&d.finding),
+                Decided::Followed(ids) => ids,
+                Decided::Gone | Decided::Changed => &[],
+            };
+            for &id in targets {
+                if protect_layout && current_has_layout(&tx, id)? {
+                    // Dropping the transaction also rolls back any earlier member of this Undo.
+                    return Ok(vec![Decided::Changed; decisions.len()]);
+                }
+                if id == d.finding {
+                    insert_decision(&tx, d)?;
+                } else {
+                    insert_decision(
+                        &tx,
+                        &Decision {
+                            finding: id,
+                            ..d.clone()
+                        },
+                    )?;
+                }
+            }
             outcomes.push(outcome);
         }
         tx.commit()?;
         Ok(outcomes)
+    }
+
+    /// Confirm a layout or undo a step involving one. Every finding must still be current and
+    /// every decision must equal the one the reviewer saw, including a missing decision.
+    pub fn decide_layout(
+        &mut self,
+        writes: &[(Decision, Option<Decision>)],
+    ) -> rusqlite::Result<Decided> {
+        let tx = self.write()?;
+        {
+            let mut current_finding = tx.prepare_cached(
+                r#"SELECT EXISTS (SELECT 1 FROM findings f JOIN checks c ON c.id = f."check"
+                                  WHERE f.id = ?1 AND c.replaced_by IS NULL)"#,
+            )?;
+            for (d, _) in writes {
+                if !current_finding.query_row([d.finding], |r| r.get::<_, bool>(0))? {
+                    return Ok(Decided::Gone);
+                }
+            }
+            let mut latest = tx.prepare_cached(
+                "SELECT finding, state, edited, at, ass_layout FROM decisions
+                 WHERE finding = ?1 ORDER BY id DESC LIMIT 1",
+            )?;
+            for (d, expected) in writes {
+                let current = latest
+                    .query_row([d.finding], |r| decision_row(r, 0))
+                    .optional()?;
+                if current.as_ref() != expected.as_ref() {
+                    return Ok(Decided::Changed);
+                }
+            }
+        }
+        for (d, _) in writes {
+            insert_decision(&tx, d)?;
+        }
+        tx.commit()?;
+        Ok(Decided::Written)
     }
 
     /// Fixes apply made in their files, or found there; and for a file it swapped a remux in for
@@ -484,25 +578,20 @@ pub(super) fn insert_finding(tx: &Transaction, check: i64, f: &Finding) -> rusql
 
 /// Carry decisions over from check `old` to check `new`, which replaced it: each finding of `new`
 /// takes the current decision of `old`'s finding of the same [`CarryKey`], with its wording and
-/// time. Never over a decision the finding has; a cleared one (pending) is none to carry; of two
-/// that match, the one decided last. Returns the decisions carried.
-pub(super) fn carry(tx: &Transaction, old: i64, new: i64) -> rusqlite::Result<Vec<Decision>> {
+/// time. Never over a decision the finding has, or onto a replacement of an approved layout.
+/// Of the ordinary, non-pending decisions that match, use the one decided last.
+fn carry(tx: &Transaction, path: &str, old: i64, new: i64) -> rusqlite::Result<Vec<Decision>> {
     // `old`'s findings decided, each by its latest decision, and of one key the one decided last:
     // decisions are numbered as they are made.
     let mut decided: HashMap<CarryKey, (i64, Decision)> = HashMap::new();
     let mut stmt = tx.prepare_cached(&format!(
-        r#"SELECT {FINDING_COLUMNS}, d.id, d.state, d.edited, d.at
+        r#"SELECT {FINDING_COLUMNS}, d.id, d.finding, d.state, d.edited, d.at, d.ass_layout
            FROM findings f
            JOIN decisions d ON d.id = (SELECT MAX(id) FROM decisions WHERE finding = f.id)
-           WHERE f."check" = ?1 AND d.state != 'pending'"#
+           WHERE f."check" = ?1 AND d.state != 'pending' AND d.ass_layout IS NULL"#
     ))?;
     let rows = stmt.query_map([old], |r| {
-        let decision = Decision {
-            finding: 0,
-            state: state_of(r, 12)?,
-            edited: r.get(13)?,
-            at: time(r, 14)?,
-        };
+        let decision = decision_row(r, 12)?;
         Ok((finding(r)?, r.get::<_, i64>(11)?, decision))
     })?;
     for row in rows {
@@ -525,8 +614,10 @@ pub(super) fn carry(tx: &Transaction, old: i64, new: i64) -> rusqlite::Result<Ve
     let undecided = stmt
         .query_map([new], finding)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let protected = layout_replacements(tx, path)?;
     let carried: Vec<Decision> = undecided
         .iter()
+        .filter(|n| !protected.contains(&n.id))
         .filter_map(|n| {
             let (_, d) = decided.get(&n.carry_key())?;
             Some(Decision {
@@ -570,14 +661,36 @@ fn current_of_key(tx: &Transaction, f: &Finding) -> rusqlite::Result<Vec<u64>> {
     Ok(ids)
 }
 
+fn current_has_layout(tx: &Transaction, id: u64) -> rusqlite::Result<bool> {
+    Ok(tx.prepare_cached(
+        "SELECT ass_layout IS NOT NULL FROM decisions WHERE finding = ?1 ORDER BY id DESC LIMIT 1",
+    )?
+    .query_row([id], |row| row.get(0))
+    .optional()?
+    .unwrap_or(false))
+}
+
 pub(super) fn insert_decision(tx: &Transaction, d: &Decision) -> rusqlite::Result<()> {
-    tx.prepare_cached("INSERT INTO decisions(finding, state, edited, at) VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![
-            d.finding,
-            state_text(d.state),
-            d.edited,
-            d.at.to_string()
-        ])?;
+    let layout = d
+        .layout
+        .as_ref()
+        .map(|layout| {
+            json(&LayoutRecord {
+                version: LAYOUT_VERSION,
+                layout,
+            })
+        })
+        .transpose()?;
+    tx.prepare_cached(
+        "INSERT INTO decisions(finding, state, edited, at, ass_layout) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        d.finding,
+        state_text(d.state),
+        d.edited,
+        d.at.to_string(),
+        layout
+    ])?;
     Ok(())
 }
 
@@ -818,6 +931,7 @@ pub(super) mod tests {
             finding,
             state,
             edited: edited.map(Into::into),
+            layout: None,
             at: at("2026-10-17T11:00:00Z"),
         }
     }
@@ -848,6 +962,182 @@ pub(super) mod tests {
     }
 
     const A: &str = "/m/Show/E01.mkv";
+
+    fn save_layout_findings(store: &mut Store, originals: &[&str]) -> Saved {
+        let scan = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[A.into()])
+            .unwrap();
+        store
+            .save(
+                &attempt(scan.id, A, &[], "2026-10-17T10:01:00Z"),
+                vec![Made {
+                    with: llm(),
+                    lines: originals.len(),
+                    findings: originals.iter().map(|o| typo(A, o, "Grapefruit")).collect(),
+                }],
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn ass_line_break_migrates_v1_on_concurrent_opens() {
+        let (_dir, mut store) = store();
+        let id = save_layout_findings(&mut store, &["Grape fruit water"]).findings[0].id;
+        let old = decision(id, State::Accepted, Some("Grapefruit"));
+        store.decide(std::slice::from_ref(&old)).unwrap();
+        let path = store.path().to_path_buf();
+        store
+            .conn
+            .execute_batch("ALTER TABLE decisions DROP COLUMN ass_layout")
+            .unwrap();
+        store.conn.pragma_update(None, "user_version", 1).unwrap();
+        drop(store);
+        let ready = std::sync::Barrier::new(2);
+        let (mut store, other) = std::thread::scope(|scope| {
+            let open = || {
+                ready.wait();
+                Store::open_at(&path).unwrap()
+            };
+            let other = scope.spawn(open);
+            (open(), other.join().unwrap())
+        });
+        assert_eq!(other.file_view(A).unwrap().decisions[&id], old);
+        assert_eq!(store.file_view(A).unwrap().decisions[&id], old);
+        let approval = layout_decision(id);
+        assert_eq!(
+            store
+                .decide_layout(&[(approval.clone(), Some(old))])
+                .unwrap(),
+            Decided::Written
+        );
+        assert_eq!(
+            store.reopen().unwrap().file_view(A).unwrap().decisions[&id],
+            approval,
+        );
+    }
+
+    #[test]
+    fn ass_line_break_refuses_corrupt_approval() {
+        let (_dir, mut store) = store();
+        let id = save_layout_findings(&mut store, &["Grape fruit water"]).findings[0].id;
+        store
+            .decide(&[decision(id, State::Accepted, None)])
+            .unwrap();
+        for malformed in [
+            "corrupt",
+            "null",
+            r#"{"version":2,"source_rows":[],"result_rows":[],"events":[]}"#,
+        ] {
+            store
+                .conn
+                .execute("UPDATE decisions SET ass_layout = ?1", [malformed])
+                .unwrap();
+            assert!(store.file_view(A).is_err(), "{malformed}");
+        }
+    }
+
+    fn layout_decision(id: u64) -> Decision {
+        use crate::store::{AssLayout, AssLayoutEvent};
+        Decision {
+            layout: Some(AssLayout {
+                source_rows: vec!["Grape".into(), "fruit".into(), "water".into()],
+                result_rows: vec!["Grape-".into(), "fruit".into()],
+                events: vec![AssLayoutEvent {
+                    occurrence: typo(A, "Grape fruit water", "Grapefruit").occurrences[0],
+                    source: r"0,Dialogue,,0,0,0,,Grape\Nfruit\Nwater".into(),
+                    result: r"0,Dialogue,,0,0,0,,Grape-\Nfruit".into(),
+                }],
+            }),
+            ..decision(id, State::Accepted, Some("Grapefruit"))
+        }
+    }
+
+    #[test]
+    fn ass_line_break_never_carries_or_follows_approval() {
+        let (_dir, mut store) = store();
+        let original = "Grape fruit water";
+        let first = save_layout_findings(&mut store, &[original, original]);
+        let (older, latest) = (first.findings[0].id, first.findings[1].id);
+        assert_eq!(first.findings[0].carry_key(), first.findings[1].carry_key());
+        store
+            .decide(&[decision(older, State::Accepted, Some("Older"))])
+            .unwrap();
+        let approval = layout_decision(latest);
+        assert_eq!(
+            store.decide_layout(&[(approval.clone(), None)]).unwrap(),
+            Decided::Written
+        );
+        let replacement = save_layout_findings(&mut store, &[original, "Other"]);
+        let other = replacement.findings[1].id;
+        assert_eq!(replacement.carried, []);
+        assert_eq!(
+            store
+                .file_view(A)
+                .unwrap()
+                .state_of(replacement.findings[0].id),
+            State::Pending
+        );
+
+        assert_eq!(
+            store.decide(std::slice::from_ref(&approval)).unwrap(),
+            [Decided::Gone]
+        );
+        assert_eq!(
+            store
+                .decide_layout(&[
+                    (decision(other, State::Accepted, None), None),
+                    (decision(latest, State::Pending, None), Some(approval)),
+                ])
+                .unwrap(),
+            Decided::Gone,
+        );
+        assert!(store.file_view(A).unwrap().decisions.is_empty());
+        assert_eq!(
+            current(&store, latest),
+            Some((State::Accepted, Some("Grapefruit".into())))
+        );
+    }
+
+    #[test]
+    fn ass_line_break_guarded_batch_preserves_newer_decisions() {
+        let (_dir, mut store) = store();
+        let saved = save_layout_findings(&mut store, &["Grape fruit water", "Other"]);
+        let (id, other) = (saved.findings[0].id, saved.findings[1].id);
+        let approval = layout_decision(id);
+        let old = decision(id, State::Accepted, Some("Grapefruit"));
+        let newer = decision(id, State::Rejected, Some("Newer wording"));
+        store.decide(std::slice::from_ref(&old)).unwrap();
+        let other_accepted = decision(other, State::Accepted, None);
+        let other_pending = decision(other, State::Pending, None);
+        assert_eq!(
+            store
+                .decide_layout(&[
+                    (approval.clone(), Some(old.clone())),
+                    (other_accepted.clone(), None),
+                ])
+                .unwrap(),
+            Decided::Written,
+        );
+        let undo = [
+            (other_pending.clone(), Some(other_accepted.clone())),
+            (old.clone(), Some(approval.clone())),
+        ];
+        assert_eq!(store.decide_layout(&undo).unwrap(), Decided::Written);
+        let restored = store.file_view(A).unwrap();
+        assert_eq!(restored.decisions[&id], old);
+        assert_eq!(restored.decisions[&other], other_pending);
+        assert_eq!(
+            store.decide_layout(&[(approval, Some(old))]).unwrap(),
+            Decided::Written,
+        );
+        store
+            .decide(&[other_accepted.clone(), newer.clone()])
+            .unwrap();
+        assert_eq!(store.decide_layout(&undo).unwrap(), Decided::Changed);
+        let got = store.file_view(A).unwrap();
+        assert_eq!(got.decisions[&id], newer);
+        assert_eq!(got.decisions[&other], other_accepted);
+    }
 
     #[test]
     fn a_check_made_again_replaces_the_current_one_and_its_decisions_carry_over() {
@@ -948,7 +1238,7 @@ pub(super) mod tests {
         let (new, old) = insert_check(&tx, &a, &llm(), 1, None).unwrap();
         let finding = insert_finding(&tx, new, &typo(A, "go trough it", "go through it")).unwrap();
         insert_decision(&tx, &decision(finding, State::Rejected, None)).unwrap();
-        assert_eq!(carry(&tx, old.unwrap(), new).unwrap(), []);
+        assert_eq!(carry(&tx, A, old.unwrap(), new).unwrap(), []);
         tx.commit().unwrap();
         assert_eq!(current(&store, finding), Some((State::Rejected, None)));
     }

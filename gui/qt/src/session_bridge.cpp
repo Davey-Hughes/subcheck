@@ -20,6 +20,14 @@ using namespace subcheck_ffi;
 
 namespace {
 
+QStringList subtitleRows(const std::vector<std::string> &rows) {
+    QStringList result;
+    for (const std::string &row : rows) {
+        result << text(row);
+    }
+    return result;
+}
+
 // What an error that gives no reason says. A failure is known by its text alone: the dialog, the
 // one way out of a failed review, shows only with text, and quit and dismiss look for it.
 const char *const noReason = "review ended on an error that gave no reason";
@@ -233,6 +241,38 @@ bool SessionBridge::canEdit() const {
     return entry && entry->editable;
 }
 
+bool SessionBridge::canPreviewLineBreak() const {
+    return summary.can_preview_line_break && lineBreakFindingVisible();
+}
+
+QString SessionBridge::lineBreakPreviewId() const {
+    return summary.line_break_preview && lineBreakFindingVisible()
+               ? QString::number(summary.line_break_preview->id)
+               : QString();
+}
+
+QStringList SessionBridge::lineBreakSourceRows() const {
+    return summary.line_break_preview ? subtitleRows(summary.line_break_preview->source_rows)
+                                      : QStringList();
+}
+
+QStringList SessionBridge::lineBreakResultRows() const {
+    return summary.line_break_preview ? subtitleRows(summary.line_break_preview->result_rows)
+                                      : QStringList();
+}
+
+QString SessionBridge::lineBreakCoverage() const {
+    if (!summary.line_break_preview) {
+        return {};
+    }
+    const auto &preview = *summary.line_break_preview;
+    const QString events =
+        (preview.events == 1 ? tr("%1 event") : tr("%1 events")).arg(preview.events);
+    const QString tracks =
+        (preview.tracks == 1 ? tr("%1 track") : tr("%1 tracks")).arg(preview.tracks);
+    return tr("%1 across %2").arg(events, tracks);
+}
+
 bool SessionBridge::canCopy() const { return canCopyAt(selected()); }
 
 QString SessionBridge::episodeName() const {
@@ -368,6 +408,28 @@ void SessionBridge::reword(const QString &wording) {
 
 void SessionBridge::cancelEdit() { send(Action(Action::kCancelEdit{})); }
 
+void SessionBridge::previewLineBreak() {
+    if (canPreviewLineBreak()) {
+        send(Action(Action::kPreviewLineBreak{}));
+    }
+}
+
+void SessionBridge::useLineBreak(const QString &preview) {
+    bool ok = false;
+    const uint64_t id = preview.toULongLong(&ok, 10);
+    if (ok && preview == lineBreakPreviewId()) {
+        send(Action(Action::kUseLineBreak{id}));
+    }
+}
+
+void SessionBridge::cancelLineBreak(const QString &preview) {
+    bool ok = false;
+    const uint64_t id = preview.toULongLong(&ok, 10);
+    if (ok && preview == lineBreakPreviewId()) {
+        send(Action(Action::kCancelLineBreak{id}));
+    }
+}
+
 bool SessionBridge::canCopyAt(int row) const {
     const EntryView *entry = list.at(row);
     return entry && entry->check != Check::kTiming;
@@ -479,6 +541,7 @@ void SessionBridge::openEpisode(int row) {
     beforeClick = BeforeClick{lastClick, viewChange};
     lastClick = asked;
     viewChange = ViewChange{asked, path};
+    emit lineBreakActionsChanged();
 }
 
 void SessionBridge::playback(Playback playback) {
@@ -496,6 +559,7 @@ void SessionBridge::quit() {
     }
     quitting = true;
     emit summaryChanged();
+    emit lineBreakActionsChanged();
     // Two `Interrupt`s: the first quits, or with a job running asks, and the second quits, stopping
     // the job. A `Quit` under a question would only let the question go, and the window would wait
     // out the give-up.
@@ -573,6 +637,7 @@ void SessionBridge::changed(const Event::kChanged &change) {
     const bool shown = settleView(moved, asking).shown;
     markEpisode();
     emit summaryChanged();
+    emit lineBreakActionsChanged();
     if (moved) {
         emit selectionMoved();
     }
@@ -591,6 +656,7 @@ void SessionBridge::changed(const Event::kChanged &change) {
 void SessionBridge::answered(uint64_t count) {
     // The summary as last sent stands, with this count: review asked, or did not, as it said then.
     const bool asking = summary.question.has_value();
+    const bool lineBreakWasVisible = lineBreakFindingVisible();
     summary.answered = count;
     const Settled view = settleView(false, asking);
     if (view.changed) {
@@ -601,6 +667,9 @@ void SessionBridge::answered(uint64_t count) {
         }
         // The wake waits out a greyed episode's view, so the view's end sets it again.
         setWake();
+    }
+    if (lineBreakWasVisible != lineBreakFindingVisible()) {
+        emit lineBreakActionsChanged();
     }
     if (answersEdit()) {
         emit editAnswered();
@@ -710,6 +779,12 @@ void SessionBridge::markEpisode() {
 
 bool SessionBridge::showsQuietEpisode() const {
     return quiet && files.labelOf(quiet->path) && (viewChange || selectedFile() == quiet->path);
+}
+
+bool SessionBridge::lineBreakFindingVisible() const {
+    // A reply queued before a quiet-episode click can arrive before the log is shown.
+    return !quitting && details.shown() && !editing() && !showsQuietEpisode() &&
+           summary.answered >= lastClick;
 }
 
 std::optional<std::string> SessionBridge::selectedFile() const {

@@ -13,7 +13,8 @@ use common::{fixture, have_mkvmerge, patch, script};
 use subcheck_core::apply::patch::Outcome;
 use subcheck_core::apply::{self, Event, Mode, Stage};
 use subcheck_core::store::{
-    Attempt, Check, CheckedWith, Decision, Finding, Made, Run, RunHeader, Selector, State, Store,
+    AssLayout, Attempt, Check, CheckedWith, Decision, Finding, Made, Run, RunHeader, Selector,
+    State, Store,
 };
 use subcheck_core::text::Occurrence;
 use subcheck_core::{blocks, mkv, scan::file_stamp};
@@ -116,11 +117,25 @@ fn decided(finding: u64, state: State) -> Decision {
         finding,
         state,
         edited: None,
+        layout: None,
         at: jiff::Timestamp::UNIX_EPOCH,
     }
 }
 
 impl Setup {
+    fn copy(name: &str) -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir(root.join("media")).unwrap();
+        let file = root.join("media").join(name);
+        std::fs::copy(fixture(name), &file).unwrap();
+        Setup {
+            _dir: dir,
+            root,
+            file,
+        }
+    }
+
     /// A copy of apply.mkv with the apply findings.
     fn new() -> Setup {
         Setup::with("apply.mkv", APPLY_LINES, 10)
@@ -138,17 +153,8 @@ impl Setup {
         rejected: u64,
         change: impl FnOnce(&Path),
     ) -> Setup {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        std::fs::create_dir(root.join("media")).unwrap();
-        let file = root.join("media").join(name);
-        std::fs::copy(fixture(name), &file).unwrap();
-        change(&file);
-        let s = Setup {
-            _dir: dir,
-            root,
-            file,
-        };
+        let s = Self::copy(name);
+        change(&s.file);
         let mut store = s.store();
         let header = RunHeader {
             started: jiff::Timestamp::now(),
@@ -189,17 +195,8 @@ impl Setup {
 
     /// As [`Setup::scanned`], the copy changed by `change` before the scan.
     fn scanned_with(name: &str, change: impl FnOnce(&Path)) -> Setup {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        std::fs::create_dir(root.join("media")).unwrap();
-        let file = root.join("media").join(name);
-        std::fs::copy(fixture(name), &file).unwrap();
-        change(&file);
-        let s = Setup {
-            _dir: dir,
-            root,
-            file,
-        };
+        let s = Self::copy(name);
+        change(&s.file);
         let o = s.scan();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let accepted: Vec<Decision> = s
@@ -215,8 +212,16 @@ impl Setup {
     /// `subcheck scan` of the file, with core/tests/fake-llm.sh as its LLM and a settings file
     /// that is never written, so the developer's own is not read.
     fn scan(&self) -> Output {
+        self.scan_with_reply(None)
+    }
+
+    fn scan_with_reply(&self, reply: Option<&str>) -> Output {
         let fake = common::fake_llm();
-        Command::new(env!("CARGO_BIN_EXE_subcheck"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_subcheck"));
+        if let Some(reply) = reply {
+            command.env("FAKE_LLM_REPLY", reply);
+        }
+        command
             .arg("scan")
             .arg(&self.file)
             .arg("--llm-cmd")
@@ -1580,6 +1585,538 @@ fn apply_inserts_a_letter_in_a_static_per_letter_ass_sign() {
         text.contains("applied 0, already applied 1, by hand 0, not found 0; 0 remuxed, 0 failed"),
         "{text}"
     );
+}
+
+const ASS_LINE_BREAK: &str = "ass-line-break.mkv";
+const ASS_LINE_SOURCE: &str = r"Grape\Nfruit \Nwater";
+const ASS_LINE_RESULT: &str = r"Grape-\Nfruit";
+
+fn ass_line_break_setup() -> Setup {
+    let s = Setup::copy(ASS_LINE_BREAK);
+    assert_command_succeeded(&s.scan_with_reply(Some("L1\tGrapefruit\tJoin the word")));
+    let run = s.run();
+    let [finding] = run.findings.as_slice() else {
+        panic!("expected one grouped finding, got {:?}", run.findings);
+    };
+    assert_eq!(finding.original, "Grape fruit water");
+    assert_eq!(finding.suggestion, "Grapefruit");
+    assert_eq!(finding.style, "Sign");
+    let occurrences: Vec<_> = (0..14)
+        .flat_map(|i| {
+            [1, 2].map(|track| Occurrence {
+                track,
+                start_ms: 1000 + 40 * i,
+                end_ms: 1040 + 40 * i,
+            })
+        })
+        .collect();
+    assert_eq!(finding.occurrences, occurrences);
+    let per_track = [1, 2].map(|id| finding.occurrences.iter().filter(|o| o.track == id).count());
+    assert_eq!((finding.occurrences.len(), per_track), (28, [14, 14]));
+    s
+}
+
+fn approve_ass_line_break(s: &Setup) -> AssLayout {
+    let mut store = s.store();
+    let run = store.file_view(s.file.to_str().unwrap()).unwrap();
+    let finding = &run.findings[0];
+    let rows = s.rows();
+    let stamp = file_stamp(&s.file).unwrap();
+    let preview = apply::preview_layout(&run, finding).unwrap();
+    assert_eq!(s.rows(), rows);
+    assert_eq!(file_stamp(&s.file).unwrap(), stamp);
+    store
+        .decide(&[Decision {
+            layout: Some(preview.clone()),
+            ..decided(finding.id, State::Accepted)
+        }])
+        .unwrap();
+    preview
+}
+
+fn dialogue(ass: &str) -> Vec<&str> {
+    ass.lines()
+        .filter(|l| l.starts_with("Dialogue: "))
+        .collect()
+}
+
+#[test]
+fn ass_line_break_normal_apply_and_check() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = ass_line_break_setup();
+    let original_mkv = std::fs::read(&s.file).unwrap();
+    let originals = [1, 2].map(|id| track(&s.file, id));
+    s.store()
+        .decide(&[decided(s.run().findings[0].id, State::Accepted)])
+        .unwrap();
+    let o = s.apply(&["--dry-run"]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(text.contains("the change crosses formatting"), "{text}");
+    assert!(text.contains("to apply 0,"), "{text}");
+    assert_eq!(std::fs::read(&s.file).unwrap(), original_mkv);
+    assert!(s.run().applied.is_empty());
+
+    let preview = approve_ass_line_break(&s);
+    assert_eq!(preview.source_rows, ["Grape", "fruit", "water"]);
+    assert_eq!(preview.result_rows, ["Grape-", "fruit"]);
+    for id in [1, 2] {
+        let events: Vec<_> = preview
+            .events
+            .iter()
+            .filter(|e| e.occurrence.track == id)
+            .collect();
+        assert_eq!(events.len(), 14);
+        for (i, event) in events.into_iter().enumerate() {
+            let x = 100 + 20 * id + i;
+            let tag = if i % 2 == 0 {
+                format!(r"\pos({x},70)")
+            } else {
+                format!(r"\move({x},70,{},70,0,40)", x + 10)
+            };
+            assert_eq!(
+                event.source,
+                format!("0,Sign,,0,0,0,,{{{tag}}}{ASS_LINE_SOURCE}")
+            );
+            assert_eq!(
+                event.result,
+                format!("0,Sign,,0,0,0,,{{{tag}}}{ASS_LINE_RESULT}")
+            );
+        }
+    }
+    assert_eq!(preview.events.len(), 28);
+    let (text, _, summary) = hooked(&s, &Mode::DryRun);
+    assert_eq!(summary.fixed, 1, "{text}");
+    assert_eq!(text.matches(ASS_LINE_SOURCE).count(), 28, "{text}");
+    assert_eq!(text.matches(ASS_LINE_RESULT).count(), 28, "{text}");
+
+    let command = tracks_only_command(&s);
+    run_remux_command(&command);
+    let o = s.apply(&["--check"]);
+    assert_command_succeeded(&o);
+    assert!(stdout(&o).contains("checked (quick): OK"), "{}", stdout(&o));
+
+    let exported = s.root.join("other tracks/ass-line-break.track1.ass");
+    let ass = std::fs::read_to_string(&exported).unwrap();
+    std::fs::write(
+        &exported,
+        ass.replacen(ASS_LINE_RESULT, r"Grape-\N\Nfruit", 1),
+    )
+    .unwrap();
+    std::fs::remove_file(apply::remux_path(&s.file)).unwrap();
+    run_remux_command(&command);
+    let o = s.apply(&["--check"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("track 1: the event at 0:00:01.00 differs"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(std::fs::read(&s.file).unwrap(), original_mkv);
+    assert!(s.run().applied.is_empty());
+    assert!(!apply::backup_path(&s.file).exists());
+    std::fs::remove_file(apply::remux_path(&s.file)).unwrap();
+
+    let o = s.apply(&[]);
+    assert_command_succeeded(&o);
+    assert!(
+        stdout(&o)
+            .contains("applied 1, already applied 0, by hand 0, not found 0; 1 remuxed, 0 failed"),
+        "{}",
+        stdout(&o)
+    );
+    for (id, original) in [1, 2].into_iter().zip(originals) {
+        assert_eq!(original.matches(ASS_LINE_SOURCE).count(), 14);
+        assert_eq!(
+            dialogue(&track(&s.file, id)),
+            dialogue(&original.replace(ASS_LINE_SOURCE, ASS_LINE_RESULT))
+        );
+    }
+    assert!(track(&s.file, 1).contains("Untouched sibling"));
+    assert_eq!(
+        std::fs::read(apply::backup_path(&s.file)).unwrap(),
+        original_mkv
+    );
+    assert_eq!(s.run().applied.len(), 1);
+}
+
+#[test]
+fn ass_line_break_retries_after_mark_failure() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = ass_line_break_setup();
+    approve_ass_line_break(&s);
+    let original = std::fs::read(&s.file).unwrap();
+    let db = rusqlite::Connection::open(s.db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_mark BEFORE INSERT ON applied
+         BEGIN SELECT RAISE(ABORT, 'test mark failure'); END;",
+    )
+    .unwrap();
+    let o = s.apply(&[]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("test mark failure"),
+        "{o:?}"
+    );
+    assert!(
+        stdout(&o).contains("remuxed, verified (quick), swapped;"),
+        "{o:?}"
+    );
+    let backup = apply::backup_path(&s.file);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    let applied = std::fs::read(&s.file).unwrap();
+    let stamps = (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap());
+    assert_ne!(applied, original);
+    assert!(s.run().applied.is_empty());
+
+    db.execute_batch("DROP TRIGGER fail_mark").unwrap();
+    let o = s.apply(&[]);
+    assert_command_succeeded(&o);
+    assert!(
+        stdout(&o)
+            .contains("applied 0, already applied 1, by hand 0, not found 0; 0 remuxed, 0 failed"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(std::fs::read(&s.file).unwrap(), applied);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    assert_eq!(
+        (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap()),
+        stamps
+    );
+    let run = s.run();
+    assert_eq!(run.applied.len(), 1);
+    assert!(run.applied.contains(&run.findings[0].id));
+}
+
+#[test]
+fn ass_line_break_accepts_a_remux_but_refuses_a_changed_tag() {
+    if !have_mkvmerge() {
+        return;
+    }
+    for changed_tag in [false, true] {
+        let s = ass_line_break_setup();
+        approve_ass_line_break(&s);
+        let before = file_stamp(&s.file).unwrap();
+        let originals = [1, 2].map(|id| track(&s.file, id));
+        let remuxed = s.root.join("replacement.mkv");
+        let mut command = Command::new("mkvmerge");
+        command.args(["--quiet", "-o"]).arg(&remuxed);
+        if changed_tag {
+            command.arg("--no-subtitles").arg(&s.file);
+            for (id, ass) in [1, 2].into_iter().zip(&originals) {
+                let path = s.root.join(format!("track{id}.ass"));
+                let ass = if id == 1 {
+                    ass.replacen(r"\pos(120,70)", r"\pos(119,70)", 1)
+                } else {
+                    ass.clone()
+                };
+                std::fs::write(&path, ass).unwrap();
+                command.args(["--language", "0:eng"]).arg(&path);
+            }
+        } else {
+            command.arg(&s.file);
+        }
+        assert_command_succeeded(&command.output().unwrap());
+        std::fs::rename(remuxed, &s.file).unwrap();
+        assert_ne!(file_stamp(&s.file).unwrap(), before);
+        let replacement = std::fs::read(&s.file).unwrap();
+        let o = s.apply(&[]);
+        assert_command_succeeded(&o);
+        let text = stdout(&o);
+        let backup = apply::backup_path(&s.file);
+        if changed_tag {
+            assert!(text.contains("fresh line-break preview"), "{text}");
+            assert!(
+                text.contains("by hand 1, not found 0; 0 remuxed, 0 failed"),
+                "{text}"
+            );
+            assert_eq!(std::fs::read(&s.file).unwrap(), replacement);
+            assert!(!backup.exists());
+            assert!(s.run().applied.is_empty());
+        } else {
+            assert!(text.contains("applied 1, already applied 0"), "{text}");
+            assert_eq!(std::fs::read(backup).unwrap(), replacement);
+            assert_eq!(s.run().applied.len(), 1);
+        }
+    }
+}
+
+fn add_ass_line_break_track_tag(s: &Setup) {
+    let xml = s.root.join("tags.xml");
+    std::fs::write(
+        &xml,
+        "<Tags><Tag><Simple><Name>COMMENT</Name><String>Test tag</String></Simple></Tag></Tags>",
+    )
+    .unwrap();
+    let tagged = s.root.join("tagged.mkv");
+    assert_command_succeeded(
+        &Command::new("mkvmerge")
+            .args(["--quiet", "-o"])
+            .arg(&tagged)
+            .args(["--tags", &format!("1:{}", xml.display())])
+            .arg(&s.file)
+            .output()
+            .unwrap(),
+    );
+    std::fs::rename(tagged, &s.file).unwrap();
+}
+
+#[test]
+fn ass_line_break_tracks_only_refuses_replacement_during_identification() {
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = ass_line_break_setup();
+    approve_ass_line_break(&s);
+    let replacement = s.root.join("replacement.mkv");
+    std::fs::copy(&s.file, &replacement).unwrap();
+    let replacement_stamp = file_stamp(&replacement).unwrap();
+    add_ass_line_break_track_tag(&s);
+    assert_ne!(file_stamp(&s.file).unwrap(), replacement_stamp);
+    let wrapper = script(
+        &s.root,
+        "replacing-mkvmerge",
+        r#"
+root=${0%/*}
+if [ "$1" = -J ]; then
+    test -s "$root/tracks/ass-line-break.track1.ass" &&
+    test -s "$root/tracks/ass-line-break.track2.ass" &&
+    test -s "$root/tracks/ass-line-break.track1.tags.xml" &&
+    mv "$root/replacement.mkv" "$2" || exit 2
+fi
+exec mkvmerge "$@"
+"#,
+    );
+    let out = s.root.join("tracks");
+    std::fs::create_dir(&out).unwrap();
+    let unrelated = out.join("keep.txt");
+    std::fs::write(&unrelated, "keep").unwrap();
+    let o = s.apply(&[
+        "--tracks-only",
+        out.to_str().unwrap(),
+        "--mkvmerge",
+        wrapper.to_str().unwrap(),
+    ]);
+    let text = stdout(&o);
+    assert_eq!(file_stamp(&s.file).unwrap(), replacement_stamp, "{text}");
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("fresh line-break preview"), "{text}");
+    assert!(!text.contains("  wrote "), "{text}");
+    assert!(!text.contains("  mkvmerge "), "{text}");
+    let remaining: Vec<_> = out.read_dir().unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(remaining, [unrelated]);
+    assert!(s.run().applied.is_empty());
+}
+
+fn assert_ass_line_break_export_collision(name: &str) {
+    let s = ass_line_break_setup();
+    add_ass_line_break_track_tag(&s);
+    approve_ass_line_break(&s);
+    let out = s.root.join("tracks");
+    std::fs::create_dir(&out).unwrap();
+    let collision = out.join(name);
+    std::fs::write(&collision, b"existing export").unwrap();
+
+    let o = s.apply(&["--tracks-only", out.to_str().unwrap()]);
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!("failed: writing {}:", collision.display())),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&collision).unwrap(), b"existing export");
+    assert!(!text.contains("  wrote "), "{text}");
+    assert!(!text.contains("  mkvmerge "), "{text}");
+    let remaining: Vec<_> = out.read_dir().unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(remaining, [collision]);
+    assert!(s.run().applied.is_empty());
+}
+
+#[test]
+fn ass_line_break_tracks_only_refuses_existing_subtitle() {
+    if have_mkvmerge() {
+        assert_ass_line_break_export_collision("ass-line-break.track1.ass");
+    }
+}
+
+#[test]
+fn ass_line_break_tracks_only_refuses_existing_tag() {
+    if have_mkvmerge() {
+        assert_ass_line_break_export_collision("ass-line-break.track1.tags.xml");
+    }
+}
+
+#[test]
+fn ass_line_break_tracks_only_cleans_new_subtitle_and_tag_on_later_collision() {
+    if have_mkvmerge() {
+        assert_ass_line_break_export_collision("ass-line-break.track2.ass");
+    }
+}
+
+#[test]
+fn ordinary_tracks_only_keeps_exports_when_identification_is_interrupted() {
+    use std::os::unix::process::ExitStatusExt;
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::new();
+    let wrapper = script(
+        &s.root,
+        "interrupting-mkvmerge",
+        r#"
+mkvmerge "$@" || exit $?
+if [ "$1" = -J ]; then
+    kill -INT "$PPID" || exit 2
+    exec sleep 10
+fi
+"#,
+    );
+    let out = s.root.join("tracks");
+    std::fs::create_dir(&out).unwrap();
+    let edited = out.join("apply.track2.ass");
+    std::fs::write(&edited, b"old export").unwrap();
+    let o = s.apply(&[
+        "--tracks-only",
+        out.to_str().unwrap(),
+        "--mkvmerge",
+        wrapper.to_str().unwrap(),
+    ]);
+    let text = stdout(&o);
+    assert_eq!(o.status.signal(), Some(libc::SIGINT), "{o:?}");
+    assert!(
+        std::fs::read_to_string(&edited)
+            .is_ok_and(|ass| ass.contains("We should leave before it rains.")),
+        "edited export missing after interruption: {text}"
+    );
+    assert!(
+        text.contains(&format!("  wrote {}\n", edited.display())),
+        "{text}"
+    );
+    assert!(!text.contains("  mkvmerge "), "{text}");
+}
+
+#[test]
+fn ass_line_break_refuses_source_replacement_during_apply() {
+    if !have_mkvmerge() {
+        return;
+    }
+    for stage in [Stage::Remux, Stage::Check, Stage::Swap] {
+        let s = ass_line_break_setup();
+        approve_ass_line_break(&s);
+        let replacement = s.root.join("replacement.mkv");
+        std::fs::copy(&s.file, &replacement).unwrap();
+        let stamp = file_stamp(&s.file).unwrap();
+        let mtime = std::fs::metadata(&s.file).unwrap().modified().unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(mtime + std::time::Duration::from_secs(2))
+            .unwrap();
+        let replacement_stamp = file_stamp(&replacement).unwrap();
+        assert_ne!(stamp, replacement_stamp);
+        let mut out = Vec::new();
+        let summary = apply::run(
+            &s.run(),
+            &mut s.store(),
+            &s.root.join("state"),
+            &Mode::Apply {
+                backup: true,
+                full: false,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out,
+            &|event| {
+                if matches!(event, Event::Stage(_, at) if at == stage) {
+                    std::fs::rename(&replacement, &s.file).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(summary.failed, 1, "{stage:?}: {text}");
+        assert!(text.contains("fresh line-break preview"), "{text}");
+        assert_eq!(file_stamp(&s.file).unwrap(), replacement_stamp);
+        assert!(!apply::backup_path(&s.file).exists());
+        assert!(!apply::remux_path(&s.file).exists());
+        assert!(s.run().applied.is_empty());
+    }
+}
+
+#[test]
+fn ass_line_break_refuses_same_stamp_motion_edit_during_apply() {
+    if !have_mkvmerge() {
+        return;
+    }
+    for (stage, replace, backup) in [
+        (Stage::Remux, true, true),
+        (Stage::Check, false, true),
+        (Stage::Swap, true, true),
+        (Stage::Swap, false, false),
+    ] {
+        let s = ass_line_break_setup();
+        approve_ass_line_break(&s);
+        let stamp = file_stamp(&s.file).unwrap();
+        let mtime = std::fs::metadata(&s.file).unwrap().modified().unwrap();
+        let mut changed = std::fs::read(&s.file).unwrap();
+        let tag = br"\move(121,70,131,70,0,40)";
+        let offset = changed
+            .windows(tag.len())
+            .position(|bytes| bytes == tag)
+            .unwrap();
+        changed[offset + br"\move(12".len()] = b'2';
+        let replacement = s.root.join("replacement.mkv");
+        let mutate = |path: &Path| {
+            use std::os::unix::fs::FileExt;
+            if replace {
+                std::fs::copy(&s.file, path).unwrap();
+            }
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let at = offset + br"\move(12".len();
+            file.write_all_at(&changed[at..=at], at as u64).unwrap();
+            file.set_modified(mtime).unwrap();
+            assert_eq!(file_stamp(path).unwrap(), stamp);
+        };
+        if replace {
+            mutate(&replacement);
+        }
+        let mut out = Vec::new();
+        let summary = apply::run(
+            &s.run(),
+            &mut s.store(),
+            &s.root.join("state"),
+            &Mode::Apply {
+                backup,
+                full: false,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out,
+            &|event| {
+                if matches!(event, Event::Stage(_, at) if at == stage) {
+                    if replace {
+                        std::fs::rename(&replacement, &s.file).unwrap();
+                    } else {
+                        mutate(&s.file);
+                    }
+                    assert_eq!(file_stamp(&s.file).unwrap(), stamp);
+                }
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(summary.failed, 1, "{stage:?}: {text}");
+        assert!(text.contains("fresh line-break preview"), "{text}");
+        assert_eq!(file_stamp(&s.file).unwrap(), stamp);
+        assert_eq!(std::fs::read(&s.file).unwrap(), changed);
+        assert!(!apply::backup_path(&s.file).exists());
+        assert!(!apply::remux_path(&s.file).exists());
+        assert!(s.run().applied.is_empty());
+    }
 }
 
 #[test]

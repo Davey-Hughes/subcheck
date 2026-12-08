@@ -307,6 +307,22 @@ set_tests_properties(window_test_material PROPERTIES
 # The two share window_test's seeded store and state, so never at once under ctest -j.
 set_tests_properties(window_test window_test_material PROPERTIES RESOURCE_LOCK seeded-window_test)
 
+set(dir "${CMAKE_BINARY_DIR}/seeded-window_test.assLineBreak")
+add_test(NAME window_test.assLineBreak
+    COMMAND "${CMAKE_COMMAND}" -D "SUBCHECK=$<TARGET_FILE:subcheck>" -D "REPO_ROOT=${REPO_ROOT}"
+            -D "DIR=${dir}" -D "TEST=$<TARGET_FILE:window_test>"
+            -D "ARGS=assLineBreakShowsRowsAndConfirmsOnlyOneFinding;assLineBreakWaitsOutAQuietEpisodeClick"
+            -D FIXTURE=ass-line-break.mkv -D COPIES=2 -D CLEAN=1 -D "REPLY=L1\tGrapefruit\tJoin the word"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/seeded.cmake")
+set_tests_properties(window_test.assLineBreak PROPERTIES
+    ENVIRONMENT "${window_test_env}"
+    ENVIRONMENT_MODIFICATION "${window_test_env_changes}"
+    TIMEOUT ${SUBCHECK_TEST_TIMEOUT})
+set_property(TEST window_test.assLineBreak APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    SUBCHECK_TEST_ASS_LINE_BREAK=set:1 "SUBCHECK_DB=set:${dir}/subcheck.db"
+    "XDG_STATE_HOME=set:${dir}/state" "SUBCHECK_CONFIG=set:${dir}/config.toml"
+    "SUBCHECK_TEST_MEDIA=set:${dir}/media" "SUBCHECK_TEST_CLEAN=set:${dir}/clean")
+
 # With optimisation, GCC reports members of the bindings' nested variants as maybe uninitialized
 # on the path a throwing copy takes, where they are never read (GCC PR 114592), and under -Werror
 # that false report stops a Release build. These files copy those types: the window library's moc

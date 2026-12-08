@@ -14,7 +14,7 @@ use super::layout::{self, EDIT_KEYS, HELP, Item};
 use super::view;
 use subcheck_core::llm::Spent;
 use subcheck_core::player::PlayerCommand;
-use subcheck_core::review::model::{EntryKey, Pane, Question, Review};
+use subcheck_core::review::model::{EntryKey, LineBreakPreview, Pane, Question, Review};
 use subcheck_core::review::progress::{ApplyAt, Stopping};
 use subcheck_core::review::update::{self, Action, Effect, Input};
 use subcheck_core::scan;
@@ -60,7 +60,7 @@ pub enum Mouse {
 const DOUBLE_CLICK: SignedDuration = SignedDuration::from_millis(500);
 
 /// Lines the detail pane scrolls per notch of the wheel.
-const WHEEL_LINES: u16 = 3;
+const WHEEL_LINES: i16 = 3;
 
 /// The spinner beside a stage under way, a step per tick.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -71,6 +71,11 @@ pub struct Editor {
     pub text: String,
     /// In chars.
     pub cursor: usize,
+}
+
+pub(super) struct LineBreakDialog {
+    pub offer: LineBreakPreview,
+    pub scroll: u16,
 }
 
 /// What the terminal's screen keeps beside the review, which knows nothing of it: the terminal's
@@ -89,6 +94,7 @@ pub struct Screen {
     pub last_click: Option<(EntryKey, Timestamp)>,
     /// Whether the box of keys `?` opens is showing.
     pub help: bool,
+    pub(super) line_break: Option<LineBreakDialog>,
     /// Whether the status line, with no message of its own, says what the run's LLM calls cost:
     /// from opening until the first key, click or turn of the wheel.
     pub show_cost: bool,
@@ -111,6 +117,7 @@ impl Default for Screen {
             detail_scroll: 0,
             last_click: None,
             help: false,
+            line_break: None,
             show_cost: true,
             editor: None,
             ticks: 0,
@@ -125,6 +132,14 @@ impl Screen {
     pub fn set_area(&mut self, m: &Review, area: Rect) {
         self.area = area;
         self.scroll = self.list_scroll(m, area);
+        self.scroll_line_break(0);
+    }
+
+    fn scroll_line_break(&mut self, by: i16) {
+        if let Some(dialog) = &mut self.line_break {
+            let last = view::line_break_last(&dialog.offer, self.area);
+            dialog.scroll = dialog.scroll.saturating_add_signed(by).min(last);
+        }
     }
 
     /// The list's scroll offset on a screen of `area`: `scroll`, moved just enough to show `m`'s
@@ -324,6 +339,19 @@ pub fn update(m: &mut Review, s: &mut Screen, msg: Msg, now: Timestamp) -> Vec<E
         (false, true) => s.editor = None,
         _ => {}
     }
+    match m.line_break_preview() {
+        Some(offer)
+            if s.line_break
+                .as_ref()
+                .is_none_or(|dialog| dialog.offer.id != offer.id) =>
+        {
+            s.help = false;
+            s.line_break = Some(LineBreakDialog { offer, scroll: 0 });
+        }
+        // UseLineBreak withdraws the offer while validating it; a Cancel here would abort that read.
+        None => s.line_break = None,
+        _ => {}
+    }
     // The cost line review opened with ends at the first key (Ctrl+U, Ctrl+C and Ctrl+D too),
     // click or turn of the wheel, the box of keys open or not: once the message is handled, so a
     // click lands on the status line as it was drawn.
@@ -382,6 +410,19 @@ fn act(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
 
 /// A key: what the key map makes of it ([`keymap::press`]).
 fn key_press(m: &mut Review, s: &mut Screen, key: KeyCode, now: Timestamp) -> Vec<Effect> {
+    if let Some(dialog) = &s.line_break {
+        let preview = dialog.offer.id;
+        match key {
+            KeyCode::Char('y') => return act(m, Action::UseLineBreak { preview }, now),
+            KeyCode::Esc | KeyCode::Char('n') => {
+                return act(m, Action::CancelLineBreak { preview }, now);
+            }
+            KeyCode::Up | KeyCode::Char('k') => s.scroll_line_break(-1),
+            KeyCode::Down | KeyCode::Char('j') => s.scroll_line_break(1),
+            _ => {}
+        }
+        return Vec::new();
+    }
     match keymap::press(m, s, key) {
         Press::Act(action) => act(m, action, now),
         Press::OpenHelp => {
@@ -460,6 +501,14 @@ fn mouse(
     last_click: Option<(EntryKey, Timestamp)>,
     now: Timestamp,
 ) -> Vec<Effect> {
+    if s.line_break.is_some() {
+        match kind {
+            Mouse::WheelUp => s.scroll_line_break(-WHEEL_LINES),
+            Mouse::WheelDown => s.scroll_line_break(WHEEL_LINES),
+            Mouse::Click => {}
+        }
+        return Vec::new();
+    }
     let p = layout::panes(s.area);
     let press = |m: &mut Review, s: &mut Screen, key: Option<KeyCode>| match key {
         Some(key) => key_press(m, s, key, now),
@@ -482,12 +531,12 @@ fn mouse(
         Mouse::WheelUp if p.list.contains(at) => press(m, s, Some(KeyCode::Up)),
         Mouse::WheelDown if p.list.contains(at) => press(m, s, Some(KeyCode::Down)),
         Mouse::WheelUp if p.detail.contains(at) => {
-            s.detail_scroll = s.detail_scroll.saturating_sub(WHEEL_LINES);
+            s.detail_scroll = s.detail_scroll.saturating_add_signed(-WHEEL_LINES);
             Vec::new()
         }
         Mouse::WheelDown if p.detail.contains(at) => {
             // `screen::update` stops it at the last line.
-            s.detail_scroll = s.detail_scroll.saturating_add(WHEEL_LINES);
+            s.detail_scroll = s.detail_scroll.saturating_add_signed(WHEEL_LINES);
             Vec::new()
         }
         Mouse::Click if layout::list_rows(&p).contains(at) => {
@@ -724,6 +773,7 @@ pub(crate) mod tests {
     fn e02(findings: Vec<subcheck_core::store::Finding>) -> Input {
         Input::ReadBack {
             path: path(2),
+            layout_replacements: [].into(),
             view: Ok(Run {
                 files: vec![tests_support::file(2)],
                 findings,
@@ -1290,6 +1340,7 @@ pub(crate) mod tests {
         let back = Input::ReadBack {
             path: path(2),
             view: Ok(view),
+            layout_replacements: [].into(),
         };
         send(&mut m, &mut s, back, now());
         assert!(
@@ -1535,6 +1586,7 @@ pub(crate) mod tests {
         let read_back = |view| Input::ReadBack {
             path: e01.clone(),
             view: Ok(view),
+            layout_replacements: [].into(),
         };
         send(&mut m, &mut s, read_back(with_zero), now());
         assert_eq!(m.selected, 16);

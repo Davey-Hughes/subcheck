@@ -27,6 +27,8 @@ const ORACLE: &[(&str, usize, &str)] = &[
     ("apply.mkv", 2, "apply.track2.ass"),
     ("apply.mkv", 3, "apply.track3.ass"),
     ("apply.mkv", 4, "apply.track4.srt"),
+    ("ass-line-break.mkv", 1, "ass-line-break.track1.ass"),
+    ("ass-line-break.mkv", 2, "ass-line-break.track2.ass"),
     ("apply-ffmpeg.mkv", 2, "apply-ffmpeg.track2.ass"),
     ("apply-lavf-pgs-dts.mkv", 2, "apply-lavf-pgs-dts.track2.srt"),
     ("apply-zero-ass.mkv", 1, "apply-zero-ass.track1.ass"),

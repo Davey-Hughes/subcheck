@@ -62,6 +62,11 @@ class SessionBridge : public QObject {
     Q_PROPERTY(bool editing READ editing NOTIFY summaryChanged)
     Q_PROPERTY(QString editWording READ editWording NOTIFY summaryChanged)
     Q_PROPERTY(bool canEdit READ canEdit NOTIFY summaryChanged)
+    Q_PROPERTY(bool canPreviewLineBreak READ canPreviewLineBreak NOTIFY lineBreakActionsChanged)
+    Q_PROPERTY(QString lineBreakPreviewId READ lineBreakPreviewId NOTIFY lineBreakActionsChanged)
+    Q_PROPERTY(QStringList lineBreakSourceRows READ lineBreakSourceRows NOTIFY summaryChanged)
+    Q_PROPERTY(QStringList lineBreakResultRows READ lineBreakResultRows NOTIFY summaryChanged)
+    Q_PROPERTY(QString lineBreakCoverage READ lineBreakCoverage NOTIFY summaryChanged)
     // Whether the selected entry has a subtitle line to copy, as canCopyAt says.
     Q_PROPERTY(bool canCopy READ canCopy NOTIFY summaryChanged)
     // The episode selected (the first as a view opens, then the one last clicked) and what the
@@ -158,6 +163,11 @@ public:
     bool editing() const;
     QString editWording() const;
     bool canEdit() const;
+    bool canPreviewLineBreak() const;
+    QString lineBreakPreviewId() const;
+    QStringList lineBreakSourceRows() const;
+    QStringList lineBreakResultRows() const;
+    QString lineBreakCoverage() const;
     bool canCopy() const;
     QString episodeName() const;
     QStringList episodeLog() const;
@@ -194,6 +204,9 @@ public:
     Q_INVOKABLE void edit();
     Q_INVOKABLE void reword(const QString &wording);
     Q_INVOKABLE void cancelEdit();
+    Q_INVOKABLE void previewLineBreak();
+    Q_INVOKABLE void useLineBreak(const QString &preview);
+    Q_INVOKABLE void cancelLineBreak(const QString &preview);
     // Whether the entry at `row` has a subtitle line to copy: one in the list, but a timing fix's,
     // whose words are what the timing check found of its track, not a line. That line to the
     // clipboard, as its file has it; and the entry's file shown in the file manager. Each takes the
@@ -259,6 +272,7 @@ signals:
     // An event the pump read, for the GUI thread.
     void eventArrived(const subcheck_ffi::Event &event);
     void summaryChanged();
+    void lineBreakActionsChanged();
     // Another entry of the list is selected, rather than the selected one refreshed in place.
     void selectionMoved();
     // An edit opened: review's change has one, and the change before had none. Not at a change
@@ -389,6 +403,7 @@ private:
     // awaited, as between the two answers to a click on an episode with findings. Then the details
     // panel shows what the check said of it.
     bool showsQuietEpisode() const;
+    bool lineBreakFindingVisible() const;
     // The path of review's selected file; none while it has none.
     std::optional<std::string> selectedFile() const;
     // Ends what a click on an episode with no findings shows, with review's answer to the action

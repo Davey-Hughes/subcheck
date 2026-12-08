@@ -295,6 +295,30 @@ mux -o "$out/apply.mkv" --title 'Apply fixture' --chapters "$src/apply-chapters.
   --language 0:eng --track-name '0:English SDH' --default-track-flag 0:no \
   --hearing-impaired-flag 0:yes "$src/apply.srt"
 
+# Vary the positioning blocks so approval has to retain each event's own payload.
+for track in 1 2; do
+  {
+    apply_header
+    for ((i = 0; i < 14; i++)); do
+      start=$((100 + 4 * i))
+      x=$((100 + 20 * track + i))
+      if ((i % 2 == 0)); then
+        tag="\\pos($x,70)"
+      else
+        tag="\\move($x,70,$((x + 10)),70,0,40)"
+      fi
+      printf 'Dialogue: 0,%s,%s,Sign,,0,0,0,,{%s}Grape\\Nfruit \\Nwater\n' \
+        "$(ass_time "$start")" "$(ass_time "$((start + 4))")" "$tag"
+    done
+    if ((track == 1)); then
+      printf 'Dialogue: 0,0:00:01.00,0:00:01.04,Sign,,0,0,0,,Untouched sibling\n'
+    fi
+  } >"$src/ass-line-break-$track.ass"
+done
+mux -o "$out/ass-line-break.mkv" --no-audio "$src/apply-av.mkv" \
+  --language 0:eng "$src/ass-line-break-1.ass" \
+  --language 0:eng "$src/ass-line-break-2.ass"
+
 # Lavf can omit BlockDuration for a zero-length ASS event. Replace only those elements with Void
 # so the missing durations do not depend on the installed ffmpeg version.
 {

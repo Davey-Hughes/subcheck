@@ -181,6 +181,10 @@ impl Reader {
         self.size
     }
 
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
     /// Ask the kernel to start fetching these `(offset, len)` ranges now, all at once.
     ///
     /// The reads that follow are small and scattered over a file that usually sits on a spinning

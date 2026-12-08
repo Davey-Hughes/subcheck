@@ -1,7 +1,7 @@
 //! What review, list and apply show: a run, or the files under some paths, put together from each
 //! file's current checks as the in-memory [`Run`] review's screen works on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
@@ -96,12 +96,26 @@ impl Store {
     /// review's screen reads back when a scan saves the file, or a decision finds one of its
     /// findings replaced. A file with nothing recorded has no record and no findings.
     pub fn file_view(&self, path: &str) -> rusqlite::Result<Run> {
+        self.read_file(path, shown)
+    }
+
+    /// The current file and the findings that replaced a line with an explicit layout approval,
+    /// from the same snapshot.
+    pub(crate) fn rechecked_file(&self, path: &str) -> rusqlite::Result<(Run, HashSet<u64>)> {
+        self.read_file(path, |tx| Ok((shown(tx)?, layout_replacements(tx, path)?)))
+    }
+
+    fn read_file<T>(
+        &self,
+        path: &str,
+        read: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
         let tx = self.conn.unchecked_transaction()?;
         start_showing(&tx)?;
         tx.execute("INSERT INTO temp.shown(path, pos) VALUES (?1, 0)", [path])?;
-        let run = shown(&tx)?;
+        let view = read(&tx)?;
         tx.commit()?;
-        Ok(run)
+        Ok(view)
     }
 
     /// The view of `paths`: as a run's, of every file with a check that is one of `paths`, or
@@ -228,6 +242,26 @@ impl Store {
     }
 }
 
+/// A layout belongs to the old finding, but even a changed suggestion for the same styled line
+/// needs fresh review. Use the exact predecessor check and its latest decisions.
+pub(super) fn layout_replacements(
+    tx: &Transaction<'_>,
+    path: &str,
+) -> rusqlite::Result<HashSet<u64>> {
+    tx.prepare_cached(
+        r#"SELECT n.id FROM checks old
+           JOIN checks current ON current.id = old.replaced_by
+           JOIN findings f ON f."check" = old.id
+           JOIN decisions d ON d.id = (SELECT MAX(id) FROM decisions WHERE finding = f.id)
+           JOIN findings n ON n."check" = current.id
+                           AND n.style = f.style AND n.original = f.original
+           WHERE old.path = ?1 AND current.replaced_by IS NULL
+             AND d.ass_layout IS NOT NULL AND d.state != 'pending'"#,
+    )?
+    .query_map([path], |r| r.get(0))?
+    .collect()
+}
+
 /// A show folder ([`Store::show_folders`]): its path, and how many of the findings recorded under
 /// it are pending.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,17 +341,10 @@ fn shown(tx: &Transaction) -> rusqlite::Result<Run> {
         run.findings.push(f?);
     }
     let mut decisions = tx.prepare(&format!(
-        "SELECT d.finding, d.state, d.edited, d.at {current}
+        "SELECT d.finding, d.state, d.edited, d.at, d.ass_layout {current}
          JOIN decisions d ON d.finding = f.id ORDER BY d.id"
     ))?;
-    for d in decisions.query_map([], |r| {
-        Ok(Decision {
-            finding: r.get(0)?,
-            state: state_of(r, 1)?,
-            edited: r.get(2)?,
-            at: time(r, 3)?,
-        })
-    })? {
+    for d in decisions.query_map([], |r| decision(r, 0))? {
         let d = d?;
         run.decisions.insert(d.finding, d);
     }
@@ -328,6 +355,36 @@ fn shown(tx: &Transaction) -> rusqlite::Result<Run> {
         run.applied.insert(a?);
     }
     Ok(run)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct LayoutRecord<T> {
+    pub version: u32,
+    #[serde(flatten)]
+    pub layout: T,
+}
+
+pub(super) const LAYOUT_VERSION: u32 = 1;
+
+/// A decision's columns starting at `i`: finding, state, edited, at, ass_layout.
+pub(super) fn decision(r: &Row, i: usize) -> rusqlite::Result<Decision> {
+    let layout = nullable_json::<LayoutRecord<super::AssLayout>>(r, i + 4)?;
+    if let Some(record) = &layout
+        && record.version != LAYOUT_VERSION
+    {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            i + 4,
+            Type::Text,
+            format!("unsupported ASS layout version {}", record.version).into(),
+        ));
+    }
+    Ok(Decision {
+        finding: r.get(i)?,
+        state: state_of(r, i + 1)?,
+        edited: r.get(i + 2)?,
+        at: time(r, i + 3)?,
+        layout: layout.map(|record| record.layout),
+    })
 }
 
 /// Add the cost of the LLM calls `sql` selects, by [`CALL_COLUMNS`].

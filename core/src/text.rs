@@ -269,14 +269,14 @@ pub fn is_number(n: &str) -> bool {
 }
 
 /// `\p1` and up turn on drawing mode; `\p0` turns it off. `\pos`, `\pbo` are other tags.
-fn is_drawing(tag: &str) -> bool {
+pub(crate) fn is_drawing(tag: &str) -> bool {
     tag.strip_prefix('p')
         .filter(|n| is_number(n))
         .is_some_and(|n| !n.trim_start_matches('0').is_empty())
 }
 
 /// `\k`, `\K`, `\kf` and `\ko`, each with a duration in centiseconds.
-fn is_karaoke(tag: &str) -> bool {
+pub(crate) fn is_karaoke(tag: &str) -> bool {
     tag.strip_prefix(['k', 'K'])
         .map(|rest| rest.strip_prefix(['f', 'o']).unwrap_or(rest))
         .is_some_and(is_number)

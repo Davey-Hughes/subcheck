@@ -20,7 +20,7 @@ use subcheck_core::llm::Spent;
 use subcheck_core::mkv::shown_name;
 use subcheck_core::review::detail::{Group, Kind, Stretch, Times};
 use subcheck_core::review::model::{
-    Entry, FileNote, Fix, Marked, Pane, Review, changed, fix_label,
+    Entry, FileNote, Fix, LineBreakPreview, Marked, Pane, Review, changed, fix_label,
 };
 use subcheck_core::review::progress::Checking;
 use subcheck_core::store::State;
@@ -35,7 +35,9 @@ pub fn view(m: &Review, s: &Screen, f: &mut Frame) {
     }
     detail_pane(m, s, f, p.detail);
     status_line(m, s, f, p.status);
-    if s.help {
+    if let Some(dialog) = &s.line_break {
+        line_break_box(&dialog.offer, f.area()).render(f, dialog.scroll);
+    } else if s.help {
         keys_box(m, f, f.area());
     }
 }
@@ -56,6 +58,7 @@ const KEY_GROUPS: [(&str, &[(&str, &str)]); 4] = [
             ("r", "reject"),
             ("x", "clear: to pending"),
             ("e", "reword, then accept"),
+            ("l", "Keep the line break…"),
             ("u", "undo"),
             ("c", "check again (files)"),
             ("q", "quit; Ctrl+C, Ctrl+D"),
@@ -202,12 +205,7 @@ fn keys_box(m: &Review, f: &mut Frame, area: Rect) {
     let height = u16::try_from(lines.len() + 2)
         .unwrap_or(u16::MAX)
         .min(area.height);
-    let at = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
+    let at = centered_box(area, width, height);
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" keys ")
@@ -215,6 +213,104 @@ fn keys_box(m: &Review, f: &mut Frame, area: Rect) {
         .padding(Padding::horizontal(1));
     f.render_widget(Clear, at);
     f.render_widget(Paragraph::new(lines).block(block), at);
+}
+
+fn centered_box(area: Rect, width: u16, height: u16) -> Rect {
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+const LINE_BREAK_KEYS: [&str; 2] = ["y  Use this layout", "Esc / n  Cancel"];
+
+struct LineBreakBox<'a> {
+    at: Rect,
+    block: Block<'static>,
+    body: Rect,
+    keys: Rect,
+    text: Paragraph<'a>,
+    last: u16,
+}
+
+impl LineBreakBox<'_> {
+    fn render(self, f: &mut Frame, scroll: u16) {
+        f.render_widget(Clear, self.at);
+        f.render_widget(self.block, self.at);
+        f.render_widget(self.text.scroll((scroll.min(self.last), 0)), self.body);
+        if self.keys.height > 0 {
+            f.render_widget(Paragraph::new(LINE_BREAK_KEYS.join("\n")), self.keys);
+        }
+    }
+}
+
+fn line_break_box(offer: &LineBreakPreview, area: Rect) -> LineBreakBox<'_> {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let mut lines = vec![Line::styled("Original", bold)];
+    lines.extend(line_break_rows(&offer.source_rows));
+    lines.push(Line::styled("Keep the line break", bold));
+    lines.extend(line_break_rows(&offer.result_rows));
+    let events = if offer.events == 1 { "event" } else { "events" };
+    let tracks = if offer.tracks == 1 { "track" } else { "tracks" };
+    lines.push(Line::raw(format!(
+        "{} {events} across {} {tracks}",
+        offer.events, offer.tracks
+    )));
+    let width = area.width.min(64);
+    let mut block = Block::default();
+    let bordered = area.height >= 5 && width >= 4;
+    if bordered {
+        block = block
+            .borders(Borders::ALL)
+            .title(" Keep the line break… ")
+            .padding(Padding::horizontal(1));
+    }
+    let inner = block.inner(Rect::new(0, 0, width, area.height));
+    // Leave at least one line for the preview; when the keys cannot fit, scroll them with it.
+    let keys_height = if inner.height > 2 && inner.width >= layout::width(LINE_BREAK_KEYS[0]) {
+        2
+    } else {
+        lines.extend(LINE_BREAK_KEYS.map(Line::raw));
+        0
+    };
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = text.line_count(inner.width);
+    let height = u16::try_from(rows)
+        .unwrap_or(u16::MAX)
+        .saturating_add(keys_height + (area.height - inner.height))
+        .min(area.height);
+    let at = centered_box(area, width, height);
+    let mut body = block.inner(at);
+    body.height = body.height.saturating_sub(keys_height);
+    let keys = Rect::new(body.x, body.bottom(), body.width, keys_height);
+    let last = u16::try_from(rows.saturating_sub(usize::from(body.height))).unwrap_or(u16::MAX);
+    if bordered && last > 0 {
+        block = block.title_bottom(" ↑/↓ scroll ");
+    }
+    LineBreakBox {
+        at,
+        block,
+        body,
+        keys,
+        text,
+        last,
+    }
+}
+
+fn line_break_rows(rows: &[String]) -> impl Iterator<Item = Line<'_>> {
+    rows.iter().map(|row| {
+        // The marker belongs to the ASS row, so wrapping must not separate it from the first word.
+        Line::from(vec![
+            Span::styled("›\u{a0}", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(row.as_str()),
+        ])
+    })
+}
+
+pub(super) fn line_break_last(offer: &LineBreakPreview, area: Rect) -> u16 {
+    line_break_box(offer, area).last
 }
 
 /// The two tab names that start the left pane's title, the one for `active` reversed. They sit in
@@ -711,7 +807,9 @@ mod tests {
     use subcheck_core::review::model::tests_support::{path, sample};
     use subcheck_core::review::status::{Failure, Status};
     use subcheck_core::review::update::tests_support::{decide_as, now, taken};
-    use subcheck_core::review::update::{Effect, Input, Job, Task};
+    use subcheck_core::review::update::{Action, Effect, Input, Job, Task};
+    use subcheck_core::store::{AssLayout, AssLayoutEvent};
+    use subcheck_core::text::Occurrence;
 
     #[test]
     fn rows_and_members_carry_their_marks() {
@@ -955,6 +1053,215 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn offer_line_break(m: &mut Review, s: &mut Screen, source: &[&str], result: &[&str]) {
+        let effects = send(m, s, Input::Action(Action::PreviewLineBreak), now());
+        let [Effect::Task(Task::ReadLineBreak { id, .. })] = effects.as_slice() else {
+            panic!("expected a preview read: {effects:?}");
+        };
+        let layout = AssLayout {
+            source_rows: source.iter().map(ToString::to_string).collect(),
+            result_rows: result.iter().map(ToString::to_string).collect(),
+            events: (0..14)
+                .flat_map(|i| {
+                    [1, 2].map(|track| AssLayoutEvent {
+                        occurrence: Occurrence {
+                            track,
+                            start_ms: 1000 + 40 * i,
+                            end_ms: 1040 + 40 * i,
+                        },
+                        source: r"Grape\Nfruit \Nwater".into(),
+                        result: r"Grape-\Nfruit".into(),
+                    })
+                })
+                .collect(),
+        };
+        send(
+            m,
+            s,
+            Input::LineBreakRead {
+                id: *id,
+                result: Ok(layout),
+            },
+            now(),
+        );
+        assert!(m.line_break_preview().is_some());
+    }
+
+    #[test]
+    fn ass_line_break_preview_renders_each_row() {
+        let mut m = sample();
+        m.selected = 1;
+        let mut s = Screen::default();
+        send(&mut m, &mut s, Msg::Resize(100, 20), now());
+        offer_line_break(
+            &mut m,
+            &mut s,
+            &["Grape", "fruit", "water"],
+            &["Grape-", "fruit"],
+        );
+        let screen = render_on(&m, &s, 100, 20);
+        for text in ["28 events across 2 tracks", "Use this layout", "Cancel"] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        let rows: Vec<_> = screen
+            .lines()
+            .flat_map(|line| line.split('│').map(str::trim))
+            .filter_map(|cell| match cell {
+                "Original" | "Keep the line break" => Some(cell),
+                _ => cell.strip_prefix("›\u{a0}"),
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "Original",
+                "Grape",
+                "fruit",
+                "water",
+                "Keep the line break",
+                "Grape-",
+                "fruit"
+            ],
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn ass_line_break_preview_marks_ass_rows_but_not_wrapped_lines() {
+        let mut m = sample();
+        m.selected = 1;
+        let mut s = Screen::default();
+        send(&mut m, &mut s, Msg::Resize(100, 20), now());
+        let first = "A red umbrella leaned against the door in the rain.";
+        let tail = "'Stillwater,'  she said.";
+        let long = format!("{first} {tail}");
+        offer_line_break(
+            &mut m,
+            &mut s,
+            &[&long, "Next row."],
+            &[&long, "Next result."],
+        );
+
+        let screen = render_on(&m, &s, 100, 20);
+        let lines: Vec<_> = screen.lines().collect();
+        for (heading, next) in [
+            ("Original", "Next row."),
+            ("Keep the line break", "Next result."),
+        ] {
+            let at = lines
+                .iter()
+                .position(|line| line.split('│').any(|cell| cell.trim() == heading))
+                .unwrap_or_else(|| panic!("{heading}\n{screen}"));
+            for (line, expected) in lines[at + 1..at + 4].iter().zip([
+                format!("›\u{a0}{first}"),
+                tail.to_owned(),
+                format!("›\u{a0}{next}"),
+            ]) {
+                assert!(
+                    line.split('│').any(|cell| cell.trim() == expected),
+                    "{expected}\n{screen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ass_line_break_preview_scrolls_without_acting_on_the_finding() {
+        let mut m = sample();
+        m.selected = 1;
+        let mut s = Screen::default();
+        send(&mut m, &mut s, Msg::Resize(34, 6), now());
+        send(
+            &mut m,
+            &mut s,
+            Msg::Mouse(screen::Mouse::WheelDown, 20, 2),
+            now(),
+        );
+        let detail_scroll = s.detail_scroll;
+        assert!(detail_scroll > 0);
+        offer_line_break(
+            &mut m,
+            &mut s,
+            &["Grape", "fruit", "water"],
+            &["Grape-", "fruit"],
+        );
+        let top = render_on(&m, &s, 34, 6);
+        assert!(top.contains("Original"), "{top}");
+        assert!(!top.contains("Grape-"), "{top}");
+        for key in [
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char('?'),
+        ] {
+            assert_eq!(send(&mut m, &mut s, Msg::Key(key), now()), []);
+            assert_eq!(render_on(&m, &s, 34, 6), top);
+        }
+        assert_eq!(
+            send(
+                &mut m,
+                &mut s,
+                Msg::Mouse(screen::Mouse::Click, 3, 1),
+                now()
+            ),
+            []
+        );
+        assert_eq!(m.selected, 1);
+        let mut seen = String::new();
+        for _ in 0..12 {
+            let screen = render_on(&m, &s, 34, 6);
+            assert!(
+                screen.contains("Use this layout") && screen.contains("Cancel"),
+                "{screen}"
+            );
+            seen.push_str(&screen);
+            send(&mut m, &mut s, Msg::Key(KeyCode::Down), now());
+        }
+        for text in [
+            "Grape ",
+            "fruit ",
+            "water ",
+            "Grape-",
+            "28 events across 2 tracks",
+        ] {
+            assert!(seen.contains(text), "{text}\n{seen}");
+        }
+        let bottom = render_on(&m, &s, 34, 6);
+        assert_ne!(top, bottom);
+        send(
+            &mut m,
+            &mut s,
+            Msg::Mouse(screen::Mouse::WheelUp, 3, 1),
+            now(),
+        );
+        assert_ne!(render_on(&m, &s, 34, 6), bottom);
+        send(&mut m, &mut s, Msg::Key(KeyCode::Char('n')), now());
+        assert!(!render_on(&m, &s, 34, 6).contains("Use this layout"));
+        assert!(m.line_break_preview().is_none());
+        assert_eq!(
+            (m.pane, m.selected, s.scroll, s.detail_scroll),
+            (Pane::Findings, 1, 0, detail_scroll)
+        );
+    }
+
+    #[test]
+    fn ass_line_break_on_a_collapsed_group_asks_to_select_a_file() {
+        let mut m = sample();
+        let mut s = Screen::default();
+        send(&mut m, &mut s, Msg::Resize(110, 20), now());
+        assert_eq!(
+            send(&mut m, &mut s, Msg::Key(KeyCode::Char('l')), now()),
+            []
+        );
+        let screen = render_on(&m, &s, 110, 20);
+        assert!(
+            screen.contains("Expand the group and select one file finding"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Use this layout"));
+        assert!(m.line_break_preview().is_none());
     }
 
     #[test]
@@ -1645,6 +1952,7 @@ mod tests {
             "a  accept",
             "x  clear: to pending",
             "c  check again (files)",
+            "l  Keep the line break…",
             "g G Home End  top, bottom",
             "PgUp PgDn     page",
             "⏎             expand, to findings",
@@ -1981,6 +2289,7 @@ mod tests {
                 finding: 1,
                 state: State::Rejected,
                 edited: None,
+                layout: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
             },
         );
@@ -2016,6 +2325,7 @@ mod tests {
                     finding: id,
                     state,
                     edited: None,
+                    layout: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
                 },
             );

@@ -4,6 +4,7 @@
 //! send their inputs to the channel the runner was given, the one `update`'s inputs come in on,
 //! the terminal's loop's or a session's.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -12,11 +13,12 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use super::checks::{self, Checks, SLOW_AFTER, Stat, ViewOf};
+use super::checks::{self, Checks, LineBreakOf, SLOW_AFTER, Stat, ViewOf};
 use super::jobs;
 use super::model;
 use super::progress;
-use super::update::{Input, Job, Switch, Task};
+use super::update::{FRESH_LINE_BREAK, Input, Job, LineBreakReadError, Switch, Task, WriteFor};
+use crate::apply;
 use crate::llm::Via;
 use crate::scan;
 use crate::settings::Settings;
@@ -59,8 +61,9 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
     ) -> Runner<T> {
         #[cfg(any(test, feature = "test-support"))]
         let built = (Arc::clone(&stat), Arc::clone(&view_of), slow_after);
+        let line_break_of = store_line_break(store.path().to_path_buf());
         Runner {
-            checks: Checks::new(stat, view_of, slow_after, tx.clone()),
+            checks: Checks::new(stat, view_of, line_break_of, slow_after, tx.clone()),
             #[cfg(any(test, feature = "test-support"))]
             built,
             store,
@@ -143,17 +146,47 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             ..
         } = self;
         Some(match task {
-            Task::Write { purpose, decisions } => {
-                let result = store.decide(&decisions).map_err(|e| e.to_string());
+            Task::Write {
+                purpose,
+                decisions,
+                expected,
+            } => {
+                let result = match expected {
+                    Some(expected) => {
+                        assert_eq!(decisions.len(), expected.len());
+                        let writes = decisions.iter().cloned().zip(expected).collect::<Vec<_>>();
+                        store
+                            .decide_layout(&writes)
+                            .map(|outcome| vec![outcome; decisions.len()])
+                    }
+                    None if purpose == WriteFor::Undo => store.undo_without_layout(&decisions),
+                    None if matches!(purpose, WriteFor::Inherit { .. }) => {
+                        store.inherit(&decisions)
+                    }
+                    None => store.decide(&decisions),
+                }
+                .map_err(|e| e.to_string());
                 Input::Written {
                     purpose,
                     decisions,
                     result,
                 }
             }
-            Task::ReadBack(path) => {
+            Task::ReadBack(path) => match store.rechecked_file(&path) {
+                Ok((view, layout_replacements)) => Input::ReadBack {
+                    path,
+                    view: Ok(view),
+                    layout_replacements,
+                },
+                Err(e) => Input::ReadBack {
+                    path,
+                    view: Err(e.to_string()),
+                    layout_replacements: HashSet::new(),
+                },
+            },
+            Task::ReadBackAfterLayoutConflict(path) => {
                 let view = store.file_view(&path).map_err(|e| e.to_string());
-                Input::ReadBack { path, view }
+                Input::LayoutConflictReadBack { path, view }
             }
             Task::FindRun { path, run } => {
                 let found = match &run {
@@ -195,11 +228,53 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                         .map_err(|e| e.to_string())
                 },
             )),
-            Task::Stamp(_) | Task::Note { .. } | Task::Switch { .. } => {
+            Task::Stamp(_)
+            | Task::Note { .. }
+            | Task::Switch { .. }
+            | Task::ReadLineBreak { .. } => {
                 unreachable!("the check lanes take every disk check")
             }
         })
     }
+}
+
+fn store_line_break(db: PathBuf) -> LineBreakOf {
+    // Opening SQLite and reading the MKV can both wait on disk. Only the layout lane uses
+    // this connection, so neither the review loop nor a different check waits for it.
+    let reading = Mutex::new(None::<Store>);
+    Arc::new(move |finding, decision, approval| {
+        let path = Path::new(&finding.file);
+        let label = model::episode(&finding.file);
+        let stamp = scan::file_stamp(path)
+            .map_err(|e| format!("Cannot read {label} for a line-break preview: {e}"))?;
+        let mut reading = reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = match &mut *reading {
+            Some(store) => store,
+            none => none.insert(
+                Store::open_at(&db)
+                    .map_err(|e| format!("Cannot read {label} from the review store: {e:#}"))?,
+            ),
+        };
+        let view = store
+            .file_view(&finding.file)
+            .map_err(|e| format!("Cannot read {label} from the review store: {e}"))?;
+        let Some(current) = view.findings.iter().find(|f| *f == finding) else {
+            return Err(LineBreakReadError::FindingChanged);
+        };
+        if view.decisions.get(&current.id) != decision {
+            return Err(LineBreakReadError::DecisionChanged);
+        }
+        let layout = apply::preview_layout(&view, current);
+        if scan::file_stamp(path).ok() != Some(stamp) {
+            return Err(format!("{label} changed during the read; {FRESH_LINE_BREAK}").into());
+        }
+        let layout =
+            layout.map_err(|e| format!("Cannot preview an ASS line break in {label}: {e}"))?;
+        if approval.is_some_and(|approved| *approved != layout) {
+            return Err(format!("{label} changed; {FRESH_LINE_BREAK}").into());
+        }
+        Ok(layout)
+    })
 }
 
 /// The [`ViewOf`] outside tests: [`other_view`] on a connection of the switch lane's own, as a

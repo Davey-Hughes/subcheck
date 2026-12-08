@@ -18,7 +18,9 @@ use jiff::Timestamp;
 
 use super::detail::Detail;
 use super::jobs::panic_text;
-use super::model::{Entry, EntryKey, FileNote, Fix, ListTrack, MarkKind, Pane, Question, Review};
+use super::model::{
+    Entry, EntryKey, FileNote, Fix, LineBreakPreview, ListTrack, MarkKind, Pane, Question, Review,
+};
 use super::progress::{ApplyStage, FileProgress, Job, Stage};
 use super::runner::Runner;
 use super::status::Status;
@@ -135,6 +137,10 @@ pub struct Summary {
     pub pane: Pane,
     /// The edit under way: none once it ends, or when what it edits has gone.
     pub edit: Option<Editing>,
+    /// The selection can ask for an ASS line-break offer.
+    pub can_preview_line_break: bool,
+    /// An offer ready for confirmation; absent during either file read.
+    pub line_break_preview: Option<LineBreakPreview>,
     /// The open question ([`Review::question`]).
     pub question: Option<Question>,
     /// The job under way, or the last to end ([`Job`]), its files by the list's names for them.
@@ -386,6 +392,8 @@ fn summary(
                 wording: m.edit_wording()?.to_string(),
             })
         }),
+        can_preview_line_break: m.can_preview_line_break(),
+        line_break_preview: m.line_break_preview(),
         question: m.question(),
         job: m.progress.job(&|p| m.label(p)),
         file_selected: (m.file_selected < files).then_some(m.file_selected),
@@ -1038,7 +1046,7 @@ mod tests {
     use crate::player::{How, Moment, Playback};
     use crate::review::checks::{self, Stat, ViewOf};
     use crate::review::model::tests_support::{self, finding, many, sample, with_timing};
-    use crate::review::model::{Mark, Row};
+    use crate::review::model::{Mark, Row, UndoRecord};
     use crate::review::progress::{ApplyAt, Counts, Scan};
     use crate::review::status::{Asked, Failure, Refusal};
     use crate::review::update::tests_support::{FIXED, TYPO, decide_as, now, saved, taken};
@@ -1105,6 +1113,8 @@ mod tests {
                 filter: Filter::All,
                 pane: Pane::Findings,
                 edit: None,
+                can_preview_line_break: false,
+                line_break_preview: None,
                 question: None,
                 job: None,
                 file_selected: Some(0),
@@ -1344,6 +1354,7 @@ mod tests {
                 Input::ReadBack {
                     path: tests_support::path(1),
                     view: Err("gone".into()),
+                    layout_replacements: HashSet::new(),
                 },
                 false,
             ),
@@ -1986,6 +1997,674 @@ mod tests {
         store.begin_scan(&header(), paths).unwrap()
     }
 
+    fn ass_line_break_episode() -> (tempfile::TempDir, Store, FileRecord) {
+        let (dir, fixture) = crate::test_support::copied("ass-line-break.mkv");
+        let file = dir.path().join("E07.mkv");
+        std::fs::rename(fixture, &file).unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let scan = begin(&mut store, std::slice::from_ref(&file));
+        let (size, mtime) = scan::file_stamp(&file).unwrap();
+        let record = FileRecord {
+            path: file.to_str().unwrap().into(),
+            size,
+            mtime,
+            ..tests_support::file(7)
+        };
+        let sign = Finding {
+            file: record.path.clone(),
+            style: "Sign".into(),
+            occurrences: (0..14)
+                .flat_map(|i| {
+                    [1, 2].map(|track| crate::text::Occurrence {
+                        track,
+                        start_ms: 1000 + 40 * i,
+                        end_ms: 1040 + 40 * i,
+                    })
+                })
+                .collect(),
+            ..finding(0, 7, "Grape fruit water", "Grapefruit", 1000)
+        };
+        save(&mut store, scan.id, &record, vec![sign]);
+        (dir, store, record)
+    }
+
+    fn run_one(
+        review: &mut Review,
+        runner: &mut Runner<Input>,
+        effects: Vec<Effect>,
+    ) -> Vec<Effect> {
+        let [effect]: [Effect; 1] = effects.try_into().unwrap();
+        let Effect::Task(task) = effect else {
+            panic!("{effect:?}")
+        };
+        update::update(review, runner.run(task).unwrap(), now())
+    }
+
+    fn peer_approve(peer: &mut Store, view: &Run, finding: &Finding) -> Decision {
+        let decision = Decision {
+            finding: finding.id,
+            state: State::Accepted,
+            edited: None,
+            layout: Some(apply::preview_layout(view, finding).unwrap()),
+            at: now(),
+        };
+        assert_eq!(
+            peer.decide_layout(&[(decision.clone(), view.decisions.get(&finding.id).cloned())])
+                .unwrap(),
+            store::Decided::Written
+        );
+        decision
+    }
+
+    fn accepted_as_written(finding: u64) -> Decision {
+        Decision {
+            finding,
+            state: State::Accepted,
+            edited: None,
+            layout: None,
+            at: now(),
+        }
+    }
+
+    fn recheck_read_back(review: &mut Review, record: FileRecord) -> Vec<Effect> {
+        update::update(
+            review,
+            Input::Scan(scan::Event::Appended(vec![Record::File(record)])),
+            now(),
+        )
+    }
+
+    fn with_accepted_donors(
+        peer: &mut Store,
+        record: &FileRecord,
+        donors: Vec<Finding>,
+    ) -> ScanRow {
+        let path = Path::new(&record.path).with_file_name("E08.mkv");
+        let donor_record = FileRecord {
+            path: path.to_str().unwrap().into(),
+            ..record.clone()
+        };
+        let scan = begin(peer, &[PathBuf::from(&record.path), path]);
+        save(
+            peer,
+            scan.id,
+            &donor_record,
+            donors
+                .into_iter()
+                .map(|f| Finding {
+                    file: donor_record.path.clone(),
+                    ..f
+                })
+                .collect(),
+        );
+        let donor_view = peer.file_view(&donor_record.path).unwrap();
+        let decisions: Vec<_> = donor_view
+            .findings
+            .iter()
+            .map(|f| accepted_as_written(f.id))
+            .collect();
+        peer.decide(&decisions).unwrap();
+        scan
+    }
+
+    #[test]
+    fn ass_line_break_recheck_keeps_other_style_carry_with_equal_legacy_key() {
+        for layout_last in [false, true] {
+            recheck_with_peer_layout("Grapefruit", layout_last, State::Accepted);
+        }
+    }
+
+    #[test]
+    fn ass_line_break_recheck_does_not_inherit_for_peer_layout_with_changed_suggestion() {
+        recheck_with_peer_layout("Grapefruit water", false, State::Pending);
+    }
+
+    fn recheck_with_peer_layout(suggestion: &str, layout_last: bool, other_after_carry: State) {
+        let (dir, store, record) = ass_line_break_episode();
+        let mut peer = store.reopen().unwrap();
+        let original = store.file_view(&record.path).unwrap().findings.remove(0);
+        let other_style = Finding {
+            style: "Other".into(),
+            ..original.clone()
+        };
+        let scan = with_accepted_donors(
+            &mut peer,
+            &record,
+            vec![Finding {
+                suggestion: suggestion.into(),
+                ..original.clone()
+            }],
+        );
+        save(
+            &mut peer,
+            scan.id,
+            &record,
+            vec![original.clone(), other_style.clone()],
+        );
+        let mut review = Review::new(store.run_view(&scan).unwrap(), HashMap::new());
+        let loaded = peer.file_view(&record.path).unwrap();
+        let ordinary = accepted_as_written(loaded.findings[1].id);
+        if layout_last {
+            peer.decide(std::slice::from_ref(&ordinary)).unwrap();
+        }
+        peer_approve(&mut peer, &loaded, &loaded.findings[0]);
+        if !layout_last {
+            peer.decide(&[ordinary]).unwrap();
+        }
+        assert!(review.run.decisions.values().all(|d| d.layout.is_none()));
+        let replacements = [original, other_style].map(|f| Finding {
+            suggestion: suggestion.into(),
+            ..f
+        });
+        save(&mut peer, scan.id, &record, replacements.to_vec());
+        let saved = peer.file_view(&record.path).unwrap();
+        assert_eq!(saved.findings[0].style, "Sign");
+        assert_eq!(saved.findings[1].style, "Other");
+        assert_eq!(
+            saved.state_of(saved.findings[0].id),
+            State::Pending,
+            "store carry"
+        );
+        assert_eq!(saved.state_of(saved.findings[1].id), other_after_carry);
+        let (send, _) = std::sync::mpsc::channel::<Input>();
+        let mut runner = Runner::new(store, dir.path().join("state"), send);
+        let effects = recheck_read_back(&mut review, record.clone());
+        let effects = run_one(&mut review, &mut runner, effects);
+        if !effects.is_empty() {
+            assert_eq!(run_one(&mut review, &mut runner, effects), []);
+        }
+        let current = peer.file_view(&record.path).unwrap();
+        assert_eq!(
+            current.state_of(current.findings[0].id),
+            State::Pending,
+            "{suggestion}, layout last: {layout_last}"
+        );
+        assert_eq!(current.state_of(current.findings[1].id), State::Accepted);
+        for f in &current.findings {
+            assert_eq!(
+                review.run.decisions.get(&f.id),
+                current.decisions.get(&f.id)
+            );
+        }
+    }
+
+    #[test]
+    fn ass_line_break_inheritance_cannot_overwrite_approval_after_read_back() {
+        let (dir, store, record) = ass_line_break_episode();
+        let mut peer = store.reopen().unwrap();
+        let view = peer.file_view(&record.path).unwrap();
+        let original = view.findings[0].clone();
+        let unrelated = Finding {
+            original: "A freesh typo".into(),
+            suggestion: "A fresh typo".into(),
+            ..original.clone()
+        };
+        let scan = with_accepted_donors(
+            &mut peer,
+            &record,
+            vec![original.clone(), unrelated.clone()],
+        );
+        let mut review = Review::new(store.run_view(&scan).unwrap(), HashMap::new());
+        save(&mut peer, scan.id, &record, vec![original, unrelated]);
+        let (send, _) = std::sync::mpsc::channel::<Input>();
+        let mut runner = Runner::new(store, dir.path().join("state"), send);
+        let effects = recheck_read_back(&mut review, record.clone());
+        let proposed = run_one(&mut review, &mut runner, effects);
+        let [Effect::Task(Task::Write { decisions, .. })] = proposed.as_slice() else {
+            panic!("{proposed:?}");
+        };
+        assert_eq!(decisions.len(), 2);
+        let view = peer.file_view(&record.path).unwrap();
+        let approved = peer_approve(&mut peer, &view, &view.findings[0]);
+        let effects = run_one(&mut review, &mut runner, proposed);
+        let current = peer.file_view(&record.path).unwrap();
+        assert_eq!(current.decisions[&approved.finding], approved);
+        assert_eq!(current.state_of(view.findings[1].id), State::Accepted);
+        assert_eq!(run_one(&mut review, &mut runner, effects), []);
+        for f in &current.findings {
+            assert_eq!(
+                review.run.decisions.get(&f.id),
+                current.decisions.get(&f.id)
+            );
+        }
+        let undo = act(&mut review, Action::Undo);
+        assert_eq!(run_one(&mut review, &mut runner, undo), []);
+        let current = peer.file_view(&record.path).unwrap();
+        assert_eq!(current.decisions[&approved.finding], approved);
+        assert_eq!(current.state_of(view.findings[1].id), State::Pending);
+    }
+
+    fn legacy_undo_against_peer_layout(replace: bool) {
+        let (dir, store, record) = ass_line_break_episode();
+        let mut peer = store.reopen().unwrap();
+        let mut review = Review::new(store.file_view(&record.path).unwrap(), HashMap::new());
+        let (send, _) = mpsc::channel::<Input>();
+        let mut runner = Runner::new(store, dir.path().join("state"), send);
+        let effects = act(&mut review, Action::Accept);
+        assert_eq!(run_one(&mut review, &mut runner, effects), []);
+        if replace {
+            let scan = begin(&mut peer, &[PathBuf::from(&record.path)]);
+            let first = review.run.findings[0].clone();
+            let second = Finding {
+                reason: "Similar sign".into(),
+                ..first.clone()
+            };
+            save(&mut peer, scan.id, &record, vec![first, second]);
+        }
+        let view = peer.file_view(&record.path).unwrap();
+        let finding = view.findings.last().unwrap();
+        peer_approve(&mut peer, &view, finding);
+        let expected = peer.file_view(&record.path).unwrap();
+        let effects = act(&mut review, Action::Undo);
+        let read_back = run_one(&mut review, &mut runner, effects);
+        assert_eq!(
+            peer.file_view(&record.path).unwrap().decisions,
+            expected.decisions
+        );
+        assert!(matches!(review.status, Some(Status::LineBreak { .. })));
+        assert_eq!(run_one(&mut review, &mut runner, read_back), []);
+        assert_eq!(review.run.decisions, expected.decisions);
+        assert_eq!(review.run.findings, view.findings);
+    }
+
+    #[test]
+    fn ass_line_break_legacy_undo_protects_peer_layout() {
+        legacy_undo_against_peer_layout(false);
+    }
+
+    #[test]
+    fn ass_line_break_legacy_undo_protects_peer_layout_on_carry_destination() {
+        legacy_undo_against_peer_layout(true);
+    }
+
+    fn preview_conflict_refreshes(replace: bool) {
+        let (dir, store, record) = ass_line_break_episode();
+        let mut peer = store.reopen().unwrap();
+        let mut review = Review::new(store.file_view(&record.path).unwrap(), HashMap::new());
+        let (send, receive) = mpsc::channel::<Input>();
+        let mut runner = Runner::new(store, dir.path().join("state"), send);
+        let read = |review: &mut Review, runner: &mut Runner<Input>, action| {
+            let effects = act(review, action);
+            let [Effect::Task(task @ Task::ReadLineBreak { .. })] = effects.as_slice() else {
+                panic!("{effects:?}")
+            };
+            assert_eq!(runner.run(task.clone()), None);
+            update::update(review, receive.recv_timeout(LIMIT).unwrap(), now())
+        };
+        if replace {
+            let scan = begin(&mut peer, &[PathBuf::from(&record.path)]);
+            save(&mut peer, scan.id, &record, review.run.findings.clone());
+        } else {
+            assert_eq!(read(&mut review, &mut runner, Action::PreviewLineBreak), []);
+            peer.decide(&[Decision {
+                finding: review.run.findings[0].id,
+                state: State::Rejected,
+                edited: None,
+                layout: None,
+                at: now(),
+            }])
+            .unwrap();
+        }
+        let action = if replace {
+            Action::PreviewLineBreak
+        } else {
+            Action::UseLineBreak {
+                preview: review.line_break_preview().unwrap().id,
+            }
+        };
+        let effects = read(&mut review, &mut runner, action);
+        assert!(review.line_break_preview().is_none());
+        assert!(matches!(review.status, Some(Status::LineBreak { .. })));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Task(Task::ReadBackAfterLayoutConflict(_))]
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(run_one(&mut review, &mut runner, effects), []);
+        let current = peer.file_view(&record.path).unwrap();
+        assert_eq!(review.run.decisions, current.decisions);
+        assert_eq!(review.run.findings, current.findings);
+        assert_eq!(read(&mut review, &mut runner, Action::PreviewLineBreak), []);
+        assert_eq!(review.line_break_preview().unwrap().events, 28);
+        assert_eq!(
+            peer.file_view(&record.path).unwrap().decisions,
+            current.decisions
+        );
+    }
+
+    #[test]
+    fn ass_line_break_preview_refreshes_a_replaced_finding() {
+        preview_conflict_refreshes(true);
+    }
+
+    #[test]
+    fn ass_line_break_confirmation_refreshes_a_changed_decision() {
+        preview_conflict_refreshes(false);
+    }
+
+    #[test]
+    fn ass_line_break_late_preview_cannot_follow_a_quiet_episode_click() {
+        for (quiet_already_selected, return_before_reply) in
+            [(false, false), (false, true), (true, false)]
+        {
+            let (dir, store, record) = ass_line_break_episode();
+            let mut run = store.file_view(&record.path).unwrap();
+            let quiet = dir.path().join("E08.mkv").to_str().unwrap().to_owned();
+            std::fs::copy(&record.path, &quiet).unwrap();
+            run.files.push(FileRecord {
+                path: quiet.clone(),
+                ..record.clone()
+            });
+            let mut review = Review::new(run, HashMap::new());
+            let selected = review.selected_entry();
+            assert!(selected.is_some());
+            if quiet_already_selected {
+                assert_eq!(act(&mut review, Action::SelectFile(quiet.clone())), []);
+            }
+
+            let (send, receive) = mpsc::channel::<Input>();
+            let mut runner = Runner::new(store, dir.path().join("state"), send);
+            let effects = act(&mut review, Action::PreviewLineBreak);
+            let [Effect::Task(task @ Task::ReadLineBreak { id, .. })] = effects.as_slice() else {
+                panic!("{effects:?}")
+            };
+            assert_eq!(runner.run(task.clone()), None);
+            let reply = receive.recv_timeout(LIMIT).unwrap();
+            assert!(matches!(
+                &reply,
+                Input::LineBreakRead { result: Ok(layout), .. } if layout.events.len() == 28
+            ));
+
+            assert_eq!(act(&mut review, Action::SelectFile(quiet.clone())), []);
+            assert_eq!(review.progress.files[review.file_selected].path, quiet);
+            assert_eq!(review.selected_entry(), selected);
+            if return_before_reply {
+                assert_eq!(
+                    act(&mut review, Action::SelectFile(record.path.clone())),
+                    []
+                );
+            }
+            assert_eq!(update::update(&mut review, reply, now()), []);
+            assert!(
+                review.line_break_preview().is_none(),
+                "the delayed preview appeared after opening the quiet log"
+            );
+            assert_eq!(act(&mut review, Action::SelectFile(record.path)), []);
+            assert!(review.line_break_preview().is_none());
+            assert_eq!(act(&mut review, Action::UseLineBreak { preview: *id }), []);
+            assert!(review.run.decisions.is_empty());
+        }
+    }
+
+    #[test]
+    fn ass_line_break_confirmation_survives_opening_a_quiet_episode() {
+        let (dir, mut store, record) = ass_line_break_episode();
+        let original = PathBuf::from(&record.path);
+        let quiet = dir.path().join("E08.mkv");
+        std::fs::copy(&original, &quiet).unwrap();
+        let quiet_record = FileRecord {
+            path: quiet.to_str().unwrap().into(),
+            ..record.clone()
+        };
+        let scan = begin(&mut store, std::slice::from_ref(&quiet));
+        save(&mut store, scan.id, &quiet_record, vec![]);
+        let run = store.paths_view(&[original, quiet]).unwrap();
+        let [finding] = run.findings.as_slice() else {
+            panic!("expected only the E07 finding");
+        };
+        assert_eq!(finding.file, record.path);
+        let finding_id = finding.id;
+        let observing = store.reopen().unwrap();
+        let mut review = Review::new(run, HashMap::new());
+        let selected = review.selected_entry();
+
+        let (send, receive) = mpsc::channel::<Input>();
+        let mut runner = Runner::new(store, dir.path().join("state"), send);
+        let mut read = |review: &mut Review, action| {
+            let effects = act(review, action);
+            let [Effect::Task(task @ Task::ReadLineBreak { .. })] = effects.as_slice() else {
+                panic!("{effects:?}");
+            };
+            assert_eq!(runner.run(task.clone()), None);
+            receive.recv_timeout(LIMIT).unwrap()
+        };
+        let reply = read(&mut review, Action::PreviewLineBreak);
+        assert_eq!(update::update(&mut review, reply, now()), []);
+        let preview = review.line_break_preview().unwrap().id;
+        let validated = read(&mut review, Action::UseLineBreak { preview });
+        assert!(
+            matches!(&validated, Input::LineBreakRead { result: Ok(layout), .. } if layout.events.len() == 28)
+        );
+        assert!(review.line_break_preview().is_none());
+
+        assert_eq!(
+            act(&mut review, Action::SelectFile(quiet_record.path.clone())),
+            []
+        );
+        assert_eq!(
+            review.progress.files[review.file_selected].path,
+            quiet_record.path
+        );
+        assert_eq!(review.selected_entry(), selected);
+        assert!(review.line_break_preview().is_none());
+        assert!(
+            observing
+                .file_view(&record.path)
+                .unwrap()
+                .decisions
+                .is_empty()
+        );
+
+        let effects = update::update(&mut review, validated, now());
+        assert!(
+            matches!(effects.as_slice(), [Effect::Task(Task::Write { .. })]),
+            "expected a write for the confirmed layout, got {effects:?}"
+        );
+        assert!(review.line_break_preview().is_none());
+        assert_eq!(run_one(&mut review, &mut runner, effects), []);
+        let saved = observing.file_view(&record.path).unwrap();
+        assert_eq!(saved.decisions.len(), 1);
+        assert_eq!(saved.decisions[&finding_id].state, State::Accepted);
+        assert_eq!(
+            saved.decisions[&finding_id]
+                .layout
+                .as_ref()
+                .unwrap()
+                .events
+                .len(),
+            28
+        );
+        assert!(
+            observing
+                .file_view(&quiet_record.path)
+                .unwrap()
+                .decisions
+                .is_empty()
+        );
+        assert!(review.line_break_preview().is_none());
+    }
+
+    #[test]
+    fn ass_line_break_session_publishes_preview_and_saves_only_on_confirmation() {
+        let (dir, store, record) = ass_line_break_episode();
+        let observing = store.reopen().unwrap();
+        let path = record.path;
+        let selector = vec![path.clone()];
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start(move || {
+            opened(store, state, &selector, false)
+        }));
+        assert!(next_change(&s).1.can_preview_line_break);
+        s.send(Action::PreviewLineBreak);
+        assert!(matches!(
+            next_change(&s).1.status,
+            Some(Status::LineBreak { .. })
+        ));
+        let preview = next_change(&s).1.line_break_preview.unwrap();
+        assert_eq!(preview.source_rows, ["Grape", "fruit", "water"]);
+        assert_eq!(preview.result_rows, ["Grape-", "fruit"]);
+        assert_eq!((preview.events, preview.tracks), (28, 2));
+        assert!(observing.file_view(&path).unwrap().decisions.is_empty());
+        s.send(Action::UseLineBreak {
+            preview: preview.id,
+        });
+        assert!(next_change(&s).1.line_break_preview.is_none());
+        assert!(next_change(&s).1.saving);
+        assert_eq!(next_change(&s).1.accepted, 1);
+        let saved = observing.file_view(&path).unwrap();
+        let layout = saved.decisions[&1].layout.as_ref().unwrap();
+        assert_eq!(layout.events.len(), 28);
+        let save_action = |action| {
+            s.send(action);
+            assert!(next_change(&s).1.saving);
+            next_change(&s).1
+        };
+        assert_eq!(save_action(Action::Accept).accepted, 1);
+        assert!(
+            observing.file_view(&path).unwrap().decisions[&1]
+                .layout
+                .is_none()
+        );
+        s.send(Action::Edit);
+        assert!(next_change(&s).1.edit.is_some());
+        save_action(Action::Reword("Another wording".into()));
+        assert_eq!(save_action(Action::Undo).accepted, 1);
+        assert!(
+            observing.file_view(&path).unwrap().decisions[&1]
+                .edited
+                .is_none()
+        );
+        assert_eq!(save_action(Action::Undo).accepted, 1);
+        assert_eq!(
+            observing.file_view(&path).unwrap().decisions[&1]
+                .layout
+                .as_ref(),
+            Some(layout)
+        );
+        assert_eq!(save_action(Action::Undo).pending, 1);
+        let restored = observing.file_view(&path).unwrap();
+        assert!(restored.decisions[&1].layout.is_none());
+
+        s.send(Action::PreviewLineBreak);
+        assert!(matches!(
+            next_change(&s).1.status,
+            Some(Status::LineBreak { .. })
+        ));
+        let preview = next_change(&s).1.line_break_preview.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.send(Action::UseLineBreak {
+            preview: preview.id,
+        });
+        assert!(next_change(&s).1.line_break_preview.is_none());
+        let refused = next_change(&s).1;
+        assert!(!refused.saving);
+        assert!(
+            matches!(&refused.status, Some(Status::LineBreak { message }) if message.contains("Cannot read E07"))
+        );
+        assert_eq!(
+            observing.file_view(&path).unwrap().decisions,
+            restored.decisions
+        );
+    }
+
+    #[test]
+    fn ass_line_break_guarded_write_conflict_refreshes_without_an_undo_step() {
+        for replace in [false, true] {
+            let (dir, store, record) = ass_line_break_episode();
+            let path = &record.path;
+            let mut concurrent = store.reopen().unwrap();
+            let run = store.file_view(path).unwrap();
+            let original = run.findings[0].clone();
+            let mut review = Review::new(run, HashMap::new());
+            let (send, receive) = std::sync::mpsc::channel::<Input>();
+            let mut runner = Runner::new(store, dir.path().join("state"), send);
+            for action in [
+                Action::PreviewLineBreak,
+                Action::UseLineBreak { preview: 1 },
+            ] {
+                let effects = act(&mut review, action);
+                let [Effect::Task(task @ Task::ReadLineBreak { .. })] = effects.as_slice() else {
+                    panic!("{effects:?}");
+                };
+                assert_eq!(runner.run(task.clone()), None);
+                if matches!(task, Task::ReadLineBreak { approval: None, .. }) {
+                    assert_eq!(
+                        update::update(&mut review, receive.recv_timeout(LIMIT).unwrap(), now()),
+                        []
+                    );
+                    assert_eq!(review.line_break_preview().unwrap().id, 1);
+                }
+            }
+            let validated = receive.recv_timeout(LIMIT).unwrap();
+            assert!(
+                matches!(validated, Input::LineBreakRead { result: Ok(_), .. }),
+                "{validated:?}"
+            );
+            if replace {
+                let scan = begin(&mut concurrent, &[PathBuf::from(path)]);
+                save(&mut concurrent, scan.id, &record, vec![original]);
+            } else {
+                concurrent
+                    .decide(&[Decision {
+                        finding: original.id,
+                        state: State::Rejected,
+                        at: now(),
+                        edited: None,
+                        layout: None,
+                    }])
+                    .unwrap();
+            }
+            let effects = update::update(&mut review, validated, now());
+            let [Effect::Task(task @ Task::Write { .. })] = effects.as_slice() else {
+                panic!("{effects:?}");
+            };
+            assert!(review.run.decisions.is_empty());
+            let answer = runner.run(task.clone()).unwrap();
+            let reads = update::update(&mut review, answer, now());
+            assert!(
+                matches!(&review.status, Some(Status::LineBreak { message }) if message.contains("fresh"))
+            );
+            assert_eq!(review.undo, []);
+            assert!(review.run.decisions.is_empty());
+            let [Effect::Task(read_back)] = reads.as_slice() else {
+                panic!("{reads:?}")
+            };
+            let answer = runner.run(read_back.clone()).unwrap();
+            // The source changed after validation. A store-only refresh cannot clear this note
+            // or preempt a disk check that is still in flight.
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(
+                    std::fs::metadata(path).unwrap().modified().unwrap() + Duration::from_secs(2),
+                )
+                .unwrap();
+            let changed = scan::file_stamp(Path::new(path)).unwrap();
+            if replace {
+                review.notes.insert(path.clone(), FileNote::Changed);
+                review.fresh.insert(path.clone());
+            }
+            let freshness = review.fresh.clone();
+            assert_eq!(update::update(&mut review, answer, now()), []);
+            assert_eq!(review.fresh, freshness);
+            if !replace {
+                let view = review.view_number;
+                let noted = Input::Noted {
+                    view,
+                    stamps: [(path.clone(), Some(changed))].into(),
+                };
+                assert_eq!(update::update(&mut review, noted, now()), []);
+            }
+            assert_eq!(review.notes.get(path), Some(&FileNote::Changed));
+            let fresh = concurrent.file_view(path).unwrap();
+            assert_eq!(review.run.findings, fresh.findings);
+            assert_eq!(review.run.decisions, fresh.decisions);
+            assert_eq!(review.undo, []);
+            assert_eq!(review.selected, 0);
+        }
+    }
+
     /// A database in `dir` with the sample run's findings saved in it (IDs 1 to 4, as the sample's;
     /// two rows), and the run's name.
     fn seeded(dir: &Path) -> (Store, String) {
@@ -2402,6 +3081,7 @@ mod tests {
                 finding: 3,
                 state: State::Rejected,
                 edited: None,
+                layout: None,
                 at: Timestamp::UNIX_EPOCH,
             }])
             .unwrap();
@@ -2602,7 +3282,9 @@ mod tests {
         // An undo step with no findings, which `refresh` and `switch` never leave: `update` panics
         // on the write's result, in the loop, after the store has run it.
         let dir = tempfile::tempdir().unwrap();
-        let s = session(dir.path(), |review| review.undo = vec![vec![]]);
+        let s = session(dir.path(), |review| {
+            review.undo = vec![UndoRecord::default()];
+        });
         let (rows, _) = next_change(&s);
         assert_eq!(rows.unwrap().inserted.len(), 2);
         s.send(Action::Undo);
@@ -3541,6 +4223,7 @@ mod tests {
                     finding,
                     state,
                     edited: None,
+                    layout: None,
                     at: Timestamp::UNIX_EPOCH,
                 })
                 .collect();
@@ -3580,6 +4263,7 @@ mod tests {
             finding: 1,
             state: State::Accepted,
             edited: None,
+            layout: None,
             at: Timestamp::UNIX_EPOCH,
         };
         store.decide(&[accepted]).unwrap();
@@ -3941,7 +4625,8 @@ mod tests {
                 assert_ended(group);
             }
             "loop-panic" => {
-                let (s, name) = during_a_job(dir, |review| review.undo = vec![vec![]]);
+                let (s, name) =
+                    during_a_job(dir, |review| review.undo = vec![UndoRecord::default()]);
                 let group = a_group();
                 s.send(Action::Undo);
                 let events = to_the_end(&s);
