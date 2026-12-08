@@ -10,7 +10,7 @@ license.workspace = true
 # What tests share (`test_support`, and review's `tests_support` modules), for tests that see only
 # what the library exports: its integration tests, and the other members'. Dev-dependencies turn
 # it on (theirs, and for this package's own tests the one on itself below); no normal one does.
-test-support = ["dep:tempfile"]
+test-support = []
 
 [dependencies]
 libc.workspace = true
@@ -26,11 +26,10 @@ signal-hook.workspace = true
 rustix.workspace = true
 rusqlite.workspace = true
 ureq.workspace = true
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 
 [dev-dependencies]
 subcheck-core = { path = ".", features = ["test-support"] }
-tempfile.workspace = true
 # `group`'s tests point a child's stderr elsewhere.
 rustix = { workspace = true, features = ["stdio"] }
 

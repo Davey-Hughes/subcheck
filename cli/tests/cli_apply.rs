@@ -2841,8 +2841,23 @@ fn a_lavf_apply_preserves_zero_length_ass_events_on_both_tracks() {
     );
     check_full_remux(&s);
     assert!(s.run().applied.is_empty());
+}
 
+#[test]
+fn an_in_place_apply_retries_with_a_stale_preservation_sidecar() {
+    if !have_mkvmerge() {
+        return;
+    }
     let s = Setup::with(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0);
+    let before = zero_ass_blocks(&s.file);
+    let durations =
+        |blocks: &[blocks::Block]| blocks.iter().map(|b| b.duration).collect::<Vec<_>>();
+    let tracks = s.root.join("state/subcheck/apply");
+    std::fs::create_dir_all(&tracks).unwrap();
+    let stale = tracks.join("apply-zero-ass.track2.ass");
+    let marker = b"stale preservation sidecar";
+    std::fs::write(&stale, marker).unwrap();
+
     let o = s.apply(&["--full"]);
     assert_command_succeeded(&o);
     let text = stdout(&o);
@@ -2871,6 +2886,18 @@ fn a_lavf_apply_preserves_zero_length_ass_events_on_both_tracks() {
     assert_eq!(
         std::fs::read(apply::backup_path(&s.file)).unwrap(),
         std::fs::read(fixture(ZERO_ASS_FIXTURE)).unwrap()
+    );
+    assert_eq!(std::fs::read(&stale).unwrap(), marker);
+    assert_eq!(std::fs::read_dir(&tracks).unwrap().count(), 1);
+
+    let o = s.apply(&[]);
+    assert_command_succeeded(&o);
+    let text = stdout(&o);
+    assert!(
+        text.ends_with(
+            "applied 0, already applied 1, by hand 0, not found 0; 0 remuxed, 0 failed\n"
+        ),
+        "{text}"
     );
 }
 

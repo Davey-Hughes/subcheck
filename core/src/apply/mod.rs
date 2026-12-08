@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -1376,6 +1376,7 @@ impl Job<'_> {
                 Ok(false)
             }
             Mode::TracksOnly(dir) => {
+                fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
                 let guarded = stamp.is_some();
                 let Written { files, removing } = self.write_tracks(dir, o, fixed, guarded)?;
                 let mut report_written = || {
@@ -1565,10 +1566,10 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Each fixed track written to `dir`, named as `extract` names it, with its own tags beside it
-    /// as `<name>.track<ID>.tags.xml` when it has any. Each file is registered with `group` as it
-    /// is created, so a signal that ends subcheck removes it until its guard is dropped. A failure
-    /// removes what it wrote, a file cut short by it too.
+    /// Each fixed track written to the existing `dir`, named as `extract` names it, with its own
+    /// tags beside it as `<name>.track<ID>.tags.xml` when it has any. Each file is registered with
+    /// `group` as it is created, so a signal that ends subcheck removes it until its guard is
+    /// dropped. A failure removes what it wrote, a file cut short by it too.
     fn write_tracks(
         &self,
         dir: &Path,
@@ -1596,7 +1597,6 @@ impl Job<'_> {
         exclusive: bool,
         written: &mut Vec<(PathBuf, group::Removing)>,
     ) -> Result<Vec<Replacement>, String> {
-        fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         let tags = tags_data(&o.r, &o.layout)?;
         // A file is ours to remove once it is created (a write cut short leaves part of it); one
         // that could not even be created is someone else's, and is not registered.
@@ -1758,16 +1758,28 @@ impl Job<'_> {
         full: bool,
         stamp: Option<SourceStamp>,
     ) -> Result<(), String> {
-        let tracks = self.state.join("apply");
         check_layout_source(self.path, stamp)?;
-        let Written { files, removing } = self.write_tracks(&tracks, o, fixed, false)?;
-        let args = remux::args(self.path, &o.layout, &files, languages, remuxed);
-        let ran = o
-            .check_stamp(self.path, stamp)
-            .and_then(|()| remux::run(self.mkvmerge, &args));
-        // Each removed before it is forgotten: a signal finds it either way.
-        remove_written(removing);
-        o.check_stamp(self.path, stamp)?;
+        let staging = self.state.join("apply");
+        let creating = |e: io::Error| format!("creating {}: {e}", staging.display());
+        fs::create_dir_all(&staging).map_err(creating)?;
+        // A retry must be able to stage its tracks even if an earlier attempt left files behind.
+        let (tracks, removing_dir) = group::create_removing_dir(|| {
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(&staging)
+        })
+        .map_err(creating)?;
+        let ran = (|| {
+            let Written { files, removing } = self.write_tracks(tracks.path(), o, fixed, false)?;
+            let args = remux::args(self.path, &o.layout, &files, languages, remuxed);
+            let ran = o
+                .check_stamp(self.path, stamp)
+                .and_then(|()| remux::run(self.mkvmerge, &args));
+            remove_written(removing);
+            o.check_stamp(self.path, stamp)?;
+            ran
+        })();
+        removing_dir.forget_after(|| drop(tracks));
         // To the hook, not stderr: review's screen draws on the terminal.
         if let Some(warnings) = ran? {
             (self.report)(Event::Warned {
