@@ -899,7 +899,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_row_edit_decides_its_finding_once_a_recheck_takes_the_row_out_of_the_list() {
+    fn a_row_edit_ends_once_a_recheck_takes_the_row_out_of_the_list() {
         let mut m = sample();
         let mut s = Screen::default();
         // Under Pending, the lyric row shows for E02's finding 2 alone.
@@ -908,20 +908,17 @@ pub(crate) mod tests {
         press(&mut m, &mut s, 'e');
         press(&mut m, &mut s, '!');
         // E02 checked again while the editor is open: 2 comes back as 9, which takes the row's
-        // decision, so the filter shows none of the row's members.
+        // decision, so the filter shows none of the row's members and the edit ends.
         let back = e02(vec![finding(9, 2, TYPO, FIXED, 165_060), snacks(3)]);
         let effects = send(&mut m, &mut s, back, now());
         send(&mut m, &mut s, taken(effects), now());
         assert_eq!(m.entries(), [Entry::Row(1)]);
-        let reworded = format!("{FIXED}!");
-        let effects = key(&mut m, &mut s, KeyCode::Enter);
-        assert_eq!(
-            decided(&effects),
-            [(9, State::Accepted, Some(reworded.as_str()))]
-        );
-        assert!(s.editor.is_some());
-        send(&mut m, &mut s, taken(effects), now());
         assert_eq!((&m.editing, &s.editor), (&None, &None));
+        assert_eq!(
+            status(&m).as_deref(),
+            Some("E02 was checked again; its finding changed")
+        );
+        assert_eq!(key(&mut m, &mut s, KeyCode::Enter), []);
     }
 
     #[test]
@@ -950,7 +947,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_member_edit_decides_its_findings_replacement_once_a_recheck_hides_it() {
+    fn a_member_edit_ends_once_a_recheck_hides_it() {
         let mut m = sample();
         let mut s = Screen::default();
         // Under Pending, the lyric row expanded shows E02's finding 2 as its one member.
@@ -965,11 +962,12 @@ pub(crate) mod tests {
         let effects = send(&mut m, &mut s, back, now());
         send(&mut m, &mut s, taken(effects), now());
         assert_eq!(m.entries(), [Entry::Row(1)]);
-        let reworded = format!("{FIXED}!");
+        assert_eq!((&m.editing, &s.editor), (&None, &None));
         assert_eq!(
-            decided(&key(&mut m, &mut s, KeyCode::Enter)),
-            [(9, State::Accepted, Some(reworded.as_str()))]
+            status(&m).as_deref(),
+            Some("E02 was checked again; its finding changed")
         );
+        assert_eq!(key(&mut m, &mut s, KeyCode::Enter), []);
     }
 
     #[test]

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <tuple>
 #include <utility>
 #include <variant>
 
@@ -44,6 +45,12 @@ bool sameEntry(const std::optional<EntryKey> &a, const std::optional<EntryKey> &
     }
     return std::get<EntryKey::kMember>(a->get_variant()).v1 ==
            std::get<EntryKey::kMember>(b->get_variant()).v1;
+}
+
+bool sameQuestionWords(const QuestionWords &a, const QuestionWords &b) {
+    return std::tie(a.kind, a.title, a.heading, a.body, a.acceptLabel, a.cancelLabel,
+                    a.canPreview) ==
+           std::tie(b.kind, b.title, b.heading, b.body, b.acceptLabel, b.cancelLabel, b.canPreview);
 }
 
 // What is left until `at`, in whole ms since the Unix epoch, on the clock review reads: none once
@@ -358,13 +365,92 @@ void SessionBridge::setFollowing(bool on) {
     emit followingChanged();
     // Before the session opens, start() tells review.
     if (session) {
-        sendOwn(Action(Action::kSetFollowing{on}));
+        send(Action(Action::kSetFollowing{on}));
     }
+}
+
+QString SessionBridge::questionKind() const { return currentQuestion.kind; }
+
+int SessionBridge::questionId() const { return currentQuestionId; }
+
+QString SessionBridge::questionTitle() const { return currentQuestion.title; }
+
+QString SessionBridge::questionHeading() const { return currentQuestion.heading; }
+
+QString SessionBridge::questionBody() const { return currentQuestion.body; }
+
+QString SessionBridge::questionAcceptLabel() const { return currentQuestion.acceptLabel; }
+
+QString SessionBridge::questionCancelLabel() const { return currentQuestion.cancelLabel; }
+
+bool SessionBridge::questionCanPreview() const { return currentQuestion.canPreview; }
+
+bool SessionBridge::jobRunning() const { return summary.busy; }
+
+bool SessionBridge::jobApplying() const {
+    return summary.job && std::holds_alternative<Job::kApplying>(summary.job->get_variant());
+}
+
+QString SessionBridge::jobText() const {
+    return summary.job ? jobSummary(*summary.job) : QString();
+}
+
+QString SessionBridge::toolbarSubtitle() const {
+    if (!opened) {
+        return {};
+    }
+    const QString job = jobText();
+    if (jobRunning()) {
+        return job;
+    }
+    if (!job.isEmpty()) {
+        return QStringLiteral("%1 · %2").arg(job, counts());
+    }
+    return counts();
+}
+
+bool SessionBridge::canRecheck() const {
+    return !quitting && opened && !editing() && !jobApplying() && !currentEpisodePath().empty();
+}
+
+bool SessionBridge::canApply() const {
+    return !quitting && opened && !editing() && !summary.busy && summary.accepted > 0;
+}
+
+bool SessionBridge::rowMenuValid() const { return menuEntry() != nullptr; }
+
+bool SessionBridge::rowMenuCanDecide() const {
+    return menuEntry() != nullptr && !editing() && !quitting;
+}
+
+bool SessionBridge::rowMenuCanEdit() const {
+    const EntryView *entry = menuEntry();
+    return entry != nullptr && !editing() && !quitting && entry->editable;
+}
+
+bool SessionBridge::rowMenuCanExpand() const {
+    const EntryView *entry = menuEntry();
+    return entry != nullptr && !quitting && (entry->is_member || entry->total > 1);
+}
+
+bool SessionBridge::rowMenuExpanded() const {
+    const EntryView *entry = menuEntry();
+    return entry != nullptr && (entry->is_member || entry->expanded);
+}
+
+bool SessionBridge::rowMenuCanCopy() const {
+    const EntryView *entry = menuEntry();
+    return entry != nullptr && entry->check != Check::kTiming;
+}
+
+bool SessionBridge::rowMenuCanRecheck() const {
+    return menuEntry() != nullptr && !editing() && !quitting && !jobApplying();
 }
 
 void SessionBridge::select(int row) {
     // The core owns the selection: the list's moves wait for the summary that follows.
     if (std::optional<EntryKey> key = list.keyAt(row)) {
+        pendingMenu.reset();
         send(Action(Action::kSelect{*key}));
         leaveQuietEpisode();
     }
@@ -373,43 +459,64 @@ void SessionBridge::select(int row) {
 void SessionBridge::move(int by) {
     // Review works out where a move lands, from its own selection: a move asked for before it has
     // answered the one before still moves on from where that one landed.
+    pendingMenu.reset();
     send(Action(Action::kMove{by}));
     leaveQuietEpisode();
 }
 
-void SessionBridge::toggle() { send(Action(Action::kToggle{})); }
+void SessionBridge::toggle() {
+    pendingMenu.reset();
+    send(Action(Action::kToggle{}));
+}
 
 void SessionBridge::toggleRow(int row) {
-    if (list.at(row)) {
-        select(row);
-        toggle();
+    if (std::optional<EntryKey> key = list.keyAt(row)) {
+        pendingMenu.reset();
+        send(Action(Action::kToggleEntry{*key}));
+        leaveQuietEpisode();
     }
 }
 
-void SessionBridge::accept() { send(Action(Action::kAccept{})); }
+void SessionBridge::accept() {
+    pendingMenu.reset();
+    send(Action(Action::kAccept{}));
+}
 
-void SessionBridge::reject() { send(Action(Action::kReject{})); }
+void SessionBridge::reject() {
+    pendingMenu.reset();
+    send(Action(Action::kReject{}));
+}
 
-void SessionBridge::clear() { send(Action(Action::kClear{})); }
+void SessionBridge::clear() {
+    pendingMenu.reset();
+    send(Action(Action::kClear{}));
+}
 
 void SessionBridge::undo() {
+    pendingMenu.reset();
     send(Action(Action::kUndo{}));
     leaveQuietEpisode();
 }
 
 void SessionBridge::edit() {
+    pendingMenu.reset();
     send(Action(Action::kEdit{}));
     editAt = asked;
 }
 
 void SessionBridge::reword(const QString &wording) {
+    pendingMenu.reset();
     send(Action(Action::kReword{wording.toStdString()}));
 }
 
-void SessionBridge::cancelEdit() { send(Action(Action::kCancelEdit{})); }
+void SessionBridge::cancelEdit() {
+    pendingMenu.reset();
+    send(Action(Action::kCancelEdit{}));
+}
 
 void SessionBridge::previewLineBreak() {
     if (canPreviewLineBreak()) {
+        pendingMenu.reset();
         send(Action(Action::kPreviewLineBreak{}));
     }
 }
@@ -418,6 +525,7 @@ void SessionBridge::useLineBreak(const QString &preview) {
     bool ok = false;
     const uint64_t id = preview.toULongLong(&ok, 10);
     if (ok && preview == lineBreakPreviewId()) {
+        pendingMenu.reset();
         send(Action(Action::kUseLineBreak{id}));
     }
 }
@@ -426,7 +534,133 @@ void SessionBridge::cancelLineBreak(const QString &preview) {
     bool ok = false;
     const uint64_t id = preview.toULongLong(&ok, 10);
     if (ok && preview == lineBreakPreviewId()) {
+        pendingMenu.reset();
         send(Action(Action::kCancelLineBreak{id}));
+    }
+}
+
+void SessionBridge::recheckCurrent() {
+    const std::string path = currentEpisodePath();
+    if (!path.empty()) {
+        pendingMenu.reset();
+        send(Action(Action::kRecheckFile{path}));
+    }
+}
+
+void SessionBridge::recheckEpisode(int row) {
+    const std::optional<int> at = order.sourceRow(row);
+    if (const std::optional<std::string> path = at ? files.pathAt(*at) : std::nullopt) {
+        recheckPath(QString::fromStdString(*path));
+    }
+}
+
+void SessionBridge::recheckPath(const QString &path) {
+    if (!path.isEmpty()) {
+        pendingMenu.reset();
+        send(Action(Action::kRecheckFile{path.toStdString()}));
+    }
+}
+
+void SessionBridge::applyFixes() {
+    pendingMenu.reset();
+    send(Action(Action::kApply{false}));
+}
+
+void SessionBridge::previewFixes() {
+    pendingMenu.reset();
+    send(Action(Action::kApply{true}));
+}
+
+void SessionBridge::answerQuestion(bool yes) {
+    pendingMenu.reset();
+    if (yes && summary.question &&
+        std::holds_alternative<Question::kQuit>(summary.question->get_variant())) {
+        if (!session || quitting) {
+            return;
+        }
+        quitting = true;
+        quitAskAt.reset();
+        emit summaryChanged();
+        emit lineBreakActionsChanged();
+        if (menuKey) {
+            emit rowMenuChanged();
+        }
+        send(Action(Action::kInterrupt{}));
+        if (session) {
+            stopQuitAt = asked;
+            quitWait.start();
+        }
+        return;
+    }
+    send(Action(Action::kAnswer{yes}));
+}
+
+void SessionBridge::previewFromApplyQuestion() {
+    pendingMenu.reset();
+    send(Action(Action::kAnswer{false}));
+    send(Action(Action::kApply{true}));
+}
+
+void SessionBridge::openRowMenu(int row) {
+    pendingMenu.reset();
+    const EntryView *entry = list.at(row);
+    if (!entry) {
+        const bool hadMenu = menuKey.has_value();
+        menuKey.reset();
+        menuSelectAt = 0;
+        if (hadMenu) {
+            emit rowMenuChanged();
+        }
+        return;
+    }
+    menuKey = entry->key;
+    send(Action(Action::kSelect{*menuKey}));
+    leaveQuietEpisode();
+    menuSelectAt = asked;
+    emit rowMenuChanged();
+}
+
+void SessionBridge::closeRowMenu() {
+    if (!menuKey) {
+        return;
+    }
+    menuKey.reset();
+    menuSelectAt = 0;
+    emit rowMenuChanged();
+}
+
+void SessionBridge::rowMenuAccept() { triggerMenuAction(Action(Action::kAccept{})); }
+
+void SessionBridge::rowMenuReject() { triggerMenuAction(Action(Action::kReject{})); }
+
+void SessionBridge::rowMenuEdit() { triggerMenuAction(Action(Action::kEdit{})); }
+
+void SessionBridge::rowMenuClear() { triggerMenuAction(Action(Action::kClear{})); }
+
+void SessionBridge::rowMenuPlay() { triggerMenuAction(Action(Action::kPlay{})); }
+
+void SessionBridge::rowMenuToggle() {
+    if (menuKey) {
+        send(Action(Action::kToggleEntry{*menuKey}));
+    }
+}
+
+void SessionBridge::rowMenuCopy() {
+    const EntryView *entry = menuEntry();
+    if (entry && entry->check != Check::kTiming) {
+        QGuiApplication::clipboard()->setText(text(entry->original));
+    }
+}
+
+void SessionBridge::rowMenuShowInFolder() {
+    if (const EntryView *entry = menuEntry()) {
+        reveal(text(entry->file));
+    }
+}
+
+void SessionBridge::rowMenuRecheck() {
+    if (const EntryView *entry = menuEntry()) {
+        send(Action(Action::kRecheckFile{entry->file}));
     }
 }
 
@@ -447,36 +681,30 @@ void SessionBridge::showInFolder(int row) {
     }
 }
 
-bool SessionBridge::findNext(const QString &words, bool back) {
-    const int row = list.find(words, findFrom(), back);
-    const std::optional<EntryKey> key = list.keyAt(row);
-    if (!key) {
-        return false;
+void SessionBridge::findNext(const QString &words, bool back) {
+    const QString trimmed = words.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
     }
-    select(row);
-    found = Found{*key, asked, asked};
-    return true;
+    pendingMenu.reset();
+    send(Action(Action::kFind{trimmed.toStdString(), back}));
 }
 
-int SessionBridge::findFrom() const {
-    if (found && found->at == asked && summary.answered < found->selectAt) {
-        for (int row = 0; row < list.rowCount(); ++row) {
-            if (sameEntry(list.keyAt(row), found->key)) {
-                return row;
-            }
-        }
-    }
-    return selected();
+void SessionBridge::play() {
+    pendingMenu.reset();
+    send(Action(Action::kPlay{}));
 }
 
-void SessionBridge::play() { send(Action(Action::kPlay{})); }
-
-void SessionBridge::closePlayer() { send(Action(Action::kClosePlayer{})); }
+void SessionBridge::closePlayer() {
+    pendingMenu.reset();
+    send(Action(Action::kClosePlayer{}));
+}
 
 void SessionBridge::pause() {
     if (!canPlayPause()) {
         return;
     }
+    pendingMenu.reset();
     const bool greyed = showsQuietEpisode();
     send(Action(Action::kPlayPause{showsPlay(), !greyed}));
     // On the greyed view, where canPlayPause means a video is open, review's answer goes back to
@@ -497,26 +725,36 @@ void SessionBridge::previousFrame() { playback(Playback(Playback::kPreviousFrame
 
 void SessionBridge::setFilter(int row) {
     if (std::optional<Filter> filter = shows.filterAt(row)) {
+        pendingMenu.reset();
         send(Action(Action::kSetFilter{*filter}));
     }
 }
 
-void SessionBridge::cycleFilter() { send(Action(Action::kSetFilter{shows.next()})); }
+void SessionBridge::cycleFilter() {
+    pendingMenu.reset();
+    send(Action(Action::kSetFilter{shows.next()}));
+}
 
 void SessionBridge::nextEpisode() {
+    pendingMenu.reset();
     send(Action(Action::kNextFile{}));
     leaveQuietEpisode();
 }
 
 void SessionBridge::previousEpisode() {
+    pendingMenu.reset();
     send(Action(Action::kPreviousFile{}));
     leaveQuietEpisode();
 }
 
-void SessionBridge::switchView() { send(Action(Action::kSwitchView{})); }
+void SessionBridge::switchView() {
+    pendingMenu.reset();
+    send(Action(Action::kSwitchView{}));
+}
 
 void SessionBridge::openFolder(int row) {
     if (std::optional<std::string> path = reviews.pathAt(row)) {
+        pendingMenu.reset();
         send(Action(Action::kOpenFolder{*path}));
     }
 }
@@ -527,6 +765,7 @@ void SessionBridge::openEpisode(int row) {
     if (!path) {
         return;
     }
+    pendingMenu.reset();
     if (!files.hasNoFindingsAt(*at)) {
         send(Action(Action::kSelectFile{*path}));
         send(Action(Action::kShowFileFindings{}));
@@ -545,6 +784,7 @@ void SessionBridge::openEpisode(int row) {
 }
 
 void SessionBridge::playback(Playback playback) {
+    pendingMenu.reset();
     send(Action(Action::kPlayback{std::move(playback)}));
 }
 
@@ -557,13 +797,32 @@ void SessionBridge::quit() {
     if (!session || quitting) {
         return;
     }
+    const bool askingQuit = summary.question && std::holds_alternative<Question::kQuit>(
+                                                    summary.question->get_variant());
+    if (askingQuit || quitAskAt) {
+        return;
+    }
+    pendingMenu.reset();
+    if (summary.busy) {
+        // One `Interrupt` asks to stop the job without force-stopping it on duplicate clicks.
+        send(Action(Action::kInterrupt{}));
+        if (session) {
+            quitAskAt = asked;
+            quitWait.start();
+        }
+        return;
+    }
     quitting = true;
+    const bool questionCleared = updateQuestion(nullptr, false);
     emit summaryChanged();
     emit lineBreakActionsChanged();
-    // Two `Interrupt`s: the first quits, or with a job running asks, and the second quits, stopping
-    // the job. A `Quit` under a question would only let the question go, and the window would wait
-    // out the give-up.
-    send(Action(Action::kInterrupt{}));
+    if (questionCleared) {
+        emit questionChanged();
+    }
+    if (menuKey) {
+        emit rowMenuChanged();
+    }
+    // One `Interrupt` quits when idle and bypasses any non-Quit question cleanly.
     send(Action(Action::kInterrupt{}));
     // A send that threw has ended review as a fatal end, whose dialog waits for the person.
     if (session) {
@@ -620,6 +879,28 @@ void SessionBridge::changed(const Event::kChanged &change) {
     const bool asking = summary.question.has_value();
     const bool wasEditing = summary.edit.has_value();
     summary = change.summary;
+    if (quitAskAt && summary.answered >= *quitAskAt) {
+        quitWait.stop();
+        quitAskAt.reset();
+    }
+    const bool hasQuitQuestion = summary.question && std::holds_alternative<Question::kQuit>(
+                                                         summary.question->get_variant());
+    bool staleStopTick = false;
+    bool reopenedQuitFromStop = false;
+    if (quitting && hasQuitQuestion) {
+        if (!stopQuitAt || summary.answered >= *stopQuitAt) {
+            reopenedQuitFromStop = stopQuitAt.has_value();
+            quitting = false;
+            stopQuitAt.reset();
+            quitWait.stop();
+        } else {
+            staleStopTick = true;
+        }
+    }
+    const Question *shownQuestion =
+        (!quitting || hasQuitQuestion) && summary.question ? &*summary.question : nullptr;
+    const bool questionUpdated =
+        !staleStopTick && updateQuestion(shownQuestion, reopenedQuitFromStop);
     const bool editAnswer = answersEdit();
     openFollows = summary.open_follows;
     if (summary.stamping) {
@@ -630,14 +911,28 @@ void SessionBridge::changed(const Event::kChanged &change) {
     noteWait();
     shows.show(summary);
     opened = true;
+    std::optional<bool> findResult;
+    if (summary.last_find && summary.last_find->seq > lastFindSeq) {
+        lastFindSeq = summary.last_find->seq;
+        findResult = summary.last_find->matched;
+    }
     const std::optional<EntryKey> entry =
         summary.selected ? list.keyAt(static_cast<int>(*summary.selected)) : std::nullopt;
     const bool moved = !sameEntry(selectedEntry, entry);
     selectedEntry = entry;
-    const bool shown = settleView(moved, asking).shown;
+    const bool shown = settleView(moved || findResult.value_or(false), asking).shown;
     markEpisode();
+    if (summary.question) {
+        pendingMenu.reset();
+    }
     emit summaryChanged();
     emit lineBreakActionsChanged();
+    if (questionUpdated) {
+        emit questionChanged();
+    }
+    if (menuKey) {
+        emit rowMenuChanged();
+    }
     if (moved) {
         emit selectionMoved();
     }
@@ -650,7 +945,11 @@ void SessionBridge::changed(const Event::kChanged &change) {
     if (shown) {
         emit episodeShown();
     }
+    if (findResult) {
+        emit findMissed(!*findResult);
+    }
     setWake();
+    settleMenuAction(asking);
 }
 
 void SessionBridge::answered(uint64_t count) {
@@ -658,6 +957,10 @@ void SessionBridge::answered(uint64_t count) {
     const bool asking = summary.question.has_value();
     const bool lineBreakWasVisible = lineBreakFindingVisible();
     summary.answered = count;
+    if (quitAskAt && summary.answered >= *quitAskAt) {
+        quitWait.stop();
+        quitAskAt.reset();
+    }
     const Settled view = settleView(false, asking);
     if (view.changed) {
         markEpisode();
@@ -674,6 +977,7 @@ void SessionBridge::answered(uint64_t count) {
     if (answersEdit()) {
         emit editAnswered();
     }
+    settleMenuAction(asking);
 }
 
 bool SessionBridge::answersEdit() {
@@ -763,18 +1067,82 @@ bool SessionBridge::showView(const std::optional<std::string> &path,
     return showsQuietEpisode();
 }
 
-void SessionBridge::markEpisode() {
+std::string SessionBridge::currentEpisodePath() const {
     // The greyed episode whose view shows; or the one last clicked while it is the selected
     // finding's or one of its row's, so that a click on an episode whose first finding is in a row
     // of several marks it; else the selected finding's own. Each is the episode the details panel
     // shows.
-    std::optional<std::string> marked;
     if (showsQuietEpisode()) {
-        marked = quiet->path;
-    } else if (!episodeName().isEmpty()) {
-        marked = selectedFile();
+        return quiet->path;
     }
-    files.follow(marked ? *marked : details.file());
+    if (!episodeName().isEmpty()) {
+        if (const std::optional<std::string> file = selectedFile()) {
+            return *file;
+        }
+    }
+    return details.file();
+}
+
+void SessionBridge::markEpisode() { files.follow(currentEpisodePath()); }
+
+bool SessionBridge::updateQuestion(const Question *question, bool forceNewId) {
+    const QuestionWords next = question ? questionWords(*question) : QuestionWords{};
+    const bool kindChanged = !next.kind.isEmpty() && next.kind != currentQuestion.kind;
+    const bool wordsChanged = !sameQuestionWords(next, currentQuestion);
+    if (kindChanged || (forceNewId && !next.kind.isEmpty())) {
+        ++currentQuestionId;
+    }
+    currentQuestion = next;
+    return kindChanged || wordsChanged || (forceNewId && !next.kind.isEmpty());
+}
+
+const EntryView *SessionBridge::menuEntry() const {
+    return menuKey ? list.byKey(*menuKey) : nullptr;
+}
+
+void SessionBridge::sendMenuAction(Action action) {
+    const bool isEdit = std::holds_alternative<Action::kEdit>(action.get_variant());
+    send(std::move(action));
+    if (isEdit) {
+        editAt = asked;
+    }
+}
+
+void SessionBridge::triggerMenuAction(Action action) {
+    if (!menuKey) {
+        return;
+    }
+    if (quitting || quitAskAt) {
+        pendingMenu.reset();
+        return;
+    }
+    if (summary.answered >= menuSelectAt) {
+        if (!summary.question && sameEntry(selectedEntry, menuKey)) {
+            sendMenuAction(std::move(action));
+        }
+        return;
+    }
+    if (!summary.question) {
+        pendingMenu = PendingMenuAction{menuSelectAt, *menuKey, std::move(action)};
+    }
+}
+
+void SessionBridge::settleMenuAction(bool asking) {
+    if (!pendingMenu) {
+        return;
+    }
+    if (quitting || quitAskAt) {
+        pendingMenu.reset();
+        return;
+    }
+    if (summary.answered < pendingMenu->at) {
+        return;
+    }
+    PendingMenuAction pending = std::move(*pendingMenu);
+    pendingMenu.reset();
+    if (!asking && !summary.question && sameEntry(selectedEntry, pending.key)) {
+        sendMenuAction(std::move(pending.action));
+    }
 }
 
 bool SessionBridge::showsQuietEpisode() const {
@@ -839,7 +1207,7 @@ void SessionBridge::wakeReview() {
         return;
     }
     wokeFor = summary.wake_ms;
-    sendOwn(Action(Action::kWake{}));
+    send(Action(Action::kWake{}));
 }
 
 bool SessionBridge::waitingForVideo() const {
@@ -881,14 +1249,6 @@ void SessionBridge::send(Action action) {
     if (session) {
         ++asked;
         guarded([&] { session->send(std::move(action)); });
-    }
-}
-
-void SessionBridge::sendOwn(Action action) {
-    const bool findIsLast = found && found->at == asked;
-    send(std::move(action));
-    if (findIsLast) {
-        found->at = asked;
     }
 }
 
@@ -937,6 +1297,9 @@ std::optional<Event::kEnded> SessionBridge::letGo() {
     quitWait.stop();
     wake.stop();
     wokeFor.reset();
+    quitAskAt.reset();
+    stopQuitAt.reset();
+    pendingMenu.reset();
     port.release();
     if (!session) {
         return std::nullopt;

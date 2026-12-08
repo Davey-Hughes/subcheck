@@ -111,9 +111,10 @@ qt_add_qml_module(subcheck_window
             qml/PlayIndicator.qml qml/ChangeBlock.qml qml/SettingsWindow.qml qml/LoadingArc.qml
             qml/ListScrollBar.qml qml/CompactRow.qml qml/Disclosure.qml qml/KeyField.qml
             qml/FindBox.qml qml/WholeMenu.qml qml/VideoPane.qml qml/ControlBar.qml
-            qml/PlayGlyph.qml
+            qml/PlayGlyph.qml qml/QuestionDialog.qml
     SOURCES src/findings_model.h src/findings_model.cpp src/session_bridge.h
-            src/session_bridge.cpp src/status_words.h src/status_words.cpp src/player_port.h
+            src/session_bridge.cpp src/status_words.h src/status_words.cpp src/job_words.h
+            src/job_words.cpp src/player_port.h
             src/player_port.cpp src/mpv_item.h src/mpv_item.cpp src/overloaded.h src/spliced.h
             src/words.h src/words.cpp src/sidebar_models.h src/sidebar_models.cpp
             src/detail_view.h src/detail_view.cpp src/window_settings.h src/window_settings.cpp
@@ -209,7 +210,7 @@ set_tests_properties(findings_model_test PROPERTIES
 # message, the window's other words and colours, the sidebar's lists, the details panel's words,
 # what the window remembers, when the busy animation over the video shows, how the window ends
 # once review has, and how a file is shown in the file manager.
-foreach(name IN ITEMS status_words_test words_test sidebar_models_test detail_view_test
+foreach(name IN ITEMS status_words_test job_words_test words_test sidebar_models_test detail_view_test
                       window_settings_test loading_flag_test ending_test reveal_test)
     qt_add_executable(${name} tests/${name}.cpp)
     target_link_libraries(${name} PRIVATE subcheck_window Qt6::Test)
@@ -364,7 +365,7 @@ target_compile_definitions(session_bridge_job_test PRIVATE
     "SUBCHECK_BUILD_DIR=\"${CMAKE_BINARY_DIR}\"")
 target_link_libraries(session_bridge_job_test PRIVATE subcheck_window Qt6::Test)
 subcheck_warnings(session_bridge_job_test)
-foreach(function IN ITEMS quittingDuringADryRunStopsItAndSaysHowToFinishIt
+foreach(function IN ITEMS quittingDuringADryRunAsksFirstAndCanKeepWorkingOrStop
                           aFailureDuringADryRunStillSaysHowToFinishIt
                           aGiveUpDuringADryRunStillSaysHowToFinishIt
                           aBridgeLetGoOfDuringADryRunStillSaysHowToFinishIt)

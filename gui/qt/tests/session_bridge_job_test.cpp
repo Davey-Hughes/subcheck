@@ -118,26 +118,59 @@ private slots:
                  "run through ctest, on a run CMake seeds in " SUBCHECK_BUILD_DIR);
     }
 
-    // The window's quit stops the job, as two `Interrupt`s do, asking first; and review's own
-    // end says how to finish it: the window does not wait out the give-up.
-    void quittingDuringADryRunStopsItAndSaysHowToFinishIt() {
+    // The window's quit asks first during a job without stopping it, ignores duplicate close
+    // clicks, lets Keep Working resume, and stops + prints resume instructions on Stop and Quit.
+    void quittingDuringADryRunAsksFirstAndCanKeepWorkingOrStop() {
         Opened o;
         QSignalSpy finished(o.bridge.get(), &SessionBridge::finished);
+        QSignalSpy question(o.bridge.get(), &SessionBridge::questionChanged);
         const char *stuck = o.stalled();
         QVERIFY2(!stuck, stuck);
+        QVERIFY(o.bridge->jobRunning());
+        QVERIFY(o.bridge->jobApplying());
+        QVERIFY(!o.bridge->canApply());
+        QVERIFY(!o.bridge->canRecheck());
+        QCOMPARE(o.bridge->questionKind(), "");
+        QCOMPARE(o.bridge->questionId(), 0);
+        QCOMPARE(o.bridge->toolbarSubtitle(), "Previewing 0/1 · typos (plan)");
+
+        // First quit asks; a duplicate quit while asking or open does not stop the job.
         o.bridge->quit();
+        o.bridge->quit();
+        QTRY_COMPARE(o.bridge->questionKind(), "quit");
+        QCOMPARE(question.count(), 1);
+        QCOMPARE(finished.count(), 0);
+        QCOMPARE(o.bridge->questionId(), 1);
+        QCOMPARE(o.bridge->questionTitle(), "Stop and Quit");
+        QCOMPARE(o.bridge->questionHeading(),
+                 "Preview is on typos (plan), 0 of 1 episode. Stop it and quit?");
+        QCOMPARE(o.bridge->questionBody(), "Nothing has been written to any file.");
+        QCOMPARE(o.bridge->questionAcceptLabel(), "Stop and Quit");
+        QCOMPARE(o.bridge->questionCancelLabel(), "Keep Working");
+        QVERIFY(!o.bridge->questionCanPreview());
+        o.bridge->quit();
+        QTest::qWait(200);
+        QCOMPARE(finished.count(), 0);
+        QCOMPARE(o.bridge->questionKind(), "quit");
+
+        // Keep Working clears the question and the dry run keeps running.
+        o.bridge->answerQuestion(false);
+        QTRY_COMPARE(o.bridge->questionKind(), "");
+        QCOMPARE(question.count(), 2);
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(o.bridge->jobRunning());
+
+        // Second quit re-opens the sheet; Stop and Quit stops it cleanly.
+        o.bridge->quit();
+        QTRY_COMPARE(o.bridge->questionKind(), "quit");
+        QCOMPARE(question.count(), 3);
+        QCOMPARE(o.bridge->questionId(), 2);
+        QCOMPARE(finished.count(), 0);
+        o.bridge->answerQuestion(true);
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(finished[0][0].toInt(), 0);
         saysHowToFinish(o.err.str());
         QCOMPARE(o.out.str(), "media: 1 accepted, 0 rejected, 1 pending\n");
-        // What the first `Interrupt` asked, which the second answered.
-        const auto *quit =
-            o.asked ? std::get_if<Question::kQuit>(&o.asked->get_variant()) : nullptr;
-        const auto *apply =
-            quit ? std::get_if<Stopping::kApply>(&quit->stopping.get_variant()) : nullptr;
-        const auto *on = apply ? std::get_if<ApplyAt::kOn>(&apply->at.get_variant()) : nullptr;
-        QVERIFY(apply && apply->dry_run && apply->done == 0 && apply->queued == 1);
-        QVERIFY(on && on->file == "typos" && on->stage == ApplyStage::kPlan);
     }
 
     // A failure lets review go: the close ends the job, and its end, which the bridge no longer

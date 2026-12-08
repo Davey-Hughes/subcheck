@@ -17,6 +17,8 @@ ColumnLayout {
 
     required property SessionBridge bridge
 
+    signal episodeMenuAsked(string path, Item from, point at)
+
     spacing: 0
 
     component Heading: Label {
@@ -212,8 +214,11 @@ ColumnLayout {
         }
 
         delegate: Entry {
+            id: episodeDelegate
+
             required property int index
             required property string label
+            required property string path
             required property string stage
             required property bool current
             required property bool noFindings
@@ -225,6 +230,8 @@ ColumnLayout {
             highlighted: current
             greyed: noFindings
             onClicked: sidebar.bridge.openEpisode(index)
+            ContextMenu.onRequested: position => sidebar.episodeMenuAsked(episodeDelegate.path,
+                                                                          episodeDelegate, position)
         }
     }
 }

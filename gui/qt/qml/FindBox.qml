@@ -39,13 +39,21 @@ Control {
     }
 
     // Selects the row after the selected one that holds the words, or before it with `back`; with
-    // none, says so. Words that are empty, or spaces alone, are no search, and say nothing: the
-    // list's find matches no row for them, which would say "No match" of words never typed.
+    // none, says so asynchronously when review answers. Words that are empty, or spaces alone, are
+    // no search, and say nothing.
     function search(back: bool) {
         if (field.text.trim() === "") {
             return;
         }
-        box.missed = !box.bridge.findNext(field.text, back);
+        box.bridge.findNext(field.text, back);
+    }
+
+    Connections {
+        target: box.bridge
+
+        function onFindMissed(missed: bool) {
+            box.missed = missed;
+        }
     }
 
     enabled: !box.bridge.editing

@@ -26,9 +26,9 @@ public:
     // the fixes its shown members differ by; and whether it is a member of an expanded row. Then,
     // for Compact, where it is in short, "E03 12:34", and its change alone, "old → new"; for
     // Rich, why it was found, in plain text, and its line as its tile draws it, dark in every
-    // window; for the triangle, whether it opens into its members, and whether it is open. The
-    // fixes its shown members differ by stand in for its change and its tile's line as for its
-    // line.
+    // window; for the triangle, whether it opens into its members, and whether it is open; and
+    // apply's mark on its shown findings, and whether its file is being checked again. The fixes
+    // its shown members differ by stand in for its change and its tile's line as for its line.
     enum Role {
         KindRole = Qt::UserRole + 1,
         KindToneRole,
@@ -47,6 +47,8 @@ public:
         TileLineRole,
         ExpandableRole,
         ExpandedRole,
+        MarkRole,
+        CheckingRole,
     };
 
     using QAbstractListModel::QAbstractListModel;
@@ -65,13 +67,12 @@ public:
     // The key of the entry at `row`, for `Select`; none outside the list.
     std::optional<subcheck_ffi::EntryKey> keyAt(int row) const;
 
-    // The first row after `from`, or before it with `back`, going round past either end, whose
-    // line as it is now, its fix's wording, its episode or why it was found holds `words`, case
-    // aside, and a line break or a run of spaces in either as one space; `from` itself last. From
-    // -1, the first row, or the last with `back`. -1 for none, and for no words. Only the rows the
-    // list shows: the members of a closed row are not rows of the list, and Find selects through
-    // the list, as a click does.
-    Q_INVOKABLE int find(const QString &words, int from, bool back) const;
+    // The entry matching `key`, as review last sent it; none when absent from the list. Held
+    // until the next splice, which can replace it.
+    const subcheck_ffi::EntryView *byKey(const subcheck_ffi::EntryKey &key) const;
+
+    // The row index of the entry matching `key`; -1 when absent from the list.
+    int rowOf(const subcheck_ffi::EntryKey &key) const;
 
     // Every row drawn again in the palette now chosen: its badge, its state, its line, its change
     // and its tile's line.

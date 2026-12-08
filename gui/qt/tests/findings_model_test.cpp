@@ -297,7 +297,9 @@ private slots:
         QCOMPARE(model->roleNames().value(FindingsModel::LineRole), "line");
         QCOMPARE(model->roleNames().value(FindingsModel::CutLineRole), "cutLine");
         QCOMPARE(model->roleNames().value(FindingsModel::LineReachRole), "lineReach");
-        QCOMPARE(model->roleNames().size(), 17);
+        QCOMPARE(model->roleNames().value(FindingsModel::MarkRole), "mark");
+        QCOMPARE(model->roleNames().value(FindingsModel::CheckingRole), "checking");
+        QCOMPARE(model->roleNames().size(), 19);
 
         // A change far into its line: the three forms of it differ, and each role is its own.
         EntryView far = group(false);
@@ -502,53 +504,62 @@ private slots:
                     .toString()
                     .contains(tones(Colours::Tritan, true).old.name()));
     }
-    // Find goes from a row to the next that holds the words, in its line as it is now or with its
-    // fix, its episode or why it was found, case and runs of spaces aside: round past the end, back
-    // with `back`, and the row it starts from last. From none, the first row, or the last going
-    // back. No words find nothing.
-    void findGoesToTheNextRowHoldingTheWordsAndWraps() {
-        QCOMPARE(model->find("your", -1, false), -1);
-        EntryView going = row(1);
-        going.original = "Your going";
-        EntryView why = row(3);
-        why.reason = "your for you're";
-        EntryView fifth = row(5);
-        fifth.label = "E05";
-        QVERIFY(model->apply(splice(0, 0, {going, why, fifth})));
-        QCOMPARE(model->find("your", -1, false), 0);
-        QCOMPARE(model->find("your", 0, false), 1);
-        QCOMPARE(model->find("your", 1, false), 0);
-        QCOMPARE(model->find("your", 0, true), 1);
-        QCOMPARE(model->find("your", -1, true), 1);
-        QCOMPARE(model->find("YOUR", -1, false), 0);
-        QCOMPARE(model->find("  your   going ", -1, false), 0);
-        QCOMPARE(model->find("E05", -1, false), 2);
-        // Why it was found: no row's line holds these.
-        QCOMPARE(model->find("you're", -1, false), 1);
-        // The fix's wording: the first row's line as it is now lacks these.
-        QCOMPARE(model->find("before it", -1, false), 0);
-        QCOMPARE(model->find("nothing", -1, false), -1);
-        QCOMPARE(model->find("", -1, false), -1);
-        QCOMPARE(model->find("   ", 0, false), -1);
-        // The one row that holds them, from itself: itself, either way.
-        QCOMPARE(model->find("E05", 2, false), 2);
-        QCOMPARE(model->find("E05", 2, true), 2);
+
+    void markAndCheckingRolesExposeRowMarksAndCheckingState() {
+        EntryView plain = row(1);
+        EntryView markedGroup = group(false);
+        markedGroup.shown = 3;
+        markedGroup.total = 3;
+        markedGroup.marks = {{MarkKind::kApplied, 2}, {MarkKind::kByHand, 1}};
+        markedGroup.checking = true;
+        EntryView uniform = row(5);
+        uniform.marks = {{MarkKind::kWouldApply, 1}};
+
+        QVERIFY(model->apply(splice(0, 0, {plain, markedGroup, uniform})));
+        QCOMPARE(role(*model, 0, FindingsModel::MarkRole).toString(), "");
+        QCOMPARE(role(*model, 0, FindingsModel::CheckingRole).toBool(), false);
+        QCOMPARE(role(*model, 1, FindingsModel::MarkRole).toString(), "Applied 2 · By hand 1");
+        QCOMPARE(role(*model, 1, FindingsModel::CheckingRole).toBool(), true);
+        QCOMPARE(role(*model, 2, FindingsModel::MarkRole).toString(), "Would apply");
+        QCOMPARE(role(*model, 2, FindingsModel::CheckingRole).toBool(), false);
     }
 
-    // A line break or a run of spaces in what Find searches is one space, as in the words searched
-    // for: "have snacks" finds a line that breaks between the two, and a fix's wording with two
-    // spaces there, but not words with another between them.
-    void findTakesALineBreakOrARunOfSpacesAsOneSpace() {
-        EntryView apart = row(1);
-        apart.original = "We have more snacks.";
-        EntryView broken = row(3);
-        broken.original = "We could have\nsnacks.";
-        EntryView spaced = row(5);
-        spaced.wording = "Let's have  snacks together.";
-        QVERIFY(model->apply(splice(0, 0, {apart, broken, spaced})));
-        QCOMPARE(model->find("have snacks", -1, false), 1);
-        QCOMPARE(model->find("have snacks", 1, false), 2);
-        QCOMPARE(model->find("have snacks", 2, false), 1);
+    void byKeyAndRowOfFindRowsAndMembersAcrossSplices() {
+        const EntryKey rowKey(EntryKey::kRow{{1, 2}});
+        const EntryKey memberKey(EntryKey::kMember{2});
+        const EntryKey missingKey(EntryKey::kRow{{99}});
+
+        QCOMPARE(model->rowOf(rowKey), -1);
+        QCOMPARE(model->byKey(rowKey), nullptr);
+
+        QVERIFY(model->apply(splice(0, 0, {group(true), member(1), member(2), row(5)})));
+        QCOMPARE(model->rowOf(rowKey), 0);
+        QCOMPARE(model->rowOf(memberKey), 2);
+        QCOMPARE(model->rowOf(missingKey), -1);
+        QVERIFY(model->byKey(rowKey) != nullptr);
+        QCOMPARE(QString::fromStdString(model->byKey(rowKey)->label), "E01");
+        QVERIFY(model->byKey(memberKey) != nullptr);
+        QCOMPARE(QString::fromStdString(model->byKey(memberKey)->label), "E02");
+        QCOMPARE(model->byKey(missingKey), nullptr);
+
+        // Insert a row before them: both keys move down by 1.
+        QVERIFY(model->apply(splice(0, 0, {row(9)})));
+        QCOMPARE(model->rowOf(rowKey), 1);
+        QCOMPARE(model->rowOf(memberKey), 3);
+        QVERIFY(model->byKey(memberKey) != nullptr);
+
+        // Collapse the group: rowKey stays at 1 (updated), memberKey is removed.
+        QVERIFY(model->apply(splice(1, 3, {group(false)})));
+        QCOMPARE(model->rowOf(rowKey), 1);
+        QCOMPARE(model->byKey(rowKey)->expanded, false);
+        QCOMPARE(model->rowOf(memberKey), -1);
+        QCOMPARE(model->byKey(memberKey), nullptr);
+
+        // Remove the group: rowKey is now absent.
+        QVERIFY(model->apply(splice(1, 1, {})));
+        QCOMPARE(model->rowOf(rowKey), -1);
+        QCOMPARE(model->byKey(rowKey), nullptr);
+        QCOMPARE(model->rowOf(EntryKey(EntryKey::kRow{{5}})), 1);
     }
 };
 

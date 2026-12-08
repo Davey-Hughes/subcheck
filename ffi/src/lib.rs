@@ -358,10 +358,19 @@ pub struct Summary {
     /// `SwitchView` opens from it, the newest run that named the selected file where a run's view
     /// opens the run's folders.
     pub of_paths: bool,
+    /// Outcome of the last non-empty `Find`, if any.
+    pub last_find: Option<FindOutcome>,
     /// How many of the UI's actions review has taken. Each one adds to it, so every action is
     /// answered, by the first event to carry its count: a change, or `Event::Answered` when
     /// nothing else changed.
     pub answered: u64,
+}
+
+/// Outcome of the last non-empty `Find` ([`model::FindOutcome`]).
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindOutcome {
+    pub seq: u64,
+    pub matched: bool,
 }
 
 /// The rows and extent of one exact file finding's offer.
@@ -1039,6 +1048,15 @@ pub enum Action {
     },
     /// Expand the selected row into its members, or collapse it (from the row or a member).
     Toggle,
+    /// Select `key` as the list shows it and expand or collapse it in one step.
+    ToggleEntry {
+        key: EntryKey,
+    },
+    /// Select the next (or with `back`, previous) shown entry matching `query`.
+    Find {
+        query: String,
+        back: bool,
+    },
     /// Show the findings under this filter, the selection kept on its finding's row.
     SetFilter {
         filter: Filter,
@@ -1136,6 +1154,10 @@ pub enum Action {
     ShowFileFindings,
     /// Check the selected file again, once asked.
     Recheck,
+    /// Check the file at this path again, once asked, without moving `file_selected`.
+    RecheckFile {
+        path: String,
+    },
     /// Only lets the status message go: what a UI sends for a key, button or click with no action
     /// of its own.
     Dismiss,
@@ -1525,6 +1547,7 @@ impl From<session::Summary> for Summary {
             file_selected,
             spent,
             of_paths,
+            last_find,
             answered,
         } = summary;
         Summary {
@@ -1556,7 +1579,17 @@ impl From<session::Summary> for Summary {
             file_selected: file_selected.map(wide),
             spent: spent.into(),
             of_paths,
+            last_find: last_find.map(FindOutcome::from),
             answered,
+        }
+    }
+}
+
+impl From<model::FindOutcome> for FindOutcome {
+    fn from(outcome: model::FindOutcome) -> FindOutcome {
+        FindOutcome {
+            seq: outcome.seq,
+            matched: outcome.matched,
         }
     }
 }
@@ -2271,6 +2304,8 @@ impl From<Action> for update::Action {
             Action::Select { key } => update::Action::Select(key.into()),
             Action::Move { by } => update::Action::Move(by),
             Action::Toggle => update::Action::Toggle,
+            Action::ToggleEntry { key } => update::Action::ToggleEntry(key.into()),
+            Action::Find { query, back } => update::Action::Find { query, back },
             Action::SetFilter { filter } => update::Action::SetFilter(filter.into()),
             Action::NextFile => update::Action::NextFile,
             Action::PreviousFile => update::Action::PreviousFile,
@@ -2306,6 +2341,7 @@ impl From<Action> for update::Action {
             Action::SelectFile { path } => update::Action::SelectFile(path),
             Action::ShowFileFindings => update::Action::ShowFileFindings,
             Action::Recheck => update::Action::Recheck,
+            Action::RecheckFile { path } => update::Action::RecheckFile(path),
             Action::Dismiss => update::Action::Dismiss,
         }
     }
@@ -2321,6 +2357,8 @@ impl From<update::Action> for Action {
             update::Action::Select(key) => Action::Select { key: key.into() },
             update::Action::Move(by) => Action::Move { by },
             update::Action::Toggle => Action::Toggle,
+            update::Action::ToggleEntry(key) => Action::ToggleEntry { key: key.into() },
+            update::Action::Find { query, back } => Action::Find { query, back },
             update::Action::SetFilter(filter) => Action::SetFilter {
                 filter: filter.into(),
             },
@@ -2360,6 +2398,7 @@ impl From<update::Action> for Action {
             update::Action::SelectFile(path) => Action::SelectFile { path },
             update::Action::ShowFileFindings => Action::ShowFileFindings,
             update::Action::Recheck => Action::Recheck,
+            update::Action::RecheckFile(path) => Action::RecheckFile { path },
             update::Action::Dismiss => Action::Dismiss,
         }
     }
@@ -2550,6 +2589,7 @@ mod tests {
             file_selected: None,
             spent: llm::Spent::default(),
             of_paths: false,
+            last_find: None,
             answered: 0,
         }
     }
@@ -2665,6 +2705,10 @@ mod tests {
                     cost_usd: 1.5,
                 },
                 of_paths: false,
+                last_find: Some(model::FindOutcome {
+                    seq: 4,
+                    matched: true,
+                }),
                 answered: 12,
             },
             detail: Some(Some(core_detail())),
@@ -2759,6 +2803,10 @@ mod tests {
                     cost_usd: 1.5,
                 },
                 of_paths: false,
+                last_find: Some(FindOutcome {
+                    seq: 4,
+                    matched: true,
+                }),
                 answered: 12,
             },
             detail: Some(DetailNow {
@@ -3409,6 +3457,21 @@ mod tests {
             (summary.edit, summary.question, summary.job),
             (None, None, None)
         );
+        assert_eq!(summary.last_find, None);
+        assert_eq!(
+            Summary::from(session::Summary {
+                last_find: Some(model::FindOutcome {
+                    seq: 7,
+                    matched: false,
+                }),
+                ..core_summary_with_nothing_set()
+            })
+            .last_find,
+            Some(FindOutcome {
+                seq: 7,
+                matched: false,
+            })
+        );
         core.checking = false;
         core.note = Some(model::FileNote::Changed);
         core.mixed = true;
@@ -3519,7 +3582,7 @@ mod tests {
                 ],
             })
         };
-        let cases = [
+        let cases = vec![
             (
                 session::Event::Answered { answered: 7 },
                 Event::Answered { answered: 7 },
@@ -3589,6 +3652,7 @@ mod tests {
     }
 
     /// Each of core's actions, with a value of its own where it carries one, and its mirror.
+    #[allow(clippy::too_many_lines)] // one pair per Action variant
     fn every_action() -> Vec<(Action, update::Action)> {
         vec![
             (Action::Quit, update::Action::Quit),
@@ -3675,6 +3739,28 @@ mod tests {
             ),
             (Action::ShowFileFindings, update::Action::ShowFileFindings),
             (Action::Recheck, update::Action::Recheck),
+            (
+                Action::RecheckFile {
+                    path: "/m/E02.mkv".into(),
+                },
+                update::Action::RecheckFile("/m/E02.mkv".into()),
+            ),
+            (
+                Action::ToggleEntry {
+                    key: EntryKey::Member(8),
+                },
+                update::Action::ToggleEntry(model::EntryKey::Member(8)),
+            ),
+            (
+                Action::Find {
+                    query: "trough".into(),
+                    back: false,
+                },
+                update::Action::Find {
+                    query: "trough".into(),
+                    back: false,
+                },
+            ),
             (Action::Dismiss, update::Action::Dismiss),
         ]
     }
@@ -3682,13 +3768,29 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 32, "core's actions");
+        assert_eq!(cases.len(), 35, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);
         }
         // The other values of each action that takes a flag or a pane.
         for (ffi, core) in [
+            (
+                Action::Find {
+                    query: "trough".into(),
+                    back: true,
+                },
+                update::Action::Find {
+                    query: "trough".into(),
+                    back: true,
+                },
+            ),
+            (
+                Action::ToggleEntry {
+                    key: EntryKey::Row(vec![1, 2]),
+                },
+                update::Action::ToggleEntry(model::EntryKey::Row(vec![1, 2])),
+            ),
             (
                 Action::Apply { dry_run: false },
                 update::Action::Apply { dry_run: false },

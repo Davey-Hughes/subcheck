@@ -18,6 +18,7 @@ use jiff::Timestamp;
 
 use super::detail::Detail;
 use super::jobs::panic_text;
+pub use super::model::FindOutcome;
 use super::model::{
     Entry, EntryKey, FileNote, Fix, LineBreakPreview, ListTrack, MarkKind, Pane, Question, Review,
 };
@@ -153,6 +154,8 @@ pub struct Summary {
     /// ([`Run::of_paths`]): what `SwitchView` opens from it, the newest run that named the
     /// selected file where a run's view opens the run's folders.
     pub of_paths: bool,
+    /// Outcome of the last non-empty `Find`, if any.
+    pub last_find: Option<FindOutcome>,
     /// How many of the UI's actions review has taken ([`Session::send`]). Each one adds to it, so
     /// every action is answered, the first event to carry its count: a change, or
     /// [`Event::Answered`] when nothing else a UI shows changed. A UI that counts what it sends
@@ -399,6 +402,7 @@ fn summary(
         file_selected: (m.file_selected < files).then_some(m.file_selected),
         spent: m.run.spent.clone(),
         of_paths: m.run.of_paths,
+        last_find: m.last_find,
         answered,
     }
 }
@@ -1120,6 +1124,7 @@ mod tests {
                 file_selected: Some(0),
                 spent: Spent::default(),
                 of_paths: false,
+                last_find: None,
                 answered: 0,
                 stamping: false,
                 open_follows: false,
@@ -1327,7 +1332,7 @@ mod tests {
     #[test]
     fn the_folders_are_read_again_after_a_decision_a_jobs_end_or_another_view() {
         let written = |result| Input::Written {
-            purpose: update::WriteFor::Undo,
+            purpose: update::WriteFor::Undo { edit_gen: 0 },
             decisions: vec![],
             result,
         };
@@ -4236,6 +4241,39 @@ mod tests {
                 now.iter().map(|f| FolderView::of(f, &review.run)).collect();
             assert_eq!(sent.folders, told);
         }
+    }
+
+    #[test]
+    fn repeated_find_misses_each_emit_changed_with_incremented_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), |_| {});
+        assert!(matches!(next(&s), Some(Event::Changed { .. })));
+
+        s.send(Action::Find {
+            query: "nope".into(),
+            back: false,
+        });
+        let (_, first) = next_change(&s);
+        assert_eq!(
+            first.last_find,
+            Some(FindOutcome {
+                seq: 1,
+                matched: false,
+            })
+        );
+
+        s.send(Action::Find {
+            query: "nope".into(),
+            back: false,
+        });
+        let (_, second) = next_change(&s);
+        assert_eq!(
+            second.last_find,
+            Some(FindOutcome {
+                seq: 2,
+                matched: false,
+            })
+        );
     }
 
     const CHILD: &str = "review::session::tests::child_that_ends_a_session";

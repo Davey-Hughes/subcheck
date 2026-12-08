@@ -97,10 +97,12 @@ View ▸ Rows chooses (below), Two Lines until chosen; and the details panel, th
 mark in the video's corner saying whether it plays or is paused, under the video a row with its
 control bar (below) and Reject, Accept and Undo, then the selected finding, its line as the
 subtitles have it now in a block above the line with the fix. The toolbar at the top of the window,
-under the menus where the window draws them, shows the view's name and its counts, and at its right
-the Find box (below). The row under the video holds the bar at its left and Reject, Accept and Undo
-at its right, Undo last, on one line where the details panel is wide enough for both, else the bar
-above them; it is in the window's size of text, and stays put as the details scroll. One by One has
+under the menus where the window draws them, shows the view's name and under it its counts—or a
+running check, apply, or preview's progress, and once finished its outcome ahead of the counts (with
+a tooltip when cut short)—and at its right the Find box (below). The row under the video holds the
+bar at its left and Reject, Accept and Undo at its right, Undo last, on one line where the details
+panel is wide enough for both, else the bar above them; it is in the window's size of text, and
+stays put as the details scroll. One by One has
 two columns: the sidebar hides, the findings list is narrow and in Compact rows whatever View ▸ Rows
 chooses, which still chooses List's style, and the list's Rows button hides; and the details panel
 takes the rest. There the video at its top is no taller than leaves room under it for the row with
@@ -144,10 +146,11 @@ it plays only pauses it. Each choice applies at once, Esc or Ctrl+W (⌘W on mac
 and while Settings is open no key of the main window's reaches review. The menus hold the rest and
 show their keys as this paragraph writes the window's: a letter alone is that key without Shift, and
 Shift is written out, so the menu's O is the terminal's `o`, and its Shift+O (⇧O on macOS) is the
-terminal's `O`. A, R and X accept, reject and put back to undecided, E edits the wording, N and P go
-to the next and previous episode, V switches between a check and its folders, O (Show in Video)
-opens the selected finding in the video pane as the terminal's `o` does in mpv, playing on if the
-pane plays and paused if not, and Shift+O (Close Video) closes the video, leaving the pane black and
+terminal's `O`. A, R and X accept, reject and put back to undecided, E edits the wording, C checks
+the episode again, Shift+A and Shift+D (⇧A and ⇧D on macOS) apply and preview fixes, N and P go to
+the next and previous episode, V switches between a check and its folders, O (Show in Video) opens
+the selected finding in the video pane as the terminal's `o` does in mpv, playing on if the pane
+plays and paused if not, and Shift+O (Close Video) closes the video, leaving the pane black and
 review open; Space does what Play/Pause does (below), Left and Right (← and → on macOS) seek 5 s,
 `,` and `.` 1 s, and `[` and `]` step a frame; Ctrl+Z undoes, Ctrl+1 and Ctrl+2 choose List and One
 by One, and Ctrl+W and Ctrl+Q quit (⌘Z, ⌘1, ⌘2, ⌘W and ⌘Q on macOS), but Ctrl+W typed in the
@@ -155,7 +158,7 @@ popped-out video (below) puts the video back. No menu shows the others: J and K 
 move, Home or G goes to the first finding, End or Shift+G to the last, PgUp and PgDn move by the
 rows the list shows at once (the terminal's page is 10), F steps through the filters, U undoes and Q
 quits; none of these acts while a text field has the keys. No key in the window does what the
-terminal's `c`, `A`, `D`, Tab or `?` does. Accept, Reject, Back to Undecided, Undo and Close Video
+terminal's Tab or `?` does. Accept, Reject, Back to Undecided, Undo and Close Video
 leave the status line's message until their own takes its place, saying what they did or why not
 (`Not saved: …`). A view shows its rows at once: the details panel's word on an episode's file
 (`This episode's file is missing`, or `This episode changed since it was checked`) comes once that
@@ -198,21 +201,42 @@ Compact is one line: the state's glyph, where the finding is, in short, and its 
 the badge naming what found it, where it is and its decision on the first line, and on the second
 its line with the change marked, or for a timing row whose members the filter shows differ in their
 fixes, those fixes, counted. Rich adds a third line, why it was found, and at the row's left a dark
-tile with the line drawn on it as the video would show it. A line too long for its row is cut short
-with an ellipsis. A change of style, or of view, keeps the selected row in view. A row of several
-opens into its members, and closes again, by the triangle at its left (▸ closed, ▾ open), by Enter,
-or by Finding ▸ Show Each Episode, which is checked while the row is open; a double-click on a row
-opens it in the video. A right-click on a row, or on the finding in the details panel, selects it
-first and then offers Accept, Reject, Edit Wording…, Back to Undecided, Show in Video, Show Each
-Episode, Copy Subtitle Line and Show File in Folder; the last asks the file manager to select the
-file, which it does in Finder and in a Linux file manager that answers on the session bus (Plasma's
-does), and otherwise opens the file's folder.
+tile with the line drawn on it as the video would show it. A row whose episode is being checked
+shows `Checking…`, and after Preview Fixes or Apply Fixes each touched row shows its outcome (`Would
+apply`, `Applied`, `Already applied`, `By hand`, `Not found`, `Failed`, `Would be by hand`, `Would
+not be found`, `Would fail`, or counted marks when a row of several differs) in all three row
+styles. A line too long for its row is cut short with an ellipsis. A change of style, or of view,
+keeps the selected row in view. A row of several opens into its members, and closes again, by the
+triangle at its left (▸ closed, ▾ open), by Enter, or by Finding ▸ Show Each Episode, which is
+checked while the row is open; a double-click on a row opens it in the video. A right-click on a
+row, or on the finding in the details panel, selects it first and then offers Accept, Reject, Edit
+Wording…, Back to Undecided, Show in Video, Show Each Episode, Copy Subtitle Line, Show File in
+Folder and Check Episode Again…; Show File in Folder asks the file manager to select the file, which
+it does in Finder and in a Linux file manager that answers on the session bus (Plasma's does), and
+otherwise opens the file's folder. Right-clicking an episode in the sidebar's Episodes list also
+offers Check Episode Again….
 
 Finding ▸ Keep the line break… (L) previews an ASS layout for one wording finding. Expand a group
 and select one file's finding first. The dialog shows the original and proposed subtitle rows and
 how many events and tracks the layout covers. Use this layout accepts that finding with the
 proposed layout; Esc or Cancel leaves the decision as it was. Undo can reverse the acceptance.
-Apply saved decisions through the CLI as usual.
+Fixes can be previewed and applied directly from the window (below) as well as through the CLI.
+
+File ▸ Check Episode Again… (C), or right-click Check Episode Again… on a finding row, in the
+details panel or on a sidebar episode, opens the Check Episode Again confirmation sheet naming the
+episode and LLM backend, noting that it calls the language model and that you can keep reviewing
+while it runs, with Cancel focused by default and Check Again to start; it waits while an edit is
+open or an apply or preview job is running. File ▸ Apply Fixes… (Shift+A, ⇧A on macOS) opens the
+Apply Fixes confirmation sheet showing how many accepted fixes and episodes will be touched (and how
+many are already in their files), noting that `.orig` backups are kept beside modified files and
+that you can keep reviewing while it runs, with Cancel focused by default, Preview Only to run a
+dry-run preview without changing any file, and Apply Fixes to write the changes; File ▸ Preview
+Fixes (Shift+D, ⇧D on macOS) starts that dry-run preview directly. Both wait when no finding is
+accepted, while an edit is open, or while another job is running. Quitting (Ctrl+Q, Ctrl+W, Q or
+closing the window) while a check, apply or preview job is running opens the Stop and Quit
+confirmation sheet, which updates live with the job's progress and states what is kept or left
+untouched, with Keep Working focused by default and Stop and Quit to end; Esc or the cancel button
+dismisses any confirmation sheet without running its action.
 
 Edit Wording… (E, the Finding menu or the right-click menu), or a click on the `+ With the fix`
 block, which shows a text cursor under the pointer while it can be reworded, turns its line into a

@@ -30,23 +30,32 @@ inline QString told(const subcheck_ffi::Filter filter) {
 inline QString told(const subcheck_ffi::Action &action) {
     using namespace subcheck_ffi;
     const auto q = [](const std::string &s) { return QString::fromStdString(s); };
+    const auto keyText = [](const QString &verb, const EntryKey &key) {
+        if (const auto *row = std::get_if<EntryKey::kRow>(&key.get_variant())) {
+            QStringList ids;
+            for (uint64_t id : row->v1) {
+                ids << QString::number(id);
+            }
+            return QStringLiteral("%1 row %2").arg(verb, ids.join(QLatin1Char(',')));
+        }
+        return QStringLiteral("%1 member %2")
+            .arg(verb)
+            .arg(std::get<EntryKey::kMember>(key.get_variant()).v1);
+    };
     return std::visit(
         Overloaded{
             [](const Action::kQuit &) { return QStringLiteral("Quit"); },
             [](const Action::kInterrupt &) { return QStringLiteral("Interrupt"); },
-            [](const Action::kSelect &a) {
-                if (const auto *row = std::get_if<EntryKey::kRow>(&a.key.get_variant())) {
-                    QStringList ids;
-                    for (uint64_t id : row->v1) {
-                        ids << QString::number(id);
-                    }
-                    return QStringLiteral("Select row %1").arg(ids.join(QLatin1Char(',')));
-                }
-                return QStringLiteral("Select member %1")
-                    .arg(std::get<EntryKey::kMember>(a.key.get_variant()).v1);
-            },
+            [&](const Action::kSelect &a) { return keyText(QStringLiteral("Select"), a.key); },
             [](const Action::kMove &a) { return QStringLiteral("Move %1").arg(a.by); },
             [](const Action::kToggle &) { return QStringLiteral("Toggle"); },
+            [&](const Action::kToggleEntry &a) {
+                return keyText(QStringLiteral("ToggleEntry"), a.key);
+            },
+            [&](const Action::kFind &a) {
+                return (a.back ? QStringLiteral("Find back ") : QStringLiteral("Find ")) +
+                       q(a.query);
+            },
             [](const Action::kSetFilter &a) {
                 return QStringLiteral("SetFilter %1").arg(told(a.filter));
             },
@@ -124,6 +133,9 @@ inline QString told(const subcheck_ffi::Action &action) {
             [&](const Action::kSelectFile &a) { return QStringLiteral("SelectFile ") + q(a.path); },
             [](const Action::kShowFileFindings &) { return QStringLiteral("ShowFileFindings"); },
             [](const Action::kRecheck &) { return QStringLiteral("Recheck"); },
+            [&](const Action::kRecheckFile &a) {
+                return QStringLiteral("RecheckFile ") + q(a.path);
+            },
             [](const Action::kDismiss &) { return QStringLiteral("Dismiss"); },
         },
         action.get_variant());

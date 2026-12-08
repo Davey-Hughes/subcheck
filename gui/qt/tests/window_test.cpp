@@ -18,6 +18,7 @@
 #include <QAccessible>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -31,6 +32,7 @@
 #include <QMetaProperty>
 #include <QPalette>
 #include <QPointingDevice>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -1576,6 +1578,13 @@ QString selecting(Shown &w, int row) {
                  : QStringLiteral("(no row %1)").arg(row);
 }
 
+// The action a click on the list's row triangle at `row` sends: its ToggleEntry.
+QString toggling(Shown &w, int row) {
+    const subcheck_ffi::EntryView *entry = w.bridge.findings()->at(row);
+    return entry ? told(subcheck_ffi::Action(subcheck_ffi::Action::kToggleEntry{entry->key}))
+                 : QStringLiteral("(no row %1)").arg(row);
+}
+
 // Runs the events until review has gone quiet, with no event of its for a while: by then it has
 // answered the actions sent, and the window has heard each answer.
 void untilReviewQuiet(Shown &w) {
@@ -1693,6 +1702,246 @@ void clickE01AtTheLeastSize(Shown &w) {
     QTRY_VERIFY(heading->isVisible());
     QTRY_VERIFY(topInDetails(w, heading) >= detailsView(w)->height());
 }
+
+// An item inside `questionDialog`, whether in its contentItem or its footer (which Popup.Window
+// parents inside the popup's window rather than Main.qml's scene).
+QQuickItem *dialogItem(const Shown &w, const char *name) {
+    if (QQuickItem *direct = qobject_cast<QQuickItem *>(w.find(name))) {
+        return direct;
+    }
+    QObject *dialog = w.find("questionDialog");
+    if (!dialog) {
+        return nullptr;
+    }
+    for (const char *slot : {"contentItem", "footer"}) {
+        if (auto *part = dialog->property(slot).value<QQuickItem *>()) {
+            if (QQuickItem *found = Shown::item(part, name)) {
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Temporarily redirects store, state and config env vars to an isolated test directory and restores
+// them in reverse order when torn down.
+class EnvOverride {
+public:
+    EnvOverride(const QString &db, const QString &state, const QString &config) {
+        saveAndSet("SUBCHECK_DB", db.toUtf8());
+        saveAndSet("XDG_STATE_HOME", state.toUtf8());
+        saveAndSet("SUBCHECK_CONFIG", config.toUtf8());
+    }
+    ~EnvOverride() {
+        for (qsizetype i = saved.size(); i > 0; --i) {
+            const Saved &entry = saved[i - 1];
+            if (entry.had) {
+                qputenv(entry.name, entry.value);
+            } else {
+                qunsetenv(entry.name);
+            }
+        }
+    }
+    EnvOverride(const EnvOverride &) = delete;
+    EnvOverride &operator=(const EnvOverride &) = delete;
+
+private:
+    struct Saved {
+        const char *name;
+        bool had;
+        QByteArray value;
+    };
+    std::vector<Saved> saved;
+
+    void saveAndSet(const char *name, const QByteArray &next) {
+        saved.push_back(Saved{name, qEnvironmentVariableIsSet(name), qgetenv(name)});
+        qputenv(name, next);
+    }
+};
+
+// An isolated temporary store + media directory seeded via the real `subcheck scan` binary and a
+// gateable/overridable offline LLM wrapper so media/DB mutations never touch the shared seeded
+// fixtures.
+struct IsolatedStore {
+    QTemporaryDir root;
+
+    bool init() {
+        if (!root.isValid()) {
+            return false;
+        }
+        QDir base(root.path());
+        if (!base.mkpath("media") || !base.mkpath("state")) {
+            return false;
+        }
+        const QString realFake = QDir(QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests"))
+                                     .absoluteFilePath("fake-llm.sh");
+        QFile script(llmScript());
+        if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return false;
+        }
+        const QByteArray body =
+            QByteArrayLiteral("#!/usr/bin/env bash\n"
+                              "set -euo pipefail\n"
+                              "prompt=$(cat)\n"
+                              "dir=$(dirname \"$0\")\n"
+                              "n=0\n"
+                              "while [ -f \"$dir/gate\" ] && [ \"$n\" -lt 500 ]; do\n"
+                              "  sleep 0.02\n"
+                              "  n=$((n + 1))\n"
+                              "done\n"
+                              "if [ -f \"$dir/reply.txt\" ]; then\n"
+                              "  cat \"$dir/reply.txt\"\n"
+                              "  exit 0\n"
+                              "fi\n"
+                              "printf '%s\\n' \"$prompt\" | '") +
+            realFake.toUtf8() + QByteArrayLiteral("'\n");
+        if (script.write(body) != body.size()) {
+            return false;
+        }
+        script.close();
+        return script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                     QFileDevice::ExeOwner | QFileDevice::ReadGroup |
+                                     QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                     QFileDevice::ExeOther);
+    }
+
+    std::string mediaDir() const { return (root.path() + "/media").toStdString(); }
+    QString mediaPath() const { return root.path() + "/media"; }
+    QString dbPath() const { return root.path() + "/subcheck.db"; }
+    QString statePath() const { return root.path() + "/state"; }
+    QString configPath() const { return root.path() + "/config.toml"; }
+    QString llmScript() const { return root.path() + "/llm.sh"; }
+    QString gatePath() const { return root.path() + "/gate"; }
+    QString replyPath() const { return root.path() + "/reply.txt"; }
+
+    bool copyFixture(const QString &fixtureName, const QString &destName = {}) const {
+        const QString src =
+            QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures/") + fixtureName;
+        const QString dst = mediaPath() + "/" + (destName.isEmpty() ? fixtureName : destName);
+        if (QFile::exists(dst) && !QFile::remove(dst)) {
+            return false;
+        }
+        return QFile::copy(src, dst);
+    }
+
+    void setGate(bool on) const {
+        if (on) {
+            QFile f(gatePath());
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                f.write("1");
+            }
+        } else {
+            QFile::remove(gatePath());
+        }
+    }
+
+    void setReply(const QString &text) const {
+        QFile f(replyPath());
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(text.toUtf8());
+        }
+    }
+
+    bool scan(const QString &dir = {}) const {
+        QProcess proc;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("SUBCHECK_DB", dbPath());
+        env.insert("XDG_STATE_HOME", statePath());
+        env.insert("SUBCHECK_CONFIG", configPath());
+        proc.setProcessEnvironment(env);
+        const QString target = dir.isEmpty() ? mediaPath() : dir;
+        proc.start(
+            QCoreApplication::applicationDirPath() + "/subcheck",
+            {"scan", "--no-tui", "--llm-cmd", QStringLiteral("'%1'").arg(llmScript()), target});
+        if (!proc.waitForFinished(30000)) {
+            return false;
+        }
+        return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+    }
+
+    std::unique_ptr<EnvOverride> isolateEnv() const {
+        return std::make_unique<EnvOverride>(dbPath(), statePath(), configPath());
+    }
+};
+
+// Records review's latest Event::kChanged while `!w.bridge.holding` so Holding-based tests can
+// stand in with synthetic job/question/splice events deterministically. Disconnected via `context`
+// before `last` or `w` tears down.
+struct StandIn {
+    Shown &w;
+    std::optional<subcheck_ffi::Event::kChanged> last;
+    QObject context;
+
+    explicit StandIn(Shown &window) : w(window) {
+        QObject::connect(&w.bridge, &SessionBridge::eventArrived, &context,
+                         [this](const subcheck_ffi::Event &e) {
+                             if (w.bridge.holding) {
+                                 return;
+                             }
+                             if (const auto *answer =
+                                     std::get_if<subcheck_ffi::Event::kAnswered>(&e.get_variant());
+                                 answer && last) {
+                                 last->summary.answered = answer->answered;
+                             }
+                             if (const auto *change =
+                                     std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
+                                 last = *change;
+                             }
+                         });
+    }
+    StandIn(const StandIn &) = delete;
+    StandIn &operator=(const StandIn &) = delete;
+
+    void holdQuiet() {
+        untilReviewQuiet(w);
+        w.bridge.holding = true;
+        QVERIFY(last.has_value());
+    }
+
+    void emitChanged(const subcheck_ffi::Summary &summary,
+                     std::optional<subcheck_ffi::Splice> rows = std::nullopt,
+                     std::optional<subcheck_ffi::DetailNow> detail = std::nullopt,
+                     std::optional<subcheck_ffi::FilesSplice> files = std::nullopt,
+                     std::optional<subcheck_ffi::LogsNow> logs = std::nullopt,
+                     std::optional<std::vector<subcheck_ffi::FolderView>> folders = std::nullopt) {
+        emit w.bridge.eventArrived(subcheck_ffi::Event(
+            subcheck_ffi::Event::kChanged{std::move(rows), summary, std::move(detail),
+                                          std::move(files), std::move(logs), std::move(folders)}));
+    }
+};
+
+// Counts transitions into `Job::kApplyDone` on `w.bridge` (and captures any `Job::kApplyFailed`
+// error text immediately) so tests wait for each Apply/Preview run to finish before inspecting
+// results. Disconnected via `context` before `count`/`failedError` or `w` tears down.
+struct ApplyDoneWatcher {
+    int count = 0;
+    QString failedError;
+    QObject context;
+
+    explicit ApplyDoneWatcher(Shown &w) {
+        QObject::connect(
+            &w.bridge, &SessionBridge::eventArrived, &context,
+            [this, seenDone = false](const subcheck_ffi::Event &e) mutable {
+                if (const auto *c = std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
+                    if (c->summary.job) {
+                        if (const auto *failed = std::get_if<subcheck_ffi::Job::kApplyFailed>(
+                                &c->summary.job->get_variant())) {
+                            failedError = QString::fromStdString(failed->error);
+                        }
+                    }
+                    const bool isDone =
+                        c->summary.job && std::holds_alternative<subcheck_ffi::Job::kApplyDone>(
+                                              c->summary.job->get_variant());
+                    if (isDone && !seenDone) {
+                        ++count;
+                    }
+                    seenDone = isDone;
+                }
+            });
+    }
+    ApplyDoneWatcher(const ApplyDoneWatcher &) = delete;
+    ApplyDoneWatcher &operator=(const ApplyDoneWatcher &) = delete;
+};
 
 } // namespace
 
@@ -2183,7 +2432,7 @@ private slots:
         // nothing.
         const qsizetype from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_E);
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(inEdit(w, "editField")->hasActiveFocus());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
@@ -2201,8 +2450,7 @@ private slots:
         QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
     }
 
-    // The window's quit key, Close and Quit each quit: two Interrupts, the second stopping a job a
-    // first asks about.
+    // The window's quit key, Close and Quit each quit: one Interrupt when idle.
     void eachWayToQuitQuits() {
         const std::vector<std::pair<int, Qt::KeyboardModifiers>> keys = {
             {Qt::Key_Q, {}}, {Qt::Key_W, Qt::ControlModifier}, {Qt::Key_Q, Qt::ControlModifier}};
@@ -2212,7 +2460,7 @@ private slots:
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
             QTest::keyClick(w.window, Qt::Key(key), modifiers);
-            QVERIFY2(w.bridge.sent == (QStringList{"SetFollowing on", "Interrupt", "Interrupt"}),
+            QVERIFY2(w.bridge.sent == (QStringList{"SetFollowing on", "Interrupt"}),
                      qPrintable(QKeySequence(key | modifiers).toString() + ": " +
                                 w.bridge.sent.join(" | ")));
             QTRY_COMPARE(finished.count(), 1);
@@ -2228,7 +2476,7 @@ private slots:
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         w.window->close();
-        QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "Interrupt", "Interrupt"}));
+        QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "Interrupt"}));
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(finished[0][0].toInt(), 0);
         QVERIFY(w.window->isVisible());
@@ -2331,7 +2579,7 @@ private slots:
 
         // The line-break item has its own seeded case.
         const std::vector<std::pair<const char *, int>> counts = {
-            {"&File", 4}, {"&Edit", 4},     {"&View", 8}, {"&Show", 4},
+            {"&File", 8}, {"&Edit", 4},     {"&View", 8}, {"&Show", 4},
             {"&Rows", 3}, {"F&inding", 11}, {"Vi&deo", 9}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
@@ -2413,7 +2661,7 @@ private slots:
             {3, Qt::Key_V, chosen("Play"), -1},
             {0, Qt::Key_Right, {}, 1},
             {4, Qt::Key_Left, {}, 3},
-            {0, Qt::Key_A, {}, -1},
+            {0, Qt::Key_X, {}, -1},
         };
         for (const Case &each : cases) {
             QTRY_VERIFY(noneOpen());
@@ -3456,9 +3704,8 @@ Window {
     }
 
     // A right-click on a row selects it, as a click does, then opens the row's menu over it: the
-    // Finding menu's items that act on a finding, then Copy Subtitle Line and Show File in Folder,
-    // in each row style. Check Episode Again… is not among them: the window has no way to check an
-    // episode again.
+    // Finding menu's items that act on a finding, Copy Subtitle Line, Show File in Folder, and
+    // Check Episode Again…, in each row style.
     void aRightClickSelectsTheRowThenOpensItsMenu() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -3474,7 +3721,9 @@ Window {
                                    "&Show Each Episode",
                                    "-",
                                    "&Copy Subtitle Line",
-                                   "Show &File in Folder"};
+                                   "Show &File in Folder",
+                                   "-",
+                                   "Check Episode A&gain…"};
         for (const char *style : {"twoLines", "compact", "rich"}) {
             w.settings.setRowStyle(style);
             QTRY_COMPARE(drawnStyles(w), (QStringList{style, style}));
@@ -3485,9 +3734,9 @@ Window {
             QVERIFY2(w.since(from) == QStringList{select},
                      qPrintable(QString::fromLatin1(style) + ": " + w.since(from).join(" | ")));
             QTRY_VERIFY2(menu->property("opened").toBool(), style);
-            QCOMPARE(menu->property("row").toInt(), 1);
             QCOMPARE(menuWords(menu), words);
-            QVERIFY(!menuWords(menu).contains("Check Episode Again…"));
+            QQuickItem *recheck = rowMenuItem(w, "rowRecheck");
+            QVERIFY(recheck && recheck->property("enabled").toBool());
             QTest::keyClick(w.window, Qt::Key_Escape);
             QTRY_VERIFY2(!menu->property("visible").toBool(), style);
             QCOMPARE(w.since(from), QStringList{select});
@@ -3501,7 +3750,6 @@ Window {
         w.rightClick(triangle);
         QCOMPARE(w.since(from), QStringList{select});
         QTRY_VERIFY(menu->property("opened").toBool());
-        QCOMPARE(menu->property("row").toInt(), 0);
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!menu->property("visible").toBool());
         QCOMPARE(w.rows(), 2);
@@ -3519,6 +3767,7 @@ Window {
         QVERIFY(menu);
         const QString line = text(w.bridge.findings()->at(0)->original);
         const QString file = text(w.bridge.findings()->at(0)->file);
+        const QString toggleRow0 = toggling(w, 0);
         QGuiApplication::clipboard()->clear();
         // What each item sends after the Select, and what the test then checks, or does to leave
         // the run as found.
@@ -3546,7 +3795,7 @@ Window {
                  QTRY_COMPARE(w.decision(0), "To review");
              }},
             {"rowPlay", {"Play"}, [] {}},
-            {"rowShowEachEpisode", {"Toggle"}, [&w] { QTRY_COMPARE(w.rows(), 4); }},
+            {"rowShowEachEpisode", {toggleRow0}, [&w] { QTRY_COMPARE(w.rows(), 4); }},
             {"rowEdit",
              {"Edit"},
              [&w] {
@@ -3647,7 +3896,6 @@ Window {
         QTRY_VERIFY(w.delegate(at));
         w.rightClick(w.delegate(at));
         QTRY_VERIFY(menu->property("opened").toBool());
-        QCOMPARE(menu->property("row").toInt(), at);
         const auto enabled = [&w](const char *name) {
             QQuickItem *item = rowMenuItem(w, name);
             return item && item->property("enabled").toBool();
@@ -3655,17 +3903,17 @@ Window {
         QVERIFY(!enabled("rowEdit"));
         QVERIFY(!enabled("rowCopy"));
         for (const char *name : {"rowAccept", "rowReject", "rowClear", "rowPlay",
-                                 "rowShowEachEpisode", "rowShowInFolder"}) {
+                                 "rowShowEachEpisode", "rowShowInFolder", "rowRecheck"}) {
             QVERIFY2(enabled(name), name);
         }
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!menu->property("visible").toBool());
     }
 
-    // Copy Subtitle Line reads its row again at each opening of the menu, and while the menu is
-    // open at each change of review's, as a change can put another entry at the same row number: a
-    // timing row decided under a filter that hides it leaves the list, and the text row after it
-    // takes its number. Review is held, and its changes stood in for, as the timing row is made up.
+    // Copy Subtitle Line follows the clicked entry by stable EntryKey across splices while the
+    // menu is open: inserting a timing row ahead of the text row keeps Copy Subtitle Line enabled
+    // on the text row, while removing the clicked entry disables the menu's items. Review is held,
+    // and its changes stood in for, as the timing row is made up.
     void theRowMenusCopyFollowsTheEntryAtItsRow() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -3693,22 +3941,25 @@ Window {
         QTRY_VERIFY(w.delegate(1));
         w.rightClick(w.delegate(1));
         QTRY_VERIFY(menu->property("opened").toBool());
-        QCOMPARE(menu->property("row").toInt(), 1);
+        QVERIFY(!copyEnabled());
+        // Clicked timing row removed while the menu is open: menu target disappears cleanly.
+        QVERIFY(change(1, {}));
+        QCOMPARE(w.rows(), 2);
+        QVERIFY(!w.bridge.rowMenuValid());
         QVERIFY(!copyEnabled());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!menu->property("visible").toBool());
 
-        // Decided, the timing row leaves, and the text row after it is row 1.
-        QVERIFY(change(1, {}));
-        QCOMPARE(w.rows(), 2);
+        // Right-click the text row at row 1, then insert the timing row ahead of it at row 1: the
+        // menu still targets the text row by EntryKey so Copy Subtitle Line remains enabled.
         QTRY_VERIFY(w.delegate(1));
         w.rightClick(w.delegate(1));
         QTRY_VERIFY(menu->property("opened").toBool());
-        QCOMPARE(menu->property("row").toInt(), 1);
         QVERIFY(copyEnabled());
-        // The decision undone while the menu is open: the timing row is row 1 again.
         QVERIFY(change(0, {timing}));
-        QVERIFY(!copyEnabled());
+        QCOMPARE(w.rows(), 3);
+        QVERIFY(w.bridge.rowMenuValid());
+        QVERIFY(copyEnabled());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!menu->property("visible").toBool());
     }
@@ -3743,7 +3994,6 @@ Window {
         QTRY_VERIFY(w.delegate(3));
         w.rightClick(w.delegate(3));
         QTRY_VERIFY(menu->property("opened").toBool());
-        QCOMPARE(menu->property("row").toInt(), 3);
         w.click(rowMenuItem(w, "rowShowInFolder"));
         QTRY_VERIFY(!menu->property("visible").toBool());
         QCOMPARE(w.bridge.revealed, QStringList{file});
@@ -3758,9 +4008,9 @@ Window {
         QCOMPARE(w.since(from), (QStringList{select, select}));
     }
 
-    // A right-click on the finding in the details panel opens the menu of its row, the one
-    // selected, and sends nothing, as review has that row selected already. A greyed episode's log
-    // in the finding's place has no menu.
+    // A right-click on the finding in the details panel opens the menu of its row via openRowMenu,
+    // sending Select for that row so keyed menu actions track it consistently. A greyed episode's
+    // log in the finding's place has no menu.
     void aRightClickOnTheDetailsOpensTheMenuForTheFindingShown() {
         Shown w({clean(), media()});
         QVERIFY(w.start());
@@ -3772,11 +4022,11 @@ Window {
         QQuickItem *now = w.item("nowBlock");
         QTRY_VERIFY(now->isVisible());
         QVERIFY(inDetailsView(w, now));
+        const QString select1 = selecting(w, 1);
         qsizetype from = w.bridge.sent.size();
         w.rightClick(now);
         QTRY_VERIFY(menu->property("opened").toBool());
-        QCOMPARE(menu->property("row").toInt(), 1);
-        QCOMPARE(w.since(from), QStringList());
+        QCOMPARE(w.since(from), QStringList{select1});
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!menu->property("visible").toBool());
 
@@ -3800,7 +4050,7 @@ Window {
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
             QVERIFY(QMetaObject::invokeMethod(w.find(name), "trigger"));
-            QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "Interrupt", "Interrupt"}));
+            QCOMPARE(w.bridge.sent, (QStringList{"SetFollowing on", "Interrupt"}));
             QTRY_COMPARE(finished.count(), 1);
         }
     }
@@ -4244,47 +4494,68 @@ Window {
     // that episode's file is the one selected, which the click names again; then with E01's
     // selected, which the click would change.
     void aClickOnAnEpisodeWithNoFindingsUnderAQuestionOnlyLetsItGo() {
-        Shown w({clean(), media()});
-        bool asked = false;
-        connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
-                [&asked](const subcheck_ffi::Event &e) {
-                    if (const auto *change =
-                            std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
-                        asked = change->summary.question.has_value();
-                    }
-                });
-        QSignalSpy shown(&w.bridge, &SessionBridge::episodeShown);
-        QVERIFY(w.start());
-        QTRY_COMPARE(w.rows(), 2);
-        QTRY_VERIFY(w.item("episode0") && w.item("episode1"));
-        QTRY_VERIFY(w.item("episode1")->property("highlighted").toBool());
-        QCOMPARE(w.bridge.episodeName(), QString());
-        // Recheck asks first. The window has no way to ask it yet, so the test sends it.
-        w.bridge.send(subcheck_ffi::Action(subcheck_ffi::Action::kRecheck{}));
-        QTRY_VERIFY(asked);
-        qsizetype from = w.bridge.sent.size();
-        w.click(w.item("episode0"));
-        QCOMPARE(w.since(from), QStringList{"SelectFile " + noFindingsFile()});
-        QTRY_VERIFY(!asked);
-        QCOMPARE(w.bridge.episodeName(), QString());
-        QVERIFY(!w.item("episodeLogHeading")->isVisible());
-        QVERIFY(w.item("episode1")->property("highlighted").toBool());
-        QVERIFY(!w.item("episode0")->property("highlighted").toBool());
-
-        w.click(w.item("episode1"));
-        QTRY_COMPARE(w.bridge.episodeName(), "E01");
-        w.bridge.send(subcheck_ffi::Action(subcheck_ffi::Action::kRecheck{}));
-        QTRY_VERIFY(asked);
-        from = w.bridge.sent.size();
-        w.click(w.item("episode0"));
-        QCOMPARE(w.since(from), QStringList{"SelectFile " + noFindingsFile()});
-        QTRY_VERIFY(!asked);
-        QCOMPARE(w.bridge.episodeName(), "E01");
-        QCOMPARE(w.item("episodeLogHeading")->property("text").toString(),
-                 "What the check said of E01");
-        QVERIFY(w.item("episode1")->property("highlighted").toBool());
-        QVERIFY(!w.item("episode0")->property("highlighted").toBool());
-        QCOMPARE(shown.count(), 0);
+        {
+            Shown w({clean(), media()});
+            StandIn standIn(w);
+            QSignalSpy shown(&w.bridge, &SessionBridge::episodeShown);
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            QTRY_VERIFY(w.item("episode0") && w.item("episode1"));
+            QTRY_VERIFY(w.item("episode1")->property("highlighted").toBool());
+            QCOMPARE(w.bridge.episodeName(), QString());
+            QObject *dialog = w.find("questionDialog");
+            QVERIFY(dialog);
+            // Clicking the greyed episode just before the question event reaches the window sends
+            // SelectFile while review is asking: review only drops the question and selects
+            // nothing.
+            standIn.holdQuiet();
+            qsizetype from = w.bridge.sent.size();
+            w.click(w.item("episode0"));
+            QCOMPARE(w.since(from), QStringList{"SelectFile " + noFindingsFile()});
+            subcheck_ffi::Summary ask = standIn.last->summary;
+            ask.question =
+                subcheck_ffi::Question(subcheck_ffi::Question::kRecheck{"Other", "claude"});
+            standIn.emitChanged(ask);
+            subcheck_ffi::Summary done = standIn.last->summary;
+            done.answered = static_cast<uint64_t>(w.bridge.sent.size());
+            standIn.emitChanged(done);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.bridge.episodeName(), QString());
+            QVERIFY(!w.item("episodeLogHeading")->isVisible());
+            QVERIFY(w.item("episode1")->property("highlighted").toBool());
+            QVERIFY(!w.item("episode0")->property("highlighted").toBool());
+            QCOMPARE(shown.count(), 0);
+        }
+        {
+            Shown w({clean(), media()});
+            StandIn standIn(w);
+            QSignalSpy shown(&w.bridge, &SessionBridge::episodeShown);
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            QTRY_VERIFY(w.item("episode0") && w.item("episode1"));
+            w.click(w.item("episode1"));
+            QTRY_COMPARE(w.bridge.episodeName(), "E01");
+            QObject *dialog = w.find("questionDialog");
+            QVERIFY(dialog);
+            standIn.holdQuiet();
+            qsizetype from = w.bridge.sent.size();
+            w.click(w.item("episode0"));
+            QCOMPARE(w.since(from), QStringList{"SelectFile " + noFindingsFile()});
+            subcheck_ffi::Summary ask = standIn.last->summary;
+            ask.question =
+                subcheck_ffi::Question(subcheck_ffi::Question::kRecheck{"Other", "claude"});
+            standIn.emitChanged(ask);
+            subcheck_ffi::Summary done = standIn.last->summary;
+            done.answered = static_cast<uint64_t>(w.bridge.sent.size());
+            standIn.emitChanged(done);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.bridge.episodeName(), "E01");
+            QCOMPARE(w.item("episodeLogHeading")->property("text").toString(),
+                     "What the check said of E01");
+            QVERIFY(w.item("episode1")->property("highlighted").toBool());
+            QVERIFY(!w.item("episode0")->property("highlighted").toBool());
+            QCOMPARE(shown.count(), 0);
+        }
     }
 
     // A click on an episode the check found nothing in, with a finding selected, shows what its
@@ -5566,11 +5837,11 @@ Window {
                                 .arg(starts(w.delegate(0)))));
         QVERIFY(!showEach->property("checked").toBool());
 
+        const QString toggle0 = toggling(w, 0);
         qsizetype from = w.bridge.sent.size();
         QTest::mouseClick(w.window, Qt::LeftButton, {}, inColumn(9, 1));
         QStringList sent = w.since(from);
-        QVERIFY2(sent.size() == 2 && sent[0].startsWith("Select row ") && sent[1] == "Toggle",
-                 qPrintable(sent.join(" | ")));
+        QVERIFY2(sent == QStringList{toggle0}, qPrintable(sent.join(" | ")));
         QTRY_COMPARE(w.rows(), 4);
         QTRY_COMPARE(triangle()->property("text").toString(), "▾");
         QTRY_VERIFY(showEach->property("checked").toBool());
@@ -5590,8 +5861,7 @@ Window {
         QTest::mouseClick(w.window, Qt::LeftButton, {},
                           inColumn(triangle()->width() - 1, triangle()->height() - 1));
         sent = w.since(from);
-        QVERIFY2(sent.size() == 2 && sent[0].startsWith("Select row ") && sent[1] == "Toggle",
-                 qPrintable(sent.join(" | ")));
+        QVERIFY2(sent == QStringList{toggle0}, qPrintable(sent.join(" | ")));
         QTRY_COMPARE(w.rows(), 2);
         QTRY_COMPARE(triangle()->property("text").toString(), "▸");
         QTRY_VERIFY(!showEach->property("checked").toBool());
@@ -5599,9 +5869,7 @@ Window {
         from = w.bridge.sent.size();
         QTest::mouseDClick(w.window, Qt::LeftButton, {}, w.middle(triangle()));
         sent = w.since(from);
-        QVERIFY2(sent.size() == 4 && sent[0].startsWith("Select row ") && sent[1] == "Toggle" &&
-                     sent[2] == sent[0] && sent[3] == "Toggle",
-                 qPrintable(sent.join(" | ")));
+        QVERIFY2(sent == (QStringList{toggle0, toggle0}), qPrintable(sent.join(" | ")));
         // Review takes the actions in order: once it has answered a move sent after the clicks, it
         // has answered them too.
         QTest::keyClick(w.window, Qt::Key_J);
@@ -5620,8 +5888,7 @@ Window {
             from = w.bridge.sent.size();
             said->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
             sent = w.since(from);
-            QVERIFY2(sent.size() == 2 && sent[0] == selecting(w, 0) && sent[1] == "Toggle",
-                     qPrintable(sent.join(" | ")));
+            QVERIFY2(sent == QStringList{toggle0}, qPrintable(sent.join(" | ")));
             QTRY_COMPARE(w.rows(), rows);
             QTRY_COMPARE(QAccessible::queryAccessibleInterface(triangle())->state().checked,
                          rows == 4);
@@ -6205,7 +6472,7 @@ Window {
 
         qsizetype from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_E);
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         QVERIFY(field->isVisible());
         QVERIFY(!line->isVisible());
@@ -6217,7 +6484,7 @@ Window {
 
         typeIn(w, "!");
         QCOMPARE(field->property("text").toString(), wording + "!");
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTest::keyClick(w.window, Qt::Key_Return);
         QCOMPARE(w.since(from), (QStringList{"Edit", "Reword " + wording + "!"}));
         QTRY_COMPARE(w.decision(0), "Accepted");
@@ -6673,7 +6940,7 @@ Window {
         } else {
             QVERIFY(QMetaObject::invokeMethod(w.find("edit"), "trigger"));
         }
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         QVERIFY2(moved().isEmpty(), qPrintable(moved()));
         QVERIFY2(field->height() <= line->height() + 0.5,
@@ -7415,7 +7682,7 @@ Window {
         QTRY_VERIFY(findField->hasActiveFocus());
         typeIn(w, "zzz");
         QTest::keyClick(w.window, Qt::Key_Return);
-        QVERIFY(noMatch->isVisible());
+        QTRY_VERIFY(noMatch->isVisible());
         QTest::mouseClick(w.window, Qt::RightButton, {}, w.middle(findField));
         QTRY_VERIFY(menuOpen(findField));
         QWindow *findMenu = QGuiApplication::focusWindow();
@@ -7782,7 +8049,7 @@ Window {
                           onLine(left + m.horizontalAdvance(wording.left(s)) +
                                      m.horizontalAdvance(wording.at(s)) / 4,
                                  top + m.height() / 2));
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         QCOMPARE(field->property("text").toString(), w.bridge.editWording());
         QCOMPARE(field->property("cursorPosition").toInt(), s);
@@ -7791,7 +8058,7 @@ Window {
         QTest::mouseClick(w.window, Qt::LeftButton, {},
                           field->mapToScene(QPointF(1, field->height() / 2)).toPoint());
         QCOMPARE(field->property("cursorPosition").toInt(), 0);
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
         QTRY_VERIFY(!field->isVisible());
@@ -7818,7 +8085,7 @@ Window {
         from = w.bridge.sent.size();
         QTest::mouseClick(w.window, Qt::LeftButton, {},
                           onLine(left + 1, top + 1.5 * large.lineSpacing()));
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         const int p = field->property("cursorPosition").toInt();
         QVERIFY2(p > 0 && wording.at(p - 1) == ' ',
@@ -7833,7 +8100,7 @@ Window {
         QTRY_VERIFY(area->isVisible());
         from = w.bridge.sent.size();
         w.click(line);
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         QVERIFY(!findField->hasActiveFocus());
         QVERIFY(!findBox->isEnabled());
@@ -7947,7 +8214,7 @@ Window {
 
         const qsizetype from = w.bridge.sent.size();
         QTest::mouseClick(w.window, Qt::LeftButton, {}, at);
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         const int p = field->property("cursorPosition").toInt();
         if (where == "right of a short line") {
@@ -8031,7 +8298,7 @@ Window {
             w.window->requestActivate();
             QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
         }
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         QCOMPARE(field->property("cursorPosition").toInt(), w.bridge.editWording().size());
         QTest::keyClick(w.window, Qt::Key_Escape);
@@ -8044,14 +8311,7 @@ Window {
     // end.
     void aClickReviewAnswersWithNoEditLeavesNoPlace() {
         Shown w({media()});
-        bool asked = false;
-        connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
-                [&asked](const subcheck_ffi::Event &e) {
-                    if (const auto *change =
-                            std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
-                        asked = change->summary.question.has_value();
-                    }
-                });
+        StandIn standIn(w);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *area = inEdit(w, "rewordArea");
@@ -8060,9 +8320,7 @@ Window {
         QVERIFY(area && line && field);
         const QString wording = QStringLiteral("We should leave before it rains.");
         QCOMPARE(text(w.bridge.findings()->at(0)->wording), wording);
-        // Recheck asks first. The window has no way to ask it yet, so the test sends it.
-        w.bridge.send(subcheck_ffi::Action(subcheck_ffi::Action::kRecheck{}));
-        QTRY_VERIFY(asked);
+        standIn.holdQuiet();
         QTRY_VERIFY(area->isVisible());
         // A quarter into the first character of a word before the change, as a click that opens
         // the edit puts the cursor there.
@@ -8076,16 +8334,26 @@ Window {
         QTest::mouseClick(w.window, Qt::LeftButton, {},
                           line->mapToScene(QPointF(across, down)).toPoint());
         QCOMPARE(w.since(from), QStringList{"Edit"});
-        QTRY_VERIFY(!asked);
+        subcheck_ffi::Summary done = standIn.last->summary;
+        done.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        standIn.emitChanged(done);
         QVERIFY(!w.bridge.editing());
         QVERIFY(!field->isVisible());
 
         QTRY_VERIFY(w.find("edit")->property("enabled").toBool());
         QTest::keyClick(w.window, Qt::Key_E);
+        QCOMPARE(w.since(from), (QStringList{"Edit", "Edit"}));
+        subcheck_ffi::Summary opened = standIn.last->summary;
+        opened.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        opened.edit = subcheck_ffi::Editing{w.bridge.findings()->at(0)->key, wording.toStdString()};
+        standIn.emitChanged(opened);
         QTRY_VERIFY(field->hasActiveFocus());
         QCOMPARE(field->property("cursorPosition").toInt(), w.bridge.editWording().size());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.since(from), (QStringList{"Edit", "Edit", "CancelEdit"}));
+        subcheck_ffi::Summary closed = standIn.last->summary;
+        closed.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        standIn.emitChanged(closed);
         QTRY_VERIFY(!w.bridge.editing());
     }
 
@@ -8263,23 +8531,14 @@ Window {
     // however soon after the first it comes, and opens the edit.
     void aClickReviewAnswersWithNoEditEndsItsAsk() {
         Shown w({media()});
-        bool asked = false;
-        connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
-                [&asked](const subcheck_ffi::Event &e) {
-                    if (const auto *change =
-                            std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
-                        asked = change->summary.question.has_value();
-                    }
-                });
+        StandIn standIn(w);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *area = inEdit(w, "rewordArea");
         QQuickItem *line = inEdit(w, "blockLine");
         QQuickItem *field = inEdit(w, "editField");
         QVERIFY(area && line && field);
-        // Recheck asks first. The window has no way to ask it yet, so the test sends it.
-        w.bridge.send(subcheck_ffi::Action(subcheck_ffi::Action::kRecheck{}));
-        QTRY_VERIFY(asked);
+        standIn.holdQuiet();
         QTRY_VERIFY(area->isVisible());
         QTRY_VERIFY(inDetailsView(w, line));
         const QPoint at = w.middle(line);
@@ -8289,15 +8548,25 @@ Window {
         QTest::mousePress(w.window, Qt::LeftButton, {}, at, 10);
         QTest::mouseRelease(w.window, Qt::LeftButton, {}, at, 10);
         QCOMPARE(w.since(from), QStringList{"Edit"});
-        QTRY_VERIFY(!asked);
+        subcheck_ffi::Summary done = standIn.last->summary;
+        done.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        standIn.emitChanged(done);
         QVERIFY(!w.bridge.editing());
         QVERIFY(area->isVisible());
         QTest::mousePress(w.window, Qt::LeftButton, {}, at, 10);
         QTest::mouseRelease(w.window, Qt::LeftButton, {}, at, 10);
         QCOMPARE(w.since(from), (QStringList{"Edit", "Edit"}));
+        subcheck_ffi::Summary opened = standIn.last->summary;
+        opened.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        opened.edit = subcheck_ffi::Editing{w.bridge.findings()->at(0)->key,
+                                            std::string("We should leave before it rains.")};
+        standIn.emitChanged(opened);
         QTRY_VERIFY(field->hasActiveFocus());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.since(from), (QStringList{"Edit", "Edit", "CancelEdit"}));
+        subcheck_ffi::Summary closed = standIn.last->summary;
+        closed.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        standIn.emitChanged(closed);
         QTRY_VERIFY(!w.bridge.editing());
     }
 
@@ -8351,8 +8620,8 @@ Window {
         QVERIFY(!area->isVisible());
     }
 
-    // A right-click on the line with the fix is still the finding's menu, for the selected row: it
-    // asks nothing and opens no edit.
+    // A right-click on the line with the fix opens the finding's menu via openRowMenu, sending
+    // Select for the selected row and opening no edit.
     void aRightClickOnTheFixIsStillTheMenu() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -8363,15 +8632,15 @@ Window {
         QQuickItem *field = inEdit(w, "editField");
         QVERIFY(menu && fixed && area && field);
         QTRY_VERIFY(area->isVisible());
+        const QString select = selecting(w, w.bridge.selected());
         const qsizetype from = w.bridge.sent.size();
         w.rightClick(fixed);
         QTRY_VERIFY(menu->property("opened").toBool());
-        QCOMPARE(menu->property("row").toInt(), w.bridge.selected());
-        QCOMPARE(w.since(from), QStringList());
+        QCOMPARE(w.since(from), QStringList{select});
         QVERIFY(!field->isVisible());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QTRY_VERIFY(!menu->property("visible").toBool());
-        QCOMPARE(w.since(from), QStringList());
+        QCOMPARE(w.since(from), QStringList{select});
         QVERIFY(!field->isVisible());
     }
 
@@ -8405,7 +8674,7 @@ Window {
         QVERIFY(!said->rect().intersects(label_said->rect()));
         const qsizetype from = w.bridge.sent.size();
         said->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTRY_VERIFY(field->hasActiveFocus());
         QCOMPARE(field->property("cursorPosition").toInt(), w.bridge.editWording().size());
         QTest::keyClick(w.window, Qt::Key_Escape);
@@ -8460,9 +8729,8 @@ Window {
                                                                    {"Shift+Return", true, 0},
                                                                    {"findPrevious", true, 2},
                                                                    {"findNext", false, 0}};
+        QSignalSpy missed(&w.bridge, &SessionBridge::findMissed);
         for (const auto &[how, back, lands] : finds) {
-            QVERIFY2(w.bridge.findings()->find("befor", w.bridge.selected(), back) == lands,
-                     qPrintable(how));
             const qsizetype before = w.bridge.sent.size();
             if (how == "Return") {
                 QTest::keyClick(w.window, Qt::Key_Return);
@@ -8471,9 +8739,12 @@ Window {
             } else {
                 w.click(w.item(qPrintable(how)));
             }
-            QVERIFY2(w.since(before) == QStringList{selecting(w, lands)},
+            QVERIFY2(w.since(before) == QStringList{back ? QStringLiteral("Find back befor")
+                                                         : QStringLiteral("Find befor")},
                      qPrintable(how + ": " + w.since(before).join(" | ")));
             QTRY_COMPARE(w.bridge.selected(), lands);
+            QTRY_VERIFY(!missed.isEmpty());
+            QVERIFY(!missed.last().at(0).toBool());
             QVERIFY2(field->hasActiveFocus(), qPrintable(how));
             QVERIFY2(!noMatch->isVisible(), qPrintable(how));
             QVERIFY2(underItsHeading(), qPrintable(how));
@@ -8483,17 +8754,21 @@ Window {
         QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
         typeIn(w, "zzz");
         QCOMPARE(field->property("text").toString(), "zzz");
-        QCOMPARE(w.bridge.findings()->find("zzz", -1, false), -1);
         const qsizetype before = w.bridge.sent.size();
+        const qsizetype missedBefore = missed.count();
         QTest::keyClick(w.window, Qt::Key_Return);
-        QVERIFY(noMatch->isVisible());
+        QTRY_COMPARE(missed.count(), missedBefore + 1);
+        QVERIFY(missed.last().at(0).toBool());
+        QTRY_VERIFY(noMatch->isVisible());
         QCOMPARE(noMatch->property("text").toString(), "No match");
         QVERIFY(underItsHeading());
         w.click(next);
+        QTRY_COMPARE(missed.count(), missedBefore + 2);
+        QVERIFY(missed.last().at(0).toBool());
         QVERIFY(noMatch->isVisible());
         typeIn(w, "z");
         QVERIFY(!noMatch->isVisible());
-        QCOMPARE(w.since(before), QStringList());
+        QCOMPARE(w.since(before), (QStringList{"Find zzz", "Find zzz"}));
         QCOMPARE(w.bridge.selected(), 0);
         QVERIFY(underItsHeading());
     }
@@ -8511,12 +8786,11 @@ Window {
         QQuickItem *field = w.item("findField");
         QQuickItem *noMatch = w.item("noMatch");
         QVERIFY(box && field && noMatch);
-        const qsizetype from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
         QTRY_VERIFY(field->hasActiveFocus());
         typeIn(w, "zzz");
         QTest::keyClick(w.window, Qt::Key_Return);
-        QVERIFY(noMatch->isVisible());
+        QTRY_VERIFY(noMatch->isVisible());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QVERIFY(!field->hasActiveFocus());
         QVERIFY(noMatch->isVisible());
@@ -8525,7 +8799,7 @@ Window {
         QCOMPARE(field->property("selectedText").toString(), "zzz");
         QVERIFY(!noMatch->isVisible());
         QTest::keyClick(w.window, Qt::Key_Return);
-        QVERIFY(noMatch->isVisible());
+        QTRY_VERIFY(noMatch->isVisible());
         QTest::keyClick(w.window, Qt::Key_Escape);
         QVERIFY(!field->hasActiveFocus());
         QVERIFY(noMatch->isVisible());
@@ -8535,7 +8809,7 @@ Window {
         QCOMPARE(field->property("text").toString(), "zzz");
         for (const bool back : {false, true}) {
             QTest::keyClick(w.window, Qt::Key_Return);
-            QVERIFY(noMatch->isVisible());
+            QTRY_VERIFY(noMatch->isVisible());
             QTest::keyClick(w.window, Qt::Key_Escape);
             QVERIFY(!field->hasActiveFocus());
             QVERIFY(noMatch->isVisible());
@@ -8546,7 +8820,7 @@ Window {
         }
         // Another window active, then this one again, the field's keys with it.
         QTest::keyClick(w.window, Qt::Key_Return);
-        QVERIFY(noMatch->isVisible());
+        QTRY_VERIFY(noMatch->isVisible());
         QWindow other;
         other.resize(100, 100);
         other.show();
@@ -8563,6 +8837,7 @@ Window {
         QCOMPARE(field->property("selectedText").toString(), "zzz");
         QTest::keyClick(w.window, Qt::Key_Backspace);
         QCOMPARE(field->property("text").toString(), "");
+        const qsizetype emptyFrom = w.bridge.sent.size();
         for (const char *words : {"", "  "}) {
             typeIn(w, words);
             QCOMPARE(field->property("text").toString(), words);
@@ -8576,7 +8851,7 @@ Window {
             QVERIFY2(!noMatch->isVisible(), words);
         }
         QTest::qWait(100);
-        QCOMPARE(w.since(from), QStringList());
+        QCOMPARE(w.since(emptyFrom), QStringList());
         QCOMPARE(w.bridge.selected(), 0);
         QTest::keyClick(w.window, Qt::Key_Escape);
         QVERIFY(!field->hasActiveFocus());
@@ -8681,7 +8956,7 @@ Window {
         QCOMPARE(editField->property("text").toString(), wording);
         QVERIFY(editField->hasActiveFocus());
         QVERIFY(!findField->hasActiveFocus());
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
         QTRY_VERIFY(find->property("enabled").toBool());
@@ -8709,6 +8984,7 @@ Window {
         QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
         QTRY_VERIFY(findField->hasActiveFocus());
         QTRY_VERIFY(edit->property("enabled").toBool());
+        const QString select = selecting(w, w.bridge.selected());
         const qsizetype menuFrom = w.bridge.sent.size();
         w.rightClick(now);
         QTRY_VERIFY(menu->property("opened").toBool());
@@ -8717,7 +8993,7 @@ Window {
         QTRY_VERIFY(rowEdit->property("enabled").toBool());
         w.click(rowEdit);
         QTRY_VERIFY(!menu->property("visible").toBool());
-        QCOMPARE(w.since(menuFrom), QStringList{"Edit"});
+        QCOMPARE(w.since(menuFrom), (QStringList{select, "Edit"}));
         // The window manager gives the keys back to the window a menu drawn in a window of its own
         // was over, which offscreen has none to do.
         w.window->requestActivate();
@@ -8726,7 +9002,7 @@ Window {
         QVERIFY(!findField->hasActiveFocus());
         QVERIFY(!findField->isEnabled());
         QTest::keyClick(w.window, Qt::Key_Escape);
-        QCOMPARE(w.since(menuFrom), (QStringList{"Edit", "CancelEdit"}));
+        QCOMPARE(w.since(menuFrom), (QStringList{select, "Edit", "CancelEdit"}));
         QTRY_VERIFY(!w.bridge.editing());
         QCOMPARE(findField->property("text").toString(), "e");
     }
@@ -8761,9 +9037,10 @@ Window {
         QTRY_COMPARE(w.bridge.selected(), 1);
         QVERIFY(field->hasActiveFocus());
         QTRY_VERIFY(w.delegate(0) && drawnStyle(w.delegate(0)) == style);
-        QStringList clicked{selecting(w, 0)};
+        QStringList clicked;
         const qsizetype from = w.bridge.sent.size();
         if (triangle) {
+            clicked << toggling(w, 0);
             // Past the column's first 8 px, which the handle between the sidebar and the list
             // takes.
             QQuickItem *disclosure = Shown::item(w.delegate(0), "rowDisclosure");
@@ -8771,8 +9048,8 @@ Window {
             QTest::mouseClick(
                 w.window, Qt::LeftButton, {},
                 disclosure->mapToScene(QPointF(9, disclosure->height() / 2)).toPoint());
-            clicked << "Toggle";
         } else {
+            clicked << selecting(w, 0);
             w.click(w.delegate(0));
         }
         QCOMPARE(w.since(from), clicked);
@@ -8966,14 +9243,7 @@ Window {
     void aClickAnywhereElseTakesTheKeysFromTheFindBox() {
         QFETCH(QString, where);
         Shown w({media()});
-        bool asked = false;
-        connect(&w.bridge, &SessionBridge::eventArrived, &w.bridge,
-                [&asked](const subcheck_ffi::Event &e) {
-                    if (const auto *change =
-                            std::get_if<subcheck_ffi::Event::kChanged>(&e.get_variant())) {
-                        asked = change->summary.question.has_value();
-                    }
-                });
+        StandIn standIn(w);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         QQuickItem *box = w.item("findBox");
@@ -8984,16 +9254,13 @@ Window {
         QPoint at;
         QStringList asks;
         if (where == "below the rows") {
-            QQuickItem *last = w.delegate(1);
-            const qreal end = last->mapToItem(list, QPointF(0, last->height())).y();
+            QQuickItem *lastRow = w.delegate(1);
+            const qreal end = lastRow->mapToItem(list, QPointF(0, lastRow->height())).y();
             QVERIFY2(end < list->height() - 2, qPrintable(QString::number(end)));
             at = list->mapToScene(QPointF(list->width() / 2, (end + list->height()) / 2)).toPoint();
         } else if (where == "a column handle") {
             at = w.handle(w.item("sidebar"), list->parentItem());
         } else if (where == "the fix") {
-            // Recheck asks first. The window has no way to ask it yet, so the test sends it.
-            w.bridge.send(subcheck_ffi::Action(subcheck_ffi::Action::kRecheck{}));
-            QTRY_VERIFY(asked);
             QQuickItem *area = inEdit(w, "rewordArea");
             QQuickItem *line = inEdit(w, "blockLine");
             QVERIFY(area && line);
@@ -9017,11 +9284,16 @@ Window {
         QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
         QTRY_VERIFY(field->hasActiveFocus());
         typeIn(w, "befor");
+        if (where == "the fix") {
+            standIn.holdQuiet();
+        }
         const qsizetype from = w.bridge.sent.size();
         QTest::mouseClick(w.window, Qt::LeftButton, {}, at);
         QCOMPARE(w.since(from), asks);
         if (where == "the fix") {
-            QTRY_VERIFY(!asked);
+            subcheck_ffi::Summary done = standIn.last->summary;
+            done.answered = static_cast<uint64_t>(w.bridge.sent.size());
+            standIn.emitChanged(done);
             QVERIFY(!w.bridge.editing());
         }
         QVERIFY(!field->hasActiveFocus());
@@ -9279,7 +9551,7 @@ Window {
         QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
         const qsizetype from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_W, Qt::ControlModifier);
-        QCOMPARE(w.since(from), (QStringList{"Interrupt", "Interrupt"}));
+        QCOMPARE(w.since(from), (QStringList{"Interrupt"}));
         QVERIFY(w.window->property("videoOut").toBool());
         QTRY_COMPARE(finished.count(), 1);
     }
@@ -9784,7 +10056,7 @@ Window {
         const QString wording = field->property("text").toString();
         QTest::keyClick(QGuiApplication::focusWindow(), 'j');
         QTest::keyClick(QGuiApplication::focusWindow(), 'q');
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QVERIFY(w.bridge.editing());
         QCOMPARE(field->property("text").toString(), wording + "jq");
         // Ended unsaved, so that the run is left as found.
@@ -9835,7 +10107,7 @@ Window {
             QTest::keyClick(QGuiApplication::focusWindow(), 'j');
             QTest::keyClick(QGuiApplication::focusWindow(), 'q');
             wording += "jq";
-            QCOMPARE(w.since(from), QStringList{"Edit"});
+            QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
             QVERIFY(w.bridge.editing());
             QCOMPARE(field->property("text").toString(), wording);
             QVERIFY(QMetaObject::invokeMethod(popOut, "trigger"));
@@ -9937,7 +10209,7 @@ Window {
             QVERIFY(resizeAndMove(video, QRect(video->position(), QSize(700, 400))));
             const qsizetype from = w.bridge.sent.size();
             QTest::keyClick(video, Qt::Key_Q);
-            QCOMPARE(w.since(from), (QStringList{"Interrupt", "Interrupt"}));
+            QCOMPARE(w.since(from), (QStringList{"Interrupt"}));
             QTRY_COMPARE(finished.count(), 1);
             QCOMPARE(finished.at(0).at(0).toInt(), 0);
         }
@@ -10081,7 +10353,7 @@ Window {
         QCOMPARE(w.since(from), QStringList{"PlayPause Play"});
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_W, Qt::ControlModifier);
-        QCOMPARE(w.since(from), (QStringList{"Interrupt", "Interrupt"}));
+        QCOMPARE(w.since(from), (QStringList{"Interrupt"}));
         QTRY_COMPARE(finished.count(), 1);
     }
 
@@ -13300,7 +13572,7 @@ Window {
         }
         typeIn(w, "y");
         QVERIFY(field->property("text").toString().endsWith("xy"));
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
     }
@@ -13377,7 +13649,7 @@ Window {
         QTRY_VERIFY2(laidOut(true).isEmpty(), qPrintable(laidOut(true)));
         QCOMPARE(oneLine(), oneLineInOneByOne);
         QVERIFY(field->hasActiveFocus());
-        QCOMPARE(w.since(from), QStringList{"Edit"});
+        QTRY_VERIFY(w.since(from) == QStringList{"Edit"});
         QTest::keyClick(w.window, Qt::Key_Escape);
         QCOMPARE(w.since(from), (QStringList{"Edit", "CancelEdit"}));
     }
@@ -14511,10 +14783,16 @@ Window {
                                       Q_ARG(int, index));
             return at;
         };
-        QVERIFY(entry(0) && entry(1) && entry(2));
-        QCOMPARE(entry(0)->property("action").value<QObject *>(), w.find("settings"));
-        QVERIFY(entry(1)->inherits("QQuickMenuSeparator"));
-        QCOMPARE(entry(2)->property("action").value<QObject *>(), w.find("close"));
+        QVERIFY(entry(0) && entry(1) && entry(2) && entry(3) && entry(4) && entry(5) && entry(6) &&
+                entry(7));
+        QCOMPARE(entry(0)->property("action").value<QObject *>(), w.find("recheckEpisode"));
+        QCOMPARE(entry(1)->property("action").value<QObject *>(), w.find("applyFixes"));
+        QCOMPARE(entry(2)->property("action").value<QObject *>(), w.find("previewFixes"));
+        QVERIFY(entry(3)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(4)->property("action").value<QObject *>(), w.find("settings"));
+        QVERIFY(entry(5)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(6)->property("action").value<QObject *>(), w.find("close"));
+        QCOMPARE(entry(7)->property("action").value<QObject *>(), w.find("quit"));
         QObject *item = w.find("settings");
         QCOMPARE(item->property("text").toString(), "&Settings…");
         QCOMPARE(item->property("shortcut").toString(), "Ctrl+,");
@@ -14586,7 +14864,7 @@ Window {
         w.window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(w.window));
         QTest::keyClick(w.window, Qt::Key_W, Qt::ControlModifier);
-        QCOMPARE(w.since(from), (QStringList{"Interrupt", "Interrupt"}));
+        QCOMPARE(w.since(from), (QStringList{"Interrupt"}));
     }
 
     // While Settings is open nothing of the window's reaches review, the quit keys among them, and
@@ -15397,6 +15675,1171 @@ Window {
                 QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
             }
         }
+    }
+
+    // Check Episode Again can be triggered from File menu, C shortcut, rowMenu, and sidebar
+    // episodeMenu. QuestionDialog opens as Popup.Window with safe focus on Cancel, Escape/Cancel
+    // sends Answer no, and Check Again runs the check with Checking… row marks and progress.
+    void recheckFlowThroughMenuShortcutRowAndSidebar() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv", "typos - E01.mkv"));
+        QVERIFY(store.copyFixture("typos.mkv", "typos - E02.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0") && w.item("episode1"));
+
+        QObject *dialog = w.find("questionDialog");
+        QVERIFY(dialog);
+        QCOMPARE(dialog->property("popupType").toInt(), 1); // Popup.Window
+        QCOMPARE(w.item("counts")->property("text").toString(), w.bridge.counts());
+
+        const auto verifyRecheckDialog = [&](const QString &expectedLabel,
+                                             const QString &expectedPath) {
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QVERIFY(w.bridge.sent.contains("RecheckFile " + expectedPath));
+            QQuickItem *heading = dialogItem(w, "questionHeading");
+            QQuickItem *body = dialogItem(w, "questionBody");
+            QQuickItem *cancel = dialogItem(w, "questionCancel");
+            QQuickItem *accept = dialogItem(w, "questionAccept");
+            QQuickItem *preview = dialogItem(w, "questionPreview");
+            QVERIFY(heading && body && cancel && accept && preview);
+            QVERIFY(heading->property("text").toString().startsWith(
+                QStringLiteral("Check %1 again with ").arg(expectedLabel)));
+            QVERIFY(body->property("text").toString().contains("language model"));
+            QCOMPARE(cancel->property("text").toString(), QStringLiteral("Cancel"));
+            QCOMPARE(accept->property("text").toString(), QStringLiteral("Check Again"));
+            QVERIFY(!preview->isVisible());
+            QTRY_VERIFY(cancel->hasActiveFocus());
+        };
+
+        // 1. File menu -> Check Episode Again…, dismissed by Escape (Answer no).
+        QObject *fileMenu = w.menu("&File");
+        QQuickItem *fileRecheck = actionItem(fileMenu, w.find("recheckEpisode"));
+        QVERIFY(fileMenu && fileRecheck);
+        qsizetype from = w.bridge.sent.size();
+        QVERIFY(QMetaObject::invokeMethod(fileMenu, "open"));
+        QTRY_VERIFY(fileMenu->property("opened").toBool());
+        w.click(fileRecheck);
+        QTRY_VERIFY(!fileMenu->property("visible").toBool());
+        verifyRecheckDialog("E01", store.mediaPath() + "/typos - E01.mkv");
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const qsizetype cancelFrom = w.bridge.sent.size();
+        QTest::keyClick(dialogItem(w, "questionCancel")->window(), Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(cancelFrom), QStringList{"Answer no"});
+        QCOMPARE(
+            w.since(from),
+            (QStringList{"RecheckFile " + store.mediaPath() + "/typos - E01.mkv", "Answer no"}));
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // 2. Shortcut C, dismissed by clicking Cancel.
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_C);
+        verifyRecheckDialog("E01", store.mediaPath() + "/typos - E01.mkv");
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        w.click(dialogItem(w, "questionCancel"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(
+            w.since(from),
+            (QStringList{"RecheckFile " + store.mediaPath() + "/typos - E01.mkv", "Answer no"}));
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // 3. rowMenu -> rowRecheck on row 0, dismissed by Cancel.
+        QObject *rMenu = w.find("rowMenu");
+        QVERIFY(rMenu);
+        w.rightClick(w.delegate(0));
+        QTRY_VERIFY(rMenu->property("opened").toBool());
+        QQuickItem *rowRecheck = rowMenuItem(w, "rowRecheck");
+        QVERIFY(rowRecheck && rowRecheck->property("enabled").toBool());
+        from = w.bridge.sent.size();
+        w.click(rowRecheck);
+        QTRY_VERIFY(!rMenu->property("visible").toBool());
+        verifyRecheckDialog("E01", store.mediaPath() + "/typos - E01.mkv");
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        w.click(dialogItem(w, "questionCancel"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(
+            w.since(from),
+            (QStringList{"RecheckFile " + store.mediaPath() + "/typos - E01.mkv", "Answer no"}));
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Expand row 0 so E02's member row (row 2) is visible for Checking… mark verification.
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        QTRY_VERIFY(w.delegate(2));
+
+        // 4. Sidebar episodeMenu -> episodeRecheck on E02, then confirm Check Again while gated so
+        // progress, sidebar stage, and Checking… in FindingRow and CompactRow are observed.
+        QObject *epMenu = w.find("episodeMenu");
+        QVERIFY(epMenu);
+        w.rightClick(w.item("episode1"));
+        QTRY_VERIFY(epMenu->property("opened").toBool());
+        QQuickItem *epRecheck = rowMenuItem(w, "episodeRecheck");
+        QVERIFY(epRecheck && epRecheck->property("enabled").toBool());
+        store.setGate(true);
+        const auto releaseGate = qScopeGuard([&] { store.setGate(false); });
+        from = w.bridge.sent.size();
+        w.click(epRecheck);
+        QTRY_VERIFY(!epMenu->property("visible").toBool());
+        verifyRecheckDialog("E02", store.mediaPath() + "/typos - E02.mkv");
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        w.click(dialogItem(w, "questionAccept"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(
+            w.since(from),
+            (QStringList{"RecheckFile " + store.mediaPath() + "/typos - E02.mkv", "Answer yes"}));
+
+        QTRY_VERIFY(w.bridge.jobRunning());
+        QTRY_VERIFY(w.item("counts")->property("text").toString().startsWith("Checking "));
+        QTRY_COMPARE(Shown::text(w.item("episode1"), "entrySide"), QStringLiteral("Checking"));
+        // FindingRow on member row 2 (E02) shows Checking…, while E01 (row 1) does not.
+        QQuickItem *e02Mark = Shown::item(w.delegate(2), "rowMark");
+        QQuickItem *e01Mark = Shown::item(w.delegate(1), "rowMark");
+        QVERIFY(e02Mark && e01Mark);
+        QTRY_COMPARE(e02Mark->property("text").toString(), QStringLiteral("Checking…"));
+        QVERIFY(e02Mark->isVisible());
+        QVERIFY(!e01Mark->isVisible());
+        // Switching to CompactRow also shows Checking… while E02 is still checking.
+        w.settings.setRowStyle(QStringLiteral("compact"));
+        QTRY_VERIFY(w.delegate(2));
+        QQuickItem *compactMark = Shown::item(w.delegate(2), "rowMark");
+        QVERIFY(compactMark);
+        QCOMPARE(compactMark->property("text").toString(), QStringLiteral("Checking…"));
+        QVERIFY(compactMark->isVisible());
+        w.settings.setRowStyle(QStringLiteral("twoLines"));
+
+        store.setGate(false);
+        QTRY_VERIFY(!w.bridge.jobRunning());
+        QTRY_VERIFY(
+            w.item("counts")->property("text").toString().startsWith("Checked 1 episode · "));
+        QTRY_COMPARE(Shown::text(w.item("episode1"), "entrySide"), QStringLiteral("Checked"));
+        QTRY_VERIFY(!Shown::item(w.delegate(2), "rowMark")->isVisible());
+    }
+
+    // Preview Fixes via File menu, Shift+D, and the Apply sheet's Preview Only button runs without
+    // writing media files or creating .orig backups, and marks toolbar, sidebar, and rows.
+    void previewFixesMakesNoMediaWritesAndMarksFindings() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const QString mediaFile = store.mediaPath() + "/typos.mkv";
+        QFile original(mediaFile);
+        QVERIFY(original.open(QIODevice::ReadOnly));
+        const QByteArray originalBytes = original.readAll();
+        original.close();
+        const QDateTime originalMtime = QFileInfo(mediaFile).lastModified();
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        QObject *dialog = w.find("questionDialog");
+        QVERIFY(dialog);
+        QVERIFY(!w.find("previewFixes")->property("enabled").toBool());
+        ApplyDoneWatcher applyDone(w);
+
+        // Accept row 0 ("befor") -> patchable ("Would apply").
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(0), "Accepted");
+        QVERIFY(w.find("previewFixes")->property("enabled").toBool());
+
+        // 1. Trigger Preview Fixes from File menu directly (no confirmation sheet).
+        QObject *fileMenu = w.menu("&File");
+        QQuickItem *previewItem = actionItem(fileMenu, w.find("previewFixes"));
+        QVERIFY(fileMenu && previewItem);
+        qsizetype from = w.bridge.sent.size();
+        QVERIFY(QMetaObject::invokeMethod(fileMenu, "open"));
+        QTRY_VERIFY(fileMenu->property("opened").toBool());
+        w.click(previewItem);
+        QTRY_VERIFY(!fileMenu->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{"Apply dry"});
+        QVERIFY(!dialog->property("visible").toBool());
+
+        QTRY_COMPARE(applyDone.count, 1);
+        QVERIFY(!w.bridge.jobRunning());
+        QTRY_VERIFY(
+            w.item("counts")->property("text").toString().startsWith("Preview: 1 would apply · "));
+        QCOMPARE(Shown::text(w.item("episode0"), "entrySide"), QStringLiteral("Previewed"));
+        QQuickItem *row0Mark = Shown::item(w.delegate(0), "rowMark");
+        QVERIFY(row0Mark && row0Mark->isVisible());
+        QCOMPARE(row0Mark->property("text").toString(), QStringLiteral("Would apply"));
+        w.click(w.delegate(0));
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QCOMPARE(w.item("mark")->property("text").toString(),
+                 QStringLiteral("The preview would apply it"));
+
+        // 2. Select row 1 ("trough", Song per-letter -> by hand), accept it, and trigger Shift+D.
+        w.click(w.delegate(1));
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(1), "Accepted");
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_D, Qt::ShiftModifier);
+        QCOMPARE(w.since(from), QStringList{"Apply dry"});
+        QVERIFY(!dialog->property("visible").toBool());
+
+        QTRY_COMPARE(applyDone.count, 2);
+        QVERIFY(!w.bridge.jobRunning());
+        QTRY_VERIFY(w.item("counts")->property("text").toString().startsWith(
+            "Preview: 1 would apply · 1 by hand · "));
+        QCOMPARE(Shown::item(w.delegate(1), "rowMark")->property("text").toString(),
+                 QStringLiteral("Would be by hand"));
+
+        // 3. Open Apply Fixes (Shift+A) and choose Preview Only.
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QQuickItem *previewBtn = dialogItem(w, "questionPreview");
+        QVERIFY(previewBtn && previewBtn->isVisible());
+        QCOMPARE(previewBtn->property("text").toString(), QStringLiteral("Preview Only"));
+        w.click(previewBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), (QStringList{"Apply", "Answer no", "Apply dry"}));
+        QTRY_COMPARE(applyDone.count, 3);
+        QVERIFY(!w.bridge.jobRunning());
+
+        // Media file bytes, mtime, and absence of .orig must hold after every preview path.
+        QFile after(mediaFile);
+        QVERIFY(after.open(QIODevice::ReadOnly));
+        QCOMPARE(after.readAll(), originalBytes);
+        QCOMPARE(QFileInfo(mediaFile).lastModified(), originalMtime);
+        QVERIFY(!QFile::exists(mediaFile + ".orig"));
+    }
+
+    // Apply Fixes stays enabled under To Review / Rejected filters, confirms with fix/episode/.orig
+    // counts (plus already-applied count on repeat), cancels cleanly, shows live progress, and
+    // records per-episode .orig backups, stages, and row/collapsed marks including By hand.
+    void applyFixesConfirmsProgressAndReportsPerEpisodeOutcomes() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv", "typos - E01.mkv"));
+        QVERIFY(store.copyFixture("typos.mkv", "typos - E02.mkv"));
+        QVERIFY(store.scan());
+
+        const QString e01File = store.mediaPath() + "/typos - E01.mkv";
+        const QString e02File = store.mediaPath() + "/typos - E02.mkv";
+        QFile f01(e01File);
+        QVERIFY(f01.open(QIODevice::ReadOnly));
+        const QByteArray e01Before = f01.readAll();
+        f01.close();
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        // Expand row 0 ("befor"): accept E01, reject E02. Leave row 1 ("trough") accepted across
+        // both episodes (Song per-letter -> By hand on both E01 and E02).
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        w.click(w.delegate(1));
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(1), "Accepted");
+        untilReviewQuiet(w);
+        w.click(w.delegate(2));
+        QTRY_COMPARE(w.bridge.selected(), 2);
+        QTest::keyClick(w.window, Qt::Key_R);
+        QTRY_COMPARE(w.decision(2), "Rejected");
+        untilReviewQuiet(w);
+        w.click(w.delegate(3));
+        QTRY_COMPARE(w.bridge.selected(), 3);
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(3), "Accepted");
+        untilReviewQuiet(w);
+
+        // Switch filters to To Review (0 rows) and Rejected (1 row): Apply Fixes stays enabled.
+        w.click(w.item("filter1")); // To Review
+        QTRY_COMPARE(w.rows(), 0);
+        QVERIFY(w.find("applyFixes")->property("enabled").toBool());
+        w.click(w.item("filter3")); // Rejected (group + E02 member)
+        QTRY_COMPARE(w.rows(), 2);
+        QVERIFY(w.find("applyFixes")->property("enabled").toBool());
+
+        // Shift+A opens Apply Fixes sheet with 3 fixes across 2 episodes and .orig note.
+        QObject *dialog = w.find("questionDialog");
+        QVERIFY(dialog);
+        ApplyDoneWatcher applyDone(w);
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialogItem(w, "questionHeading")->property("text").toString(),
+                 QStringLiteral("Apply 3 fixes to 2 episodes?"));
+        const QString body1 = dialogItem(w, "questionBody")->property("text").toString();
+        QVERIFY2(body1.contains("Originals are kept beside the modified files (.orig)."),
+                 qPrintable(body1));
+        QVERIFY2(!body1.contains("already in"), qPrintable(body1));
+
+        // Cancel writes nothing and makes no .orig.
+        w.click(dialogItem(w, "questionCancel"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY(!QFile::exists(e01File + ".orig"));
+        QVERIFY(!QFile::exists(e02File + ".orig"));
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Real Apply remuxes with mkvmerge: match core/src/test_support.rs by requiring mkvmerge
+        // when SUBCHECK_NEED_MKVMERGE is set (Linux CI / dev/check-gui.sh) and skipping only the
+        // remux assertions on environments without it (macOS CI).
+        if (QStandardPaths::findExecutable(QStringLiteral("mkvmerge")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_MKVMERGE").isEmpty()) {
+                QFAIL("mkvmerge not found, and SUBCHECK_NEED_MKVMERGE is set");
+            }
+            QSKIP("mkvmerge is not on PATH");
+        }
+
+        // Trigger Apply Fixes via File menu while still on Rejected filter; observe live progress.
+        QStringList subtitles;
+        QObject subtitlesGuard;
+        QObject::connect(&w.bridge, &SessionBridge::summaryChanged, &subtitlesGuard,
+                         [&] { subtitles << w.item("counts")->property("text").toString(); });
+        QObject *fileMenu = w.menu("&File");
+        QQuickItem *applyItem = actionItem(fileMenu, w.find("applyFixes"));
+        QVERIFY(fileMenu && applyItem);
+        QVERIFY(QMetaObject::invokeMethod(fileMenu, "open"));
+        QTRY_VERIFY(fileMenu->property("opened").toBool());
+        w.click(applyItem);
+        QTRY_VERIFY(!fileMenu->property("visible").toBool());
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        w.click(dialogItem(w, "questionAccept"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(applyDone.count == 1 || !applyDone.failedError.isEmpty(), 30000);
+        QVERIFY2(applyDone.failedError.isEmpty(), qPrintable(applyDone.failedError));
+        QCOMPARE(applyDone.count, 1);
+        QVERIFY(!w.bridge.jobRunning());
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        w.click(w.item("filter0")); // All
+        QTRY_COMPARE(w.rows(), 4);
+
+        QVERIFY2(std::any_of(subtitles.begin(), subtitles.end(),
+                             [](const QString &s) { return s.startsWith("Applying "); }),
+                 qPrintable(subtitles.join(" | ")));
+        QVERIFY(w.item("counts")->property("text").toString().startsWith(
+            "Applied 1 fix in 1 episode · 2 by hand · "));
+
+        // E01 got a .orig backup equal to original bytes and was modified; E02 has only By hand so
+        // it was not touched.
+        QVERIFY(QFile::exists(e01File + ".orig"));
+        QFile orig(e01File + ".orig");
+        QVERIFY(orig.open(QIODevice::ReadOnly));
+        QCOMPARE(orig.readAll(), e01Before);
+        QFile modified(e01File);
+        QVERIFY(modified.open(QIODevice::ReadOnly));
+        QVERIFY(modified.readAll() != e01Before);
+        QVERIFY(!QFile::exists(e02File + ".orig"));
+
+        QCOMPARE(Shown::text(w.item("episode0"), "entrySide"), QStringLiteral("Applied"));
+        QCOMPARE(Shown::text(w.item("episode1"), "entrySide"), QStringLiteral("Applied"));
+        QCOMPARE(Shown::item(w.delegate(0), "rowMark")->property("text").toString(),
+                 QStringLiteral("Applied 1"));
+        QCOMPARE(Shown::item(w.delegate(1), "rowMark")->property("text").toString(),
+                 QStringLiteral("Applied"));
+        QCOMPARE(Shown::item(w.delegate(3), "rowMark")->property("text").toString(),
+                 QStringLiteral("By hand"));
+
+        // Accept E02's "befor" and apply a second time: sheet notes "1 of these is already in its
+        // file.", toolbar reports 1 fixed + 1 already applied + 2 by hand, and both "befor"
+        // members show "Applied" (collapsed row 0 rolls up to "Applied").
+        w.click(w.delegate(2));
+        QTRY_COMPARE(w.bridge.selected(), 2);
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(2), "Accepted");
+        untilReviewQuiet(w);
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        const QString body2 = dialogItem(w, "questionBody")->property("text").toString();
+        QVERIFY2(body2.contains("1 of these is already in its file."), qPrintable(body2));
+        w.click(dialogItem(w, "questionAccept"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(applyDone.count == 2 || !applyDone.failedError.isEmpty(), 30000);
+        QVERIFY2(applyDone.failedError.isEmpty(), qPrintable(applyDone.failedError));
+        QCOMPARE(applyDone.count, 2);
+        QVERIFY(!w.bridge.jobRunning());
+
+        QVERIFY(QFile::exists(e02File + ".orig"));
+        QVERIFY(w.item("counts")->property("text").toString().startsWith(
+            "Applied 1 fix in 1 episode · 1 already applied · 2 by hand · "));
+        QCOMPARE(Shown::item(w.delegate(0), "rowMark")->property("text").toString(),
+                 QStringLiteral("Applied"));
+        QCOMPARE(Shown::item(w.delegate(1), "rowMark")->property("text").toString(),
+                 QStringLiteral("Applied"));
+        QCOMPARE(Shown::item(w.delegate(2), "rowMark")->property("text").toString(),
+                 QStringLiteral("Applied"));
+
+        // A Preview afterwards marks both patched rows as "Already applied".
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTest::keyClick(w.window, Qt::Key_D, Qt::ShiftModifier);
+        QTRY_COMPARE(applyDone.count, 3);
+        QVERIFY(!w.bridge.jobRunning());
+        QVERIFY(w.item("counts")->property("text").toString().startsWith(
+            "Preview: 0 would apply · 2 already applied · 2 by hand · "));
+        QCOMPARE(Shown::item(w.delegate(0), "rowMark")->property("text").toString(),
+                 QStringLiteral("Already applied"));
+        QCOMPARE(Shown::item(w.delegate(1), "rowMark")->property("text").toString(),
+                 QStringLiteral("Already applied"));
+        QCOMPARE(Shown::item(w.delegate(2), "rowMark")->property("text").toString(),
+                 QStringLiteral("Already applied"));
+    }
+
+    // Quitting while a job runs opens Stop and Quit, updates progress in place without reopening
+    // or bumping questionId, ignores duplicate close clicks, dismisses on Keep Working,
+    // auto-closes without Answer no when the job finishes, and stops on Stop and Quit.
+    void quitWhileJobRunsAsksKeepsWorkingAutoClosesAndStops() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        standIn.holdQuiet();
+
+        QObject *dialog = w.find("questionDialog");
+        QVERIFY(dialog);
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        QSignalSpy openedSpy(dialog, SIGNAL(opened()));
+        const auto closeBridgeBeforeTeardown = qScopeGuard([&] { w.bridge.holding = false; });
+
+        subcheck_ffi::Summary busy = standIn.last->summary;
+        busy.busy = true;
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{true, 0, 2,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E01", subcheck_ffi::ApplyStage::kPlan}),
+                                         subcheck_ffi::ApplySummary{}});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(w.bridge.jobRunning());
+        QVERIFY(!w.find("applyFixes")->property("enabled").toBool());
+
+        // Ctrl+Q + duplicate close before Question::Quit arrives sends only one Interrupt.
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QVERIFY(!w.window->close());
+        QCOMPARE(w.since(from), QStringList{"Interrupt"});
+        QCOMPARE(finished.count(), 0);
+
+        busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
+            subcheck_ffi::Stopping::kApply{true, 0, 2,
+                                           subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                               "E01", subcheck_ffi::ApplyStage::kPlan})})});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(openedSpy.count(), 1);
+        QCOMPARE(w.bridge.questionId(), 1);
+        QCOMPARE(dialogItem(w, "questionHeading")->property("text").toString(),
+                 QStringLiteral("Preview is on E01 (plan), 0 of 2 episodes. Stop it and quit?"));
+        QCOMPARE(dialogItem(w, "questionBody")->property("text").toString(),
+                 QStringLiteral("Nothing has been written to any file."));
+        QCOMPARE(dialogItem(w, "questionCancel")->property("text").toString(),
+                 QStringLiteral("Keep Working"));
+        QCOMPARE(dialogItem(w, "questionAccept")->property("text").toString(),
+                 QStringLiteral("Stop and Quit"));
+        QVERIFY(!dialogItem(w, "questionPreview")->isVisible());
+
+        // Duplicate close while open sends nothing and keeps the sheet up.
+        from = w.bridge.sent.size();
+        QVERIFY(!w.window->close());
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QCOMPARE(w.since(from), QStringList());
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(dialog->property("opened").toBool());
+
+        // Progress update keeps questionId unchanged and updates heading and toolbar in place.
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{true, 1, 2,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E02", subcheck_ffi::ApplyStage::kRemux}),
+                                         subcheck_ffi::ApplySummary{}});
+        busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
+            subcheck_ffi::Stopping::kApply{true, 1, 2,
+                                           subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                               "E02", subcheck_ffi::ApplyStage::kRemux})})});
+        standIn.emitChanged(busy);
+        QTRY_COMPARE(
+            dialogItem(w, "questionHeading")->property("text").toString(),
+            QStringLiteral("Preview is on E02 (remux), 1 of 2 episodes. Stop it and quit?"));
+        QCOMPARE(w.item("counts")->property("text").toString(),
+                 QStringLiteral("Previewing 1/2 · E02 (remux)"));
+        QCOMPARE(w.bridge.questionId(), 1);
+        QCOMPARE(openedSpy.count(), 1);
+
+        // Keep Working sends Answer no and dismisses without stopping the job.
+        from = w.bridge.sent.size();
+        w.click(dialogItem(w, "questionCancel"));
+        QCOMPARE(w.since(from), QStringList{"Answer no"});
+        busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        busy.question.reset();
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY(w.bridge.jobRunning());
+        QCOMPARE(finished.count(), 0);
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Second quit opens questionId 2; job finishing clears Question::Quit without Answer no.
+        QVERIFY(!w.window->close());
+        busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
+            subcheck_ffi::Stopping::kApply{true, 1, 2,
+                                           subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                               "E02", subcheck_ffi::ApplyStage::kSwap})})});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(w.bridge.questionId(), 2);
+        from = w.bridge.sent.size();
+        busy.busy = false;
+        busy.question.reset();
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplyDone{true, subcheck_ffi::ApplySummary{1, 0, 0, 0, 0, 0}});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList());
+        QCOMPARE(finished.count(), 0);
+
+        // Third quit while running + Stop and Quit sends Interrupt and exits cleanly when Ended
+        // arrives.
+        busy.busy = true;
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{false, 0, 1,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E01", subcheck_ffi::ApplyStage::kPlan}),
+                                         subcheck_ffi::ApplySummary{}});
+        standIn.emitChanged(busy);
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
+            subcheck_ffi::Stopping::kApply{false, 0, 1,
+                                           subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                               "E01", subcheck_ffi::ApplyStage::kPlan})})});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        from = w.bridge.sent.size();
+        w.click(dialogItem(w, "questionAccept"));
+        QCOMPARE(w.since(from), QStringList{"Interrupt"});
+        emit w.bridge.eventArrived(
+            subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::nullopt, {}}));
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // Carried Case 1: recheck removing the finding being edited closes the edit field and updates
+    // the status line.
+    void carriedCase1RecheckHidingEditedRowClosesEditAndShowsStatus() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        store.setGate(true);
+        store.setReply("NONE");
+        const auto releaseGate = qScopeGuard([&] { store.setGate(false); });
+        QObject *dialog = w.find("questionDialog");
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(dialog && field);
+
+        QTest::keyClick(w.window, Qt::Key_C);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        w.click(dialogItem(w, "questionAccept"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(w.bridge.jobRunning());
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Open edit on row 0 while recheck is running; release gate so recheck finishes with NONE.
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(w.bridge.editing());
+        QTRY_VERIFY(field->hasActiveFocus());
+        typeIn(w, " more");
+        QVERIFY(field->isVisible());
+
+        store.setGate(false);
+        QTRY_VERIFY(!w.bridge.jobRunning());
+        QTRY_VERIFY(!w.bridge.editing());
+        QVERIFY(!field->isVisible());
+        QCOMPARE(w.item("statusLine")->property("text").toString(),
+                 QStringLiteral("typos was checked again; its finding changed, so the edit ended"));
+    }
+
+    // Carried Case 2: splicing rows while rowMenu is open resolves rowCopy, rowShowInFolder, and
+    // rowRecheck by stable EntryKey, and disables/drops them if the clicked entry is removed.
+    void carriedCase2SplicingWhileRowMenuOpenTargetsStableEntry() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        standIn.holdQuiet();
+
+        QObject *menu = w.find("rowMenu");
+        QVERIFY(menu);
+        QQuickItem *row2 = w.delegate(2); // E02 "befor"
+        QVERIFY(row2);
+        const QString expectedLine = text(w.bridge.findings()->at(2)->original);
+        const QString expectedFile = text(w.bridge.findings()->at(2)->file);
+        subcheck_ffi::EntryView timing =
+            rowOfTwelve(subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{{901}}));
+        timing.check = subcheck_ffi::Check::kTiming;
+        timing.editable = false;
+
+        // Open rowMenu on E02 (row 2), splice a timing row at 0 (shifting E02 to row 3), copy.
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->clear();
+        w.rightClick(row2);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        standIn.emitChanged(standIn.last->summary, subcheck_ffi::Splice{0, 0, {timing}});
+        QTRY_COMPARE(w.rows(), 5);
+        QVERIFY(w.bridge.rowMenuValid());
+        QVERIFY(rowMenuItem(w, "rowCopy")->property("enabled").toBool());
+        w.click(rowMenuItem(w, "rowCopy"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QCOMPARE(clipboard->text(), expectedLine);
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Open rowMenu on E02 (now row 3), splice another row at 0 (shifting to row 4), reveal.
+        subcheck_ffi::EntryView timing2 =
+            rowOfTwelve(subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{{902}}));
+        timing2.check = subcheck_ffi::Check::kTiming;
+        timing2.editable = false;
+        w.rightClick(w.delegate(3));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        standIn.emitChanged(standIn.last->summary, subcheck_ffi::Splice{0, 0, {timing2}});
+        QTRY_COMPARE(w.rows(), 6);
+        w.click(rowMenuItem(w, "rowShowInFolder"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QCOMPARE(w.bridge.revealed, QStringList{expectedFile});
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Open rowMenu on E02 (now row 4), remove row 0 (shifting to row 3), trigger rowRecheck.
+        w.rightClick(w.delegate(4));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        standIn.emitChanged(standIn.last->summary, subcheck_ffi::Splice{0, 1, {}});
+        QTRY_COMPARE(w.rows(), 5);
+        const qsizetype recheckFrom = w.bridge.sent.size();
+        w.click(rowMenuItem(w, "rowRecheck"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QCOMPARE(w.since(recheckFrom), QStringList{"RecheckFile " + expectedFile});
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Open rowMenu on E02 (now row 3), remove E02 itself while menu is open: items disable and
+        // invoking them does nothing.
+        w.rightClick(w.delegate(3));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        standIn.emitChanged(standIn.last->summary, subcheck_ffi::Splice{3, 1, {}});
+        QTRY_COMPARE(w.rows(), 4);
+        QVERIFY(!w.bridge.rowMenuValid());
+        for (const char *name : {"rowCopy", "rowShowInFolder", "rowRecheck"}) {
+            QVERIFY2(!rowMenuItem(w, name)->property("enabled").toBool(), name);
+        }
+        const qsizetype droppedFrom = w.bridge.sent.size();
+        clipboard->setText(QStringLiteral("unchanged"));
+        w.bridge.rowMenuCopy();
+        w.bridge.rowMenuShowInFolder();
+        w.bridge.rowMenuRecheck();
+        QCOMPARE(w.since(droppedFrom), QStringList());
+        QCOMPARE(clipboard->text(), QStringLiteral("unchanged"));
+        QCOMPARE(w.bridge.revealed, QStringList{expectedFile});
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        w.bridge.holding = false;
+    }
+
+    // Carried Case 3: Find runs in core order after queued Accept/filter changes and shows "No
+    // match" asynchronously, without flashing "No match" when a question consumes Find.
+    void carriedCase3FindFollowsSetFilterAndSkipsMissedFlashWhenConsumed() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv", "typos - E01.mkv"));
+        QVERIFY(store.copyFixture("typos.mkv", "typos - E02.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        QQuickItem *noMatch = w.item("noMatch");
+        QQuickItem *findField = w.item("findField");
+        QVERIFY(noMatch && findField);
+
+        // Queue To Review filter + Accept row 0 ("befor") immediately before Find "befor": core
+        // removes row 0 from To Review first, then answers Find with No match.
+        w.click(w.item("filter1")); // To Review
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(findField->hasActiveFocus());
+        typeIn(w, "befor");
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY(noMatch->isVisible());
+
+        // Switching back to All shows both rows; Find "befor" moves selection back to row 0.
+        w.click(w.item("filter0"));
+        QTRY_COMPARE(w.rows(), 2);
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(findField->hasActiveFocus());
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_VERIFY(!noMatch->isVisible());
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTest::keyClick(w.window, Qt::Key_Escape);
+
+        // When a question consumes Find without incrementing last_find.seq, findMissed never emits
+        // and noMatch never flashes visible.
+        QTest::keyClick(w.window, Qt::Key_U); // restore row 0 to To review
+        QTRY_COMPARE(w.decision(0), "To review");
+        standIn.holdQuiet();
+        QSignalSpy missedSpy(&w.bridge, &SessionBridge::findMissed);
+        bool flashed = false;
+        QObject flashGuard;
+        QObject::connect(&w.bridge, &SessionBridge::summaryChanged, &flashGuard, [&] {
+            if (noMatch->isVisible()) {
+                flashed = true;
+            }
+        });
+
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(findField->hasActiveFocus());
+        findField->setProperty("text", QStringLiteral(""));
+        typeIn(w, "zzz");
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QVERIFY(w.bridge.sent.contains("Find zzz"));
+
+        subcheck_ffi::Summary ask = standIn.last->summary;
+        ask.question = subcheck_ffi::Question(subcheck_ffi::Question::kRecheck{"E01", "fake-llm"});
+        standIn.emitChanged(ask);
+        subcheck_ffi::Summary consumed = standIn.last->summary;
+        consumed.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        standIn.emitChanged(consumed);
+        QTRY_VERIFY(!w.find("questionDialog")->property("visible").toBool());
+        QCOMPARE(missedSpy.count(), 0);
+        QVERIFY(!flashed);
+        QVERIFY(!noMatch->isVisible());
+        w.bridge.holding = false;
+    }
+
+    // Carried Case 4: disclosure clicks (ToggleEntry) and queued rowMenu actions do not act on
+    // the previous selection when a question consumes Select.
+    void carriedCase4QuestionConsumingSelectDropsToggleEntryAndPendingMenu() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        standIn.holdQuiet();
+
+        // Disclosure click sends ToggleEntry directly; when consumed by a question, nothing
+        // expands.
+        QQuickItem *triangle = Shown::item(w.delegate(0), "rowDisclosure");
+        QVERIFY(triangle);
+        qsizetype from = w.bridge.sent.size();
+        w.click(triangle);
+        QCOMPARE(w.since(from).size(), 1);
+        QVERIFY(w.since(from).first().startsWith("ToggleEntry "));
+        subcheck_ffi::Summary ask = standIn.last->summary;
+        ask.question = subcheck_ffi::Question(subcheck_ffi::Question::kRecheck{"E01", "fake-llm"});
+        standIn.emitChanged(ask);
+        QObject *dialog = w.find("questionDialog");
+        QVERIFY(dialog);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        subcheck_ffi::Summary consumed = standIn.last->summary;
+        consumed.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        standIn.emitChanged(consumed);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.rows(), 2);
+        QTRY_VERIFY(!QGuiApplication::modalWindow());
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTRY_VERIFY(w.item("findings")->hasActiveFocus());
+        QTRY_VERIFY(w.delegate(1));
+
+        // Right-clicking row 1 (while row 0 is selected) + clicking Accept queues
+        // PendingMenuAction; when a question consumes Select (keeping selected == 0), Accept is
+        // never sent.
+        QObject *menu = w.find("rowMenu");
+        QVERIFY(menu);
+        from = w.bridge.sent.size();
+        w.rightClick(w.delegate(1));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QQuickItem *rowAccept = rowMenuItem(w, "rowAccept");
+        QVERIFY(rowAccept && rowAccept->property("enabled").toBool());
+        w.click(rowAccept);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{selecting(w, 1)});
+
+        ask = standIn.last->summary;
+        ask.question = subcheck_ffi::Question(subcheck_ffi::Question::kRecheck{"E01", "fake-llm"});
+        standIn.emitChanged(ask);
+        consumed = standIn.last->summary;
+        consumed.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        consumed.selected = 0;
+        standIn.emitChanged(consumed);
+        QTRY_VERIFY(!w.find("questionDialog")->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{selecting(w, 1)});
+        QCOMPARE(w.decision(0), "To review");
+        QCOMPARE(w.decision(1), "To review");
+        w.bridge.holding = false;
+    }
+
+    // Carried Case 5: right-clicking a timing (un-editable/non-expandable) or expandable row while
+    // another row is selected immediately updates rowMenu items before Select is answered.
+    void carriedCase5RightClickUpdatesRowMenuImmediatelyForClickedRow() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        standIn.holdQuiet();
+
+        subcheck_ffi::EntryView timing =
+            rowOfTwelve(subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{{903}}));
+        timing.check = subcheck_ffi::Check::kTiming;
+        timing.editable = false;
+        timing.total = 1;
+        timing.track = subcheck_ffi::ListTrack{3, std::string("Full"), std::string("en"), false};
+        standIn.emitChanged(standIn.last->summary, subcheck_ffi::Splice{1, 1, {timing}});
+        QTRY_VERIFY(w.delegate(1) && Shown::text(w.delegate(1), "rowPlace").contains("Track 3"));
+
+        // Row 0 (editable, total 12) is selected; right-click row 1 (timing) with Select held.
+        QObject *menu = w.find("rowMenu");
+        QVERIFY(menu);
+        QCOMPARE(w.bridge.selected(), 0);
+        w.rightClick(w.delegate(1));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(w.bridge.rowMenuValid());
+        QVERIFY(!rowMenuItem(w, "rowEdit")->property("enabled").toBool());
+        QVERIFY(!rowMenuItem(w, "rowCopy")->property("enabled").toBool());
+        QVERIFY(!rowMenuItem(w, "rowShowEachEpisode")->property("enabled").toBool());
+        QVERIFY(rowMenuItem(w, "rowAccept")->property("enabled").toBool());
+        QVERIFY(rowMenuItem(w, "rowRecheck")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+
+        // Now select timing row 1, then right-click expandable/editable row 0 with Select held.
+        subcheck_ffi::Summary onTiming = standIn.last->summary;
+        onTiming.selected = 1;
+        standIn.emitChanged(onTiming);
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        w.rightClick(w.delegate(0));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(rowMenuItem(w, "rowEdit")->property("enabled").toBool());
+        QVERIFY(rowMenuItem(w, "rowCopy")->property("enabled").toBool());
+        QVERIFY(rowMenuItem(w, "rowShowEachEpisode")->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        w.bridge.holding = false;
+    }
+
+    // Carried Case 6: a delayed decision/reword/undo write arriving after a newer edit opens does
+    // not clear the text typed into editField (both via StandIn and real core Reword -> Move ->
+    // Edit).
+    void carriedCase6DelayedWriteDoesNotClearNewerEditText() {
+        {
+            Shown w({media()});
+            StandIn standIn(w);
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            standIn.holdQuiet();
+
+            const auto count0 = static_cast<uint64_t>(w.bridge.sent.size());
+            QTest::keyClick(w.window, Qt::Key_A); // count0 + 1
+            QTest::keyClick(w.window, Qt::Key_E); // count0 + 2 (editAt)
+            QCOMPARE(w.since(static_cast<qsizetype>(count0)), (QStringList{"Accept", "Edit"}));
+
+            // Answer the Edit open first, then let user type into editField.
+            subcheck_ffi::Summary opened = standIn.last->summary;
+            opened.answered = count0 + 2;
+            opened.edit = subcheck_ffi::Editing{w.bridge.findings()->at(0)->key,
+                                                std::string("We should leave before it rains.")};
+            standIn.emitChanged(opened);
+            QQuickItem *field = inEdit(w, "editField");
+            QVERIFY(field);
+            QTRY_VERIFY(w.bridge.editing());
+            QTRY_VERIFY(field->hasActiveFocus());
+            typeIn(w, " today");
+            const QString typed = QStringLiteral("We should leave before it rains. today");
+            QCOMPARE(field->property("text").toString(), typed);
+
+            // Delayed Accept change (core preserved summary.edit via Case 6 guard, answered =
+            // count0 + 1 < editAt) must not reopen edit or wipe the edit field's typed text.
+            subcheck_ffi::Summary staleAccept = opened;
+            staleAccept.answered = count0 + 1;
+            staleAccept.accepted += 1;
+            staleAccept.pending -= 1;
+            standIn.emitChanged(staleAccept);
+            QTest::qWait(50);
+            QVERIFY(w.bridge.editing());
+            QVERIFY(field->isVisible());
+            QCOMPARE(field->property("text").toString(), typed);
+            w.bridge.holding = false;
+        }
+        {
+            IsolatedStore store;
+            QVERIFY(store.init());
+            QVERIFY(store.copyFixture("typos.mkv"));
+            QVERIFY(store.scan());
+            const auto env = store.isolateEnv();
+            Shown w({store.mediaDir()});
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+
+            // Edit row 0, submit Reword, immediately CancelEdit + move to row 1 + open Edit on
+            // row 1 and type while Reword's DB write completes asynchronously.
+            QTest::keyClick(w.window, Qt::Key_E);
+            QQuickItem *field = inEdit(w, "editField");
+            QVERIFY(field);
+            QTRY_VERIFY(w.bridge.editing());
+            QTRY_VERIFY(field->hasActiveFocus());
+            typeIn(w, " soon");
+            QTest::keyClick(w.window, Qt::Key_Return);
+            w.bridge.cancelEdit();
+            w.bridge.move(1);
+            w.bridge.edit();
+            QTRY_COMPARE(w.bridge.selected(), 1);
+            QTRY_VERIFY(w.bridge.editing());
+            QTRY_COMPARE(field->property("text").toString(), QStringLiteral("go through it"));
+            QTRY_VERIFY(field->hasActiveFocus());
+            typeIn(w, " cleanly");
+            const QString expected = QStringLiteral("go through it cleanly");
+            QCOMPARE(field->property("text").toString(), expected);
+            untilReviewQuiet(w);
+            QVERIFY(w.bridge.editing());
+            QVERIFY(field->isVisible());
+            QCOMPARE(field->property("text").toString(), expected);
+            QTest::keyClick(w.window, Qt::Key_Escape);
+            QTRY_VERIFY(!w.bridge.editing());
+        }
+    }
+
+    // QuestionDialog blocks keysToReview, disables Settings…, closes open rowMenu and episodeMenu,
+    // restores focus to findings list on close, preserves window.minimumWidth at 24 pt text, and
+    // keeps its own 24 pt buttons and labels inside the dialog without overlap or clipping.
+    void questionDialogModalInteractionAndLargeTextLayout() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        const int minBefore = w.window->minimumWidth();
+        w.settings.setWindowTextSize(24);
+        QTRY_VERIFY(w.window->minimumWidth() > minBefore);
+        toTheLeastWidth(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const int minWidthAt24 = w.window->minimumWidth();
+
+        // Accept row 0 so Apply Fixes (the widest 3-button sheet) is available.
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(0), "Accepted");
+
+        QObject *dialog = w.find("questionDialog");
+        QObject *rMenu = w.find("rowMenu");
+        QObject *epMenu = w.find("episodeMenu");
+        QObject *settingsAction = w.find("settings");
+        QQuickItem *findField = w.item("findField");
+        QQuickItem *list = w.item("findings");
+        QVERIFY(dialog && rMenu && epMenu && settingsAction && findField && list);
+
+        // 1. Open rowMenu, then trigger Apply Fixes: QuestionDialog closes rowMenu.
+        w.rightClick(w.delegate(0));
+        QTRY_VERIFY(rMenu->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTRY_VERIFY(!rMenu->property("visible").toBool());
+
+        // Verify modal blocks keysToReview, disables Settings…, and leaves minimumWidth unchanged.
+        QVERIFY(!w.window->property("keysToReview").toBool());
+        QVERIFY(!settingsAction->property("enabled").toBool());
+        QCOMPARE(w.window->minimumWidth(), minWidthAt24);
+        const qsizetype blockedFrom = w.bridge.sent.size();
+        for (const Qt::Key key :
+             {Qt::Key_A, Qt::Key_R, Qt::Key_X, Qt::Key_J, Qt::Key_K, Qt::Key_C}) {
+            QTest::keyClick(w.window, key);
+        }
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        QTest::qWait(50);
+        QCOMPARE(w.since(blockedFrom), QStringList());
+
+        // Check 24 pt layout of the 3-button Apply Fixes sheet.
+        QQuickItem *cancel = dialogItem(w, "questionCancel");
+        QQuickItem *preview = dialogItem(w, "questionPreview");
+        QQuickItem *accept = dialogItem(w, "questionAccept");
+        QQuickItem *heading = dialogItem(w, "questionHeading");
+        QQuickItem *body = dialogItem(w, "questionBody");
+        QVERIFY(cancel && preview && accept && heading && body);
+        QVERIFY(cancel->isVisible() && preview->isVisible() && accept->isVisible());
+        const qreal dialogWidth = dialog->property("width").toReal();
+        const qreal dialogHeight = dialog->property("height").toReal();
+        for (QQuickItem *btn : {cancel, preview, accept}) {
+            QVERIFY2(btn->implicitWidth() <= btn->width() + 0.5,
+                     qPrintable(QStringLiteral("%1 squeezed: implicitWidth=%2 width=%3 "
+                                               "(dialogWidth=%4)")
+                                    .arg(btn->objectName())
+                                    .arg(btn->implicitWidth())
+                                    .arg(btn->width())
+                                    .arg(dialogWidth)));
+        }
+        QQuickItem *footer = dialog->property("footer").value<QQuickItem *>();
+        QVERIFY(footer);
+        const QPointF cancelPos = cancel->mapToItem(footer, QPointF(0, 0));
+        const QPointF previewPos = preview->mapToItem(footer, QPointF(0, 0));
+        const QPointF acceptPos = accept->mapToItem(footer, QPointF(0, 0));
+        QVERIFY(cancelPos.x() >= -0.5);
+        QVERIFY(cancelPos.x() + cancel->width() <= previewPos.x() + 0.5);
+        QVERIFY(previewPos.x() + preview->width() <= acceptPos.x() + 0.5);
+        QVERIFY(acceptPos.x() + accept->width() <= footer->width() + 0.5);
+        QVERIFY(dialogHeight <= w.window->height());
+
+        w.click(cancel);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // 2. Open episodeMenu, then trigger Apply Fixes: QuestionDialog closes episodeMenu.
+        QTRY_VERIFY(w.item("episode0"));
+        w.rightClick(w.item("episode0"));
+        QTRY_VERIFY(epMenu->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTRY_VERIFY(!epMenu->property("visible").toBool());
+        w.click(dialogItem(w, "questionCancel"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // 3. Focus in FindBox before opening QuestionDialog is released and restored to findings
+        // list on close.
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(findField->hasActiveFocus());
+        QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        w.click(dialogItem(w, "questionCancel"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(!findField->hasActiveFocus());
+        QTRY_VERIFY(list->hasActiveFocus());
+        QCOMPARE(w.window->minimumWidth(), minWidthAt24);
+    }
+
+    // Simulating macOS NSMenu ordering (closed fires before triggered): queued item handlers
+    // still act on the clicked row before the deferred close clears menuKey, and reopening rowMenu
+    // before the deferred callback runs does not clear the new menuKey.
+    void rowMenuClosedBeforeTriggeredActsOnClickedRowAndOpenSeqGuardsReopen() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QCOMPARE(w.bridge.selected(), 0);
+
+        QObject *menu = w.find("rowMenu");
+        QQuickItem *rowAccept = rowMenuItem(w, "rowAccept");
+        QQuickItem *rowCopy = rowMenuItem(w, "rowCopy");
+        QVERIFY(menu && rowAccept && rowCopy);
+
+        // 1. Open rowMenu on row 1, close menu (firing closed() before triggered()), then trigger
+        // rowAccept before Qt.callLater runs: row 1 is accepted, then deferred close clears
+        // menuKey.
+        w.rightClick(w.delegate(1));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(w.bridge.rowMenuValid());
+        QVERIFY(QMetaObject::invokeMethod(menu, "close"));
+        QVERIFY(!menu->property("opened").toBool());
+        QVERIFY(rowAccept->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(rowAccept, "triggered"));
+        QTRY_COMPARE(w.decision(1), "Accepted");
+        QCOMPARE(w.decision(0), "To review");
+        QTRY_VERIFY(!w.bridge.rowMenuValid());
+
+        // 2. Close rowMenu and reopen it on row 0 before the deferred callback executes: the older
+        // callback's openSeq check leaves the reopened menu active and targeted at row 0.
+        w.rightClick(w.delegate(1));
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(w.bridge.rowMenuValid());
+        const int seqBefore = menu->property("openSeq").toInt();
+        QVERIFY(QMetaObject::invokeMethod(menu, "close"));
+        QQuickItem *row0 = w.delegate(0);
+        QVERIFY(row0);
+        const QPointF at(row0->width() / 2.0, row0->height() / 2.0);
+        QVERIFY(QMetaObject::invokeMethod(menu, "openFor", Q_ARG(int, 0), Q_ARG(QQuickItem *, row0),
+                                          Q_ARG(QPointF, at)));
+        QCOMPARE(menu->property("openSeq").toInt(), seqBefore + 1);
+        QVERIFY(menu->property("opened").toBool());
+        QVERIFY(w.bridge.rowMenuValid());
+        QTest::qWait(50);
+        QVERIFY(menu->property("opened").toBool());
+        QVERIFY(w.bridge.rowMenuValid());
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->clear();
+        w.click(rowCopy);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QCOMPARE(clipboard->text(), text(w.bridge.findings()->at(0)->original));
+        QTRY_VERIFY(!w.bridge.rowMenuValid());
+    }
+
+    // Dismissing QuestionDialog while bridge.editing is true reactivates the parent window without
+    // calling restoreFocus() and stealing focus away from editField.
+    void questionDialogReactivatesWindowWhileEditingWithoutStealingEditFocus() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        QTest::keyClick(w.window, Qt::Key_E);
+        QQuickItem *field = inEdit(w, "editField");
+        QVERIFY(field);
+        QTRY_VERIFY(w.bridge.editing());
+        QTRY_VERIFY(field->hasActiveFocus());
+        QVERIFY(w.window->isActive());
+
+        standIn.holdQuiet();
+        subcheck_ffi::Summary ask = standIn.last->summary;
+        ask.busy = true;
+        ask.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{
+            subcheck_ffi::Stopping(subcheck_ffi::Stopping::kScan{0, 1, 0})});
+        standIn.emitChanged(ask);
+
+        QObject *dialog = w.find("questionDialog");
+        QVERIFY(dialog);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+
+        w.click(dialogItem(w, "questionCancel"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(w.window->isActive());
+        QVERIFY(w.bridge.editing());
+        QVERIFY(field->hasActiveFocus());
+        w.bridge.holding = false;
     }
 };
 

@@ -92,7 +92,9 @@ run cmake --build "$build"
 # The counts an earlier run left in this build directory would add to this run's, and a line only
 # that run reached would pass the floor here and fail it in CI's fresh build.
 find "${build:?}" -name '*.gcda' -delete
-# As in CI: finding no tests fails, as CTest alone passes with none run.
+# As in CI: finding no tests fails, as CTest alone passes with none run, and real Apply tests
+# fail rather than skip without mkvmerge.
+export SUBCHECK_NEED_MKVMERGE=1
 run ctest --test-dir "$build" --output-on-failure --no-tests=error
 run gcovr --root . --filter gui/qt/src/ --exclude gui/qt/src/main.cpp --merge-lines \
   --fail-under-line "$floor" "$build"

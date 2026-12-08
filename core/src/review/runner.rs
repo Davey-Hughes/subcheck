@@ -159,7 +159,9 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                             .decide_layout(&writes)
                             .map(|outcome| vec![outcome; decisions.len()])
                     }
-                    None if purpose == WriteFor::Undo => store.undo_without_layout(&decisions),
+                    None if matches!(purpose, WriteFor::Undo { .. }) => {
+                        store.undo_without_layout(&decisions)
+                    }
                     None if matches!(purpose, WriteFor::Inherit { .. }) => {
                         store.inherit(&decisions)
                     }

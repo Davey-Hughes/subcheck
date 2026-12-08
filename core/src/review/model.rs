@@ -331,6 +331,16 @@ pub(super) struct OpenCheck {
     pub(super) previous: (Option<Moment>, Option<EntryKey>),
 }
 
+/// Outcome of the latest non-empty [`Action::Find`], carrying a monotonic sequence number so
+/// repeated misses still publish a summary change.
+///
+/// [`Action::Find`]: crate::review::update::Action::Find
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindOutcome {
+    pub seq: u64,
+    pub matched: bool,
+}
+
 /// Review's state, whatever UI shows it: the run's findings in rows, the list as shown and its
 /// selection, what is under way, and what the status line says.
 // No two flags are cases of one state, which an enum would name. `held` is set only while
@@ -349,10 +359,14 @@ pub struct Review {
     /// The edit under way, from `Edit` to its end: `CancelEdit`; a move off its entry; a view
     /// switch, as the rows are another view's; a `Reword` refused as `Already` or `EditOutOfDate`,
     /// at once, as no write will answer it; the answer to its `Reword`'s write, which ends it once
-    /// saved and leaves it open, with the words the UI holds, should the save fail; and a re-check
-    /// that leaves it no findings, as nothing is left to reword. `Reword` brings the text; a
-    /// re-check that only hides the entry does not end the edit.
+    /// saved and leaves it open, with the words the UI holds, should the save fail; a re-check
+    /// that leaves it no findings or hides its entry from the shown list; and an inherited
+    /// decision or delayed write that hides its entry. A re-check that collapses an expanded
+    /// multi-member group to a one-member row re-keys the edit to that row.
     pub editing: Option<Edit>,
+    /// Monotonic counter bumped each time `open_editor` starts an edit, so delayed writes can tell
+    /// whether a newer edit opened after they were dispatched.
+    pub(super) edit_gen: u64,
     /// Decisions made in this session, oldest first.
     pub undo: Vec<UndoRecord>,
     pub(super) line_break: Option<LineBreakRequest>,
@@ -549,6 +563,15 @@ pub struct Review {
     /// store on its own, and may read it before they are written: the view it brings takes these
     /// over its own ([`Review::switch`]).
     decided_meanwhile: HashMap<u64, Decision>,
+    /// Monotonic counter bumped on each non-empty [`Action::Find`], kept across view switches so
+    /// `seq` never repeats.
+    ///
+    /// [`Action::Find`]: crate::review::update::Action::Find
+    pub find_seq: u64,
+    /// Outcome of the last non-empty [`Action::Find`], if any.
+    ///
+    /// [`Action::Find`]: crate::review::update::Action::Find
+    pub last_find: Option<FindOutcome>,
 }
 
 impl Review {
@@ -588,6 +611,7 @@ impl Review {
             filter: Filter::All,
             selected: 0,
             editing: None,
+            edit_gen: 0,
             undo: Vec::new(),
             line_break: None,
             line_break_id: 0,
@@ -624,6 +648,8 @@ impl Review {
             switches: 0,
             fresh: HashSet::new(),
             decided_meanwhile: HashMap::new(),
+            find_seq: 0,
+            last_find: None,
         };
         m.selected = m
             .entries()
@@ -639,10 +665,10 @@ impl Review {
     /// row, the undo steps) moves to the new finding of its carry key, as a key does
     /// ([`Review::resolve`]); the edit's findings and the undo steps' move to every new finding
     /// of it. Failing that, the selection goes to the nearest entry still shown, an edit left with
-    /// none of its findings ends and the status line says why, and the rest let go of it; on a list
-    /// that was empty, the selection goes to the first row with a pending finding, as on opening.
-    /// Where it was is kept in `kept_from`, for a screen to keep it on its line. Returns the new
-    /// findings' indexes.
+    /// none of its findings or hidden from the list ends and the status line says why, and the rest
+    /// let go of it; on a list that was empty, the selection goes to the first row with a pending
+    /// finding, as on opening. Where it was is kept in `kept_from`, for a screen to keep it on its
+    /// line. Returns the new findings' indexes.
     pub fn refresh(&mut self, path: &str, view: Run) -> Vec<usize> {
         let new = self.refresh_from_store(path, view);
         // The scan read the file on disk more recently than the view's check.
@@ -775,6 +801,28 @@ impl Review {
         self.undo.retain(|step| !step.before.is_empty());
 
         let entries = self.entries();
+        // Shrinking a multi-member group to one member collapses its expanded member into a row:
+        // keep the still-visible edit attached to that row so non-`Reword` actions stay on it.
+        let collapsed_row_key = self
+            .editing
+            .as_ref()
+            .filter(|edit| matches!(edit.entry, EntryKey::Member(_)))
+            .and_then(|edit| self.resolve(&edit.entry))
+            .and_then(|e| match e {
+                Entry::Member(r, _)
+                    if !entries.contains(&e)
+                        && self.rows[r].members.len() == 1
+                        && entries.contains(&Entry::Row(r)) =>
+                {
+                    Some(self.entry_key(Entry::Row(r)))
+                }
+                _ => None,
+            });
+        if let Some(key) = collapsed_row_key
+            && let Some(edit) = &mut self.editing
+        {
+            edit.entry = key;
+        }
         let shown = |e: Entry| entries.iter().position(|&n| n == e);
         self.selected = match selected {
             // A member whose row no longer expands is found by its row.
@@ -787,6 +835,7 @@ impl Review {
                 .position(|&e| self.has_pending(e))
                 .unwrap_or(0),
         };
+        self.end_hidden_edit(self.label(path));
         self.kept_from = Some(was_at);
         (from..self.run.findings.len())
             .filter(|&i| !before.contains(&self.run.findings[i].id))
@@ -915,6 +964,21 @@ impl Review {
                     .collect(),
             ),
             Entry::Member(_, i) => EntryKey::Member(self.finding(i).id),
+        }
+    }
+
+    /// End an open edit when its entry is no longer shown in the list (`entries()`), saying why.
+    pub(super) fn end_hidden_edit(&mut self, label: String) {
+        let Some(edit) = &self.editing else {
+            return;
+        };
+        let entries = self.entries();
+        let shown = self
+            .resolve(&edit.entry)
+            .is_some_and(|e| entries.contains(&e));
+        if !shown {
+            self.editing = None;
+            self.status = Some(Status::EditEnded { label });
         }
     }
 

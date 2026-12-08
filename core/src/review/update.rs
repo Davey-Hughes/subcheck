@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use jiff::{SignedDuration, Timestamp};
 
 use super::model::{
-    Confirm, Edit, Entry, EntryKey, LineBreakPhase, LineBreakRequest, Mark, OpenCheck, Pane,
-    Review, UndoGuard, UndoRecord, UndoStep, note_for,
+    Confirm, Edit, Entry, EntryKey, FindOutcome, LineBreakPhase, LineBreakRequest, Mark, OpenCheck,
+    Pane, Review, UndoGuard, UndoRecord, UndoStep, note_for,
 };
 use super::progress::{Scan, Stage};
 use super::status::{Asked, Failure, Kept, Refusal, Status};
@@ -134,10 +134,15 @@ pub enum WriteFor {
         /// The write is the edit's `Reword`, whose answer ends the edit once saved and leaves it
         /// open should the save fail.
         from_edit: bool,
+        /// [`Review::edit_gen`] when this write was sent, so delayed completion preserves a newer edit.
+        edit_gen: u64,
     },
-    Undo,
+    Undo {
+        edit_gen: u64,
+    },
     UndoLayout {
         paths: Vec<String>,
+        edit_gen: u64,
     },
     /// New findings taking their rows' decisions (see [`inherit`]).
     Inherit {
@@ -151,7 +156,7 @@ impl WriteFor {
     /// inherits moves nothing of the user's. Each kind is named, so that a new one has to say.
     fn moves_selection(&self) -> bool {
         match self {
-            WriteFor::Decide { .. } | WriteFor::Undo | WriteFor::UndoLayout { .. } => true,
+            WriteFor::Decide { .. } | WriteFor::Undo { .. } | WriteFor::UndoLayout { .. } => true,
             WriteFor::Inherit { .. } => false,
         }
     }
@@ -162,6 +167,17 @@ impl WriteFor {
             Self::UndoLayout { .. } => true,
             _ => false,
         }
+    }
+
+    fn is_before_current_edit(&self, m: &Review) -> bool {
+        m.editing.is_some()
+            && matches!(
+                self,
+                WriteFor::Decide { edit_gen, .. }
+                    | WriteFor::Undo { edit_gen }
+                    | WriteFor::UndoLayout { edit_gen, .. }
+                    if m.edit_gen > *edit_gen
+            )
     }
 }
 
@@ -194,6 +210,13 @@ pub enum Action {
     Move(i32),
     /// Expand the selected row into its members, or collapse it (from the row or a member).
     Toggle,
+    /// Select `key` as the list shows it and expand or collapse it in one step.
+    ToggleEntry(EntryKey),
+    /// Select the next (or with `back`, previous) shown entry matching `query`.
+    Find {
+        query: String,
+        back: bool,
+    },
     /// Show the findings under this filter, the selection kept on its finding's row.
     SetFilter(Filter),
     NextFile,
@@ -278,6 +301,8 @@ pub enum Action {
     ShowFileFindings,
     /// Check the selected file again, once asked.
     Recheck,
+    /// Check the file at this path again, once asked, without moving `file_selected`.
+    RecheckFile(String),
     /// Only lets the status message go: what a UI sends for a key, button or click with no action
     /// of its own.
     Dismiss,
@@ -421,16 +446,18 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             effects
         }
         // A decision or an undo written moves the selection, to the next entry or to the one it
-        // took back, and can leave an edit behind. One that failed moved nothing, so the edit it
-        // was sent from stays open with its words, wherever it is. A decision a scan's new finding
-        // inherits moves nothing of the user's: a re-check that hides the edited row leaves the
-        // edit open, and `Reword` decides it there.
+        // took back, and can leave an edit behind — unless a newer edit opened after the write was
+        // dispatched, in which case `written` preserves that edit (or ends it if the write hid it).
+        // One that failed moved nothing, so the edit it was sent from stays open with its words,
+        // wherever it is. A decision a scan's new finding inherits moves nothing of the user's.
         Input::Written {
             purpose,
             decisions,
             result,
         } => {
+            let newer_edit = purpose.is_before_current_edit(m);
             let moved = purpose.moves_selection()
+                && !newer_edit
                 && result.as_ref().is_ok_and(|outcomes| {
                     !outcomes.contains(&Decided::Changed)
                         && (!purpose.is_layout_write(&decisions)
@@ -661,12 +688,15 @@ fn answers_later(action: &Action) -> bool {
         | Action::Clear
         | Action::Undo
         | Action::ClosePlayer
-        | Action::Recheck => true,
+        | Action::Recheck
+        | Action::RecheckFile(_) => true,
         Action::Quit
         | Action::Interrupt
         | Action::Select(_)
         | Action::Move(_)
         | Action::Toggle
+        | Action::ToggleEntry(_)
+        | Action::Find { .. }
         | Action::SetFilter(_)
         | Action::NextFile
         | Action::PreviousFile
@@ -711,6 +741,8 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::Select(key) => select(m, &key),
         Action::Move(by) => move_by(m, by),
         Action::Toggle => toggle(m),
+        Action::ToggleEntry(key) => toggle_entry(m, &key),
+        Action::Find { query, back } => find_entry(m, &query, back),
         Action::SetFilter(filter) => set_filter(m, filter),
         Action::NextFile => next_file(m),
         Action::PreviousFile => previous_file(m),
@@ -763,6 +795,7 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::SelectFile(path) => select_file(m, &path),
         Action::ShowFileFindings => file_findings(m),
         Action::Recheck => return recheck(m),
+        Action::RecheckFile(path) => return recheck_path(m, path),
         Action::Dismiss => {}
     }
     Vec::new()
@@ -869,6 +902,7 @@ fn open_editor(m: &mut Review) {
         return;
     }
     let targets = m.to_decide(entry);
+    m.edit_gen += 1;
     m.editing = Some(Edit {
         entry: m.entry_key(entry),
         findings: targets.iter().map(|&i| m.finding(i).id).collect(),
@@ -1022,7 +1056,13 @@ fn line_break_read(
                 layout: Some(layout),
                 at: now,
             };
-            decision_write(entry, vec![(id, request.decision)], vec![decision], false)
+            decision_write(
+                entry,
+                vec![(id, request.decision)],
+                vec![decision],
+                false,
+                m.edit_gen,
+            )
         }
         LineBreakPhase::Offered(_) => Vec::new(),
     }
@@ -1041,6 +1081,7 @@ fn decision_write(
     before: UndoStep,
     decisions: Vec<Decision>,
     from_edit: bool,
+    edit_gen: u64,
 ) -> Vec<Effect> {
     let expected = has_layout(&before, &decisions)
         .then(|| before.iter().map(|(_, prior)| prior.clone()).collect());
@@ -1049,6 +1090,7 @@ fn decision_write(
             entry,
             before,
             from_edit,
+            edit_gen,
         },
         decisions,
         expected,
@@ -1103,7 +1145,7 @@ fn decide(
         m.status = Some(Status::Refused(Refusal::Already { state }));
         return Vec::new();
     }
-    decision_write(entry, before, decisions, from_edit)
+    decision_write(entry, before, decisions, from_edit, m.edit_gen)
 }
 
 /// `Clear`: each finding `entry` stands for back to pending, but those that are.
@@ -1118,7 +1160,7 @@ fn clear(m: &mut Review, entry: Entry, now: Timestamp) -> Vec<Effect> {
         m.status = Some(Status::Refused(Refusal::NothingToClear));
         return Vec::new();
     }
-    decision_write(entry, before, decisions, false)
+    decision_write(entry, before, decisions, false, m.edit_gen)
 }
 
 /// Decisions that put back what the last decision of this session changed.
@@ -1143,14 +1185,19 @@ fn undo(m: &mut Review, now: Timestamp) -> Vec<Effect> {
             restored
         })
         .collect();
-    let (purpose, expected) = step.guard.as_ref().map_or((WriteFor::Undo, None), |guard| {
-        (
-            WriteFor::UndoLayout {
-                paths: guard.paths.clone(),
-            },
-            Some(guard.expected.iter().cloned().map(Some).collect()),
-        )
-    });
+    let edit_gen = m.edit_gen;
+    let (purpose, expected) =
+        step.guard
+            .as_ref()
+            .map_or((WriteFor::Undo { edit_gen }, None), |guard| {
+                (
+                    WriteFor::UndoLayout {
+                        paths: guard.paths.clone(),
+                        edit_gen,
+                    },
+                    Some(guard.expected.iter().cloned().map(Some).collect()),
+                )
+            });
     vec![Effect::Task(Task::Write {
         purpose,
         decisions,
@@ -1173,7 +1220,7 @@ fn written(
         WriteFor::Decide { before, .. } if has_layout(before, decisions) => {
             Some(decision_paths(m, decisions))
         }
-        WriteFor::UndoLayout { paths } => Some(paths.clone()),
+        WriteFor::UndoLayout { paths, .. } => Some(paths.clone()),
         _ => None,
     };
     let result = match (&purpose, result) {
@@ -1183,7 +1230,9 @@ fn written(
         (_, result) => result,
     };
     let outcomes = match result {
-        Ok(outcomes) if purpose == WriteFor::Undo && outcomes.contains(&Decided::Changed) => {
+        Ok(outcomes)
+            if matches!(purpose, WriteFor::Undo { .. }) && outcomes.contains(&Decided::Changed) =>
+        {
             line_break_status(m, "A current line-break approval prevented Undo");
             return refresh_layout_conflicts(decision_paths(m, decisions));
         }
@@ -1215,6 +1264,7 @@ fn written(
             return Vec::new();
         }
     };
+    let newer_edit = purpose.is_before_current_edit(m);
     let old = m.selected;
     let shown = m.entries();
     for d in decisions {
@@ -1230,8 +1280,9 @@ fn written(
             entry,
             before,
             from_edit,
+            ..
         } => {
-            if from_edit {
+            if from_edit && !newer_edit {
                 m.editing = None;
             }
             let state = decisions[0].state;
@@ -1274,10 +1325,12 @@ fn written(
                     paths,
                 }),
             });
-            advance(m, entry, old, &shown);
+            if !newer_edit {
+                advance(m, entry, old, &shown);
+            }
         }
         WriteFor::Inherit { .. } => unreachable!(),
-        WriteFor::Undo | WriteFor::UndoLayout { .. } => {
+        WriteFor::Undo { .. } | WriteFor::UndoLayout { .. } => {
             if let Some(step) = m.undo.pop() {
                 retime_undo_guards(&mut m.undo, &step.before, decisions, &outcomes);
             }
@@ -1287,19 +1340,32 @@ fn written(
                 findings: n,
                 labels: episodes(m, decisions),
             });
-            // Select the row the undone decision was on, if the filter shows it.
-            let first = m
-                .run
-                .findings
-                .iter()
-                .position(|f| f.id == decisions[0].finding);
-            let at = m.entries().iter().position(|&e| match e {
-                Entry::Row(r) => first.is_some_and(|i| m.rows[r].members.contains(&i)),
-                Entry::Member(..) => false,
-            });
-            if let Some(at) = at {
-                m.selected = at;
+            if !newer_edit {
+                // Select the row the undone decision was on, if the filter shows it.
+                let first = m
+                    .run
+                    .findings
+                    .iter()
+                    .position(|f| f.id == decisions[0].finding);
+                let at = m.entries().iter().position(|&e| match e {
+                    Entry::Row(r) => first.is_some_and(|i| m.rows[r].members.contains(&i)),
+                    Entry::Member(..) => false,
+                });
+                if let Some(at) = at {
+                    m.selected = at;
+                }
             }
+        }
+    }
+    if newer_edit {
+        let at = m
+            .editing
+            .as_ref()
+            .and_then(|edit| m.resolve(&edit.entry))
+            .and_then(|e| m.entries().iter().position(|&n| n == e));
+        match at {
+            Some(at) => m.selected = at,
+            None => m.editing = None,
         }
     }
     m.clamp();
@@ -1339,6 +1405,7 @@ fn inherited(
             m.selected = at;
         }
         m.clamp();
+        m.end_hidden_edit(m.label(path));
     }
     if outcomes.iter().any(|o| *o != Decided::Written) {
         return refresh_layout_conflicts([path.to_string()]);
@@ -1503,6 +1570,72 @@ fn toggle(m: &mut Review) {
         }
         _ => {}
     }
+}
+
+/// `ToggleEntry`: select `key`'s entry and expand or collapse it in one step.
+fn toggle_entry(m: &mut Review, key: &EntryKey) {
+    match shown_at(m, key) {
+        Some((at, _)) => {
+            m.selected = at;
+            toggle(m);
+        }
+        None => m.status = Some(Status::Refused(Refusal::SelectionStays)),
+    }
+}
+
+fn normalize_find_text(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// `Find`: select the next (or with `back`, previous) shown entry matching `query`, wrapping
+/// around `m.selected` (checking `m.selected` last). Empty/whitespace queries are no-ops.
+fn find_entry(m: &mut Review, query: &str, back: bool) {
+    let needle = normalize_find_text(query);
+    if needle.is_empty() {
+        return;
+    }
+    m.find_seq += 1;
+    let seq = m.find_seq;
+    let entries = m.entries();
+    let len = entries.len();
+    if len > 0 {
+        let cur = m.selected.min(len - 1);
+        let matched = (1..=len)
+            .map(|offset| {
+                if back {
+                    (cur + len - offset) % len
+                } else {
+                    (cur + offset) % len
+                }
+            })
+            .find(|&row| {
+                let Some(first) = m.targets(entries[row]).first().copied() else {
+                    return false;
+                };
+                let f = m.finding(first);
+                let label = m.label(&f.file);
+                [
+                    f.original.as_str(),
+                    m.wording(first),
+                    label.as_str(),
+                    f.reason.as_str(),
+                ]
+                .into_iter()
+                .any(|field| normalize_find_text(field).contains(&needle))
+            });
+        if let Some(row) = matched {
+            m.selected = row;
+            m.last_find = Some(FindOutcome { seq, matched: true });
+            return;
+        }
+    }
+    m.last_find = Some(FindOutcome {
+        seq,
+        matched: false,
+    });
 }
 
 fn next_file(m: &mut Review) {
@@ -2349,10 +2482,31 @@ fn recheck(m: &mut Review) -> Vec<Effect> {
         m.status = Some(Status::Refused(Refusal::ApplyRunning));
         return Vec::new();
     }
-    let Some(file) = m.progress.files.get(m.file_selected) else {
+    let Some(path) = m
+        .progress
+        .files
+        .get(m.file_selected)
+        .map(|f| f.path.clone())
+    else {
         return Vec::new();
     };
-    let path = file.path.clone();
+    recheck_path(m, path)
+}
+
+/// `RecheckFile` (and `Recheck` after resolving `file_selected`): check `path` again into its
+/// run, validating that `path` belongs to the view and is not busy or already queued.
+fn recheck_path(m: &mut Review, path: String) -> Vec<Effect> {
+    // A check would read a file apply may be remuxing or swapping.
+    if m.progress.applying() {
+        m.status = Some(Status::Refused(Refusal::ApplyRunning));
+        return Vec::new();
+    }
+    let Some(file) = m.progress.files.iter().find(|f| f.path == path) else {
+        m.status = Some(Status::Refused(Refusal::NotInView {
+            label: m.label(&path),
+        }));
+        return Vec::new();
+    };
     let queued_again = file.stage == Stage::QueuedAgain;
     let label = m.label(&path);
     if m.progress.checking(&path).is_some() {
@@ -2726,7 +2880,7 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::apply::patch::Outcome;
-    use crate::review::model::{FileNote, Mark, Question};
+    use crate::review::model::{FileNote, FindOutcome, Mark, Question};
     use crate::review::progress::{ApplyAt, Stopping};
 
     use super::tests_support::{
@@ -4235,7 +4389,7 @@ mod tests {
 
     /// `sample()` with the lyric row edited under the pending filter, then E02 checked again: 2
     /// comes back as 9, which takes the row's decision, so the filter shows none of the row's
-    /// members and the edit is off the list.
+    /// members and the edit ends.
     fn an_edit_a_recheck_hid() -> Review {
         let mut m = sample();
         decide_as(&mut m, &[1, 4], State::Accepted, None);
@@ -4265,24 +4419,26 @@ mod tests {
         m
     }
 
-    // A decision a re-checked finding inherits is the scan's, not a move of the user's.
+    // An inherited decision that hides the edited row ends the edit and says why.
     #[test]
-    fn an_edit_goes_on_when_an_inherited_decision_hides_its_row() {
-        let mut m = an_edit_a_recheck_hid();
-        assert!(m.editing.is_some());
-        let effects = act(&mut m, Action::Reword("Mine.".into()));
-        assert_eq!(decided(&effects), [(9, State::Accepted, Some("Mine."))]);
-        // Off the selection as it is, the edit still waits for its save's answer.
-        assert!(m.editing.is_some());
-        written(&mut m, effects);
+    fn an_inherited_decision_hiding_the_edited_row_ends_the_edit() {
+        let m = an_edit_a_recheck_hid();
         assert_eq!(m.editing, None);
+        assert_eq!(
+            m.status,
+            Some(Status::EditEnded {
+                label: "E02".into()
+            })
+        );
     }
 
-    // A failed save moved nothing, so the edit off the list stays open with its words, as any
-    // failed save leaves its edit, and the next Return tries the same save again.
+    // A failed save leaves an open edit on a shown row with its words, and the next Return retries
+    // the same save again.
     #[test]
-    fn a_failed_save_keeps_an_edit_a_recheck_hid() {
-        let mut m = an_edit_a_recheck_hid();
+    fn a_failed_save_keeps_an_edit_on_a_shown_row() {
+        let mut m = sample();
+        m.filter = Filter::Only(State::Pending);
+        act(&mut m, Action::Edit);
         let editing = m.editing.clone();
         assert!(editing.is_some());
         let effects = act(&mut m, Action::Reword("Mine.".into()));
@@ -4291,6 +4447,205 @@ mod tests {
         assert_eq!(m.editing, editing);
         assert_eq!(m.status, Some(not_saved_as("disk full")));
         assert_eq!(act(&mut m, Action::Reword("Mine.".into())), sent);
+    }
+
+    #[test]
+    fn recheck_hiding_edited_row_under_filter_ends_the_edit() {
+        let mut m = sample();
+        m.filter = Filter::Only(State::Pending);
+        m.selected = 1;
+        act(&mut m, Action::Edit);
+        assert!(m.editing.is_some());
+        let mut view = Run {
+            files: vec![tests_support::file(2)],
+            findings: vec![
+                finding(2, 2, TYPO, FIXED, 165_060),
+                finding(
+                    3,
+                    2,
+                    "Let's have snacks together everyday.",
+                    "Let's have snacks together every day.",
+                    894_190,
+                ),
+            ],
+            ..Run::default()
+        };
+        view.decisions.insert(
+            3,
+            Decision {
+                finding: 3,
+                state: State::Accepted,
+                edited: None,
+                layout: None,
+                at: now(),
+            },
+        );
+        update(
+            &mut m,
+            Input::ReadBack {
+                path: path(2),
+                layout_replacements: HashSet::new(),
+                view: Ok(view),
+            },
+            now(),
+        );
+        assert_eq!(m.editing, None);
+        assert_eq!(
+            m.status,
+            Some(Status::EditEnded {
+                label: "E02".into()
+            })
+        );
+    }
+
+    #[test]
+    fn recheck_collapsing_edited_member_group_rekeys_edit_to_row() {
+        let mut m = Review::new(
+            Run {
+                name: "two-member".into(),
+                files: vec![tests_support::file(1), tests_support::file(2)],
+                findings: vec![
+                    finding(1, 1, TYPO, FIXED, 165_060),
+                    finding(2, 2, TYPO, FIXED, 165_060),
+                ],
+                ..Run::default()
+            },
+            HashMap::new(),
+        );
+        act(&mut m, Action::Toggle);
+        act(&mut m, Action::Move(1));
+        assert_eq!(m.selected_entry(), Some(Entry::Member(0, 0)));
+        act(&mut m, Action::Edit);
+        assert_eq!(
+            m.editing.as_ref().map(|e| &e.entry),
+            Some(&EntryKey::Member(1))
+        );
+        let back = Input::ReadBack {
+            path: path(2),
+            layout_replacements: HashSet::new(),
+            view: Ok(Run {
+                files: vec![tests_support::file(2)],
+                findings: vec![],
+                ..Run::default()
+            }),
+        };
+        update(&mut m, back, now());
+        assert_eq!(m.entries(), [Entry::Row(0)]);
+        assert_eq!(m.selected_key(), Some(EntryKey::Row(vec![1])));
+        assert_eq!(
+            m.editing.as_ref().map(|e| &e.entry),
+            Some(&EntryKey::Row(vec![1]))
+        );
+        assert!(m.editing.is_some());
+        act(&mut m, Action::Dismiss);
+        assert!(m.editing.is_some());
+    }
+
+    #[test]
+    fn delayed_decision_write_preserves_newer_edit_on_another_row() {
+        let mut m = sample();
+        let row1 = m.entry_key(Entry::Row(1));
+        let accept_effects = act(&mut m, Action::Accept);
+        assert_eq!(accept_effects.len(), 1);
+        act(&mut m, Action::Move(1));
+        act(&mut m, Action::Edit);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row1));
+        written(&mut m, accept_effects);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row1));
+    }
+
+    #[test]
+    fn delayed_undo_write_preserves_newer_edit_on_another_row() {
+        let mut m = sample();
+        let row1 = m.entry_key(Entry::Row(1));
+        let accept_effects = act(&mut m, Action::Accept);
+        written(&mut m, accept_effects);
+        let undo_effects = act(&mut m, Action::Undo);
+        assert_eq!(undo_effects.len(), 1);
+        act(&mut m, Action::Select(row1.clone()));
+        act(&mut m, Action::Edit);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row1));
+        written(&mut m, undo_effects);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row1));
+    }
+
+    #[test]
+    fn delayed_write_that_hides_the_edited_row_still_ends_the_edit() {
+        let mut m = sample();
+        m.filter = Filter::Only(State::Pending);
+        let row0 = m.entry_key(Entry::Row(0));
+        let accept_effects = act(&mut m, Action::Accept);
+        assert_eq!(accept_effects.len(), 1);
+        act(&mut m, Action::Edit);
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row0));
+        written(&mut m, accept_effects);
+        assert_eq!(m.entries(), [Entry::Row(1)]);
+        assert_eq!(m.editing, None);
+    }
+
+    #[test]
+    fn delayed_write_hiding_earlier_row_keeps_newer_edit_selected_under_filter() {
+        let mut m = tests_support::many(3);
+        m.filter = Filter::Only(State::Pending);
+        let row1 = m.entry_key(Entry::Row(1));
+        let accept_effects = act(&mut m, Action::Accept);
+        act(&mut m, Action::Move(1));
+        act(&mut m, Action::Edit);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        written(&mut m, accept_effects);
+        assert_eq!(m.entries(), [Entry::Row(1), Entry::Row(2)]);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row1));
+    }
+
+    #[test]
+    fn delayed_write_hiding_edited_member_under_filter_ends_edit() {
+        let mut m = Review::new(
+            Run {
+                name: "two-member".into(),
+                files: vec![tests_support::file(1), tests_support::file(2)],
+                findings: vec![
+                    finding(1, 1, TYPO, FIXED, 165_060),
+                    finding(2, 2, TYPO, FIXED, 165_060),
+                ],
+                ..Run::default()
+            },
+            HashMap::new(),
+        );
+        m.filter = Filter::Only(State::Pending);
+        act(&mut m, Action::Toggle);
+        act(&mut m, Action::Move(1));
+        assert_eq!(m.selected_entry(), Some(Entry::Member(0, 0)));
+        let accept_effects = act(&mut m, Action::Accept);
+        act(&mut m, Action::Edit);
+        assert_eq!(
+            m.editing.as_ref().map(|e| &e.entry),
+            Some(&EntryKey::Member(1))
+        );
+        written(&mut m, accept_effects);
+        assert_eq!(m.entries(), [Entry::Row(0), Entry::Member(0, 1)]);
+        assert_eq!(m.editing, None);
+    }
+
+    #[test]
+    fn delayed_reword_write_preserves_newer_edit_on_another_row() {
+        let mut m = sample();
+        let row1 = m.entry_key(Entry::Row(1));
+        act(&mut m, Action::Edit);
+        let reword_effects = act(&mut m, Action::Reword("First.".into()));
+        assert_eq!(reword_effects.len(), 1);
+        act(&mut m, Action::CancelEdit);
+        act(&mut m, Action::Move(1));
+        act(&mut m, Action::Edit);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row1));
+        written(&mut m, reword_effects);
+        assert_eq!(m.selected_key(), Some(row1.clone()));
+        assert_eq!(m.editing.as_ref().map(|e| &e.entry), Some(&row1));
     }
 
     #[test]
@@ -8689,5 +9044,201 @@ mod tests {
             m.progress.line().as_deref(),
             Some("apply failed: no threads")
         );
+    }
+
+    #[test]
+    fn recheck_file_targets_named_path_without_moving_file_selected() {
+        let mut m = sample();
+        assert_eq!(m.file_selected, 0);
+        m.status = Some(Status::Opened { paused: true });
+        assert_eq!(
+            act(&mut m, Action::RecheckFile(path(2))),
+            [Effect::Task(Task::FindRun {
+                path: path(2),
+                run: Some("2026-10-17T04-39-18".into()),
+            })]
+        );
+        assert_eq!(m.file_selected, 0);
+        // `answers_later` preserves the prior status until `RunFound` arrives.
+        assert_eq!(m.status, Some(Status::Opened { paused: true }));
+
+        // Unknown path gives `Refusal::NotInView` without moving `file_selected`.
+        assert_eq!(
+            act(&mut m, Action::RecheckFile("/m/unknown.mkv".into())),
+            []
+        );
+        assert_eq!(m.file_selected, 0);
+        assert_eq!(
+            m.status,
+            Some(Status::Refused(Refusal::NotInView {
+                label: m.label("/m/unknown.mkv"),
+            }))
+        );
+
+        // Busy apply gives `Refusal::ApplyRunning`.
+        let mut busy = accepted();
+        act(&mut busy, Action::Apply { dry_run: true });
+        assert_eq!(act(&mut busy, Action::RecheckFile(path(2))), []);
+        assert_eq!(busy.status, Some(Status::Refused(Refusal::ApplyRunning)));
+
+        // Checking file gives `Refusal::BeingChecked` without moving `file_selected`.
+        let mut scan = scanning();
+        assert_eq!(scan.file_selected, 0);
+        assert_eq!(act(&mut scan, Action::RecheckFile(path(4))), []);
+        assert_eq!(scan.file_selected, 0);
+        assert_eq!(
+            scan.status,
+            Some(Status::Refused(Refusal::BeingChecked {
+                label: "E04".into(),
+            }))
+        );
+
+        // Queued-again file gives `Status::QueuedAgain` without moving `file_selected`.
+        scan.progress.queue_again(&path(2), "r");
+        assert_eq!(act(&mut scan, Action::RecheckFile(path(2))), []);
+        assert_eq!(scan.file_selected, 0);
+        assert_eq!(
+            scan.status,
+            Some(Status::QueuedAgain {
+                label: "E02".into(),
+            })
+        );
+
+        // Open question consumes `RecheckFile` without dispatching `FindRun`.
+        let mut asking = sample();
+        asking.confirm = Some(Confirm::Apply);
+        assert_eq!(act(&mut asking, Action::RecheckFile(path(2))), []);
+        assert_eq!(asking.confirm, None);
+        assert_eq!(asking.file_selected, 0);
+    }
+
+    #[test]
+    fn toggle_entry_selects_and_toggles_atomically() {
+        let run = Run {
+            name: "r".into(),
+            files: vec![tests_support::file(1), tests_support::file(2)],
+            findings: vec![
+                finding(1, 1, "Single line", "Single fixed", 100_000),
+                finding(2, 1, TYPO, FIXED, 165_060),
+                finding(3, 2, TYPO, FIXED, 165_060),
+            ],
+            ..Run::default()
+        };
+        let mut m = Review::new(run, HashMap::new());
+        assert_eq!(m.rows.len(), 2);
+        assert_eq!(m.rows[1].members.len(), 2);
+        assert_eq!(m.selected, 0);
+        assert!(m.expanded.is_empty());
+
+        let row1_key = EntryKey::Row(vec![2, 3]);
+        assert_eq!(act(&mut m, Action::ToggleEntry(row1_key.clone())), []);
+        assert_eq!(m.selected, 1);
+        assert!(m.expanded.contains(&1));
+        assert_eq!(m.entries().len(), 4);
+
+        // Stale key leaves selection and expansion alone and sets `SelectionStays`.
+        assert_eq!(act(&mut m, Action::ToggleEntry(EntryKey::Member(999))), []);
+        assert_eq!(m.selected, 1);
+        assert!(m.expanded.contains(&1));
+        assert_eq!(m.status, Some(Status::Refused(Refusal::SelectionStays)));
+
+        // Open question consumes `ToggleEntry` without changing selection or expansion.
+        m.confirm = Some(Confirm::Apply);
+        let row0_key = EntryKey::Row(vec![1]);
+        assert_eq!(act(&mut m, Action::ToggleEntry(row0_key)), []);
+        assert_eq!(m.confirm, None);
+        assert_eq!(m.selected, 1);
+        assert!(m.expanded.contains(&1));
+    }
+
+    #[test]
+    fn find_searches_shown_rows_wraps_and_reports_outcome() {
+        let mut f1 = finding(1, 1, "Line  one\noriginal", "Line one\twording", 100_000);
+        f1.reason = "reason   alpha".into();
+        let mut f2 = finding(2, 2, "Line two original", "Line two suggested", 200_000);
+        f2.reason = "reason beta".into();
+        let mut f3 = finding(3, 3, "Line three original", "Line three fixed", 300_000);
+        f3.reason = "reason gamma".into();
+        let run = Run {
+            name: "r".into(),
+            files: (1..=3).map(tests_support::file).collect(),
+            findings: vec![f1, f2, f3],
+            ..Run::default()
+        };
+        let mut m = Review::new(run, HashMap::new());
+        decide_as(
+            &mut m,
+            &[2],
+            State::Accepted,
+            Some("Edited\n  custom   text"),
+        );
+        let find = |m: &mut Review, query: &str, back: bool| {
+            act(
+                m,
+                Action::Find {
+                    query: query.into(),
+                    back,
+                },
+            );
+        };
+        let outcome = |seq, matched| Some(FindOutcome { seq, matched });
+
+        // Empty / whitespace query is a no-op (`last_find` unchanged).
+        find(&mut m, "  \t\n ", false);
+        assert_eq!((m.find_seq, m.last_find, m.selected), (0, None, 0));
+
+        // Match `reason`, `label`, `original` (forward wrap), `original` (backward wrap), edited
+        // `wording`, and wrap-to-self (`m.selected` checked last), normalizing whitespace & case.
+        for (query, back, expected_row, seq) in [
+            ("  REASON\t  BETA  ", false, 1, 1),
+            ("e03", false, 2, 2),
+            ("ONE   ORIGINAL", false, 0, 3),
+            ("LINE   THREE", true, 2, 4),
+            ("edited  custom", true, 1, 5),
+            ("edited custom", false, 1, 6),
+        ] {
+            find(&mut m, query, back);
+            assert_eq!(m.selected, expected_row, "query={query:?}");
+            assert_eq!(m.last_find, outcome(seq, true), "query={query:?}");
+            assert_eq!(m.status, None);
+        }
+
+        // Empty query after a match still leaves `last_find` and `find_seq` unchanged.
+        find(&mut m, "   ", false);
+        assert_eq!((m.find_seq, m.last_find), (6, outcome(6, true)));
+
+        // Repeated misses increment `seq` with `matched: false` without setting `m.status`.
+        for (back, seq) in [(false, 7), (true, 8)] {
+            find(&mut m, "nonexistent", back);
+            assert_eq!((m.selected, m.status.clone()), (1, None));
+            assert_eq!(m.last_find, outcome(seq, false));
+        }
+
+        // Filtered-out rows are not matched.
+        act(&mut m, Action::SetFilter(Filter::Only(State::Pending)));
+        find(&mut m, "edited custom", false);
+        assert_eq!(m.last_find, outcome(9, false));
+        act(&mut m, Action::SetFilter(Filter::All));
+
+        // A match sets `selected` and ends an open edit.
+        m.selected = 0;
+        act(&mut m, Action::Edit);
+        assert!(m.editing.is_some());
+        find(&mut m, "gamma", false);
+        assert_eq!((m.selected, m.editing.clone()), (2, None));
+        assert_eq!(m.last_find, outcome(10, true));
+
+        // Open question consumes `Find` without incrementing `seq`.
+        m.confirm = Some(Confirm::Apply);
+        find(&mut m, "alpha", false);
+        assert_eq!(
+            (m.confirm.clone(), m.find_seq, m.last_find, m.selected),
+            (None, 10, outcome(10, true), 2)
+        );
+
+        // `find_seq` stays monotonic across view switches.
+        m.switch(m.run.clone());
+        find(&mut m, "beta", false);
+        assert_eq!((m.find_seq, m.last_find), (11, outcome(11, true)));
     }
 }

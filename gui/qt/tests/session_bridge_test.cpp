@@ -426,11 +426,11 @@ private slots:
         QVERIFY(o.bridge.canExpand());
         QVERIFY(!o.bridge.expanded());
 
+        const QString toggleSecond =
+            told(Action(Action::kToggleEntry{o.bridge.findings()->at(1)->key}));
         qsizetype from = o.bridge.sent.size();
         o.bridge.toggleRow(1);
-        const QStringList sent = o.bridge.sent.mid(from);
-        QVERIFY2(sent.size() == 2 && sent[0].startsWith("Select row ") && sent[1] == "Toggle",
-                 qPrintable(sent.join(" | ")));
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{toggleSecond});
         QTRY_COMPARE(o.bridge.findings()->rowCount(), 4);
         QCOMPARE(o.bridge.selected(), 1);
         QVERIFY(o.bridge.expanded());
@@ -633,205 +633,96 @@ private slots:
         QCOMPARE(o.bridge.sent, QStringList{"SetFollowing on"});
     }
 
-    // Find selects the row after the selected one that holds the words, as a click selects it, or
-    // the one before it going back; words no row holds select nothing, and say so. The seeded run's
-    // two rows are both of the first episode, so each holds the other's label.
-    void findNextSelectsTheMatchAndSaysWhenThereIsNone() {
+    // Find sends Action::kFind to core and emits findMissed from summary.last_find.seq; whitespace
+    // alone sends nothing, and repeated misses still emit findMissed(true).
+    void findNextSendsCoreFindAndEmitsFindMissedFromSeq() {
         Opened o({media()});
+        QSignalSpy missed(&o.bridge, &SessionBridge::findMissed);
         o.bridge.start();
         QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
         QCOMPARE(o.bridge.selected(), 0);
+        o.bridge.findNext("   \t ", false);
+        QTest::qWait(50);
+        QCOMPARE(o.bridge.sent, QStringList{"SetFollowing on"});
+        QCOMPARE(missed.count(), 0);
+
         const QString label = text(o.bridge.findings()->at(1)->label);
-        const QString second = told(Action(Action::kSelect{o.bridge.findings()->at(1)->key}));
-        QVERIFY(o.bridge.findNext(label, false));
-        QCOMPARE(o.bridge.sent, (QStringList{"SetFollowing on", second}));
+        o.bridge.findNext(" " + label + " ", false);
+        QCOMPARE(o.bridge.sent, (QStringList{"SetFollowing on", "Find " + label}));
         QTRY_COMPARE(o.bridge.selected(), 1);
-        const QString first = told(Action(Action::kSelect{o.bridge.findings()->at(0)->key}));
-        QVERIFY(o.bridge.findNext(label, true));
-        QCOMPARE(o.bridge.sent, (QStringList{"SetFollowing on", second, first}));
+        QTRY_COMPARE(missed.count(), 1);
+        QCOMPARE(missed[0][0].toBool(), false);
+
+        o.bridge.findNext(label, true);
+        QCOMPARE(o.bridge.sent,
+                 (QStringList{"SetFollowing on", "Find " + label, "Find back " + label}));
         QTRY_COMPARE(o.bridge.selected(), 0);
-        QVERIFY(!o.bridge.findNext("no such words", false));
-        QVERIFY(!o.bridge.findNext("no such words", true));
-        QCOMPARE(o.bridge.sent, (QStringList{"SetFollowing on", second, first}));
+        QTRY_COMPARE(missed.count(), 2);
+        QCOMPARE(missed[1][0].toBool(), false);
+
+        o.bridge.findNext("no such words", false);
+        o.bridge.findNext("no such words", true);
+        QCOMPARE(o.bridge.sent,
+                 (QStringList{"SetFollowing on", "Find " + label, "Find back " + label,
+                              "Find no such words", "Find back no such words"}));
+        QTRY_COMPARE(missed.count(), 4);
+        QCOMPARE(missed[2][0].toBool(), true);
+        QCOMPARE(missed[3][0].toBool(), true);
+        QCOMPARE(o.bridge.selected(), 0);
     }
 
-    // Finds sent faster than review answers them go on each from the row the one before it found,
-    // not from review's selection, which is still the row before them all. Any other action lets
-    // that row go, as where review's selection then lands is review's to say: a find after a click
-    // goes on from review's selection, here the row clicked, which review still has selected; one
-    // after a move, from where review's answer to the move lands; and one after review's answer to
-    // the last find's Select, from where that answer left review's selection, as a question would,
-    // which a Select only lets go. The first row is opened, so that its line is in three rows of
-    // four, the row and its members; the finds start from the last row, which lacks it.
-    void findsSentFasterThanReviewAnswersGoOnFromTheLastMatch() {
+    // Fast core Finds advance sequentially on review, non-find changes with the same last_find.seq
+    // do not re-emit findMissed, and an open question consuming Find leaves findMissed silent.
+    void fastFindsAdvanceAndIgnoreNonFindOrQuestionConsumedChanges() {
         StandIn s;
+        QSignalSpy missed(&s.bridge, &SessionBridge::findMissed);
         s.bridge.start();
         QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
         s.bridge.toggleRow(0);
         QTRY_COMPARE(s.bridge.findings()->rowCount(), 4);
         s.bridge.select(3);
         QTRY_COMPARE(s.bridge.selected(), 3);
-        s.holdOnceQuiet();
-        const qsizetype from = s.bridge.sent.size();
-        const auto count = static_cast<uint64_t>(from);
-        QVERIFY(s.last && s.last->summary.answered == count && s.last->summary.file_selected);
-        FindingsModel *list = s.bridge.findings();
-        const QString words = "befor";
-        QCOMPARE(list->find(words, 3, false), 0);
-        QCOMPARE(list->find(words, 0, false), 1);
-        QCOMPARE(list->find(words, 1, false), 2);
-        QCOMPARE(list->find(words, 2, false), 0);
-        QStringList selects;
-        for (int row = 0; row < list->rowCount(); ++row) {
-            selects << told(Action(Action::kSelect{list->at(row)->key}));
-        }
 
-        QVERIFY(s.bridge.findNext(words, false));
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.mid(from), (QStringList{selects[0], selects[1]}));
-        QCOMPARE(s.bridge.selected(), 3);
-        s.bridge.select(3);
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.mid(from),
-                 (QStringList{selects[0], selects[1], selects[3], selects[0]}));
-
-        s.bridge.move(1);
-        const uint64_t file = *s.last->summary.file_selected;
-        const std::vector<uint64_t> lands = {0, 1, 3, 0, 1};
-        for (size_t i = 0; i < lands.size(); ++i) {
-            s.answer(count + 1 + i, file, lands[i]);
-        }
+        // Two consecutive fast finds advance 3 -> 0 -> 1 on real review.
+        s.bridge.findNext("befor", false);
+        s.bridge.findNext("befor", false);
         QTRY_COMPARE(s.bridge.selected(), 1);
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.mid(from), (QStringList{selects[0], selects[1], selects[3],
-                                                       selects[0], "Move 1", selects[2]}));
+        QTRY_COMPARE(missed.count(), 2);
+        QCOMPARE(missed[0][0].toBool(), false);
+        QCOMPARE(missed[1][0].toBool(), false);
 
-        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
-        s.answer(count + 6, file, 1);
-        QTRY_COMPARE(changed.count(), 1);
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.size(), from + 7);
-        QCOMPARE(s.bridge.sent.last(), selects[2]);
-    }
-
-    // A Wake or a SetFollowing the bridge sends between a find's Select and the next find leaves
-    // the row the find selected standing: neither moves review's selection, so the next find goes
-    // on from that row, not from review's selection, which is still the row before them. Review is
-    // held back, and its changes stood in for, once it has gone quiet.
-    void aWakeOrSetFollowingBetweenTwoFindsLeavesTheFirstFindsRow() {
-        StandIn s;
-        s.bridge.start();
-        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
-        s.bridge.toggleRow(0);
-        QTRY_COMPARE(s.bridge.findings()->rowCount(), 4);
-        s.bridge.select(3);
-        QTRY_COMPARE(s.bridge.selected(), 3);
         s.holdOnceQuiet();
-        const qsizetype from = s.bridge.sent.size();
-        FindingsModel *list = s.bridge.findings();
-        const QString words = "befor";
-        QCOMPARE(list->find(words, 3, false), 0);
-        QCOMPARE(list->find(words, 0, false), 1);
-        QCOMPARE(list->find(words, 1, false), 2);
-        QStringList selects;
-        for (int row = 0; row < 3; ++row) {
-            selects << told(Action(Action::kSelect{list->at(row)->key}));
-        }
-
-        QVERIFY(s.bridge.findNext(words, false));
-        s.wakeAt(QDateTime::currentMSecsSinceEpoch() - 1000);
-        QTRY_COMPARE(s.bridge.sent.mid(from), (QStringList{selects[0], "Wake"}));
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.mid(from), (QStringList{selects[0], "Wake", selects[1]}));
-        s.bridge.setFollowing(false);
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.mid(from),
-                 (QStringList{selects[0], "Wake", selects[1], "SetFollowing off", selects[2]}));
-        QCOMPARE(s.bridge.selected(), 3);
-    }
-
-    // A Wake sent once review has answered a find's Select comes after that answer, so the next
-    // find goes on from review's selection, as after any answer: here review asks a question,
-    // which the Select only lets go, so its selection is still the row before the find, and a
-    // follow the question held comes due. Review is held back, and its changes stood in for, once
-    // it has gone quiet.
-    void aWakeAfterReviewAnswersAFindLeavesTheNextFindToReviewsSelection() {
-        StandIn s;
-        s.bridge.start();
-        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
-        s.bridge.toggleRow(0);
-        QTRY_COMPARE(s.bridge.findings()->rowCount(), 4);
-        s.bridge.select(3);
-        QTRY_COMPARE(s.bridge.selected(), 3);
-        s.holdOnceQuiet();
-        const qsizetype from = s.bridge.sent.size();
-        const auto count = static_cast<uint64_t>(from);
-        QVERIFY(s.last && s.last->summary.answered == count && s.last->summary.file_selected);
+        missed.clear();
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        QVERIFY(s.last && s.last->summary.file_selected);
         const uint64_t file = *s.last->summary.file_selected;
-        FindingsModel *list = s.bridge.findings();
-        const QString words = "befor";
-        QCOMPARE(list->find(words, 3, false), 0);
-        QCOMPARE(list->find(words, 0, false), 1);
-        const QString first = told(Action(Action::kSelect{list->at(0)->key}));
+
+        // Same seq re-emitted on an unrelated change (move/job tick) does not re-emit findMissed.
         QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
-        // Review asks: a job's change, no action since.
-        s.last->summary.question = Question(Question::kRecheck{"Other", "claude"});
-        s.answer(count, file, 3);
+        s.answer(count, file, 1);
         QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(missed.count(), 0);
 
-        QVERIFY(s.bridge.findNext(words, false));
-        // The Select's answer: review only let the question go.
-        s.last->summary.question.reset();
-        s.last->summary.wake_ms = QDateTime::currentMSecsSinceEpoch() - 1000;
-        s.answer(count + 1, file, 3);
-        QTRY_COMPARE(s.bridge.sent.mid(from), (QStringList{first, "Wake"}));
-        QCOMPARE(s.bridge.selected(), 3);
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.mid(from), (QStringList{first, "Wake", first}));
-    }
-
-    // A Wake sent before review answers a find's Select leaves where the next find goes on from to
-    // that answer: once review has answered the Select, its selection is where, the Wake still
-    // unanswered. Here review asked before the Select reached it, which the bridge hears only
-    // after its Wake has gone, as review asks for no wake while it asks; the Select only lets the
-    // question go, so review's selection is still the row before the find. Review is held back,
-    // and its changes stood in for, once it has gone quiet.
-    void aWakeBeforeReviewAnswersAFindLeavesTheNextFindToTheAnswer() {
-        StandIn s;
-        s.bridge.start();
-        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
-        s.bridge.toggleRow(0);
-        QTRY_COMPARE(s.bridge.findings()->rowCount(), 4);
-        s.bridge.select(3);
-        QTRY_COMPARE(s.bridge.selected(), 3);
-        s.holdOnceQuiet();
-        const qsizetype from = s.bridge.sent.size();
-        const auto count = static_cast<uint64_t>(from);
-        QVERIFY(s.last && s.last->summary.answered == count && s.last->summary.file_selected);
-        const uint64_t file = *s.last->summary.file_selected;
-        FindingsModel *list = s.bridge.findings();
-        const QString words = "befor";
-        QCOMPARE(list->find(words, 3, false), 0);
-        QCOMPARE(list->find(words, 0, false), 1);
-        const QString first = told(Action(Action::kSelect{list->at(0)->key}));
-
-        QVERIFY(s.bridge.findNext(words, false));
-        // A job's change from before the question, no action since, which asks to be woken.
-        s.last->summary.wake_ms = QDateTime::currentMSecsSinceEpoch() - 1000;
-        s.answer(count, file, 3);
-        QTRY_COMPARE(s.bridge.sent.mid(from), (QStringList{first, "Wake"}));
-        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
-        // Review asks: a job's change, no action since.
-        s.last->summary.wake_ms.reset();
+        // Open question consumes Find without advancing seq -> no findMissed.
         s.last->summary.question = Question(Question::kRecheck{"Other", "claude"});
-        s.answer(count, file, 3);
-        // The Select's answer, the Wake's still to come: review only let the question go.
+        s.answer(count, file, 1);
+        s.bridge.findNext("no match", false);
         s.last->summary.question.reset();
-        s.answer(count + 1, file, 3);
-        QTRY_COMPARE(changed.count(), 2);
-        QCOMPARE(s.bridge.selected(), 3);
-        QVERIFY(s.bridge.findNext(words, false));
-        QCOMPARE(s.bridge.sent.mid(from), (QStringList{first, "Wake", first}));
+        s.answer(count + 1, file, 1);
+        QTRY_COMPARE(changed.count(), 3);
+        QCOMPARE(missed.count(), 0);
+
+        // Advancing seq with matched=false emits findMissed(true), and repeated seq=next+1 emits
+        // again.
+        const uint64_t seq = s.last->summary.last_find ? s.last->summary.last_find->seq : 0;
+        s.last->summary.last_find = FindOutcome{seq + 1, false};
+        s.answer(count + 1, file, 1);
+        QTRY_COMPARE(missed.count(), 1);
+        QCOMPARE(missed[0][0].toBool(), true);
+        s.last->summary.last_find = FindOutcome{seq + 2, true};
+        s.answer(count + 1, file, 0);
+        QTRY_COMPARE(missed.count(), 2);
+        QCOMPARE(missed[1][0].toBool(), false);
     }
 
     // What a dry run says of a finding shows in its details. The accept is undone before the words
@@ -1353,8 +1244,7 @@ private slots:
         s.bridge.quit();
         s.wakeAt(past());
         QTest::qWait(300);
-        QCOMPARE(s.bridge.sent.mid(from),
-                 (QStringList{"Move -1", "Wake", "Interrupt", "Interrupt"}));
+        QCOMPARE(s.bridge.sent.mid(from), (QStringList{"Move -1", "Wake", "Interrupt"}));
     }
 
     // With the video open, a move is answered alone, and the video follows once the selection has
@@ -3078,6 +2968,646 @@ private slots:
         QCOMPARE(moved.count(), 0);
         QCOMPARE(o.bridge.selected(), 0);
         QCOMPARE(o.bridge.sent, QStringList{"SetFollowing on"});
+    }
+
+    // Question properties increment questionId on open or kind-switch, keep questionId unchanged
+    // across live Question::Quit progress ticks, and previewFromApplyQuestion dismisses the
+    // Apply question then sends a dry run.
+    void questionPropertiesTrackOpenKindSwitchAndPreviewFromApply() {
+        StandIn s;
+        QSignalSpy changed(&s.bridge, &SessionBridge::questionChanged);
+        QCOMPARE(s.bridge.questionKind(), "");
+        QCOMPARE(s.bridge.questionId(), 0);
+        QCOMPARE(s.bridge.questionTitle(), "");
+        QCOMPARE(s.bridge.questionHeading(), "");
+        QCOMPARE(s.bridge.questionBody(), "");
+        QCOMPARE(s.bridge.questionAcceptLabel(), "");
+        QCOMPARE(s.bridge.questionCancelLabel(), "");
+        QVERIFY(!s.bridge.questionCanPreview());
+
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected);
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+        const uint64_t file = *s.last->summary.file_selected;
+
+        s.last->summary.question = Question(Question::kApply{3, 2, 1});
+        s.answer(count, file, 0);
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(s.bridge.questionKind(), "apply");
+        QCOMPARE(s.bridge.questionId(), 1);
+        QCOMPARE(s.bridge.questionTitle(), "Apply Fixes");
+        QCOMPARE(s.bridge.questionHeading(), "Apply 3 fixes to 2 episodes?");
+        QVERIFY(s.bridge.questionBody().contains("1 of these is already in its file."));
+        QCOMPARE(s.bridge.questionAcceptLabel(), "Apply Fixes");
+        QCOMPARE(s.bridge.questionCancelLabel(), "Cancel");
+        QVERIFY(s.bridge.questionCanPreview());
+
+        // Switching kind bumps questionId.
+        s.last->summary.question = Question(Question::kQuit{Stopping(Stopping::kScan{1, 3, 0})});
+        s.answer(count, file, 0);
+        QTRY_COMPARE(changed.count(), 2);
+        QCOMPARE(s.bridge.questionKind(), "quit");
+        QCOMPARE(s.bridge.questionId(), 2);
+        QCOMPARE(s.bridge.questionHeading(), "A check is on 1 of 3 episodes. Stop it and quit?");
+        QCOMPARE(s.bridge.questionAcceptLabel(), "Stop and Quit");
+        QCOMPARE(s.bridge.questionCancelLabel(), "Keep Working");
+        QVERIFY(!s.bridge.questionCanPreview());
+
+        // Live Quit progress tick updates heading in place without changing questionId.
+        s.last->summary.question = Question(Question::kQuit{Stopping(Stopping::kScan{2, 3, 0})});
+        s.answer(count, file, 0);
+        QTRY_COMPARE(changed.count(), 3);
+        QCOMPARE(s.bridge.questionId(), 2);
+        QCOMPARE(s.bridge.questionHeading(), "A check is on 2 of 3 episodes. Stop it and quit?");
+
+        // Identical Quit tick does not emit questionChanged again.
+        s.answer(count, file, 0);
+        QTest::qWait(50);
+        QCOMPARE(changed.count(), 3);
+
+        // Clearing question empties fields and keeps questionId until the next open.
+        s.last->summary.question.reset();
+        s.answer(count, file, 0);
+        QTRY_COMPARE(changed.count(), 4);
+        QCOMPARE(s.bridge.questionKind(), "");
+        QCOMPARE(s.bridge.questionId(), 2);
+        QVERIFY(!s.bridge.questionCanPreview());
+
+        // previewFromApplyQuestion sends Answer no then Apply dry.
+        const qsizetype from = s.bridge.sent.size();
+        s.bridge.previewFromApplyQuestion();
+        QCOMPARE(s.bridge.sent.mid(from), (QStringList{"Answer no", "Apply dry"}));
+
+        // Real session: applyFixes opens Apply sheet, previewFromApplyQuestion runs dry run
+        // cleanly.
+        Opened o({media()});
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        QVERIFY(!o.bridge.canApply());
+        o.bridge.accept();
+        QTRY_COMPARE(decision(o.bridge, 0), "Accepted");
+        QVERIFY(o.bridge.canApply());
+        o.bridge.applyFixes();
+        QTRY_COMPARE(o.bridge.questionKind(), "apply");
+        QCOMPARE(o.bridge.questionId(), 1);
+        QVERIFY(o.bridge.questionCanPreview());
+        o.bridge.previewFromApplyQuestion();
+        QTRY_COMPARE(o.bridge.questionKind(), "");
+        QTRY_VERIFY(o.bridge.jobText().startsWith("Preview: "));
+        o.bridge.move(-1);
+        o.bridge.undo();
+        QTRY_COMPARE(decision(o.bridge, 0), "To review");
+    }
+
+    // Confirming Stop and Quit sends Action::kInterrupt (not Answer yes), so even if the job ended
+    // right before the click, review exits cleanly with status 0 instead of stalling.
+    void answerQuestionTrueOnQuitSendsInterruptAndHandlesLateJobEnd() {
+        Opened o({media()});
+        QSignalSpy finished(&o.bridge, &SessionBridge::finished);
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+
+        // Simulate a Question::Quit left in the UI right after core already finished the job.
+        Summary stale{};
+        stale.title = "media";
+        stale.selected = 0;
+        stale.pending = 4;
+        stale.busy = true;
+        stale.question = Question(Question::kQuit{Stopping(Stopping::kScan{1, 1, 0})});
+        emit o.bridge.eventArrived(Event(Event::kChanged{
+            std::nullopt, stale, std::nullopt, std::nullopt, std::nullopt, std::nullopt}));
+        QTRY_COMPARE(o.bridge.questionKind(), "quit");
+
+        const qsizetype from = o.bridge.sent.size();
+        o.bridge.answerQuestion(true);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"Interrupt"});
+        QCOMPARE(o.bridge.statusLine(), "Quitting: waiting for review to end");
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+        QCOMPARE(o.out.str(), "media: 0 accepted, 0 rejected, 4 pending\n");
+    }
+
+    // While quitting, a stale pre-Interrupt Question::Quit tick does not cancel quitting, whereas
+    // an Interrupt reply with Question::Quit (idle quit race or a new job starting) resets
+    // quitting, stops quitWait, and re-opens Stop and Quit.
+    void idleQuitRaceGuardAndAnswerQuestionQuitRaces() {
+        StandIn s;
+        QSignalSpy finished(&s.bridge, &SessionBridge::finished);
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected);
+        const uint64_t file = *s.last->summary.file_selected;
+        auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+        // Idle quit() sets quitting and starts quitWait; a job starting before Interrupt arrives
+        // replies with Question::Quit, clearing quitting and stopping quitWait.
+        QVERIFY(!s.bridge.jobRunning());
+        s.bridge.quit();
+        QCOMPARE(s.bridge.statusLine(), "Quitting: waiting for review to end");
+        QCOMPARE(s.bridge.sent.last(), "Interrupt");
+        QTest::qWait(150);
+        s.last->summary.busy = true;
+        s.last->summary.question = Question(Question::kQuit{Stopping(Stopping::kScan{0, 1, 0})});
+        s.answer(++count, file, 0);
+        QTRY_COMPARE(s.bridge.questionKind(), "quit");
+        QCOMPARE(s.bridge.questionId(), 1);
+        QVERIFY(s.bridge.statusLine() != "Quitting: waiting for review to end");
+        QVERIFY(s.bridge.jobRunning());
+        QTest::qWait(950);
+        QCOMPARE(finished.count(), 0);
+        QCOMPARE(s.err.str(), "");
+
+        // Confirming Stop and Quit ignores stale pre-Interrupt ticks (answered < stopQuitAt),
+        // while a post-Interrupt Question::Quit re-opens with a bumped questionId.
+        s.bridge.answerQuestion(true);
+        QCOMPARE(s.bridge.statusLine(), "Quitting: waiting for review to end");
+        s.bridge.quit();               // ignored while quitting
+        s.bridge.answerQuestion(true); // ignored while already quitting
+        QCOMPARE(s.bridge.sent.last(), "Interrupt");
+        s.last->summary.question = Question(Question::kQuit{Stopping(Stopping::kScan{1, 1, 0})});
+        s.answer(count, file, 0); // stale tick before stopQuitAt
+        QTest::qWait(50);
+        QCOMPARE(s.bridge.statusLine(), "Quitting: waiting for review to end");
+        QCOMPARE(s.bridge.questionId(), 1);
+
+        s.answer(++count, file, 0); // post-Interrupt Question::Quit (new job started)
+        QTRY_COMPARE(s.bridge.questionId(), 2);
+        QCOMPARE(s.bridge.questionKind(), "quit");
+        QVERIFY(s.bridge.statusLine() != "Quitting: waiting for review to end");
+        QTest::qWait(1100);
+        QCOMPARE(finished.count(), 0);
+    }
+
+    // recheckCurrent targets the highlighted episode (greyed episode, selected file, or selected
+    // finding's file), recheckPath/recheckEpisode send RecheckFile, and toolbarSubtitle shows
+    // counts, jobText while running, and jobText · counts once done.
+    void recheckTargetsAndToolbarSubtitleFollowJobState() {
+        Opened o({clean(), media()});
+        QCOMPARE(o.bridge.toolbarSubtitle(), "");
+        QCOMPARE(o.bridge.jobText(), "");
+        QVERIFY(!o.bridge.canRecheck());
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        QCOMPARE(o.bridge.toolbarSubtitle(), counts);
+        QVERIFY(o.bridge.canRecheck());
+        QVERIFY(!o.bridge.canApply());
+
+        const QString cleanFile = QString::fromStdString(clean()) + "/typos.mkv";
+        const QString e01File = QString::fromStdString(media()) + "/typos - E01.mkv";
+        const QString e02File = QString::fromStdString(media()) + "/typos - E02.mkv";
+
+        // 1. Default selected finding's file (E01).
+        qsizetype from = o.bridge.sent.size();
+        o.bridge.recheckCurrent();
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"RecheckFile " + e01File});
+        QTRY_COMPARE(o.bridge.questionKind(), "recheck");
+        o.bridge.answerQuestion(false);
+        QTRY_COMPARE(o.bridge.questionKind(), "");
+
+        // 2. Clicked episode on multi-episode row (E02 selected via sidebar while detail is E01).
+        o.bridge.openEpisode(2);
+        QTRY_COMPARE(o.bridge.episodeName(), "E02");
+        from = o.bridge.sent.size();
+        o.bridge.recheckCurrent();
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"RecheckFile " + e02File});
+        QTRY_COMPARE(o.bridge.questionKind(), "recheck");
+        o.bridge.answerQuestion(false);
+        QTRY_COMPARE(o.bridge.questionKind(), "");
+
+        // 3. Greyed episode view (clean).
+        o.bridge.openEpisode(0);
+        QTRY_VERIFY(o.bridge.showingEpisode());
+        from = o.bridge.sent.size();
+        o.bridge.recheckCurrent();
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"RecheckFile " + cleanFile});
+        QTRY_COMPARE(o.bridge.questionKind(), "recheck");
+        o.bridge.answerQuestion(false);
+        QTRY_COMPARE(o.bridge.questionKind(), "");
+
+        // Direct recheckEpisode maps through EpisodeOrder (and ignores out-of-bounds), plus
+        // toggleRow ends the quiet view cleanly.
+        o.bridge.episodes()->setNoFindingsLast(true);
+        from = o.bridge.sent.size();
+        o.bridge.recheckEpisode(2); // clean moved to bottom when noFindingsLast=true
+        o.bridge.recheckEpisode(-1);
+        o.bridge.recheckEpisode(99);
+        QCOMPARE(o.bridge.sent.mid(from), QStringList{"RecheckFile " + cleanFile});
+        QTRY_COMPARE(o.bridge.questionKind(), "recheck");
+        o.bridge.toggleRow(0);
+        QTRY_VERIFY(!o.bridge.showingEpisode());
+        QTRY_COMPARE(o.bridge.questionKind(), "");
+
+        // Empty run with no findings has no currentEpisodePath -> canRecheck is false.
+        Opened empty({clean()});
+        empty.bridge.start();
+        QTRY_COMPARE(empty.bridge.emptyWords(), "No findings in this run");
+        QVERIFY(!empty.bridge.canRecheck());
+        const qsizetype emptyFrom = empty.bridge.sent.size();
+        empty.bridge.recheckCurrent();
+        QCOMPARE(empty.bridge.sent.mid(emptyFrom), QStringList());
+
+        // Job properties and toolbarSubtitle across Scanning -> ScanDone -> Applying.
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected);
+        const uint64_t file = *s.last->summary.file_selected;
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+        const Spent emptySpent{0, 0, 0, 0, 0, 0.0};
+        s.last->summary.busy = true;
+        s.last->summary.accepted = 1;
+        s.last->summary.job = Job(Job::kScanning{
+            "r1", true, 0, 1, 0, 0, {UnderWay{"E01", Checking(Checking::kReading{})}}, emptySpent});
+        s.answer(count, file, 0);
+        QTRY_VERIFY(s.bridge.jobRunning());
+        QVERIFY(!s.bridge.jobApplying());
+        QVERIFY(s.bridge.canRecheck());
+        QVERIFY(!s.bridge.canApply());
+        QCOMPARE(s.bridge.jobText(), "Checking E01 (reading) · 0 findings");
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Checking E01 (reading) · 0 findings");
+
+        s.last->summary.busy = false;
+        s.last->summary.job =
+            Job(Job::kScanDone{true, ScanSummary{"r1", 1, 1, 0, 0, 2, 0, emptySpent, {}}});
+        s.answer(count, file, 0);
+        QTRY_VERIFY(!s.bridge.jobRunning());
+        QVERIFY(s.bridge.canRecheck());
+        QVERIFY(s.bridge.canApply());
+        QCOMPARE(s.bridge.jobText(), "Checked 1 episode · 2 findings");
+        QCOMPARE(s.bridge.toolbarSubtitle(),
+                 "Checked 1 episode · 2 findings · " + s.bridge.counts());
+
+        s.last->summary.busy = true;
+        s.last->summary.job = Job(Job::kApplying{
+            false, 0, 1, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}), ApplySummary{}});
+        s.answer(count, file, 0);
+        QTRY_VERIFY(s.bridge.jobApplying());
+        QVERIFY(!s.bridge.canRecheck());
+        QVERIFY(!s.bridge.canApply());
+
+        // Preview Fixes invokable.
+        const qsizetype previewFrom = s.bridge.sent.size();
+        s.bridge.previewFixes();
+        QCOMPARE(s.bridge.sent.mid(previewFrom), QStringList{"Apply dry"});
+    }
+
+    // Keyed rowMenu exposes clicked-row properties immediately before Select answers, resolves
+    // local and atomic actions by stable EntryKey across splices, queues selection-based actions
+    // until menuSelectAt, and drops them when a question consumes Select or the entry disappears.
+    void openRowMenuTargetsClickedRowByKeyAcrossSplicesAndQuestions() {
+        StandIn s;
+        QSignalSpy menuChanged(&s.bridge, &SessionBridge::rowMenuChanged);
+        QVERIFY(!s.bridge.rowMenuValid());
+        QVERIFY(!s.bridge.rowMenuCanDecide());
+        QVERIFY(!s.bridge.rowMenuCanEdit());
+        QVERIFY(!s.bridge.rowMenuCanExpand());
+        QVERIFY(!s.bridge.rowMenuExpanded());
+        QVERIFY(!s.bridge.rowMenuCanCopy());
+        QVERIFY(!s.bridge.rowMenuCanRecheck());
+
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.bridge.toggleRow(0);
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 4);
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected);
+        const uint64_t file = *s.last->summary.file_selected;
+        auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+        QSignalSpy summaryChanged(&s.bridge, &SessionBridge::summaryChanged);
+        const auto syncAnswer = [&](uint64_t answered, uint64_t row) {
+            const qsizetype before = summaryChanged.count();
+            s.answer(answered, file, row);
+            return QTest::qWaitFor([&] { return summaryChanged.count() > before; });
+        };
+
+        // Make row 3 a non-editable timing finding while row 0 (selected) stays editable/copyable.
+        EntryView timing = *s.bridge.findings()->at(3);
+        timing.check = Check::kTiming;
+        timing.editable = false;
+        timing.total = 1;
+        timing.is_member = false;
+        timing.original = "timing row text";
+        s.bridge.findings()->apply(Splice{3, 1, {timing}});
+
+        // Opening rowMenu on row 3 exposes row 3's properties immediately (before Select answers).
+        menuChanged.clear();
+        s.bridge.openRowMenu(3);
+        QCOMPARE(menuChanged.count(), 1);
+        QCOMPARE(s.bridge.selected(), 0);
+        QVERIFY(s.bridge.rowMenuValid());
+        QVERIFY(s.bridge.rowMenuCanDecide());
+        QVERIFY(!s.bridge.rowMenuCanEdit());
+        QVERIFY(!s.bridge.rowMenuCanExpand());
+        QVERIFY(!s.bridge.rowMenuExpanded());
+        QVERIFY(!s.bridge.rowMenuCanCopy());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+        QVERIFY(syncAnswer(++count, 3));
+
+        // Open rowMenu on member row 2 (E02), then splice a new row at index 0 shifting it to
+        // row 3.
+        const EntryView member2 = *s.bridge.findings()->at(2);
+        const QString toggleMember2 = told(Action(Action::kToggleEntry{member2.key}));
+        s.bridge.openRowMenu(2);
+        QVERIFY(syncAnswer(++count, 2));
+        QVERIFY(s.bridge.rowMenuValid());
+        QVERIFY(s.bridge.rowMenuCanEdit());
+        QVERIFY(s.bridge.rowMenuCanExpand());
+        QVERIFY(s.bridge.rowMenuExpanded());
+        QVERIFY(s.bridge.rowMenuCanCopy());
+
+        EntryView prepended = *s.bridge.findings()->at(0);
+        prepended.key = EntryKey(EntryKey::kRow{{888}});
+        prepended.original = "prepended line";
+        prepended.file = "/other/ep99.mkv";
+        s.last->summary.selected = 3;
+        emit s.bridge.eventArrived(
+            Event(Event::kChanged{Splice{0, 0, {prepended}}, s.last->summary, {}, {}, {}, {}}));
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 5);
+        QCOMPARE(s.bridge.findings()->rowOf(member2.key), 3);
+
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->clear();
+        s.bridge.rowMenuCopy();
+        QCOMPARE(clipboard->text(), text(member2.original));
+        const qsizetype revealedBefore = s.bridge.revealed.size();
+        s.bridge.rowMenuShowInFolder();
+        QCOMPARE(s.bridge.revealed.mid(revealedBefore), QStringList{text(member2.file)});
+        const qsizetype sentBefore = s.bridge.sent.size();
+        s.bridge.rowMenuRecheck();
+        s.bridge.rowMenuToggle();
+        QCOMPARE(s.bridge.sent.mid(sentBefore),
+                 (QStringList{"RecheckFile " + text(member2.file), toggleMember2}));
+        count += 2;
+
+        // Queued rowMenuAccept fires once Select answers (even after closeRowMenu hides the UI).
+        s.bridge.openRowMenu(1);
+        const uint64_t selectCount = ++count;
+        const qsizetype beforeAccept = s.bridge.sent.size();
+        s.bridge.rowMenuAccept();
+        s.bridge.closeRowMenu();
+        QVERIFY(!s.bridge.rowMenuValid());
+        QCOMPARE(s.bridge.sent.mid(beforeAccept), QStringList());
+        QVERIFY(syncAnswer(selectCount, 1));
+        QCOMPARE(s.bridge.sent.mid(beforeAccept), QStringList{"Accept"});
+        ++count;
+
+        // Queued rowMenuReject fires even if Select answers via Event::kAnswered alone.
+        s.bridge.openRowMenu(1);
+        const uint64_t aloneCount = ++count;
+        const qsizetype beforeReject = s.bridge.sent.size();
+        s.bridge.rowMenuReject();
+        s.answerAlone(aloneCount);
+        QTRY_COMPARE(s.bridge.sent.mid(beforeReject), QStringList{"Reject"});
+        ++count;
+
+        // Queued rowMenuEdit sets editAt so editAnswered fires when Edit answers.
+        QSignalSpy editAnswered(&s.bridge, &SessionBridge::editAnswered);
+        s.bridge.openRowMenu(1);
+        const uint64_t editSelect = ++count;
+        s.bridge.rowMenuEdit();
+        QVERIFY(syncAnswer(editSelect, 1));
+        QCOMPARE(s.bridge.sent.last(), "Edit");
+        s.answerAlone(++count);
+        QTRY_COMPARE(editAnswered.count(), 1);
+
+        // Immediate dispatch after menuSelectAt already answered (rowMenuClear / rowMenuPlay).
+        s.bridge.openRowMenu(1);
+        QVERIFY(syncAnswer(++count, 1));
+        const qsizetype immediateFrom = s.bridge.sent.size();
+        s.bridge.rowMenuClear();
+        s.bridge.rowMenuPlay();
+        QCOMPARE(s.bridge.sent.mid(immediateFrom), (QStringList{"Clear", "Play"}));
+        count += 2;
+
+        // Dropped when a question consumes Select before menuSelectAt, or when row disappears.
+        s.bridge.openRowMenu(2);
+        const uint64_t questionSelect = ++count;
+        const qsizetype droppedFrom = s.bridge.sent.size();
+        s.bridge.rowMenuAccept();
+        s.last->summary.question = Question(Question::kRecheck{"Other", "claude"});
+        QVERIFY(syncAnswer(count - 1, 1)); // question arrives before Select answers
+        s.last->summary.question.reset();
+        QVERIFY(syncAnswer(questionSelect, 1)); // Select consumed question, selection stayed at 1
+        QCOMPARE(s.bridge.sent.mid(droppedFrom), QStringList());
+
+        // Also dropped after menuSelectAt if Select had already been consumed (selectedEntry !=
+        // key).
+        s.bridge.rowMenuAccept();
+        QCOMPARE(s.bridge.sent.mid(droppedFrom), QStringList());
+
+        // Dropped when the clicked entry is spliced out before menuSelectAt.
+        s.bridge.openRowMenu(0); // prepended row
+        const uint64_t missingSelect = ++count;
+        const qsizetype missingFrom = s.bridge.sent.size();
+        s.bridge.rowMenuClear();
+        s.last->summary.answered = missingSelect;
+        s.last->summary.selected = 0;
+        emit s.bridge.eventArrived(
+            Event(Event::kChanged{Splice{0, 1, {}}, s.last->summary, {}, {}, {}, {}}));
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 4);
+        QVERIFY(!s.bridge.rowMenuValid());
+        s.bridge.rowMenuCopy();
+        s.bridge.rowMenuShowInFolder();
+        s.bridge.rowMenuRecheck();
+        QCOMPARE(s.bridge.sent.mid(missingFrom), QStringList());
+
+        // Cancelled when move() intervenes before menuSelectAt.
+        s.bridge.openRowMenu(2);
+        const uint64_t cancelledSelect = ++count;
+        s.bridge.rowMenuPlay();
+        s.bridge.move(1);
+        ++count;
+        const qsizetype afterMove = s.bridge.sent.size();
+        QVERIFY(syncAnswer(cancelledSelect, 2));
+        QCOMPARE(s.bridge.sent.mid(afterMove), QStringList());
+
+        // Editing / quitting disables rowMenu decisions and recheck.
+        s.bridge.openRowMenu(2);
+        QVERIFY(s.bridge.rowMenuCanDecide());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+        s.last->summary.edit = Editing{member2.key, "edited"};
+        QVERIFY(syncAnswer(++count, 2));
+        QVERIFY(!s.bridge.rowMenuCanDecide());
+        QVERIFY(!s.bridge.rowMenuCanEdit());
+        QVERIFY(!s.bridge.rowMenuCanRecheck());
+        QVERIFY(s.bridge.rowMenuCanExpand());
+        s.bridge.quit();
+        QVERIFY(!s.bridge.rowMenuCanExpand());
+
+        // Invalid openRowMenu clears menu target; closeRowMenu / actions when closed are no-ops.
+        s.bridge.openRowMenu(-1);
+        QVERIFY(!s.bridge.rowMenuValid());
+        s.bridge.closeRowMenu();
+        s.bridge.rowMenuAccept();
+    }
+
+    // findNext matching the already-selected finding ends a greyed episode's log view even though
+    // selection did not move, while a findNext miss preserves showingEpisode().
+    void findNextMatchingAlreadySelectedRowEndsShowingEpisodeWhileMissPreservesIt() {
+        Opened o({clean(), media()});
+        QSignalSpy missed(&o.bridge, &SessionBridge::findMissed);
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        QCOMPARE(o.bridge.selected(), 0);
+        const QString row0Word = text(o.bridge.findings()->at(0)->original);
+        QVERIFY(row0Word != text(o.bridge.findings()->at(1)->original));
+
+        o.bridge.openEpisode(0);
+        QTRY_VERIFY(o.bridge.showingEpisode());
+        QCOMPARE(o.bridge.selected(), 0);
+
+        // Track summaryChanged emissions to verify miss never flickers showingEpisode() off.
+        QList<bool> shownStates;
+        connect(&o.bridge, &SessionBridge::summaryChanged, &o.bridge,
+                [&] { shownStates << o.bridge.showingEpisode(); });
+
+        o.bridge.findNext("no such words", false);
+        QTRY_COMPARE(missed.count(), 1);
+        QCOMPARE(missed[0][0].toBool(), true);
+        QVERIFY(o.bridge.showingEpisode());
+        QCOMPARE(o.bridge.selected(), 0);
+        QVERIFY(!shownStates.contains(false));
+
+        o.bridge.findNext(row0Word, false);
+        QTRY_VERIFY(!o.bridge.showingEpisode());
+        QTRY_COMPARE(missed.count(), 2);
+        QCOMPARE(missed[1][0].toBool(), false);
+        QCOMPARE(o.bridge.selected(), 0);
+        QCOMPARE(o.bridge.episodeName(), QString());
+        QCOMPARE(current(o.bridge), QStringList{"E01"});
+    }
+
+    // quit() and conflicting user actions cancel queued pendingMenu actions, trigger/settle
+    // ignore menu actions while quitting or quitAskAt is active, and non-Quit questions arriving
+    // while quitting do not surface in questionKind.
+    void quitCancelsPendingMenuAndSuppressesNonQuitQuestionsWhileQuitting() {
+        // 1. Conflicting direct action invokables clear pendingMenu.
+        {
+            StandIn s;
+            s.bridge.start();
+            QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+            s.holdOnceQuiet();
+            QVERIFY(s.last && s.last->summary.file_selected);
+            const uint64_t file = *s.last->summary.file_selected;
+            auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+            s.bridge.openRowMenu(1);
+            const uint64_t selectAt = ++count;
+            s.bridge.rowMenuAccept(); // queued pendingMenu
+            const qsizetype beforeToggle = s.bridge.sent.size();
+            s.bridge.toggle(); // must cancel pendingMenu
+            ++count;
+            QCOMPARE(s.bridge.sent.mid(beforeToggle), QStringList{"Toggle"});
+            s.answer(selectAt, file, 1);
+            QTRY_COMPARE(s.bridge.selected(), 1);
+            QTest::qWait(50);
+            QCOMPARE(s.bridge.sent.mid(beforeToggle), QStringList{"Toggle"});
+        }
+
+        // 2. Idle quit() cancels queued pendingMenu so nothing follows Interrupt, blocks new
+        // menu triggers while quitting, and suppresses non-Quit questions arriving while quitting.
+        {
+            StandIn s;
+            QSignalSpy questionSpy(&s.bridge, &SessionBridge::questionChanged);
+            s.bridge.start();
+            QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+            s.holdOnceQuiet();
+            QVERIFY(s.last && s.last->summary.file_selected);
+            const uint64_t file = *s.last->summary.file_selected;
+            auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+            s.bridge.openRowMenu(1);
+            const uint64_t selectAt = ++count;
+            s.bridge.rowMenuAccept(); // queued pendingMenu
+            const qsizetype beforeQuit = s.bridge.sent.size();
+            s.bridge.quit();
+            ++count;
+            QCOMPARE(s.bridge.sent.mid(beforeQuit), QStringList{"Interrupt"});
+            QCOMPARE(s.bridge.statusLine(), "Quitting: waiting for review to end");
+
+            // Triggering menu actions while quitting is blocked and leaves sent unchanged.
+            s.bridge.rowMenuPlay();
+            s.bridge.rowMenuAccept();
+            QCOMPARE(s.bridge.sent.mid(beforeQuit), QStringList{"Interrupt"});
+
+            // Even when Select answers, the cancelled Accept must never be sent.
+            s.answer(selectAt, file, 1);
+            QTRY_COMPARE(s.bridge.selected(), 1);
+            QTest::qWait(50);
+            QCOMPARE(s.bridge.sent.mid(beforeQuit), QStringList{"Interrupt"});
+
+            // Non-Quit question arriving while quitting must not surface.
+            s.last->summary.question = Question(Question::kApply{2, 1, 0});
+            s.answer(count, file, 1);
+            QTest::qWait(50);
+            QCOMPARE(s.bridge.questionKind(), "");
+            QCOMPARE(s.bridge.questionId(), 0);
+            QCOMPARE(questionSpy.count(), 0);
+
+            s.last->summary.question = Question(Question::kRecheck{"E01", "claude"});
+            s.answer(count, file, 1);
+            QTest::qWait(50);
+            QCOMPARE(s.bridge.questionKind(), "");
+            QCOMPARE(s.bridge.questionId(), 0);
+            QCOMPARE(questionSpy.count(), 0);
+        }
+
+        // 3. Busy quit() (quitAskAt set) cancels queued pendingMenu and blocks menu triggers.
+        {
+            StandIn s;
+            s.bridge.start();
+            QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+            s.holdOnceQuiet();
+            QVERIFY(s.last && s.last->summary.file_selected);
+            const uint64_t file = *s.last->summary.file_selected;
+            auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+            s.last->summary.busy = true;
+            s.answer(count, file, 0);
+            QTRY_VERIFY(s.bridge.jobRunning());
+
+            s.bridge.openRowMenu(1);
+            const uint64_t selectAt = ++count;
+            s.bridge.rowMenuAccept();
+            const qsizetype beforeQuit = s.bridge.sent.size();
+            s.bridge.quit();
+            ++count;
+            QCOMPARE(s.bridge.sent.mid(beforeQuit), QStringList{"Interrupt"});
+            s.bridge.rowMenuAccept();
+            QCOMPARE(s.bridge.sent.mid(beforeQuit), QStringList{"Interrupt"});
+
+            s.answer(selectAt, file, 1);
+            QTRY_COMPARE(s.bridge.selected(), 1);
+            QTest::qWait(50);
+            QCOMPARE(s.bridge.sent.mid(beforeQuit), QStringList{"Interrupt"});
+        }
+
+        // 4. Idle quit() while a non-Quit question is already open clears questionKind cleanly.
+        {
+            StandIn s;
+            s.bridge.start();
+            QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+            s.holdOnceQuiet();
+            QVERIFY(s.last && s.last->summary.file_selected);
+            const uint64_t file = *s.last->summary.file_selected;
+            const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+            s.last->summary.question = Question(Question::kApply{2, 1, 0});
+            s.answer(count, file, 0);
+            QTRY_COMPARE(s.bridge.questionKind(), "apply");
+
+            QSignalSpy questionSpy(&s.bridge, &SessionBridge::questionChanged);
+            s.bridge.quit();
+            QCOMPARE(s.bridge.questionKind(), "");
+            QCOMPARE(questionSpy.count(), 1);
+            QCOMPARE(s.bridge.sent.last(), "Interrupt");
+        }
     }
 };
 

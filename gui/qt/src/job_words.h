@@ -1,0 +1,31 @@
+// The window's own words for confirmation questions, job progress/outcomes, and row marks.
+#pragma once
+
+#include "subcheck_ffi.hpp"
+
+#include <QString>
+
+#include <cstdint>
+#include <vector>
+
+// Words and button labels for a confirmation dialog (`Question`).
+struct QuestionWords {
+    QString kind;
+    QString title;
+    QString heading;
+    QString body;
+    QString acceptLabel;
+    QString cancelLabel;
+    bool canPreview = false;
+};
+
+// `q` in the window's words: kind key, title, bold heading, body lines, button labels, and whether
+// a preview action is offered.
+QuestionWords questionWords(const subcheck_ffi::Question &q);
+
+// `job` in the window's words, for the toolbar subtitle while a job runs or after it finishes.
+QString jobSummary(const subcheck_ffi::Job &job);
+
+// An entry's marks as a findings row shows them, over the `shown` findings it stands for: the
+// mark alone when all of them share it, else each with its count; empty when none has a mark.
+QString entryMarksText(const std::vector<subcheck_ffi::MarkCount> &marks, uint64_t shown);

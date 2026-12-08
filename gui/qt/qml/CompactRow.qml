@@ -19,6 +19,8 @@ Item {
     required property bool member
     required property bool expandable
     required property bool expanded
+    required property string mark
+    required property bool checking
 
     // Where the row's parts start: a row's after its triangle's column, and a member's further in
     // by the triangle and the gap after it, so that it sits in from its row's at every size of
@@ -55,6 +57,8 @@ Item {
         spacing: 6
 
         Label {
+            id: glyphLabel
+
             objectName: "rowGlyph"
             text: row.glyph
             textFormat: Text.PlainText
@@ -64,11 +68,13 @@ Item {
             objectName: "rowShortPlace"
             text: row.shortPlace
             textFormat: Text.PlainText
-            // No wider than its words, up to a whole pixel, as the layout rounds a width down, and
-            // a fraction short elides.
+            // Keeps the place intact ahead of the change and mark, clamping only when the place
+            // itself exceeds the width left after the glyph and visible spacing gaps.
             elide: Text.ElideRight
-            Layout.fillWidth: true
-            Layout.maximumWidth: Math.ceil(implicitWidth)
+            Layout.preferredWidth: Math.min(Math.ceil(implicitWidth),
+                                            Math.max(0, line.width - glyphLabel.implicitWidth
+                                                        - (markLabel.visible ? 3 : 2)
+                                                        * line.spacing))
         }
         Label {
             objectName: "rowChange"
@@ -76,9 +82,21 @@ Item {
             textFormat: Text.StyledText
             elide: Text.ElideRight
             // Asks for no width of its own, so that a row too narrow for the whole line takes the
-            // room from the change before the place.
+            // room from the change before the place and the mark.
             Layout.fillWidth: true
             Layout.preferredWidth: 0
+        }
+        Label {
+            id: markLabel
+
+            objectName: "rowMark"
+            text: row.checking ? qsTr("Checking…") : row.mark
+            textFormat: Text.PlainText
+            visible: text !== ""
+            opacity: 0.7
+            elide: Text.ElideRight
+            Layout.fillWidth: true
+            Layout.maximumWidth: Math.ceil(implicitWidth)
         }
     }
 

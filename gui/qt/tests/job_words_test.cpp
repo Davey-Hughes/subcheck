@@ -1,0 +1,293 @@
+// The window's words for confirmation sheets, job progress/outcomes, and row marks, with no
+// session: values made up and unlike each other, so that a word from the wrong field shows.
+#include "job_words.h"
+
+#include <QTest>
+
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace subcheck_ffi;
+
+namespace {
+
+Spent emptySpent() { return Spent{0, 0, 0, 0, 0, 0.0}; }
+
+ApplySummary emptyApplySummary() { return ApplySummary{0, 0, 0, 0, 0, 0}; }
+
+} // namespace
+
+class JobWordsTest : public QObject {
+    Q_OBJECT
+
+private slots:
+    void applyQuestionWords() {
+        const QuestionWords one = questionWords(Question(Question::kApply{1, 1, 0}));
+        QCOMPARE(one.kind, "apply");
+        QCOMPARE(one.title, "Apply Fixes");
+        QCOMPARE(one.heading, "Apply 1 fix to 1 episode?");
+        QCOMPARE(one.body, "Originals are kept beside the modified files (.orig).\n"
+                           "You can keep reviewing while this runs.");
+        QCOMPARE(one.acceptLabel, "Apply Fixes");
+        QCOMPARE(one.cancelLabel, "Cancel");
+        QCOMPARE(one.canPreview, true);
+
+        const QuestionWords singularApplied = questionWords(Question(Question::kApply{3, 2, 1}));
+        QCOMPARE(singularApplied.heading, "Apply 3 fixes to 2 episodes?");
+        QCOMPARE(singularApplied.body, "Originals are kept beside the modified files (.orig).\n"
+                                       "1 of these is already in its file.\n"
+                                       "You can keep reviewing while this runs.");
+        QCOMPARE(singularApplied.canPreview, true);
+
+        const QuestionWords pluralApplied = questionWords(Question(Question::kApply{4, 2, 2}));
+        QCOMPARE(pluralApplied.heading, "Apply 4 fixes to 2 episodes?");
+        QCOMPARE(pluralApplied.body, "Originals are kept beside the modified files (.orig).\n"
+                                     "2 of these are already in their files.\n"
+                                     "You can keep reviewing while this runs.");
+    }
+
+    void recheckQuestionWords() {
+        const QuestionWords q = questionWords(Question(Question::kRecheck{"E03", "claude"}));
+        QCOMPARE(q.kind, "recheck");
+        QCOMPARE(q.title, "Check Episode Again");
+        QCOMPARE(q.heading, "Check E03 again with claude?");
+        QCOMPARE(q.body, "This calls the language model, which can cost money. "
+                         "You can keep reviewing while it runs.");
+        QCOMPARE(q.acceptLabel, "Check Again");
+        QCOMPARE(q.cancelLabel, "Cancel");
+        QCOMPARE(q.canPreview, false);
+
+        // `%1` / `%2` in untrusted label/backend stays literal.
+        const QuestionWords pct = questionWords(Question(Question::kRecheck{"E%2", "llm%1"}));
+        QCOMPARE(pct.heading, "Check E%2 again with llm%1?");
+    }
+
+    void quitScanQuestionWords() {
+        const QuestionWords plain =
+            questionWords(Question(Question::kQuit{Stopping(Stopping::kScan{1, 3, 0})}));
+        QCOMPARE(plain.kind, "quit");
+        QCOMPARE(plain.title, "Stop and Quit");
+        QCOMPARE(plain.heading, "A check is on 1 of 3 episodes. Stop it and quit?");
+        QCOMPARE(plain.body,
+                 "Any work already saved is kept; unfinished episodes are left as they were.");
+        QCOMPARE(plain.acceptLabel, "Stop and Quit");
+        QCOMPARE(plain.cancelLabel, "Keep Working");
+        QCOMPARE(plain.canPreview, false);
+
+        const QuestionWords single =
+            questionWords(Question(Question::kQuit{Stopping(Stopping::kScan{0, 1, 0})}));
+        QCOMPARE(single.heading, "A check is on 0 of 1 episode. Stop it and quit?");
+
+        const QuestionWords queued =
+            questionWords(Question(Question::kQuit{Stopping(Stopping::kScan{1, 3, 2})}));
+        QCOMPARE(queued.heading,
+                 "A check is on 1 of 3 episodes; 2 more queued to check again. Stop it and quit?");
+    }
+
+    void quitApplyQuestionWords() {
+        const struct StageCase {
+            ApplyStage stage;
+            QString word;
+        } stages[] = {
+            {ApplyStage::kPlan, "plan"},
+            {ApplyStage::kRemux, "remux"},
+            {ApplyStage::kCheck, "check"},
+            {ApplyStage::kSwap, "swap"},
+        };
+        for (const bool dryRun : {false, true}) {
+            const QString noun = dryRun ? QStringLiteral("Preview") : QStringLiteral("Apply");
+            const QString expectedBody =
+                dryRun ? QStringLiteral("Nothing has been written to any file.")
+                       : QStringLiteral(
+                             "The episode under way is left as it was; finished episodes stay "
+                             "applied.");
+            for (const StageCase &s : stages) {
+                const QuestionWords q = questionWords(Question(Question::kQuit{Stopping(
+                    Stopping::kApply{dryRun, 1, 4, ApplyAt(ApplyAt::kOn{"E03", s.stage})})}));
+                QCOMPARE(q.kind, "quit");
+                QCOMPARE(q.title, "Stop and Quit");
+                QCOMPARE(q.heading,
+                         QStringLiteral("%1 is on E03 (%2), 1 of 4 episodes. Stop it and quit?")
+                             .arg(noun, s.word));
+                QCOMPARE(q.body, expectedBody);
+                QCOMPARE(q.acceptLabel, "Stop and Quit");
+                QCOMPARE(q.cancelLabel, "Keep Working");
+                QCOMPARE(q.canPreview, false);
+            }
+
+            const QuestionWords before = questionWords(Question(Question::kQuit{
+                Stopping(Stopping::kApply{dryRun, 1, 1, ApplyAt(ApplyAt::kBefore{"E04"})})}));
+            QCOMPARE(
+                before.heading,
+                QStringLiteral("%1 is before E04, 1 of 1 episode. Stop it and quit?").arg(noun));
+
+            const QuestionWords finishing = questionWords(Question(Question::kQuit{
+                Stopping(Stopping::kApply{dryRun, 4, 4, ApplyAt(ApplyAt::kFinishing{})})}));
+            QCOMPARE(
+                finishing.heading,
+                QStringLiteral("%1 is finishing, 4 of 4 episodes. Stop it and quit?").arg(noun));
+
+            const QuestionWords starting = questionWords(Question(Question::kQuit{
+                Stopping(Stopping::kApply{dryRun, 0, 0, ApplyAt(ApplyAt::kStarting{})})}));
+            QCOMPARE(starting.heading,
+                     QStringLiteral("%1 is starting. Stop it and quit?").arg(noun));
+        }
+
+        // `%1`/`%4` in file label stays literal.
+        const QuestionWords pct = questionWords(Question(Question::kQuit{Stopping(
+            Stopping::kApply{false, 1, 4, ApplyAt(ApplyAt::kOn{"E%4", ApplyStage::kRemux})})}));
+        QCOMPARE(pct.heading, "Apply is on E%4 (remux), 1 of 4 episodes. Stop it and quit?");
+    }
+
+    void scanningJobSummaries() {
+        const std::vector<std::pair<Job, QString>> cases = {
+            {Job(Job::kScanning{"r1", false, 0, 0, 0, 0, {}, emptySpent()}), "Checking…"},
+            {Job(Job::kScanning{"r1",
+                                false,
+                                0,
+                                1,
+                                0,
+                                0,
+                                {UnderWay{"E02", Checking(Checking::kReading{})}},
+                                emptySpent()}),
+             "Checking E02 (reading) · 0 findings"},
+            {Job(Job::kScanning{"r1",
+                                false,
+                                0,
+                                1,
+                                0,
+                                1,
+                                {UnderWay{"E01", Checking(Checking::kQueued{})}},
+                                emptySpent()}),
+             "Checking E01 (queued) · 1 finding"},
+            {Job(Job::kScanning{"r1",
+                                false,
+                                1,
+                                3,
+                                0,
+                                2,
+                                {UnderWay{"E02", Checking(Checking::kAsking{2, 4})}},
+                                emptySpent()}),
+             "Checking 1/3 · E02 (asking 2/4) · 2 findings"},
+            {Job(Job::kScanning{"r1",
+                                true,
+                                2,
+                                4,
+                                1,
+                                3,
+                                {UnderWay{"E03", Checking(Checking::kReading{})},
+                                 UnderWay{"E04", Checking(Checking::kQueued{})}},
+                                emptySpent()}),
+             "Checking 2/4 · E03 (reading), E04 (queued) · 3 findings · 1 failed"},
+        };
+        for (const auto &[job, expected] : cases) {
+            QCOMPARE(jobSummary(job), expected);
+        }
+    }
+
+    void scanDoneAndFailedSummaries() {
+        const auto scanSummary = [](uint64_t checked, uint64_t failed, uint64_t findings) {
+            return ScanSummary{"r1", 3, checked, failed, 0, findings, 0, emptySpent(), {}};
+        };
+        QCOMPARE(jobSummary(Job(Job::kScanDone{false, scanSummary(0, 0, 0)})),
+                 "Check finished · 0 episodes");
+        QCOMPARE(jobSummary(Job(Job::kScanDone{false, scanSummary(0, 2, 0)})),
+                 "Check finished · 2 failed");
+        QCOMPARE(jobSummary(Job(Job::kScanDone{false, scanSummary(1, 0, 2)})),
+                 "Checked 1 episode · 2 findings");
+        QCOMPARE(jobSummary(Job(Job::kScanDone{true, scanSummary(3, 1, 1)})),
+                 "Checked 3 episodes · 1 finding · 1 failed");
+        QCOMPARE(jobSummary(Job(Job::kScanFailed{"r1", false, "no API key %1"})),
+                 "Check failed: no API key %1");
+    }
+
+    void applyingAndApplyDoneAndFailedSummaries() {
+        QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                               emptyApplySummary()})),
+                 "Applying…");
+        QCOMPARE(jobSummary(Job(Job::kApplying{true, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                               emptyApplySummary()})),
+                 "Previewing…");
+        QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 2, ApplyAt(ApplyAt::kStarting{}),
+                                               emptyApplySummary()})),
+                 "Applying 0/2 · starting");
+        QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 2,
+                                               ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
+                                               emptyApplySummary()})),
+                 "Applying 1/2 · E01 (remux)");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{
+                true, 1, 2, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kPlan}), emptyApplySummary()})),
+            "Previewing 1/2 · E01 (plan)");
+        QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 3,
+                                               ApplyAt(ApplyAt::kOn{"E02", ApplyStage::kCheck}),
+                                               ApplySummary{2, 1, 0, 0, 1, 0}})),
+                 "Applying 1/3 · E02 (check) · 2 applied · 1 already applied");
+        QCOMPARE(jobSummary(Job(Job::kApplying{true, 1, 3, ApplyAt(ApplyAt::kBefore{"E03"}),
+                                               ApplySummary{2, 0, 1, 0, 0, 0}})),
+                 "Previewing 1/3 · before E03 · 2 would apply · 1 by hand");
+        QCOMPARE(jobSummary(Job(Job::kApplying{false, 2, 2, ApplyAt(ApplyAt::kFinishing{}),
+                                               ApplySummary{1, 0, 0, 1, 1, 1}})),
+                 "Applying 2/2 · finishing · 1 applied · 1 not found · 1 failed");
+
+        // ApplyDone (real)
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{3, 0, 0, 0, 2, 0}})),
+                 "Applied 3 fixes in 2 episodes");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{1, 2, 3, 4, 1, 5}})),
+                 "Applied 1 fix in 1 episode · 2 already applied · 3 by hand · 4 not found · "
+                 "5 failed");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{0, 0, 2, 0, 0, 0}})),
+                 "No fixes written · 2 by hand");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{0, 2, 0, 0, 0, 0}})),
+                 "No fixes written · 2 already applied");
+
+        // ApplyDone (dry run)
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{true, ApplySummary{3, 0, 0, 0, 0, 0}})),
+                 "Preview: 3 would apply");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{true, ApplySummary{2, 1, 3, 1, 0, 2}})),
+                 "Preview: 2 would apply · 1 already applied · 3 by hand · 1 not found · 2 failed");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{true, ApplySummary{0, 2, 0, 0, 0, 0}})),
+                 "Preview: 0 would apply · 2 already applied");
+
+        // ApplyFailed
+        QCOMPARE(jobSummary(Job(Job::kApplyFailed{false, "mkvmerge failed %1"})),
+                 "Apply failed: mkvmerge failed %1");
+        QCOMPARE(jobSummary(Job(Job::kApplyFailed{true, "disk full %2"})),
+                 "Preview failed: disk full %2");
+    }
+
+    void entryMarksTextFormatsEmptyUniformPartialAndMixed() {
+        QCOMPARE(entryMarksText({}, 1), "");
+
+        const struct UniformCase {
+            MarkKind kind;
+            QString text;
+        } uniforms[] = {
+            {MarkKind::kApplied, "Applied"},
+            {MarkKind::kWouldApply, "Would apply"},
+            {MarkKind::kByHand, "By hand"},
+            {MarkKind::kAlreadyApplied, "Already applied"},
+            {MarkKind::kWouldBeByHand, "Would be by hand"},
+            {MarkKind::kNotFound, "Not found"},
+            {MarkKind::kWouldNotBeFound, "Would not be found"},
+            {MarkKind::kFailed, "Failed"},
+            {MarkKind::kWouldFail, "Would fail"},
+        };
+        for (const UniformCase &u : uniforms) {
+            QCOMPARE(entryMarksText({MarkCount{u.kind, 1}}, 1), u.text);
+            QCOMPARE(entryMarksText({MarkCount{u.kind, 3}}, 3), u.text);
+        }
+
+        // Partial group (only some shown members marked)
+        QCOMPARE(entryMarksText({MarkCount{MarkKind::kApplied, 2}}, 3), "Applied 2");
+
+        // Mixed group
+        QCOMPARE(
+            entryMarksText({MarkCount{MarkKind::kApplied, 2}, MarkCount{MarkKind::kByHand, 1}}, 3),
+            "Applied 2 · By hand 1");
+    }
+};
+
+QTEST_GUILESS_MAIN(JobWordsTest)
+#include "job_words_test.moc"

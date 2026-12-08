@@ -29,6 +29,8 @@ Item {
     required property bool member
     required property bool expandable
     required property bool expanded
+    required property string mark
+    required property bool checking
 
     // Whether it is drawn Rich: with its reason and its tile.
     property bool rich: false
@@ -162,6 +164,18 @@ Item {
                 leftPadding: 6
                 elide: Text.ElideRight
                 Layout.fillWidth: true
+            }
+            Label {
+                objectName: "rowMark"
+                text: row.checking ? qsTr("Checking…") : row.mark
+                textFormat: Text.PlainText
+                visible: text !== ""
+                leftPadding: 6
+                opacity: 0.7
+                // Yields before rowState on a narrow row so the decision stays visible.
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+                Layout.maximumWidth: Math.ceil(implicitWidth)
             }
             Label {
                 id: decision

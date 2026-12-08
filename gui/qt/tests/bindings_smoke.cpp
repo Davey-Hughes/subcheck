@@ -212,7 +212,8 @@ void a_run_opens_and_each_part_of_a_change_crosses(const std::string &folder) {
               "its track as the file's record has it, and no fix for its members");
     }
     check(first.filter == Filter::kAll && first.pane == Pane::kFindings, "all, in the findings");
-    check(!first.edit && !first.question && !first.job, "no edit, question or job");
+    check(!first.edit && !first.question && !first.job && !first.last_find,
+          "no edit, question, job or find");
 
     // A member decided: its row's members differ, and the row is still to do.
     s->send(Action(Action::kToggle{}));
@@ -390,6 +391,36 @@ void a_run_opens_and_each_part_of_a_change_crosses(const std::string &folder) {
     ui.until("the folder's view", [](const Ui &ui) { return ui.summary->of_paths; });
     check(ui.summary->title == "media", "the folder's view, by its name");
     check(ui.folders.size() == 1 && ui.folders[0].open, "the folder open in its own view");
+
+    // Atomic find, toggle, and per-file recheck actions.
+    s->send(Action(Action::kFind{"no-such-match", false}));
+    ui.until("missing find",
+             [](const Ui &ui) { return ui.summary->last_find && ui.summary->last_find->seq == 1; });
+    check(!ui.summary->last_find->matched, "missing find reports matched=false");
+
+    s->send(Action(Action::kFind{"trough", false}));
+    ui.until("matching find",
+             [](const Ui &ui) { return ui.summary->last_find && ui.summary->last_find->seq == 2; });
+    check(ui.summary->last_find->matched && ui.summary->selected &&
+              ui.rows[*ui.summary->selected].original.find("trough") != std::string::npos,
+          "matching find selects the matching row");
+
+    const EntryKey firstRowKey = ui.rows[0].key;
+    const bool wasExpanded = ui.rows[0].expanded;
+    s->send(Action(Action::kToggleEntry{firstRowKey}));
+    ui.until("atomic toggle", [&](const Ui &ui) {
+        return ui.summary->selected == 0u && !ui.rows.empty() && ui.rows[0].expanded != wasExpanded;
+    });
+    check(ui.rows[0].expanded == !wasExpanded,
+          "atomic toggle selects and toggles row 0 in one step");
+
+    s->send(Action(Action::kRecheckFile{e01}));
+    ui.until("per-file recheck", [](const Ui &ui) { return ui.summary->question.has_value(); });
+    const Question::kRecheck *recheckE01 = as<Question::kRecheck>(*ui.summary->question);
+    check(recheckE01 && recheckE01->label == "E01" && ui.summary->file_selected == 1u,
+          "RecheckFile asks about E01 without moving file_selected");
+    s->send(Action(Action::kAnswer{false}));
+    ui.until("dismissing RecheckFile", [](const Ui &ui) { return !ui.summary->question; });
 
     s->send(Action(Action::kQuit{}));
     std::optional<Event> e;

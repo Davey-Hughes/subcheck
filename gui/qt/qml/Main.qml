@@ -46,6 +46,7 @@ ApplicationWindow {
     // A transient modal can leave this window active, so its keys could still match this window's
     // shortcuts. A menu bar outside the window could also run its items by key or click.
     readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
+                                         && !questionDialog.visible
 
     // Whether Accept, Reject, Edit Wording… and Back to Undecided have a finding to act on, by
     // menu, key or the buttons under the video alike: one shown, and not a greyed episode's log in
@@ -241,6 +242,28 @@ ApplicationWindow {
             popupType: Popup.Window
             font: window.font
 
+            Action {
+                objectName: "recheckEpisode"
+                enabled: window.keysToReview && window.bridge.canRecheck
+                text: qsTr("Check Episode &Again…")
+                shortcut: "C"
+                onTriggered: window.bridge.recheckCurrent()
+            }
+            Action {
+                objectName: "applyFixes"
+                enabled: window.keysToReview && window.bridge.canApply
+                text: qsTr("A&pply Fixes…")
+                shortcut: "Shift+A"
+                onTriggered: window.bridge.applyFixes()
+            }
+            Action {
+                objectName: "previewFixes"
+                enabled: window.keysToReview && window.bridge.canApply
+                text: qsTr("Pre&view Fixes")
+                shortcut: "Shift+D"
+                onTriggered: window.bridge.previewFixes()
+            }
+            MenuSeparator {}
             // Not StandardKey.Preferences, which some platforms leave with no key. Enabled while
             // Settings is open, so that where a menu bar still offers it, it brings Settings to
             // the front rather than do nothing; but not once review has ended in an error, when
@@ -249,6 +272,7 @@ ApplicationWindow {
             Action {
                 objectName: "settings"
                 enabled: window.bridge.fatal === "" && !lineBreakDialog.visible
+                         && !questionDialog.visible
                 text: qsTr("&Settings…")
                 shortcut: "Ctrl+,"
                 onTriggered: settingsWindow.open()
@@ -719,12 +743,34 @@ ApplicationWindow {
                         Layout.fillWidth: true
                     }
                     Label {
+                        id: counts
+
                         objectName: "counts"
-                        text: window.bridge.counts
+                        text: window.bridge.toolbarSubtitle
                         textFormat: Text.PlainText
                         opacity: 0.7
                         elide: Text.ElideRight
                         Layout.fillWidth: true
+
+                        HoverHandler {
+                            id: countsHover
+                        }
+                        ToolTip {
+                            id: countsTip
+
+                            objectName: "countsToolTip"
+                            text: window.bridge.toolbarSubtitle
+                            visible: countsHover.hovered && counts.truncated
+                            delay: 500
+
+                            contentItem: Text {
+                                text: countsTip.text
+                                textFormat: Text.PlainText
+                                font: countsTip.font
+                                color: countsTip.palette.toolTipText
+                                wrapMode: Text.Wrap
+                            }
+                        }
                     }
                 }
                 FindBox {
@@ -804,6 +850,7 @@ ApplicationWindow {
             SplitView.minimumWidth: window.sidebarLeast
             SplitView.maximumWidth: columns.width - window.listLeast - window.detailsLeast
                                     - window.handles
+            onEpisodeMenuAsked: (path, from, at) => episodeMenu.openFor(path, from, at)
         }
 
         // In List the list takes what the other two leave, so that it gives way first; in One by
@@ -983,10 +1030,7 @@ ApplicationWindow {
                         onPicked: window.bridge.select(index)
                         onOpened: window.bridge.play()
                         onDisclosed: window.bridge.toggleRow(index)
-                        onMenuAsked: at => {
-                            window.bridge.select(index);
-                            rowMenu.openFor(index, compactDelegate, at);
-                        }
+                        onMenuAsked: at => rowMenu.openFor(index, compactDelegate, at)
                     }
                 }
                 Component {
@@ -1001,10 +1045,7 @@ ApplicationWindow {
                         onPicked: window.bridge.select(index)
                         onOpened: window.bridge.play()
                         onDisclosed: window.bridge.toggleRow(index)
-                        onMenuAsked: at => {
-                            window.bridge.select(index);
-                            rowMenu.openFor(index, findingDelegate, at);
-                        }
+                        onMenuAsked: at => rowMenu.openFor(index, findingDelegate, at)
                     }
                 }
             }
@@ -1165,52 +1206,39 @@ ApplicationWindow {
         textFormat: Text.PlainText
     }
 
-    // Where the right-click menu opens from: a pixel square, moved to each click before the menu
-    // opens (rowMenu.openFor). In the window's content, which outlives every row.
+    // Where the right-click menus open from: a pixel square, moved to each click before the menu
+    // opens (menuAnchor.popupAt). In the window's content, which outlives every row.
     Item {
         id: menuAnchor
+
+        function popupAt(menu: WholeMenu, from: Item, where: point) {
+            const at = window.contentItem.mapFromItem(from, where);
+            menuAnchor.x = at.x;
+            menuAnchor.y = at.y;
+            menu.popup(menuAnchor, Qt.point(0, 0));
+        }
 
         width: 1
         height: 1
     }
 
     // The right-click menu of a row of the list, or of the finding in the details panel, for the
-    // row openFor is given, at the point of the click. Its first six are the Finding menu's own
-    // items, which act on review's selection: a right-click on a row selects it first, and review
-    // takes actions in order. Copy Subtitle Line and Show File in Folder ask review nothing, so
-    // they read the row clicked at once, as review may not have answered its Select yet (while a
-    // job runs, say): items of their own, so that Copy shows no key, Ctrl+C copying the selected
-    // row's line. Native where Qt has the platform's menus (on macOS, say), so that it is the
-    // system's own right-click menu, which has the keys while open. Wherever Qt has none, offscreen
-    // among them, Qt Quick draws it: in a popup window of its own over the window where the
-    // platform has such windows, and in the window where it has none. Either way the window's
-    // shortcuts hear each key first: MenuKeys' popup rule then gives the open menu its keys
-    // (menu_keys.h).
+    // entry openRowMenu(index) targets, at the point of the click. Its items read keyed properties
+    // on the bridge so async splices and open questions never act on a stale selection or wrong
+    // entry. Native where Qt has the platform's menus (on macOS, say), so that it is the system's
+    // own right-click menu, which has the keys while open. Wherever Qt has none, offscreen among
+    // them, Qt Quick draws it: in a popup window of its own over the window where the platform has
+    // such windows, and in the window where it has none. Either way the window's shortcuts hear
+    // each key first: MenuKeys' popup rule then gives the open menu its keys (menu_keys.h).
     WholeMenu {
         id: rowMenu
 
-        // The row it was last opened for.
-        property int row: -1
-        // Whether that row has a subtitle line to copy, read again as the menu opens and at each
-        // change of review's: either can find another entry at the same row number, a timing fix's
-        // in a line's place or the reverse, which a binding on the row number alone would miss.
-        property bool copyable: false
+        property int openSeq: 0
 
-        // Opens it for the list's row `index`, at `where` in `from`'s coordinates: the point the
-        // request came with, as Wayland gives a window no pointer position on the screen. It opens
-        // from menuAnchor, moved to that point first, and not at a point in a larger item: Wayland
-        // places a menu Qt draws in a popup window of its own below the rect of the item it opens
-        // from, whatever point it is given, so that item is the click's, a pixel square. Not the
-        // row's delegate either: popup makes the item it is given the menu's parent, and a row's
-        // delegate goes when the list changes under it, a filter or a style change, taking an open
-        // menu's parent with it.
         function openFor(index: int, from: Item, where: point) {
-            rowMenu.row = index;
-            rowMenu.copyable = window.bridge.canCopyAt(index);
-            const at = window.contentItem.mapFromItem(from, where);
-            menuAnchor.x = at.x;
-            menuAnchor.y = at.y;
-            rowMenu.popup(menuAnchor, Qt.point(0, 0));
+            rowMenu.openSeq += 1;
+            window.bridge.openRowMenu(index);
+            menuAnchor.popupAt(rowMenu, from, where);
         }
 
         objectName: "rowMenu"
@@ -1219,52 +1247,101 @@ ApplicationWindow {
         // twice it. A style's overlap shows only on a submenu, which this menu never is, so none:
         // the rect is then menuAnchor's own, at the click, in every style.
         overlap: 0
+        // Native macOS menus emit closed before the chosen item's triggered, so defer clearing
+        // menuKey until after triggered runs and ignore stale callbacks from an earlier open.
+        onClosed: {
+            const seq = rowMenu.openSeq;
+            Qt.callLater(() => {
+                if (!rowMenu.opened && rowMenu.openSeq === seq) {
+                    window.bridge.closeRowMenu();
+                }
+            });
+        }
 
         MenuItem {
             objectName: "rowAccept"
-            action: acceptAction
+            text: qsTr("&Accept")
+            enabled: window.keysToReview && window.bridge.rowMenuCanDecide
+            onTriggered: window.bridge.rowMenuAccept()
         }
         MenuItem {
             objectName: "rowReject"
-            action: rejectAction
+            text: qsTr("&Reject")
+            enabled: window.keysToReview && window.bridge.rowMenuCanDecide
+            onTriggered: window.bridge.rowMenuReject()
         }
         MenuItem {
             objectName: "rowEdit"
-            action: editAction
+            text: qsTr("&Edit Wording…")
+            enabled: window.keysToReview && window.bridge.rowMenuCanEdit
+            onTriggered: {
+                details.cursorAt = -1;
+                window.bridge.rowMenuEdit();
+            }
         }
         MenuItem {
             objectName: "rowClear"
-            action: clearAction
+            text: qsTr("&Back to Undecided")
+            enabled: window.keysToReview && window.bridge.rowMenuCanDecide
+            onTriggered: window.bridge.rowMenuClear()
         }
         MenuSeparator {}
         MenuItem {
             objectName: "rowPlay"
-            action: playAction
+            text: qsTr("Show in &Video")
+            enabled: window.keysToReview && window.bridge.rowMenuValid
+            onTriggered: window.bridge.rowMenuPlay()
         }
         MenuItem {
             objectName: "rowShowEachEpisode"
-            action: showEachEpisodeAction
+            text: qsTr("&Show Each Episode")
+            checkable: true
+            checked: window.bridge.rowMenuExpanded
+            enabled: window.keysToReview && window.bridge.rowMenuCanExpand
+            onTriggered: window.bridge.rowMenuToggle()
         }
         MenuSeparator {}
         MenuItem {
             objectName: "rowCopy"
             text: qsTr("&Copy Subtitle Line")
-            enabled: window.keysToReview && rowMenu.copyable
-            onTriggered: window.bridge.copyLine(rowMenu.row)
+            enabled: window.keysToReview && window.bridge.rowMenuCanCopy
+            onTriggered: window.bridge.rowMenuCopy()
         }
         MenuItem {
             objectName: "rowShowInFolder"
             text: qsTr("Show &File in Folder")
-            enabled: window.keysToReview && rowMenu.row >= 0
-            onTriggered: window.bridge.showInFolder(rowMenu.row)
+            enabled: window.keysToReview && window.bridge.rowMenuValid
+            onTriggered: window.bridge.rowMenuShowInFolder()
+        }
+        MenuSeparator {}
+        MenuItem {
+            objectName: "rowRecheck"
+            text: qsTr("Check Episode A&gain…")
+            enabled: window.keysToReview && window.bridge.rowMenuCanRecheck
+            onTriggered: window.bridge.rowMenuRecheck()
+        }
+    }
+
+    WholeMenu {
+        id: episodeMenu
+
+        property string path
+
+        function openFor(path: string, from: Item, where: point) {
+            episodeMenu.path = path;
+            menuAnchor.popupAt(episodeMenu, from, where);
         }
 
-        Connections {
-            target: window.bridge
+        objectName: "episodeMenu"
+        popupType: Popup.Native
+        overlap: 0
 
-            function onSummaryChanged() {
-                rowMenu.copyable = window.bridge.canCopyAt(rowMenu.row);
-            }
+        MenuItem {
+            objectName: "episodeRecheck"
+            text: qsTr("Check Episode &Again…")
+            enabled: window.keysToReview && !window.bridge.editing
+                     && !window.bridge.jobApplying && episodeMenu.path !== ""
+            onTriggered: window.bridge.recheckPath(episodeMenu.path)
         }
     }
 
@@ -1324,6 +1401,7 @@ ApplicationWindow {
 
         objectName: "lineBreakDialog"
         readonly property string currentId: window.bridge.fatal === "" && !settingsWindow.visible
+                                            && !questionDialog.visible
                                             ? window.bridge.lineBreakPreviewId : ""
         property string offeredId: ""
         property bool restoreActivation: false
@@ -1369,7 +1447,7 @@ ApplicationWindow {
         }
         // The popup window can still be relinquishing focus when it emits closed.
         onClosed: Qt.callLater(() => {
-            if (!lineBreakDialog.visible && !window.bridge.editing
+            if (!lineBreakDialog.visible && !questionDialog.visible && !window.bridge.editing
                     && !settingsWindow.visible && window.bridge.fatal === "") {
                 if (lineBreakDialog.restoreActivation) {
                     window.requestActivate();
@@ -1444,6 +1522,24 @@ ApplicationWindow {
         }
     }
 
+    QuestionDialog {
+        id: questionDialog
+
+        bridge: window.bridge
+        parentWindow: window
+        settingsOpen: settingsWindow.visible
+        lineBreakOpen: lineBreakDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: {
+            findBox.release();
+            list.forceActiveFocus();
+        }
+    }
+
     // What ended review in an error; closing it ends the program. Drawn in the window's scene,
     // which draws under the video's window wherever the two meet: so the video's window hides while
     // it shows, held or out (the handler beside the video's container), as the error has ended
@@ -1461,7 +1557,11 @@ ApplicationWindow {
         visible: window.bridge.fatal !== ""
         // Settings, modal, would hold the keys from the window this dialog is in, and with them
         // the keys that close it.
-        onAboutToShow: settingsWindow.close()
+        onAboutToShow: {
+            settingsWindow.close();
+            lineBreakDialog.close();
+            questionDialog.close();
+        }
         onClosed: window.bridge.dismiss()
 
         Label {

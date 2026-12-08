@@ -4,6 +4,7 @@
 
 #include "detail_view.h"
 #include "findings_model.h"
+#include "job_words.h"
 #include "loading_flag.h"
 #include "player_port.h"
 #include "sidebar_models.h"
@@ -125,6 +126,31 @@ class SessionBridge : public QObject {
     // once as following is turned on with the video on another entry than the selected one, and
     // the bridge wakes it then (wakeReview).
     Q_PROPERTY(bool following READ following WRITE setFollowing NOTIFY followingChanged)
+    // Open confirmation question in the window's words; questionId stays unchanged while live
+    // Question::Quit progress updates in place, and bumps when a question opens or changes kind.
+    Q_PROPERTY(QString questionKind READ questionKind NOTIFY questionChanged)
+    Q_PROPERTY(int questionId READ questionId NOTIFY questionChanged)
+    Q_PROPERTY(QString questionTitle READ questionTitle NOTIFY questionChanged)
+    Q_PROPERTY(QString questionHeading READ questionHeading NOTIFY questionChanged)
+    Q_PROPERTY(QString questionBody READ questionBody NOTIFY questionChanged)
+    Q_PROPERTY(QString questionAcceptLabel READ questionAcceptLabel NOTIFY questionChanged)
+    Q_PROPERTY(QString questionCancelLabel READ questionCancelLabel NOTIFY questionChanged)
+    Q_PROPERTY(bool questionCanPreview READ questionCanPreview NOTIFY questionChanged)
+    // Running or completed job status and command eligibility.
+    Q_PROPERTY(bool jobRunning READ jobRunning NOTIFY summaryChanged)
+    Q_PROPERTY(bool jobApplying READ jobApplying NOTIFY summaryChanged)
+    Q_PROPERTY(QString jobText READ jobText NOTIFY summaryChanged)
+    Q_PROPERTY(QString toolbarSubtitle READ toolbarSubtitle NOTIFY summaryChanged)
+    Q_PROPERTY(bool canRecheck READ canRecheck NOTIFY summaryChanged)
+    Q_PROPERTY(bool canApply READ canApply NOTIFY summaryChanged)
+    // Keyed row context menu state, evaluated against the clicked entry across async splices.
+    Q_PROPERTY(bool rowMenuValid READ rowMenuValid NOTIFY rowMenuChanged)
+    Q_PROPERTY(bool rowMenuCanDecide READ rowMenuCanDecide NOTIFY rowMenuChanged)
+    Q_PROPERTY(bool rowMenuCanEdit READ rowMenuCanEdit NOTIFY rowMenuChanged)
+    Q_PROPERTY(bool rowMenuCanExpand READ rowMenuCanExpand NOTIFY rowMenuChanged)
+    Q_PROPERTY(bool rowMenuExpanded READ rowMenuExpanded NOTIFY rowMenuChanged)
+    Q_PROPERTY(bool rowMenuCanCopy READ rowMenuCanCopy NOTIFY rowMenuChanged)
+    Q_PROPERTY(bool rowMenuCanRecheck READ rowMenuCanRecheck NOTIFY rowMenuChanged)
 
 public:
     // `selector` is `subcheck review`'s: a run, or paths. `player` runs review's player commands,
@@ -183,6 +209,27 @@ public:
     QString videoLabel() const;
     bool following() const;
     void setFollowing(bool on);
+    QString questionKind() const;
+    int questionId() const;
+    QString questionTitle() const;
+    QString questionHeading() const;
+    QString questionBody() const;
+    QString questionAcceptLabel() const;
+    QString questionCancelLabel() const;
+    bool questionCanPreview() const;
+    bool jobRunning() const;
+    bool jobApplying() const;
+    QString jobText() const;
+    QString toolbarSubtitle() const;
+    bool canRecheck() const;
+    bool canApply() const;
+    bool rowMenuValid() const;
+    bool rowMenuCanDecide() const;
+    bool rowMenuCanEdit() const;
+    bool rowMenuCanExpand() const;
+    bool rowMenuExpanded() const;
+    bool rowMenuCanCopy() const;
+    bool rowMenuCanRecheck() const;
 
     // What the window's menus, keys, buttons and clicks ask of review, each one action but where
     // it says otherwise. The entry at `row`, as a click selects it.
@@ -191,9 +238,8 @@ public:
     // last: at an end, the entry already selected, which lets a message go.
     Q_INVOKABLE void move(int by);
     Q_INVOKABLE void toggle();
-    // The row at `row` opened or closed, as a click on its triangle asks: selected first, so that
-    // the Toggle is that row's whichever was selected, and a greyed episode's view ends as a click
-    // on the row ends it. Nothing outside the list, where the Toggle would be another row's.
+    // The row at `row` opened or closed, as a click on its triangle asks, atomically by key so an
+    // open question neither moves selection nor toggles another row.
     Q_INVOKABLE void toggleRow(int row);
     Q_INVOKABLE void accept();
     Q_INVOKABLE void reject();
@@ -207,6 +253,24 @@ public:
     Q_INVOKABLE void previewLineBreak();
     Q_INVOKABLE void useLineBreak(const QString &preview);
     Q_INVOKABLE void cancelLineBreak(const QString &preview);
+    Q_INVOKABLE void recheckCurrent();
+    Q_INVOKABLE void recheckEpisode(int row);
+    Q_INVOKABLE void recheckPath(const QString &path);
+    Q_INVOKABLE void applyFixes();
+    Q_INVOKABLE void previewFixes();
+    Q_INVOKABLE void answerQuestion(bool yes);
+    Q_INVOKABLE void previewFromApplyQuestion();
+    Q_INVOKABLE void openRowMenu(int row);
+    Q_INVOKABLE void closeRowMenu();
+    Q_INVOKABLE void rowMenuAccept();
+    Q_INVOKABLE void rowMenuReject();
+    Q_INVOKABLE void rowMenuEdit();
+    Q_INVOKABLE void rowMenuClear();
+    Q_INVOKABLE void rowMenuPlay();
+    Q_INVOKABLE void rowMenuToggle();
+    Q_INVOKABLE void rowMenuCopy();
+    Q_INVOKABLE void rowMenuShowInFolder();
+    Q_INVOKABLE void rowMenuRecheck();
     // Whether the entry at `row` has a subtitle line to copy: one in the list, but a timing fix's,
     // whose words are what the timing check found of its track, not a line. That line to the
     // clipboard, as its file has it; and the entry's file shown in the file manager. Each takes the
@@ -215,11 +279,9 @@ public:
     Q_INVOKABLE bool canCopyAt(int row) const;
     Q_INVOKABLE void copyLine(int row);
     Q_INVOKABLE void showInFolder(int row);
-    // The row after the selected one that holds `words`, or before it with `back`, round past
-    // either end (FindingsModel::find), selected as a click selects it; false, with nothing sent,
-    // when no row holds them. The selected one, or the last find's until review answers it, as
-    // findFrom says.
-    Q_INVOKABLE bool findNext(const QString &words, bool back);
+    // Searches the currently shown entries in review (`Action::Find`); emits `findMissed` once
+    // `summary.last_find` advances. Empty/whitespace queries do nothing.
+    Q_INVOKABLE void findNext(const QString &words, bool back);
     // The selected entry's moment in the video pane, after which the video follows the selection as
     // following says, until it is closed; closing it; and the video's own. Play/Pause sends nothing
     // while it waits, as canPlayPause says, and tells review the word it shows (showsPlay) and
@@ -295,6 +357,9 @@ signals:
     void showsPlayChanged();
     void videoLabelChanged();
     void followingChanged();
+    void questionChanged();
+    void rowMenuChanged();
+    void findMissed(bool missed);
     // The window is done, and the process exits with `status`.
     void finished(int status);
 
@@ -344,15 +409,11 @@ private:
         bool moved = false;
     };
 
-    // The entry the last find selected; `selectAt`, the count of its Select, which findFrom
-    // compares review's answered count with; and `at`, the count of the last action sent while the
-    // find stands, its Select or a Wake or a SetFollowing after it (sendOwn), which says that no
-    // other action has been sent since. Two counts, as a Wake sent before review answers the Select
-    // moves `at` on, while the Select's answer still says where the next find goes on from.
-    struct Found {
-        subcheck_ffi::EntryKey key;
-        uint64_t selectAt;
+    // A selection-based rowMenu action queued until the menu's opening Select is answered.
+    struct PendingMenuAction {
         uint64_t at;
+        subcheck_ffi::EntryKey key;
+        subcheck_ffi::Action action;
     };
 
     // A greyed episode's view: the episode, and what the check and apply said of it as review last
@@ -387,17 +448,16 @@ private:
     // that names it has it: the episode only while review has `file`, its file, selected. Whether a
     // click's episode now shows.
     bool showView(const std::optional<std::string> &path, const std::optional<std::string> &file);
+    // The path of the episode highlighted in the sidebar, shared by markEpisode and recheckCurrent.
+    std::string currentEpisodePath() const;
     // Marks in the sidebar the episode the details panel shows.
     void markEpisode();
-    // The row a find goes on from: the one the last find selected, while it is in the list, its
-    // Select is the last action sent, but for a Wake or a SetFollowing (sendOwn), and review has
-    // yet to answer the Select; else review's selection. Until review answers, its selection is
-    // still the row before the find, from which a quick next find would select the same row again.
-    // Once it has answered the Select, its selection is where the next find goes on from, a Wake or
-    // a SetFollowing still unanswered or not: it can be another row than the find's, as when the
-    // Select only let a question go. Any other action lets the row go, as where review's selection
-    // then lands is review's to say: a click, a move, a decision that moves review on.
-    int findFrom() const;
+    // Updates cached question words and `currentQuestionId`; returns true when properties changed.
+    bool updateQuestion(const subcheck_ffi::Question *question, bool forceNewId);
+    const subcheck_ffi::EntryView *menuEntry() const;
+    void sendMenuAction(subcheck_ffi::Action action);
+    void triggerMenuAction(subcheck_ffi::Action action);
+    void settleMenuAction(bool asking);
     // Whether a greyed episode's view shows: one is held, its episode is still in the list, and
     // review has that episode's file selected, or any file while an answer that changes the view is
     // awaited, as between the two answers to a click on an episode with findings. Then the details
@@ -439,11 +499,6 @@ private:
     // view's end sets the timer again. None once the window is quitting, with nothing left to show
     // the video in.
     void wakeReview();
-    // A Wake or a SetFollowing, sent as `send` sends any action. Neither moves review's selection,
-    // so a find's Select sent before it still counts as the last action sent (findFrom), whatever
-    // review has answered: whether review has answered the Select is findFrom's to read, from the
-    // Select's own count.
-    void sendOwn(subcheck_ffi::Action action);
     void ended(const subcheck_ffi::Event::kEnded &end);
     template <typename Call> void guarded(Call call);
     void report(subcheck_ffi::PlayerReport report);
@@ -503,9 +558,16 @@ private:
     uint64_t lastClick = 0;
     // What the last greyed click put aside, until review answers it.
     std::optional<BeforeClick> beforeClick;
-    std::optional<Found> found;
     // The count of the last Edit sent, until review answers it (editAnswered).
     std::optional<uint64_t> editAt;
+    QuestionWords currentQuestion{};
+    int currentQuestionId = 0;
+    uint64_t lastFindSeq = 0;
+    std::optional<uint64_t> quitAskAt;
+    std::optional<uint64_t> stopQuitAt;
+    std::optional<subcheck_ffi::EntryKey> menuKey;
+    uint64_t menuSelectAt = 0;
+    std::optional<PendingMenuAction> pendingMenu;
     // The name of the file the player last said shows, as videoLabel says; and whether a Close has
     // been handed over since the last Open, which leaves the video nameless whatever shows.
     QString videoName;

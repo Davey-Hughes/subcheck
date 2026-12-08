@@ -1,8 +1,11 @@
 #include "findings_model.h"
 
+#include "job_words.h"
 #include "words.h"
 
 #include <QStringList>
+
+#include <variant>
 
 using subcheck_ffi::EntryKey;
 using subcheck_ffi::EntryView;
@@ -99,6 +102,16 @@ QString tileLineOf(const EntryView &entry) {
     return marked(text(entry.original), entry.original_changed, true, Marking::InRow, true);
 }
 
+bool sameKey(const EntryKey &a, const EntryKey &b) {
+    const auto *rowA = std::get_if<EntryKey::kRow>(&a.get_variant());
+    const auto *rowB = std::get_if<EntryKey::kRow>(&b.get_variant());
+    if (rowA || rowB) {
+        return rowA && rowB && rowA->v1 == rowB->v1;
+    }
+    return std::get<EntryKey::kMember>(a.get_variant()).v1 ==
+           std::get<EntryKey::kMember>(b.get_variant()).v1;
+}
+
 } // namespace
 
 int FindingsModel::rowCount(const QModelIndex &parent) const {
@@ -147,6 +160,10 @@ QVariant FindingsModel::data(const QModelIndex &index, int role) const {
         return !entry.is_member && entry.total > 1;
     case ExpandedRole:
         return entry.expanded;
+    case MarkRole:
+        return entryMarksText(entry.marks, entry.shown);
+    case CheckingRole:
+        return entry.checking;
     default:
         return {};
     }
@@ -161,7 +178,8 @@ QHash<int, QByteArray> FindingsModel::roleNames() const {
             {MemberRole, "member"},       {ShortPlaceRole, "shortPlace"},
             {ChangeRole, "change"},       {ReasonRole, "reason"},
             {TileLineRole, "tileLine"},   {ExpandableRole, "expandable"},
-            {ExpandedRole, "expanded"}};
+            {ExpandedRole, "expanded"},   {MarkRole, "mark"},
+            {CheckingRole, "checking"}};
 }
 
 bool FindingsModel::apply(const Splice &change) {
@@ -184,30 +202,18 @@ const EntryView *FindingsModel::at(int row) const {
     return &rows[static_cast<size_t>(row)];
 }
 
-int FindingsModel::find(const QString &words, int from, bool back) const {
-    const QString wanted = words.simplified();
-    const int count = rowCount();
-    if (wanted.isEmpty() || count == 0) {
-        return -1;
-    }
-    const auto holds = [&wanted](const std::string &part) {
-        return text(part).simplified().contains(wanted, Qt::CaseInsensitive);
-    };
-    // One step before the first row looked at, so that `from` comes last.
-    const int start = from >= 0 && from < count ? from : (back ? count : -1);
-    const int step = back ? -1 : 1;
-    for (int i = 1; i <= count; ++i) {
-        const int row = ((start + step * i) % count + count) % count;
-        const EntryView &entry = rows[static_cast<size_t>(row)];
-        if (holds(entry.original) || holds(entry.wording) || holds(entry.label) ||
-            holds(entry.reason)) {
-            return row;
-        }
-    }
-    return -1;
-}
-
 std::optional<EntryKey> FindingsModel::keyAt(int row) const {
     const EntryView *entry = at(row);
     return entry ? std::optional<EntryKey>(entry->key) : std::nullopt;
+}
+
+const EntryView *FindingsModel::byKey(const EntryKey &key) const { return at(rowOf(key)); }
+
+int FindingsModel::rowOf(const EntryKey &key) const {
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (sameKey(rows[i].key, key)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
