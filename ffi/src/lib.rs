@@ -8,6 +8,7 @@
 //! build here too: every one of them crosses.
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use subcheck_core::review::{detail, jobs::JobEnd, model, progress, session, status, update};
@@ -86,6 +87,50 @@ pub fn finish() {
 pub fn import_login_environment() -> Option<String> {
     // SAFETY: the caller's, that it is called first in main, before any thread starts.
     unsafe { login_env::import_login_environment() }
+}
+
+/// Available LLM backends and any configuration problem read from `config.toml`
+/// ([`scan::ScanConfig`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct ScanConfig {
+    pub entries: Vec<String>,
+    pub default_llm: String,
+    pub presets: Vec<String>,
+    pub config_error: Option<String>,
+}
+
+/// Read [`ScanConfig`] from the process's default config path ([`scan::config`]).
+#[uniffi::export]
+pub fn scan_config() -> ScanConfig {
+    ScanConfig::from(scan::config())
+}
+
+/// What `Action::StartScan` asks to check ([`update::ScanRequest`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct ScanRequest {
+    pub paths: Vec<String>,
+    /// `None` or empty uses `config.toml`'s default (else `"claude"`).
+    pub llm: Option<String>,
+    /// Empty defaults to `["eng"]`.
+    pub langs: Vec<String>,
+    pub force: bool,
+}
+
+/// What a call waits on before the LLM can answer ([`llm::Wait`]).
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum Wait {
+    KeyCommand { line: String },
+    Asking { line: String },
+    Loading { line: String },
+}
+
+/// Where a scan is while preparing, before planning finishes and files are queued
+/// ([`progress::PrepareStage`]).
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum PrepareStage {
+    Starting,
+    ScanningFolders,
+    Waiting { wait: Wait },
 }
 
 /// An entry by its findings' IDs, which outlast a remake of the rows: a row by every member's, so
@@ -303,6 +348,9 @@ pub struct Splice {
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)] // as core's, each says a thing of its own
 pub struct Summary {
+    /// Whether a review view is open; `false` on an empty-store launch before any scan or view has
+    /// opened.
+    pub has_review: bool,
     /// What the view is called.
     pub title: String,
     /// An index into the rows the UI holds; none when it holds none.
@@ -432,6 +480,11 @@ pub enum Status {
     /// A view switch (`SwitchView`, `OpenView`, `OpenFolder`) is reading the view it opens. The
     /// view shown stays, and works, until it comes.
     OpeningView,
+    /// `StartScan` found nothing to check (`files == 0`, or all `cached` files are already
+    /// checked).
+    ScanNothing { files: u64, cached: u64 },
+    /// `StartScan` was cancelled before a scan started.
+    ScanCancelled,
     /// `Play` asks the player to open file `label` at `at_ms`. With `play`, the video lands
     /// playing, for a Space pressed while the open waited; a later Space goes to the player, which
     /// toggles the video as it lands, and the line stops saying so.
@@ -536,6 +589,8 @@ pub enum Failure {
     ReadBack { label: String },
     /// Checking a file again: finding its run, or starting the scan.
     Recheck,
+    /// Preparing or starting a new scan (`Action::StartScan`).
+    Scan,
     /// A request mpv refused.
     Mpv,
     /// Starting mpv, or reaching it.
@@ -673,6 +728,12 @@ pub struct ApplySummary {
 /// view changes.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum Job {
+    /// A scan preparing (loading config, checking server, or scanning folders) before files are
+    /// queued.
+    PreparingScan {
+        stage: PrepareStage,
+        cancelling: bool,
+    },
     /// A scan running into run `run`; `adding` when it adds to that run, as a re-check does. Of
     /// the files it checks, those done, and of those the ones that failed; the findings it found;
     /// the files it is reading or asking the LLM about; and what its LLM calls have used.
@@ -1116,6 +1177,11 @@ pub enum Action {
     Apply {
         dry_run: bool,
     },
+    /// Start a new scan on a background worker thread and switch into its folder view once
+    /// planned.
+    StartScan {
+        request: ScanRequest,
+    },
     /// Cooperatively cancel the active job between steps.
     CancelJob,
     /// Open the selected entry's moment in the player.
@@ -1239,6 +1305,80 @@ fn utf16(s: &str, chars: &Range<usize>) -> Span {
     Span {
         start: wide(units(chars.start)),
         end: wide(units(chars.end)),
+    }
+}
+
+impl From<scan::ScanConfig> for ScanConfig {
+    fn from(config: scan::ScanConfig) -> ScanConfig {
+        let scan::ScanConfig {
+            entries,
+            default_llm,
+            presets,
+            config_error,
+        } = config;
+        ScanConfig {
+            entries,
+            default_llm,
+            presets,
+            config_error,
+        }
+    }
+}
+
+impl From<ScanRequest> for update::ScanRequest {
+    fn from(request: ScanRequest) -> update::ScanRequest {
+        let ScanRequest {
+            paths,
+            llm,
+            langs,
+            force,
+        } = request;
+        update::ScanRequest {
+            paths: paths.into_iter().map(PathBuf::from).collect(),
+            llm,
+            langs,
+            force,
+        }
+    }
+}
+
+impl From<update::ScanRequest> for ScanRequest {
+    fn from(request: update::ScanRequest) -> ScanRequest {
+        let update::ScanRequest {
+            paths,
+            llm,
+            langs,
+            force,
+        } = request;
+        ScanRequest {
+            paths: paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            llm,
+            langs,
+            force,
+        }
+    }
+}
+
+impl From<llm::Wait> for Wait {
+    fn from(wait: llm::Wait) -> Wait {
+        match wait {
+            llm::Wait::KeyCommand(line) => Wait::KeyCommand { line },
+            llm::Wait::Asking(line) => Wait::Asking { line },
+            llm::Wait::Loading(line) => Wait::Loading { line },
+        }
+    }
+}
+
+impl From<progress::PrepareStage> for PrepareStage {
+    fn from(stage: progress::PrepareStage) -> PrepareStage {
+        match stage {
+            progress::PrepareStage::Starting => PrepareStage::Starting,
+            progress::PrepareStage::ScanningFolders => PrepareStage::ScanningFolders,
+            progress::PrepareStage::Waiting(wait) => PrepareStage::Waiting { wait: wait.into() },
+        }
     }
 }
 
@@ -1534,6 +1674,7 @@ impl From<session::Splice> for Splice {
 impl From<session::Summary> for Summary {
     fn from(summary: session::Summary) -> Summary {
         let session::Summary {
+            has_review,
             title,
             selected,
             status,
@@ -1562,6 +1703,7 @@ impl From<session::Summary> for Summary {
             answered,
         } = summary;
         Summary {
+            has_review,
             title,
             selected: selected.map(wide),
             status: status.map(Status::from),
@@ -1665,6 +1807,11 @@ impl From<status::Status> for Status {
             status::Status::CheckingAgain { label } => Status::CheckingAgain { label },
             status::Status::NoSuchFile { label } => Status::NoSuchFile { label },
             status::Status::OpeningView => Status::OpeningView,
+            status::Status::ScanNothing { files, cached } => Status::ScanNothing {
+                files: wide(files),
+                cached: wide(cached),
+            },
+            status::Status::ScanCancelled => Status::ScanCancelled,
             status::Status::Opening { label, at_ms, play } => {
                 Status::Opening { label, at_ms, play }
             }
@@ -1741,6 +1888,7 @@ impl From<status::Failure> for Failure {
             status::Failure::Switch => Failure::Switch,
             status::Failure::ReadBack { label } => Failure::ReadBack { label },
             status::Failure::Recheck => Failure::Recheck,
+            status::Failure::Scan => Failure::Scan,
             status::Failure::Mpv => Failure::Mpv,
             status::Failure::Player => Failure::Player,
         }
@@ -1927,6 +2075,10 @@ impl From<apply::Summary> for ApplySummary {
 impl From<progress::Job> for Job {
     fn from(job: progress::Job) -> Job {
         match job {
+            progress::Job::PreparingScan { stage, cancelling } => Job::PreparingScan {
+                stage: stage.into(),
+                cancelling,
+            },
             progress::Job::Scanning {
                 run,
                 adding,
@@ -2354,6 +2506,7 @@ impl From<Action> for update::Action {
             Action::OpenView { selector } => update::Action::OpenView(selector),
             Action::OpenFolder { folder } => update::Action::OpenFolder(folder),
             Action::Apply { dry_run } => update::Action::Apply { dry_run },
+            Action::StartScan { request } => update::Action::StartScan(request.into()),
             Action::CancelJob => update::Action::CancelJob,
             Action::Play => update::Action::Play,
             Action::SetFollowing { on } => update::Action::SetFollowing(on),
@@ -2410,6 +2563,9 @@ impl From<update::Action> for Action {
             update::Action::OpenView(selector) => Action::OpenView { selector },
             update::Action::OpenFolder(folder) => Action::OpenFolder { folder },
             update::Action::Apply { dry_run } => Action::Apply { dry_run },
+            update::Action::StartScan(request) => Action::StartScan {
+                request: request.into(),
+            },
             update::Action::CancelJob => Action::CancelJob,
             update::Action::Play => Action::Play,
             update::Action::SetFollowing(on) => Action::SetFollowing { on },
@@ -2473,7 +2629,7 @@ impl From<PlayerReport> for session::PlayerReport {
 mod tests {
     use super::*;
 
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -2597,6 +2753,7 @@ mod tests {
     /// A summary with nothing set: each field none, zero, false or its default.
     fn core_summary_with_nothing_set() -> session::Summary {
         session::Summary {
+            has_review: false,
             title: String::new(),
             selected: None,
             status: None,
@@ -2677,6 +2834,7 @@ mod tests {
                 inserted: vec![core_view()],
             }),
             summary: session::Summary {
+                has_review: true,
                 title: "run r".into(),
                 selected: Some(5),
                 status: Some(status::Status::Decided {
@@ -2776,6 +2934,7 @@ mod tests {
                 inserted: vec![view()],
             }),
             summary: Summary {
+                has_review: true,
                 title: "run r".into(),
                 selected: Some(5),
                 status: Some(Status::Decided {
@@ -3350,6 +3509,74 @@ mod tests {
         };
         for (core, ffi) in [
             (
+                progress::Job::PreparingScan {
+                    stage: progress::PrepareStage::Starting,
+                    cancelling: false,
+                },
+                Job::PreparingScan {
+                    stage: PrepareStage::Starting,
+                    cancelling: false,
+                },
+            ),
+            (
+                progress::Job::PreparingScan {
+                    stage: progress::PrepareStage::ScanningFolders,
+                    cancelling: true,
+                },
+                Job::PreparingScan {
+                    stage: PrepareStage::ScanningFolders,
+                    cancelling: true,
+                },
+            ),
+            (
+                progress::Job::PreparingScan {
+                    stage: progress::PrepareStage::Waiting(llm::Wait::KeyCommand(
+                        "srv: waiting for its key command".into(),
+                    )),
+                    cancelling: false,
+                },
+                Job::PreparingScan {
+                    stage: PrepareStage::Waiting {
+                        wait: Wait::KeyCommand {
+                            line: "srv: waiting for its key command".into(),
+                        },
+                    },
+                    cancelling: false,
+                },
+            ),
+            (
+                progress::Job::PreparingScan {
+                    stage: progress::PrepareStage::Waiting(llm::Wait::Asking(
+                        "srv: asking http://h/v1 what it serves".into(),
+                    )),
+                    cancelling: false,
+                },
+                Job::PreparingScan {
+                    stage: PrepareStage::Waiting {
+                        wait: Wait::Asking {
+                            line: "srv: asking http://h/v1 what it serves".into(),
+                        },
+                    },
+                    cancelling: false,
+                },
+            ),
+            (
+                progress::Job::PreparingScan {
+                    stage: progress::PrepareStage::Waiting(llm::Wait::Loading(
+                        "loading m into Ollama at http://h".into(),
+                    )),
+                    cancelling: true,
+                },
+                Job::PreparingScan {
+                    stage: PrepareStage::Waiting {
+                        wait: Wait::Loading {
+                            line: "loading m into Ollama at http://h".into(),
+                        },
+                    },
+                    cancelling: true,
+                },
+            ),
+            (
                 progress::Job::Scanning {
                     run: "r".into(),
                     adding: false,
@@ -3528,6 +3755,7 @@ mod tests {
             panic!("not a change");
         };
         assert_eq!(rows, None);
+        assert!(!summary.has_review);
         assert_eq!(summary.file_selected, None);
         assert_eq!(
             (detail, files, logs, folders),
@@ -3806,6 +4034,22 @@ mod tests {
                 Action::Apply { dry_run: true },
                 update::Action::Apply { dry_run: true },
             ),
+            (
+                Action::StartScan {
+                    request: ScanRequest {
+                        paths: vec!["/m/Show".into(), "/m/E01 字幕.mkv".into()],
+                        llm: Some("local".into()),
+                        langs: vec!["eng".into(), "jpn".into()],
+                        force: true,
+                    },
+                },
+                update::Action::StartScan(update::ScanRequest {
+                    paths: vec![PathBuf::from("/m/Show"), PathBuf::from("/m/E01 字幕.mkv")],
+                    llm: Some("local".into()),
+                    langs: vec!["eng".into(), "jpn".into()],
+                    force: true,
+                }),
+            ),
             (Action::CancelJob, update::Action::CancelJob),
             (Action::Play, update::Action::Play),
             (
@@ -3869,7 +4113,7 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 36, "core's actions");
+        assert_eq!(cases.len(), 37, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);
@@ -3895,6 +4139,22 @@ mod tests {
             (
                 Action::Apply { dry_run: false },
                 update::Action::Apply { dry_run: false },
+            ),
+            (
+                Action::StartScan {
+                    request: ScanRequest {
+                        paths: vec!["/m/Show".into()],
+                        llm: None,
+                        langs: vec![],
+                        force: false,
+                    },
+                },
+                update::Action::StartScan(update::ScanRequest {
+                    paths: vec![PathBuf::from("/m/Show")],
+                    llm: None,
+                    langs: vec![],
+                    force: false,
+                }),
             ),
             (Action::Answer { yes: false }, update::Action::Answer(false)),
             (
@@ -4123,6 +4383,17 @@ mod tests {
             ),
             (status::Status::OpeningView, Status::OpeningView),
             (
+                status::Status::ScanNothing {
+                    files: 12,
+                    cached: 7,
+                },
+                Status::ScanNothing {
+                    files: 12,
+                    cached: 7,
+                },
+            ),
+            (status::Status::ScanCancelled, Status::ScanCancelled),
+            (
                 status::Status::Opening {
                     label: label("E08"),
                     at_ms: 165_060,
@@ -4319,6 +4590,7 @@ mod tests {
                 },
             ),
             (status::Failure::Recheck, Failure::Recheck),
+            (status::Failure::Scan, Failure::Scan),
             (status::Failure::Mpv, Failure::Mpv),
             (status::Failure::Player, Failure::Player),
         ] {
@@ -4572,6 +4844,7 @@ mod tests {
             ]
         );
         assert_eq!(ui.summary().title, format!("run {name}"));
+        assert!(ui.summary().has_review);
         assert!(!ui.summary().of_paths);
         assert_eq!((ui.summary().selected, ui.summary().pending), (Some(1), 4));
         // The rows come before their files are checked, the notes once they are: the FIFO is on
@@ -4845,5 +5118,108 @@ mod tests {
     #[test]
     fn import_login_environment_is_none_off_macos() {
         assert_eq!(import_login_environment(), None);
+    }
+
+    #[test]
+    fn scan_config_crosses_and_smoke_checks() {
+        let ok = scan::ScanConfig {
+            entries: vec!["local".into(), "work".into()],
+            default_llm: "local".into(),
+            presets: vec!["claude".into(), "gpt".into()],
+            config_error: None,
+        };
+        assert_eq!(
+            ScanConfig::from(ok),
+            ScanConfig {
+                entries: vec!["local".into(), "work".into()],
+                default_llm: "local".into(),
+                presets: vec!["claude".into(), "gpt".into()],
+                config_error: None,
+            }
+        );
+
+        let err = scan::ScanConfig {
+            entries: vec![],
+            default_llm: "claude".into(),
+            presets: vec!["claude".into(), "gpt".into()],
+            config_error: Some("bad toml".into()),
+        };
+        assert_eq!(
+            ScanConfig::from(err),
+            ScanConfig {
+                entries: vec![],
+                default_llm: "claude".into(),
+                presets: vec!["claude".into(), "gpt".into()],
+                config_error: Some("bad toml".into()),
+            }
+        );
+
+        let live = scan_config();
+        assert_eq!(live.presets, vec!["claude", "gpt"]);
+        assert_ne!(live.default_llm, "");
+    }
+
+    const EMPTY_CHILD: &str = "tests::child_that_opens_an_empty_session";
+
+    #[test]
+    #[ignore = "the child of the empty-store session test"]
+    fn child_that_opens_an_empty_session() {
+        let Some(dir) = std::env::var_os("SUBCHECK_FFI_EMPTY_TEST_DIR") else {
+            return;
+        };
+        let s = Session::open(vec![], false);
+        let mut ui = Ui::default();
+        ui.until(&s, "opening empty store", |ui| ui.summary.is_some());
+        assert!(!ui.summary().has_review);
+        assert_eq!(ui.rows, []);
+        assert_eq!(ui.files, []);
+        assert_eq!(ui.folders, []);
+        s.close();
+        let mut last = None;
+        while let Some(event) = s.next_event() {
+            last = Some(event);
+        }
+        assert_eq!(
+            last,
+            Some(Event::Ended {
+                fatal: None,
+                outro: vec![],
+            })
+        );
+        std::fs::write(PathBuf::from(dir).join("ran"), "").unwrap();
+    }
+
+    #[test]
+    fn empty_store_session_emits_has_review_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("child.log");
+        let out = std::fs::File::create(&log).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", EMPTY_CHILD, "--ignored", "--nocapture"])
+            .env("SUBCHECK_DB", dir.path().join("subcheck.db"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("SUBCHECK_FFI_EMPTY_TEST_DIR", dir.path())
+            .stdout(Stdio::from(out.try_clone().unwrap()))
+            .stderr(Stdio::from(out))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(status.is_some_and(|s| s.success()), "{status:?}\n{said}");
+        assert!(
+            dir.path().join("ran").exists(),
+            "the child ran nothing: {said}"
+        );
     }
 }

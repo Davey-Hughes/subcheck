@@ -84,6 +84,10 @@ private slots:
             questionWords(Question(Question::kQuit{Stopping(Stopping::kScan{1, 3, 2})}));
         QCOMPARE(queued.heading,
                  "A check is on 1 of 3 episodes; 2 more queued to check again. Stop it and quit?");
+
+        const QuestionWords starting =
+            questionWords(Question(Question::kQuit{Stopping(Stopping::kScan{0, 0, 0})}));
+        QCOMPARE(starting.heading, "A check is starting. Stop it and quit?");
     }
 
     void quitApplyQuestionWords() {
@@ -189,6 +193,45 @@ private slots:
         for (const auto &[job, expected] : cases) {
             QCOMPARE(jobSummary(job), expected);
         }
+    }
+
+    void preparingScanSummaries() {
+        QCOMPARE(
+            jobSummary(Job(Job::kPreparingScan{PrepareStage(PrepareStage::kStarting{}), false})),
+            "Starting check…");
+        QCOMPARE(jobSummary(Job(
+                     Job::kPreparingScan{PrepareStage(PrepareStage::kScanningFolders{}), false})),
+                 "Scanning folders…");
+        QCOMPARE(jobSummary(Job(Job::kPreparingScan{
+                     PrepareStage(PrepareStage::kWaiting{
+                         Wait(Wait::kKeyCommand{"local: waiting for its key command"})}),
+                     false})),
+                 "local: waiting for its key command");
+        QCOMPARE(jobSummary(
+                     Job(Job::kPreparingScan{PrepareStage(PrepareStage::kWaiting{Wait(Wait::kAsking{
+                                                 "srv: asking http://h/v1 what it serves"})}),
+                                             false})),
+                 "srv: asking http://h/v1 what it serves");
+        QCOMPARE(jobSummary(Job(Job::kPreparingScan{
+                     PrepareStage(PrepareStage::kWaiting{
+                         Wait(Wait::kLoading{"loading qwen into Ollama at http://h"})}),
+                     false})),
+                 "loading qwen into Ollama at http://h");
+        QCOMPARE(jobSummary(Job(Job::kPreparingScan{PrepareStage(PrepareStage::kWaiting{Wait(
+                                                        Wait::kAsking{"srv%1: asking http://h"})}),
+                                                    false})),
+                 "srv%1: asking http://h");
+        QCOMPARE(
+            jobSummary(Job(Job::kPreparingScan{PrepareStage(PrepareStage::kStarting{}), true})),
+            "Cancelling check…");
+        QCOMPARE(jobSummary(Job(
+                     Job::kPreparingScan{PrepareStage(PrepareStage::kScanningFolders{}), true})),
+                 "Cancelling check…");
+        QCOMPARE(jobSummary(Job(Job::kPreparingScan{
+                     PrepareStage(PrepareStage::kWaiting{
+                         Wait(Wait::kLoading{"loading qwen into Ollama at http://h"})}),
+                     true})),
+                 "Cancelling check…");
     }
 
     void scanDoneAndFailedSummaries() {

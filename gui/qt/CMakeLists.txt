@@ -112,7 +112,7 @@ qt_add_qml_module(subcheck_window
             qml/ListScrollBar.qml qml/CompactRow.qml qml/Disclosure.qml qml/KeyField.qml
             qml/FindBox.qml qml/WholeMenu.qml qml/VideoPane.qml qml/ControlBar.qml
             qml/PlayGlyph.qml qml/QuestionDialog.qml qml/OpenReviewDialog.qml
-            qml/ShortcutsDialog.qml qml/LlmCostsDialog.qml
+            qml/CheckFolderDialog.qml qml/ShortcutsDialog.qml qml/LlmCostsDialog.qml
     SOURCES src/findings_model.h src/findings_model.cpp src/session_bridge.h
             src/session_bridge.cpp src/status_words.h src/status_words.cpp src/job_words.h
             src/job_words.cpp src/player_port.h
@@ -363,14 +363,17 @@ endif()
 # only place it takes that run from.
 qt_add_executable(session_bridge_job_test tests/session_bridge_job_test.cpp)
 target_compile_definitions(session_bridge_job_test PRIVATE
-    "SUBCHECK_BUILD_DIR=\"${CMAKE_BINARY_DIR}\"")
+    "SUBCHECK_BUILD_DIR=\"${CMAKE_BINARY_DIR}\""
+    "SUBCHECK_REPO_ROOT=\"${REPO_ROOT}\"")
 target_link_libraries(session_bridge_job_test PRIVATE subcheck_window Qt6::Test)
 subcheck_warnings(session_bridge_job_test)
 foreach(function IN ITEMS quittingDuringADryRunAsksFirstAndCanKeepWorkingOrStop
                           aFailureDuringADryRunStillSaysHowToFinishIt
                           aGiveUpDuringADryRunStillSaysHowToFinishIt
                           aBridgeLetGoOfDuringADryRunStillSaysHowToFinishIt
-                          cancellingADryRunSetsCancellingAndDisablesRecheck)
+                          cancellingADryRunSetsCancellingAndDisablesRecheck
+                          startScanFromEmptySessionTransitionsToReview
+                          startScanSplitsLangsAndDefaultsBlankToEng)
     set(dir "${CMAKE_BINARY_DIR}/seeded-${function}")
     add_test(NAME session_bridge_job_test.${function}
         COMMAND "${CMAKE_COMMAND}" -D "SUBCHECK=$<TARGET_FILE:subcheck>" -D "REPO_ROOT=${REPO_ROOT}"
@@ -403,11 +406,12 @@ set_tests_properties(app_starts PROPERTIES
     FIXTURES_REQUIRED seeded_run
     ENVIRONMENT "${SEEDED_ENV};${TEST_MPV_ENV};QT_QPA_PLATFORM=offscreen"
     TIMEOUT ${SUBCHECK_TEST_TIMEOUT})
-# Given no arguments, in a store with no runs: nothing to open, and the app says why.
+# Given no arguments, in a store with no runs: stays open cleanly in the empty welcome state with no
+# fatal error on stderr.
 set(dir "${CMAKE_BINARY_DIR}/nothing-to-open")
 add_test(NAME app_starts_with_nothing_to_open
     COMMAND "${CMAKE_COMMAND}" -D "APP=$<TARGET_FILE:subcheck-qt>" -D "DIR=${dir}"
-            -D "SAYS=subcheck-qt: no runs yet"
+            -D EXPECT_NO_ERROR=ON
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_starts.cmake")
 set(env "SUBCHECK_DB=${dir}/subcheck.db" "XDG_STATE_HOME=${dir}/state"
     "SUBCHECK_CONFIG=${dir}/config.toml" ${TEST_MPV_ENV} QT_QPA_PLATFORM=offscreen)

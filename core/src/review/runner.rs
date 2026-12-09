@@ -18,7 +18,10 @@ use super::checks::{self, Checks, LineBreakOf, SLOW_AFTER, Stat, ViewOf};
 use super::jobs;
 use super::model;
 use super::progress;
-use super::update::{FRESH_LINE_BREAK, Input, Job, LineBreakReadError, Switch, Task, WriteFor};
+use super::update::{
+    FRESH_LINE_BREAK, Input, Job, LineBreakReadError, ScanPrepared, ScanRequest, Switch, Task,
+    WriteFor,
+};
 use crate::apply;
 use crate::llm::Via;
 use crate::scan;
@@ -220,6 +223,9 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                 dry_run,
                 karaoke,
             } => start_apply(store, state, tx, active_cancel, run, dry_run, karaoke),
+            Task::StartScan(req) => {
+                return start_scan(store, tx, settings.as_deref(), active_cancel, req);
+            }
             Task::CancelJob => {
                 if let Some(flag) = active_cancel {
                     flag.store(true, Ordering::Release);
@@ -377,6 +383,38 @@ fn start_apply<T: From<Input> + Send + 'static>(
         *active_cancel = Some(cancel);
     }
     Input::ApplyStarted(started)
+}
+
+/// Start a fresh background scan on a dedicated store connection and record its cancel flag.
+fn start_scan<T: From<Input> + Send + 'static>(
+    store: &Store,
+    tx: &Sender<T>,
+    settings: Option<&Path>,
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+    request: ScanRequest,
+) -> Option<Input> {
+    *active_cancel = None;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = store
+        .reopen()
+        .map_err(|e| e.to_string())
+        .and_then(|scan_store| {
+            jobs::start_scan_until(
+                request,
+                settings.map(Path::to_path_buf),
+                scan_store,
+                tx.clone(),
+                Arc::clone(&cancel),
+            )
+            .map_err(|e| e.to_string())
+        });
+    match started {
+        Ok(()) => {
+            *active_cancel = Some(cancel);
+            None
+        }
+        Err(error) => Some(Input::ScanPrepared(ScanPrepared::Failed(error))),
+    }
 }
 
 /// The options to check run `run`'s files again with: its backend and languages, and that

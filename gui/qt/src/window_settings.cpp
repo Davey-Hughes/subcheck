@@ -7,6 +7,7 @@
 #include <QFontInfo>
 #include <QFontMetricsF>
 #include <QGuiApplication>
+#include <QJSEngine>
 #include <QList>
 #include <QPoint>
 #include <QPointer>
@@ -14,6 +15,7 @@
 #include <QRect>
 #include <QRegion>
 #include <QScreen>
+#include <QStandardPaths>
 #include <QVariantMap>
 
 #include <algorithm>
@@ -38,6 +40,7 @@ const QString defaultLayout = QStringLiteral("list");
 const QString videoSizeKey = QStringLiteral("video/size");
 const QString videoPlaceKey = QStringLiteral("video/place");
 const QString videoFollowsKey = QStringLiteral("video/follows");
+const QString lastScanDirKey = QStringLiteral("scan/lastDir");
 const QString rowStyleKey = QStringLiteral("rows/style");
 const QString defaultRowStyle = QStringLiteral("twoLines");
 const QSize defaultSize(1280, 800);
@@ -263,8 +266,19 @@ void WindowSettings::showVideo(QQuickWindow *video, QQuickWindow *main) {
 }
 
 void WindowSettings::prepareVideo(QQuickWindow *video) {
-    if (video && !placed) {
-        video->create();
+    if (video) {
+        // Detaching video from WindowContainer clears its QObject parent, which would otherwise
+        // let QML's GC delete it while detached; keep C++ ownership and tie teardown to its owner
+        // using video itself as context so main.cpp's disconnect on settings does not drop it.
+        if (QJSEngine::objectOwnership(video) != QJSEngine::CppOwnership) {
+            QJSEngine::setObjectOwnership(video, QJSEngine::CppOwnership);
+            if (QObject *owner = video->QObject::parent()) {
+                connect(owner, &QObject::destroyed, video, [video] { delete video; });
+            }
+        }
+        if (!placed) {
+            video->create();
+        }
     }
 }
 
@@ -463,4 +477,26 @@ void WindowSettings::setVideoFollows(bool on) {
     }
     store->setValue(videoFollowsKey, on);
     emit videoFollowsChanged();
+}
+
+QString WindowSettings::lastScanDir() const { return store->value(lastScanDirKey).toString(); }
+
+void WindowSettings::setLastScanDir(const QString &dir) {
+    if (dir == lastScanDir()) {
+        return;
+    }
+    if (dir.isEmpty()) {
+        store->remove(lastScanDirKey);
+    } else {
+        store->setValue(lastScanDirKey, dir);
+    }
+    emit lastScanDirChanged();
+}
+
+QUrl WindowSettings::lastScanFolderUrl() const {
+    const QString dir = lastScanDir();
+    if (!dir.isEmpty() && QDir::isAbsolutePath(dir) && QDir(dir).exists()) {
+        return QUrl::fromLocalFile(dir);
+    }
+    return QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
 }

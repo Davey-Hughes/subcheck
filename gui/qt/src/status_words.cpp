@@ -92,6 +92,9 @@ QString failed(const Failure &what, const std::string &error) {
             [&](const Failure::kRecheck &) {
                 return QStringLiteral("Could not check again: %1").arg(e);
             },
+            [&](const Failure::kScan &) {
+                return QStringLiteral("Could not start check: %1").arg(e);
+            },
             [&](const Failure::kMpv &) { return QStringLiteral("The video refused: %1").arg(e); },
             [&](const Failure::kPlayer &) { return QStringLiteral("The video failed: %1").arg(e); },
         },
@@ -163,6 +166,17 @@ QString statusWords(const Status &status) {
                     .arg(text(n.label));
             },
             [](const Status::kOpeningView &) { return QStringLiteral("Opening the view…"); },
+            [](const Status::kScanNothing &n) {
+                if (n.files == 0) {
+                    return QStringLiteral("No MKV files found.");
+                }
+                const uint64_t count = n.cached > 0 ? n.cached : n.files;
+                if (count == 1) {
+                    return QStringLiteral("All 1 file is already checked.");
+                }
+                return QStringLiteral("All %1 files are already checked.").arg(count);
+            },
+            [](const Status::kScanCancelled &) { return QStringLiteral("Check cancelled."); },
             [](const Status::kOpening &o) {
                 const QString words =
                     QStringLiteral("Opening %1 at %2").arg(text(o.label), exactClock(o.at_ms));

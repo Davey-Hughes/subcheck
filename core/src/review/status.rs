@@ -55,6 +55,10 @@ pub enum Status {
     /// A view switch (`SwitchView`, `OpenView`, `OpenFolder`) is reading the view it opens. The
     /// view shown stays, and works, until it comes.
     OpeningView,
+    /// `StartScan` found nothing to check (`files == 0`, or all `cached` files are already checked).
+    ScanNothing { files: usize, cached: usize },
+    /// `StartScan` was cancelled before a scan started.
+    ScanCancelled,
     /// `Play` asks the player to open file `label` at `at_ms`. With `play`, the video lands
     /// playing, for a Space pressed while the open waited ([`Review::held`]); a later Space goes
     /// to the player, which toggles the video as it lands, and the line stops saying so.
@@ -160,6 +164,8 @@ pub enum Failure {
     ReadBack { label: String },
     /// Checking a file again: finding its run, or starting the scan.
     Recheck,
+    /// Preparing or starting a new scan (`Action::StartScan`).
+    Scan,
     /// A request mpv refused.
     Mpv,
     /// Starting mpv, or reaching it.

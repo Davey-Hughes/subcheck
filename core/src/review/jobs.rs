@@ -9,15 +9,18 @@ use std::any::Any;
 use std::ffi::OsStr;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
-use super::update::Input;
+use super::progress::{self, PrepareStage};
+use super::update::{Input, Job, ScanPrepared, ScanRequest};
 use crate::apply::{self, ApplyEnd, Mode};
-use crate::scan::{self, ExecuteEnd, Options, Plan};
-use crate::store::{Run, Store};
+use crate::llm::{self, Backend};
+use crate::scan::{self, ExecuteEnd, Options, Plan, PlanEnd, Planned};
+use crate::settings::Settings;
+use crate::store::{Run, Selector, Store};
 
 /// How a review job (scan, recheck, or apply) ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +143,303 @@ fn check<T: From<Input> + Send + 'static>(
     Ok(())
 }
 
+/// Resolve LLM settings, ready the backend, plan a fresh scan (`plan_until`), size it if needed,
+/// switch into its folder view (`ScanPrepared`), and execute `execute_until` on a worker thread.
+pub fn start_scan_until<T: From<Input> + Send + 'static>(
+    request: ScanRequest,
+    settings_path: Option<PathBuf>,
+    mut store: Store,
+    tx: Sender<T>,
+    cancel: Arc<AtomicBool>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("scan".into())
+        .spawn(move || {
+            let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                run_start_scan(&request, settings_path.as_deref(), &mut store, &tx, &cancel);
+            }));
+            if let Err(panic) = ran {
+                let _ = tx.send(
+                    Input::Fatal(format!("the scan panicked: {}", panic_text(panic.as_ref())))
+                        .into(),
+                );
+            }
+        })?;
+    Ok(())
+}
+
+fn resolve_scan_backend(
+    llm: Option<&str>,
+    settings_path: Option<&Path>,
+) -> Result<Backend, String> {
+    let explicit = llm.map(str::trim).filter(|s| !s.is_empty());
+    // Built-in presets (`claude`, `gpt`, `ollama:<model>`) do not depend on `config.toml`, so they
+    // still run when the user's config file has syntax or default-entry errors.
+    if let Some(name) = explicit
+        && let Ok(preset) = Backend::preset(name)
+    {
+        return Ok(preset);
+    }
+    let settings = match settings_path {
+        Some(path) => Settings::read(path)?,
+        None => Settings::load()?,
+    };
+    match explicit {
+        Some(name) => Backend::named(name, &settings),
+        None => match settings.default.as_deref() {
+            Some(name) => Backend::named(name, &settings).map_err(|_| {
+                format!(
+                    "{}: default {name:?} names no LLM: use claude, gpt, ollama:<model>, \
+                     or an entry in the file",
+                    settings.path.display()
+                )
+            }),
+            None => Backend::preset("claude"),
+        },
+    }
+}
+
+struct PreparedScan {
+    plan: Plan,
+    opts: Options,
+    warnings: Vec<String>,
+}
+
+fn prepare_scan<T: From<Input> + Send + 'static>(
+    request: &ScanRequest,
+    settings_path: Option<&Path>,
+    store: &mut Store,
+    tx: &Sender<T>,
+    cancel: &AtomicBool,
+) -> Option<PreparedScan> {
+    let send = |input: Input| {
+        let _ = tx.send(input.into());
+    };
+    let backend = match resolve_scan_backend(request.llm.as_deref(), settings_path) {
+        Ok(backend) => backend,
+        Err(error) => {
+            send(Input::ScanPrepared(ScanPrepared::Failed(error)));
+            return None;
+        }
+    };
+    let langs = scan::normalize_langs(&request.langs);
+    if cancel.load(Ordering::Acquire) {
+        send(Input::ScanPrepared(ScanPrepared::Cancelled));
+        return None;
+    }
+    let waits = |wait: Option<llm::Wait>| {
+        if let Some(wait) = wait {
+            send(Input::ScanPreparing(PrepareStage::Waiting(wait)));
+        }
+    };
+    let (backend, ready_warnings) = match backend.ready(&waits) {
+        Ok(res) => res,
+        Err(error) => {
+            if cancel.load(Ordering::Acquire) {
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
+            } else {
+                send(Input::ScanPrepared(ScanPrepared::Failed(error)));
+            }
+            return None;
+        }
+    };
+    let mut warnings: Vec<String> = ready_warnings
+        .into_iter()
+        .map(|w| format!("warning: {w}"))
+        .collect();
+    if cancel.load(Ordering::Acquire) {
+        send(Input::ScanPrepared(ScanPrepared::Cancelled));
+        return None;
+    }
+    send(Input::ScanPreparing(PrepareStage::ScanningFolders));
+    let opts = Options {
+        chunk_lines: None,
+        jobs: backend.jobs,
+        backend,
+        langs,
+        force: request.force,
+        verbose: false,
+        into: None,
+    };
+    let mut warn_buf = Vec::new();
+    let planned = scan::plan_until(&request.paths, &opts, store, &mut warn_buf, cancel);
+    warnings.extend(
+        String::from_utf8_lossy(&warn_buf)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string),
+    );
+    finish_planned(planned, opts, warnings, store, tx, cancel)
+}
+
+fn finish_planned<T: From<Input> + Send + 'static>(
+    planned: anyhow::Result<PlanEnd>,
+    opts: Options,
+    warnings: Vec<String>,
+    store: &mut Store,
+    tx: &Sender<T>,
+    cancel: &AtomicBool,
+) -> Option<PreparedScan> {
+    let send = |input: Input| {
+        let _ = tx.send(input.into());
+    };
+    let planned = match planned {
+        Ok(planned) => planned,
+        Err(error) => {
+            if cancel.load(Ordering::Acquire) {
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
+            } else {
+                send(Input::ScanPrepared(ScanPrepared::Failed(format!(
+                    "{error:#}"
+                ))));
+            }
+            return None;
+        }
+    };
+    let plan = match planned {
+        PlanEnd::Cancelled => {
+            send(Input::ScanPrepared(ScanPrepared::Cancelled));
+            return None;
+        }
+        PlanEnd::Planned(Planned::Nothing(summary)) => {
+            if cancel.load(Ordering::Acquire) {
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
+                return None;
+            }
+            let view = if summary.files > 0 {
+                store.view(&Selector::Paths(summary.paths)).ok()
+            } else {
+                None
+            };
+            if cancel.load(Ordering::Acquire) {
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
+                return None;
+            }
+            send(Input::ScanPrepared(ScanPrepared::Nothing {
+                files: summary.files,
+                cached: summary.cached,
+                view,
+                warnings,
+            }));
+            return None;
+        }
+        PlanEnd::Planned(Planned::Scan(plan)) => plan,
+    };
+    Some(PreparedScan {
+        plan,
+        opts,
+        warnings,
+    })
+}
+
+fn size_scan<T: From<Input> + Send + 'static>(
+    mut prepared: PreparedScan,
+    store: &mut Store,
+    tx: &Sender<T>,
+    cancel: &AtomicBool,
+) -> Option<PreparedScan> {
+    let send = |input: Input| {
+        let _ = tx.send(input.into());
+    };
+    let scan_id = prepared.plan.scan().id;
+    if prepared.plan.needs_llm() {
+        if cancel.load(Ordering::Acquire) {
+            let _ = store.delete_empty_scan(scan_id);
+            send(Input::ScanPrepared(ScanPrepared::Cancelled));
+            return None;
+        }
+        let waits = |wait: Option<llm::Wait>| {
+            if let Some(wait) = wait {
+                send(Input::ScanPreparing(PrepareStage::Waiting(wait)));
+            }
+        };
+        prepared.opts.backend = match prepared.opts.backend.sized(&waits) {
+            Ok(backend) => backend,
+            Err(error) => {
+                let _ = store.delete_empty_scan(scan_id);
+                if cancel.load(Ordering::Acquire) {
+                    send(Input::ScanPrepared(ScanPrepared::Cancelled));
+                } else {
+                    send(Input::ScanPrepared(ScanPrepared::Failed(error)));
+                }
+                return None;
+            }
+        };
+        if let Some(w) = prepared.opts.size_warning() {
+            prepared.warnings.push(format!("warning: {w}"));
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        let _ = store.delete_empty_scan(scan_id);
+        send(Input::ScanPrepared(ScanPrepared::Cancelled));
+        return None;
+    }
+    Some(prepared)
+}
+
+fn run_start_scan<T: From<Input> + Send + 'static>(
+    request: &ScanRequest,
+    settings_path: Option<&Path>,
+    store: &mut Store,
+    tx: &Sender<T>,
+    cancel: &AtomicBool,
+) {
+    let Some(prepared) = prepare_scan(request, settings_path, store, tx, cancel)
+        .and_then(|p| size_scan(p, store, tx, cancel))
+    else {
+        return;
+    };
+    let PreparedScan {
+        plan,
+        opts,
+        warnings,
+    } = prepared;
+    let send = |input: Input| {
+        let _ = tx.send(input.into());
+    };
+    let scan_id = plan.scan().id;
+    let scan_name = plan.scan().name.clone();
+    let opening_run = match store.opening_folders_view(plan.scan()) {
+        Ok(run) => run,
+        Err(error) => {
+            let _ = store.delete_empty_scan(scan_id);
+            send(Input::ScanPrepared(ScanPrepared::Failed(format!(
+                "{error:#}"
+            ))));
+            return;
+        }
+    };
+    let job = Job {
+        run: scan_name.clone(),
+        resume: progress::resume_command(&scan_name, &request.paths),
+    };
+    send(Input::ScanPrepared(ScanPrepared::Scan {
+        run: opening_run,
+        job,
+        warnings,
+    }));
+    let report = |event: scan::Event| {
+        send(Input::Scan(event));
+    };
+    let ended = match scan::execute_until(plan, &opts, store, &mut io::sink(), &report, cancel) {
+        Ok(ExecuteEnd::Done(s)) => {
+            if s.checked == 0 {
+                let _ = store.delete_empty_scan(scan_id);
+            }
+            JobEnd::Done(s)
+        }
+        Ok(ExecuteEnd::Cancelled(s)) => {
+            let _ = store.delete_empty_scan(scan_id);
+            JobEnd::Cancelled(s)
+        }
+        Err(e) => {
+            let _ = store.delete_empty_scan(scan_id);
+            JobEnd::Failed(format!("{e:#}"))
+        }
+    };
+    send(Input::ScanEnded(ended));
+}
+
 /// Apply `run`'s accepted fixes on a thread of their own (with `dry_run`, say what would change
 /// and write nothing), as a bare `subcheck apply` does: the original kept as `.orig`, the quick
 /// check. Saving through `store`, a connection of its own; the fixed tracks written under `state`
@@ -223,4 +523,122 @@ pub fn panic_text(panic: &(dyn Any + Send)) -> String {
         .map(|s| (*s).to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "no message".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn test_opts() -> Options {
+        Options {
+            chunk_lines: None,
+            jobs: 1,
+            backend: Backend::preset("claude").unwrap(),
+            langs: vec!["eng".into()],
+            force: false,
+            verbose: false,
+            into: None,
+        }
+    }
+
+    #[test]
+    fn finish_planned_honors_cancel_on_err_and_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+
+        // Err while cancelled -> ScanPrepared::Cancelled (not Failed).
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = AtomicBool::new(true);
+        assert!(
+            finish_planned(
+                Err(anyhow::anyhow!("boom")),
+                test_opts(),
+                vec![],
+                &mut store,
+                &tx,
+                &cancel,
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::ScanPrepared(ScanPrepared::Cancelled)
+        ));
+
+        // Err while not cancelled -> ScanPrepared::Failed.
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            finish_planned(
+                Err(anyhow::anyhow!("boom")),
+                test_opts(),
+                vec![],
+                &mut store,
+                &tx,
+                &cancel,
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::ScanPrepared(ScanPrepared::Failed(msg)) if msg == "boom"
+        ));
+
+        // Planned::Nothing while cancelled -> ScanPrepared::Cancelled (does not switch view).
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = AtomicBool::new(true);
+        let summary = scan::Summary {
+            files: 2,
+            cached: 2,
+            paths: vec![dir.path().to_path_buf()],
+            ..scan::Summary::default()
+        };
+        assert!(
+            finish_planned(
+                Ok(PlanEnd::Planned(Planned::Nothing(summary))),
+                test_opts(),
+                vec![],
+                &mut store,
+                &tx,
+                &cancel,
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::ScanPrepared(ScanPrepared::Cancelled)
+        ));
+
+        // Planned::Nothing while not cancelled -> ScanPrepared::Nothing.
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = AtomicBool::new(false);
+        let summary = scan::Summary {
+            files: 2,
+            cached: 1,
+            paths: vec![dir.path().to_path_buf()],
+            ..scan::Summary::default()
+        };
+        assert!(
+            finish_planned(
+                Ok(PlanEnd::Planned(Planned::Nothing(summary))),
+                test_opts(),
+                vec!["warning: note".into()],
+                &mut store,
+                &tx,
+                &cancel,
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::ScanPrepared(ScanPrepared::Nothing {
+                files: 2,
+                cached: 1,
+                warnings,
+                ..
+            }) if warnings == ["warning: note"]
+        ));
+    }
 }

@@ -33,6 +33,78 @@ use crate::timing::{self, record, shared};
 /// The subtitle languages a scan checks unless told otherwise.
 pub const DEFAULT_LANG: &str = "eng";
 
+/// Subtitle languages normalized for scan options: trimmed, empty entries dropped, defaulting to
+/// [`DEFAULT_LANG`].
+pub fn normalize_langs(langs: &[String]) -> Vec<String> {
+    let normalized: Vec<String> = langs
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if normalized.is_empty() {
+        vec![DEFAULT_LANG.to_string()]
+    } else {
+        normalized
+    }
+}
+
+/// Available LLM backends and any configuration problem read from `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanConfig {
+    pub entries: Vec<String>,
+    pub default_llm: String,
+    pub presets: Vec<String>,
+    pub config_error: Option<String>,
+}
+
+/// Read [`ScanConfig`] from `settings_path`, or from the process's default config path when `None`.
+/// Falls back to `"claude"` with `config_error` populated if the file or its `default` is invalid.
+pub fn load_config(settings_path: Option<&Path>) -> ScanConfig {
+    let presets = vec!["claude".to_string(), "gpt".to_string()];
+    let settings = match settings_path {
+        Some(path) => Settings::read(path),
+        None => Settings::load(),
+    };
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(err) => {
+            return ScanConfig {
+                entries: Vec::new(),
+                default_llm: "claude".to_string(),
+                presets,
+                config_error: Some(err),
+            };
+        }
+    };
+    let entries = settings.entries.keys().cloned().collect();
+    let (default_llm, config_error) = match settings.default.as_deref() {
+        Some(name) => match Backend::named(name, &settings) {
+            Ok(_) => (name.to_string(), None),
+            Err(_) => (
+                "claude".to_string(),
+                Some(format!(
+                    "{}: default {name:?} names no LLM: use claude, gpt, ollama:<model>, \
+                     or an entry in the file",
+                    settings.path.display()
+                )),
+            ),
+        },
+        None => ("claude".to_string(), None),
+    };
+    ScanConfig {
+        entries,
+        default_llm,
+        presets,
+        config_error,
+    }
+}
+
+/// Read [`ScanConfig`] from the process's default config path.
+pub fn config() -> ScanConfig {
+    load_config(None)
+}
+
 pub struct Options {
     pub backend: Backend,
     /// `--chunk-lines`: the lines in a chunk, at most as many as fit the context the server
@@ -126,6 +198,13 @@ pub enum Event {
     Waiting(Option<llm::Wait>),
 }
 
+/// How [`plan_until`] ended: planning finished with [`Planned`], or cancellation stopped it early.
+#[allow(clippy::large_enum_variant)] // returned once per scan plan; boxing adds indirection for callers
+pub enum PlanEnd {
+    Planned(Planned),
+    Cancelled,
+}
+
 /// What [`plan`] found.
 pub enum Planned {
     /// Nothing to check; the summary says why (no files, every one unchanged since an earlier
@@ -162,12 +241,26 @@ impl Plan {
 /// Also returns a warning for each directory or entry that could not be read: it is skipped, so
 /// one locked directory cannot stop a scan of a whole share.
 pub fn mkv_files(paths: &[PathBuf]) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
+    Ok(mkv_files_until(paths, &AtomicBool::new(false))?.expect("uncancelled"))
+}
+
+/// `paths` expanded to MKV files as [`mkv_files`] does, returning `Ok(None)` when `cancel`
+/// becomes `true`.
+pub fn mkv_files_until(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> io::Result<Option<(Vec<PathBuf>, Vec<String>)>> {
     let mut out = Vec::new();
     let mut warnings = Vec::new();
     for p in paths {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let p = crate::store::absolute(p)?;
         if p.is_dir() {
-            walk(&p, &mut out, &mut warnings);
+            if !walk(&p, &mut out, &mut warnings, cancel) {
+                return Ok(None);
+            }
         } else if p.is_file() {
             out.push(p);
         } else {
@@ -177,20 +270,34 @@ pub fn mkv_files(paths: &[PathBuf]) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
             ));
         }
     }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     out.sort();
     out.dedup();
-    Ok((out, warnings))
+    Ok(Some((out, warnings)))
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut Vec<String>) {
+fn walk(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+    cancel: &AtomicBool,
+) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             warnings.push(format!("{}: skipped: {e}", dir.display()));
-            return;
+            return true;
         }
     };
     for entry in entries {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -203,7 +310,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut Vec<String>) {
         }
         let path = entry.path();
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => walk(&path, out, warnings),
+            Ok(kind) if kind.is_dir() => {
+                if !walk(&path, out, warnings, cancel) {
+                    return false;
+                }
+            }
             Ok(_) => {
                 if path
                     .extension()
@@ -215,6 +326,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut Vec<String>) {
             Err(e) => warnings.push(format!("{}: skipped: {e}", path.display())),
         }
     }
+    true
 }
 
 /// Whether a track is in one of `langs`. Matroska's rule: LanguageBCP47, when present, overrides
@@ -467,11 +579,19 @@ fn needs_llm(todo: &[Todo]) -> bool {
 /// Each file with the checks it needs, and how many files need none: each file's current check
 /// of each kind is fresh ([`Store::is_fresh`]), the LLM's made with the same backend, languages
 /// and prompt, the timing check's with the same languages and rules. `--force` needs them all.
-fn to_check(all: &[PathBuf], opts: &Options, store: &Store) -> anyhow::Result<(Vec<Todo>, usize)> {
+fn to_check(
+    all: &[PathBuf],
+    opts: &Options,
+    store: &Store,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<(Vec<Todo>, usize)>> {
     let withs = [Check::Llm, Check::Timing].map(|c| (c, checked_with(opts, c)));
     let mut cached = 0;
     let mut todo = Vec::new();
     for path in all {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let key = path.to_string_lossy();
         let stamp = file_stamp(path).ok().filter(|_| !opts.force);
         let mut needed = Vec::new();
@@ -490,7 +610,7 @@ fn to_check(all: &[PathBuf], opts: &Options, store: &Store) -> anyhow::Result<(V
             todo.push((path.clone(), needed));
         }
     }
-    Ok((todo, cached))
+    Ok(Some((todo, cached)))
 }
 
 fn checked_with(opts: &Options, check: Check) -> CheckedWith {
@@ -514,7 +634,7 @@ pub fn dry_run(
         writeln!(log, "warning: {w}")?;
     }
     let total = all.len();
-    let (todo, _) = to_check(&all, opts, store)?;
+    let (todo, _) = to_check(&all, opts, store, &AtomicBool::new(false))?.expect("uncancelled");
     let todo: Vec<PathBuf> = todo
         .into_iter()
         .filter(|(_, checks)| checks.contains(&Check::Llm))
@@ -879,20 +999,32 @@ struct Start {
     scan: ScanRow,
 }
 
-/// A new run for the files that need a check, naming every file found; `None` when none needs
-/// one.
+enum PlanStart {
+    Nothing,
+    Scan(Start),
+    Cancelled,
+}
+
+/// A new run for the files that need a check, naming every file found; `Nothing` when none needs
+/// one, or `Cancelled` if `cancel` is set before creating the scan row.
 fn start_new(
     all: &[PathBuf],
     opts: &Options,
     store: &mut Store,
     summary: &mut Summary,
-) -> anyhow::Result<Option<Start>> {
-    let (todo, cached) = to_check(all, opts, store)?;
+    cancel: &AtomicBool,
+) -> anyhow::Result<PlanStart> {
+    let Some((todo, cached)) = to_check(all, opts, store, cancel)? else {
+        return Ok(PlanStart::Cancelled);
+    };
     summary.cached = cached;
     // No run for a scan with nothing to check: an empty run would become the newest and hide the
     // last real one from a plain `subcheck list`.
     if todo.is_empty() {
-        return Ok(None);
+        return Ok(PlanStart::Nothing);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(PlanStart::Cancelled);
     }
     let header = RunHeader {
         started: Timestamp::now(),
@@ -903,23 +1035,30 @@ fn start_new(
         langs: opts.langs.clone(),
     };
     let scan = store.begin_scan(&header, all)?;
-    Ok(Some(Start { todo, scan }))
+    Ok(PlanStart::Scan(Start { todo, scan }))
 }
 
 /// Adding to the run `name` (`--run`): every file found joins it, and the checks they need are
-/// made under it; `None` when none needs one.
+/// made under it; `Nothing` when none needs one, or `Cancelled` if `cancel` is set before
+/// mutating `scan_files`.
 fn start_adding(
     name: &str,
     all: &[PathBuf],
     opts: &Options,
     store: &mut Store,
     summary: &mut Summary,
-) -> anyhow::Result<Option<Start>> {
+    cancel: &AtomicBool,
+) -> anyhow::Result<PlanStart> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(PlanStart::Cancelled);
+    }
     let scan = store
         .scan_named(name)?
         .ok_or_else(|| anyhow::anyhow!("no run named {name}"))?;
     summary.run.clone_from(&scan.name);
-    let (todo, cached) = to_check(all, opts, store)?;
+    let Some((todo, cached)) = to_check(all, opts, store, cancel)? else {
+        return Ok(PlanStart::Cancelled);
+    };
     summary.cached = cached;
     if needs_llm(&todo) {
         let prompt = scan.header.prompt_version;
@@ -938,11 +1077,14 @@ fn start_adding(
             );
         }
     }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(PlanStart::Cancelled);
+    }
     store.add_files(scan.id, all)?;
     if todo.is_empty() {
-        return Ok(None);
+        return Ok(PlanStart::Nothing);
     }
-    Ok(Some(Start { todo, scan }))
+    Ok(PlanStart::Scan(Start { todo, scan }))
 }
 
 /// The files under `paths` and what each needs, and the run they go under: a new one, or with
@@ -954,7 +1096,27 @@ pub fn plan(
     store: &mut Store,
     log: &mut dyn Write,
 ) -> anyhow::Result<Planned> {
-    let (all, warnings) = mkv_files(paths)?;
+    match plan_until(paths, opts, store, log, &AtomicBool::new(false))? {
+        PlanEnd::Planned(planned) => Ok(planned),
+        PlanEnd::Cancelled => unreachable!("uncancelled plan_until cannot cancel"),
+    }
+}
+
+/// Plan a scan as [`plan`] does, stopping before creating or mutating any scan row if `cancel`
+/// becomes `true`.
+pub fn plan_until(
+    paths: &[PathBuf],
+    opts: &Options,
+    store: &mut Store,
+    log: &mut dyn Write,
+    cancel: &AtomicBool,
+) -> anyhow::Result<PlanEnd> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(PlanEnd::Cancelled);
+    }
+    let Some((all, warnings)) = mkv_files_until(paths, cancel)? else {
+        return Ok(PlanEnd::Cancelled);
+    };
     for w in &warnings {
         writeln!(log, "warning: {w}")?;
     }
@@ -967,14 +1129,15 @@ pub fn plan(
         ..Summary::default()
     };
     let start = match &opts.into {
-        None => start_new(&all, opts, store, &mut summary)?,
-        Some(name) => start_adding(name, &all, opts, store, &mut summary)?,
+        None => start_new(&all, opts, store, &mut summary, cancel)?,
+        Some(name) => start_adding(name, &all, opts, store, &mut summary, cancel)?,
     };
     Ok(match start {
-        None => Planned::Nothing(summary),
-        Some(start) => {
+        PlanStart::Cancelled => PlanEnd::Cancelled,
+        PlanStart::Nothing => PlanEnd::Planned(Planned::Nothing(summary)),
+        PlanStart::Scan(start) => {
             summary.run.clone_from(&start.scan.name);
-            Planned::Scan(Plan { start, summary })
+            PlanEnd::Planned(Planned::Scan(Plan { start, summary }))
         }
     })
 }
@@ -2996,5 +3159,87 @@ mod tests {
             store.file_view(&file.to_string_lossy()).unwrap().files,
             [] as [FileRecord; 0]
         );
+    }
+
+    #[test]
+    fn load_config_reads_entries_default_and_reports_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let presets = vec!["claude".to_string(), "gpt".to_string()];
+
+        let missing = load_config(Some(&dir.path().join("missing.toml")));
+        assert_eq!(
+            missing,
+            ScanConfig {
+                entries: vec![],
+                default_llm: "claude".into(),
+                presets: presets.clone(),
+                config_error: None,
+            }
+        );
+
+        let valid_path = dir.path().join("valid.toml");
+        std::fs::write(
+            &valid_path,
+            "default = \"local\"\n\n[llm.local]\ncommand = \"echo local\"\n\n[llm.alpha]\ncommand = \"echo alpha\"\n",
+        )
+        .unwrap();
+        let valid = load_config(Some(&valid_path));
+        assert_eq!(
+            valid,
+            ScanConfig {
+                entries: vec!["alpha".into(), "local".into()],
+                default_llm: "local".into(),
+                presets: presets.clone(),
+                config_error: None,
+            }
+        );
+
+        let bad_default_path = dir.path().join("bad-default.toml");
+        std::fs::write(&bad_default_path, "default = \"ghost\"\n").unwrap();
+        let bad_default = load_config(Some(&bad_default_path));
+        assert_eq!(bad_default.entries, Vec::<String>::new());
+        assert_eq!(bad_default.default_llm, "claude");
+        assert_eq!(bad_default.presets, presets);
+        assert!(
+            bad_default
+                .config_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("ghost")),
+            "{:?}",
+            bad_default.config_error
+        );
+
+        let invalid_path = dir.path().join("invalid.toml");
+        std::fs::write(&invalid_path, "not = [valid toml").unwrap();
+        let invalid = load_config(Some(&invalid_path));
+        assert_eq!(invalid.entries, Vec::<String>::new());
+        assert_eq!(invalid.default_llm, "claude");
+        assert_eq!(invalid.presets, presets);
+        assert!(invalid.config_error.is_some());
+    }
+
+    #[test]
+    fn normalize_langs_trims_drops_empty_and_defaults_to_eng() {
+        assert_eq!(normalize_langs(&[]), vec!["eng"]);
+        assert_eq!(normalize_langs(&["  ".into(), String::new()]), vec!["eng"]);
+        assert_eq!(
+            normalize_langs(&[" eng ".into(), String::new(), "und".into()]),
+            vec!["eng", "und"]
+        );
+    }
+
+    #[test]
+    fn plan_until_returns_cancelled_without_creating_scan_row() {
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let (_media, file) = copied("typos.mkv");
+        let folder = file.parent().unwrap().to_path_buf();
+
+        let server = FakeServer::llm(&["m"]);
+        let opts = through(&server, "", 1, None);
+        let cancel = AtomicBool::new(true);
+        let ended = plan_until(&[folder], &opts, &mut store, &mut io::sink(), &cancel).unwrap();
+        assert!(matches!(ended, PlanEnd::Cancelled));
+        assert!(store.newest_scan().unwrap().is_none());
     }
 }

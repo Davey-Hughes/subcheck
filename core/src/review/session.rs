@@ -91,6 +91,9 @@ impl<T> Default for Splice<T> {
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)] // each says a thing of its own that a UI shows
 pub struct Summary {
+    /// Whether a review view is open (`Review::has_review`); `false` on an empty-store launch
+    /// before any scan or view has opened.
+    pub has_review: bool,
     /// What the view is called ([`crate::store::Run::shown_name`]).
     pub title: String,
     /// An index into the rows the UI holds; `None` when it holds none.
@@ -373,6 +376,7 @@ fn summary(
 ) -> Summary {
     let (pending, accepted, rejected) = m.counts();
     Summary {
+        has_review: m.has_review,
         title: m.run.shown_name(),
         selected: (m.selected < rows).then_some(m.selected),
         status: m.status.clone(),
@@ -657,8 +661,24 @@ fn opened(
     selector: &[String],
     karaoke: bool,
 ) -> anyhow::Result<Opened> {
-    let run = store.view(&Selector::parse(selector)?)?;
-    let mut review = Review::new(run, HashMap::new());
+    let mut review = match Selector::parse(selector)? {
+        Selector::NewestFolders => {
+            // Bare launch opens the newest scan that actually recorded checks, skipping any
+            // legacy 0-check scan rows, and stays open on an empty model when none exist.
+            let mut found = None;
+            for scan in store.scans_newest_first()? {
+                if store.scan_has_checks(scan.id)? {
+                    found = Some(store.folders_view(&scan)?);
+                    break;
+                }
+            }
+            match found {
+                Some(run) => Review::new(run, HashMap::new()),
+                None => Review::empty(),
+            }
+        }
+        other => Review::new(store.view(&other)?, HashMap::new()),
+    };
     review.karaoke = karaoke;
     Ok(Opened {
         store,
@@ -947,7 +967,7 @@ fn may_run(effect: &Effect, shared: &Mutex<Shared>) -> bool {
     }
     if matches!(
         effect,
-        Effect::Task(Task::StartApply { .. } | Task::Recheck { .. })
+        Effect::Task(Task::StartApply { .. } | Task::Recheck { .. } | Task::StartScan(_))
     ) {
         shared.job = true;
     }
@@ -955,12 +975,13 @@ fn may_run(effect: &Effect, shared: &Mutex<Shared>) -> bool {
 }
 
 /// Whether the show folders are read again after `input`: a decision written, whose finding a
-/// folder's count holds; a check or an apply ended, or another view taken, after which what
-/// another process recorded since shows too.
+/// folder's count holds; a prepared scan opening or cleaning up; a check or an apply ended, or
+/// another view taken, after which what another process recorded since shows too.
 fn moves_folders(input: &Input) -> bool {
     matches!(
         input,
         Input::Written { result: Ok(_), .. }
+            | Input::ScanPrepared(_)
             | Input::ScanEnded(_)
             | Input::ApplyEnded(_)
             | Input::Switched { result: Ok(_), .. }
@@ -1108,6 +1129,7 @@ mod tests {
         assert_eq!(
             summary,
             Summary {
+                has_review: true,
                 title: "run 2026-10-17T04-39-18".into(),
                 selected: Some(0),
                 status: None,
@@ -1340,6 +1362,7 @@ mod tests {
         let cases = [
             (written(Ok(vec![])), true),
             (written(Err("locked".into())), false),
+            (Input::ScanPrepared(update::ScanPrepared::Cancelled), true),
             (Input::ScanEnded(JobEnd::Failed("no LLM".into())), true),
             (
                 Input::ScanEnded(JobEnd::Cancelled(scan::Summary::default())),
@@ -4865,5 +4888,694 @@ mod tests {
                 .env_remove("SUBCHECK_DB")
                 .env_remove("XDG_STATE_HOME");
         });
+    }
+
+    #[test]
+    fn opening_empty_store_with_no_selector_stays_open_with_has_review_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start(move || opened(store, state, &[], false)));
+        let Some(Event::Changed {
+            rows,
+            summary,
+            files,
+            folders,
+            ..
+        }) = next(&s)
+        else {
+            panic!("expected initial Event::Changed");
+        };
+        assert!(!summary.has_review);
+        assert_eq!(rows.unwrap().inserted, []);
+        assert_eq!(files.unwrap().inserted, []);
+        assert_eq!(folders.unwrap(), []);
+        s.send(Action::Quit);
+        let events = to_the_end(&s);
+        assert_eq!(end_of(&events), (None, &[][..]));
+        assert_eq!(next(&s), None);
+    }
+
+    #[test]
+    fn opening_with_no_selector_skips_legacy_zero_check_scan_row() {
+        // DB with scan1 (has 1 checked file + finding) and newer scan2 (begin_scan only, 0 checks).
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let file1 = dir.path().join("ShowA/E01.mkv");
+        let scan1 = begin(&mut store, std::slice::from_ref(&file1));
+        let record1 = FileRecord {
+            path: file1.to_str().unwrap().into(),
+            ..tests_support::file(1)
+        };
+        let mut f1 = finding(1, 1, "teh", "the", 1000);
+        f1.file = record1.path.clone();
+        save(&mut store, scan1.id, &record1, vec![f1]);
+
+        let file2 = dir.path().join("ShowB/E01.mkv");
+        let _scan2 = begin(&mut store, std::slice::from_ref(&file2));
+
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start(move || opened(store, state, &[], false)));
+        let Some(Event::Changed { rows, summary, .. }) = next(&s) else {
+            panic!("expected initial Event::Changed");
+        };
+        assert!(summary.has_review);
+        assert!(summary.of_paths);
+        assert_eq!(rows.unwrap().inserted.len(), 1);
+        s.send(Action::Quit);
+        let events = to_the_end(&s);
+        assert_eq!(end_of(&events), (None, &[][..]));
+
+        // DB with ONLY scan2 (0 checks) -> opens Review::empty() (has_review == false).
+        let dir_only_empty = tempfile::tempdir().unwrap();
+        let mut store_only_empty =
+            Store::open_at(&dir_only_empty.path().join("subcheck.db")).unwrap();
+        let empty_file = dir_only_empty.path().join("ShowB/E01.mkv");
+        let _empty_scan = begin(&mut store_only_empty, std::slice::from_ref(&empty_file));
+
+        let state2 = dir_only_empty.path().join("state");
+        let s2 = Arc::new(Session::start(move || {
+            opened(store_only_empty, state2, &[], false)
+        }));
+        let Some(Event::Changed { rows, summary, .. }) = next(&s2) else {
+            panic!("expected initial Event::Changed");
+        };
+        assert!(!summary.has_review);
+        assert_eq!(rows.unwrap().inserted, []);
+        s2.send(Action::Quit);
+        let events2 = to_the_end(&s2);
+        assert_eq!(end_of(&events2), (None, &[][..]));
+        assert_eq!(next(&s2), None);
+    }
+
+    #[test]
+    fn opening_explicit_missing_selector_still_ends_with_fatal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start(move || {
+            opened(store, state, &["no-such-run".into()], false)
+        }));
+        assert_eq!(
+            next(&s),
+            Some(Event::Ended {
+                fatal: Some("no run named no-such-run".into()),
+                outro: vec![],
+            })
+        );
+        assert_eq!(next(&s), None);
+    }
+
+    fn write_fake_llm_config(dir: &Path) -> PathBuf {
+        let config = dir.join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[llm.fake]\ncommand = \"'{}'\"\n",
+                crate::test_support::fake_llm().display()
+            ),
+        )
+        .unwrap();
+        config
+    }
+
+    fn copy_fixture_to(dir: &Path, folder_name: &str, file_name: &str) -> (PathBuf, PathBuf) {
+        let folder = dir.join(folder_name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(file_name);
+        std::fs::copy(crate::test_support::fixture("typos.mkv"), &file).unwrap();
+        (folder, file)
+    }
+
+    #[test]
+    fn start_scan_from_empty_session_opens_folder_view_and_streams_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (show, _) = copy_fixture_to(dir.path(), "Show", "Show - E01.mkv");
+        let config = write_fake_llm_config(dir.path());
+        let db = dir.path().join("subcheck.db");
+        let store = Store::open_at(&db).unwrap();
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start_with(
+            move || opened(store, state, &[], false),
+            move |runner| runner.with_settings_at(config),
+        ));
+
+        let (_, initial) = next_change(&s);
+        assert!(!initial.has_review);
+
+        s.send(Action::StartScan(update::ScanRequest {
+            paths: vec![show.clone()],
+            llm: Some("fake".into()),
+            langs: vec!["eng".into()],
+            force: false,
+        }));
+
+        let mut saw_preparing = false;
+        let mut saw_opened_folder = false;
+        let mut streamed_rows: Vec<EntryView> = Vec::new();
+        let mut final_folders = None;
+        loop {
+            let Some(event) = next(&s) else {
+                panic!("stream ended unexpectedly before scan finished");
+            };
+            if let Event::Changed {
+                rows,
+                summary,
+                folders,
+                ..
+            } = event
+            {
+                if matches!(summary.job, Some(Job::PreparingScan { .. })) {
+                    saw_preparing = true;
+                }
+                if summary.has_review
+                    && summary.of_paths
+                    && let Some(folders) = folders.as_ref()
+                {
+                    if folders
+                        .iter()
+                        .any(|f| f.path == show.to_string_lossy() && f.open)
+                    {
+                        saw_opened_folder = true;
+                    }
+                    final_folders = Some(folders.clone());
+                }
+                if let Some(splice) = rows {
+                    streamed_rows.splice(splice.at..splice.at + splice.removed, splice.inserted);
+                }
+                if let Some(Job::Scanned {
+                    ended: JobEnd::Done(scan_summary),
+                    ..
+                }) = &summary.job
+                {
+                    assert!(!summary.busy);
+                    assert_eq!(scan_summary.checked, 1);
+                    assert_eq!(scan_summary.findings, 2);
+                    break;
+                }
+            }
+        }
+        assert!(saw_preparing);
+        assert!(saw_opened_folder);
+        assert_eq!(streamed_rows.len(), 2);
+        let folders = final_folders.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].to_review, 2);
+        assert!(folders[0].open);
+
+        s.send(Action::Quit);
+        let events = to_the_end(&s);
+        assert_eq!(end_of(&events).0, None);
+    }
+
+    #[test]
+    fn start_scan_preset_succeeds_when_config_toml_is_broken_and_custom_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("Empty");
+        std::fs::create_dir(&empty).unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "this = [not valid toml").unwrap();
+        let (store, name) = seeded(dir.path());
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start_with(
+            move || opened(store, state, &[name], false),
+            move |runner| runner.with_settings_at(config),
+        ));
+
+        let (_, initial) = next_change(&s);
+        assert!(initial.has_review);
+        let initial_title = initial.title.clone();
+
+        // Preset resolves without reading broken config.toml.
+        s.send(Action::StartScan(update::ScanRequest {
+            paths: vec![empty.clone()],
+            llm: Some("claude".into()),
+            langs: vec!["eng".into()],
+            force: false,
+        }));
+        let preset_summary = loop {
+            let (_, summary) = next_change(&s);
+            if !summary.busy && summary.status.is_some() {
+                break summary;
+            }
+        };
+        assert_eq!(
+            preset_summary.status,
+            Some(Status::ScanNothing {
+                files: 0,
+                cached: 0
+            })
+        );
+        assert_eq!(preset_summary.title, initial_title);
+
+        // Default (None) and custom entries report Failure::Scan and keep current view intact.
+        for llm in [None, Some("custom".to_string())] {
+            s.send(Action::StartScan(update::ScanRequest {
+                paths: vec![empty.clone()],
+                llm,
+                langs: vec!["eng".into()],
+                force: false,
+            }));
+            let failed_summary = loop {
+                let (_, summary) = next_change(&s);
+                if !summary.busy
+                    && matches!(
+                        summary.status,
+                        Some(Status::Failed {
+                            what: Failure::Scan,
+                            ..
+                        })
+                    )
+                {
+                    break summary;
+                }
+            };
+            assert!(failed_summary.has_review);
+            assert_eq!(failed_summary.title, initial_title);
+        }
+        s.send(Action::Quit);
+        to_the_end(&s);
+    }
+
+    fn pre_scan_show(show: &Path, config: &Path, store: &mut Store) {
+        let settings = crate::settings::Settings::read(config).unwrap();
+        let backend = crate::llm::Backend::named("fake", &settings).unwrap();
+        let opts = scan::Options {
+            backend,
+            chunk_lines: None,
+            jobs: 1,
+            langs: vec!["eng".into()],
+            force: false,
+            verbose: false,
+            into: None,
+        };
+        let scan::Planned::Scan(plan) = scan::plan(
+            std::slice::from_ref(&show.to_path_buf()),
+            &opts,
+            store,
+            &mut std::io::sink(),
+        )
+        .unwrap() else {
+            panic!("expected scan plan for {}", show.display());
+        };
+        scan::execute(plan, &opts, store, &mut std::io::sink(), &|_| {}).unwrap();
+    }
+
+    fn wait_idle_status(s: &Arc<Session>) -> Summary {
+        loop {
+            let (_, summary) = next_change(s);
+            if !summary.busy && summary.status.is_some() {
+                return summary;
+            }
+        }
+    }
+
+    fn start_scan_req(path: PathBuf, llm: &str) -> Action {
+        Action::StartScan(update::ScanRequest {
+            paths: vec![path],
+            llm: Some(llm.into()),
+            langs: vec!["eng".into()],
+            force: false,
+        })
+    }
+
+    fn open_empty_session(dir: &Path, config: PathBuf) -> (Arc<Session>, Store) {
+        let db = dir.join("subcheck.db");
+        let store = Store::open_at(&db).unwrap();
+        let observe = store.reopen().unwrap();
+        let state = dir.join("state");
+        let s = Arc::new(Session::start_with(
+            move || opened(store, state, &[], false),
+            move |runner| runner.with_settings_at(config),
+        ));
+        assert!(!next_change(&s).1.has_review);
+        (s, observe)
+    }
+
+    #[test]
+    fn start_scan_already_checked_opens_folder_view_and_empty_folder_keeps_current_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("Empty");
+        std::fs::create_dir(&empty).unwrap();
+        let (show_new, _) = copy_fixture_to(dir.path(), "ShowNew", "ShowNew - E01.mkv");
+        let (_show_old, file_old) = copy_fixture_to(dir.path(), "ShowOld", "ShowOld - E01.mkv");
+        let config = write_fake_llm_config(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+
+        pre_scan_show(&show_new, &config, &mut store);
+
+        // Seed ShowOld and open the session on ShowOld so switching into ShowNew is observable.
+        let (size_old, mtime_old) = scan::file_stamp(&file_old).unwrap();
+        let scan_old = begin(&mut store, std::slice::from_ref(&file_old));
+        let rec_old = FileRecord {
+            path: file_old.to_string_lossy().into_owned(),
+            size: size_old,
+            mtime: mtime_old,
+            ..tests_support::file(1)
+        };
+        let mut f_old = finding(2, 1, "trough", "through", 2000);
+        f_old.file = rec_old.path.clone();
+        save(&mut store, scan_old.id, &rec_old, vec![f_old]);
+
+        // From empty DB: scanning an empty folder stays empty.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_config = write_fake_llm_config(empty_dir.path());
+        let (s_empty, _) = open_empty_session(empty_dir.path(), empty_config);
+        s_empty.send(start_scan_req(empty.clone(), "fake"));
+        let empty_summary = wait_idle_status(&s_empty);
+        assert!(!empty_summary.has_review);
+        assert_eq!(
+            empty_summary.status,
+            Some(Status::ScanNothing {
+                files: 0,
+                cached: 0
+            })
+        );
+        s_empty.send(Action::Quit);
+        to_the_end(&s_empty);
+
+        // From ShowOld: scanning empty keeps ShowOld; scanning ShowNew switches to ShowNew.
+        let state = dir.path().join("state");
+        let old_name = scan_old.name;
+        let s = Arc::new(Session::start_with(
+            move || opened(store, state, &[old_name], false),
+            move |runner| runner.with_settings_at(config),
+        ));
+        let (_, open_old) = next_change(&s);
+        assert!(open_old.has_review);
+        let old_title = open_old.title.clone();
+
+        s.send(start_scan_req(empty, "fake"));
+        let after_empty = wait_idle_status(&s);
+        assert_eq!(after_empty.title, old_title);
+        assert_eq!(
+            after_empty.status,
+            Some(Status::ScanNothing {
+                files: 0,
+                cached: 0
+            })
+        );
+
+        s.send(start_scan_req(show_new.clone(), "fake"));
+        let mut switched_folders = None;
+        let switched_summary = loop {
+            let Some(Event::Changed {
+                summary, folders, ..
+            }) = next(&s)
+            else {
+                panic!("stream ended unexpectedly");
+            };
+            if folders.is_some() {
+                switched_folders = folders;
+            }
+            if !summary.busy && summary.has_review && summary.of_paths {
+                break summary;
+            }
+        };
+        assert_eq!(
+            switched_summary.status,
+            Some(Status::ScanNothing {
+                files: 1,
+                cached: 1
+            })
+        );
+        assert!(
+            switched_folders
+                .unwrap()
+                .iter()
+                .any(|f| f.path == show_new.to_string_lossy() && f.open)
+        );
+        s.send(Action::Quit);
+        to_the_end(&s);
+    }
+
+    fn assert_scan_failure_leaves_no_row(dir: &Path, show: PathBuf, config: PathBuf, llm: &str) {
+        let (s, observe) = open_empty_session(dir, config);
+        s.send(start_scan_req(show, llm));
+        let failed = loop {
+            let (_, summary) = next_change(&s);
+            if !summary.busy
+                && matches!(
+                    summary.status,
+                    Some(Status::Failed {
+                        what: Failure::Scan,
+                        ..
+                    })
+                )
+            {
+                break summary;
+            }
+        };
+        assert!(!failed.has_review);
+        assert!(observe.newest_scan().unwrap().is_none());
+        s.send(Action::Quit);
+        to_the_end(&s);
+    }
+
+    fn assert_cancel_during_episode_zero_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (show, _) = copy_fixture_to(dir.path(), "Show", "E01.mkv");
+        let started_flag = dir.path().join("llm-started");
+        let release_flag = dir.path().join("llm-release");
+        let slow_cmd = crate::test_support::script(
+            dir.path(),
+            "slow-llm.sh",
+            &format!(
+                "touch '{}'\nuntil [ -e '{}' ]; do sleep 0.02; done\nexit 1\n",
+                started_flag.display(),
+                release_flag.display(),
+            ),
+        );
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!("[llm.slow]\ncommand = \"'{}'\"\n", slow_cmd.display()),
+        )
+        .unwrap();
+        let (s, observe) = open_empty_session(dir.path(), config);
+        s.send(start_scan_req(show, "slow"));
+        let deadline = Instant::now() + LIMIT;
+        while !started_flag.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for slow LLM script to start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.send(Action::CancelJob);
+        loop {
+            if let Some(Event::Changed { summary, .. }) = next(&s)
+                && matches!(
+                    summary.job,
+                    Some(Job::Scanning {
+                        cancelling: true,
+                        ..
+                    })
+                )
+            {
+                break;
+            }
+        }
+        s.send(Action::Dismiss);
+        while !matches!(next(&s), Some(Event::Answered { .. })) {}
+        std::fs::write(&release_flag, "").unwrap();
+        let mut last_folders = None;
+        loop {
+            let Some(Event::Changed {
+                summary, folders, ..
+            }) = next(&s)
+            else {
+                panic!("stream ended unexpectedly");
+            };
+            if folders.is_some() {
+                last_folders = folders;
+            }
+            if matches!(
+                summary.job,
+                Some(Job::Scanned {
+                    ended: JobEnd::Cancelled(_),
+                    ..
+                })
+            ) {
+                assert!(!summary.busy);
+                break;
+            }
+        }
+        assert!(observe.newest_scan().unwrap().is_none());
+        assert_eq!(last_folders.unwrap(), []);
+        s.send(Action::Quit);
+        to_the_end(&s);
+    }
+
+    fn assert_cancel_during_sizing_cleans_up(generate_status: u16, generate_body: &'static str) {
+        use crate::test_support::{FakeServer, Reply};
+        let dir = tempfile::tempdir().unwrap();
+        let (show, _) = copy_fixture_to(dir.path(), "Show", "E01.mkv");
+        let (in_load_tx, in_load_rx) = mpsc::channel::<()>();
+        let (release_load_tx, release_load_rx) = mpsc::channel::<()>();
+        let in_load_tx = Mutex::new(Some(in_load_tx));
+        let release_load_rx = Mutex::new(release_load_rx);
+        let models_body = serde_json::json!({
+            "object": "list",
+            "data": [{"id": "m", "object": "model"}]
+        })
+        .to_string();
+        let ps_body = serde_json::json!({"models": []}).to_string();
+        let server_cancel =
+            FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/v1/models") => Reply::ok(models_body.clone()),
+                ("GET", "/api/ps") => Reply::ok(ps_body.clone()),
+                ("POST", "/api/generate") => {
+                    if let Some(tx) = in_load_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_load_rx.lock().unwrap().recv_timeout(LIMIT);
+                    Reply::status(generate_status, generate_body)
+                }
+                _ => Reply::status(404, "{}"),
+            });
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!("[llm.ollama_slow]\nurl = \"{}\"\n", server_cancel.url),
+        )
+        .unwrap();
+        let (s, observe) = open_empty_session(dir.path(), config);
+        s.send(start_scan_req(show, "ollama_slow"));
+        in_load_rx.recv_timeout(LIMIT).unwrap();
+        s.send(Action::CancelJob);
+        loop {
+            if let Some(Event::Changed { summary, .. }) = next(&s)
+                && matches!(
+                    summary.job,
+                    Some(Job::PreparingScan {
+                        cancelling: true,
+                        ..
+                    })
+                )
+            {
+                break;
+            }
+        }
+        s.send(Action::Dismiss);
+        while !matches!(next(&s), Some(Event::Answered { .. })) {}
+        let _ = release_load_tx.send(());
+        let cancelled = loop {
+            let (_, summary) = next_change(&s);
+            if !summary.busy {
+                assert_eq!(summary.status, Some(Status::ScanCancelled));
+                break summary;
+            }
+        };
+        assert!(!cancelled.has_review);
+        assert!(observe.newest_scan().unwrap().is_none());
+        s.send(Action::Quit);
+        to_the_end(&s);
+    }
+
+    fn assert_cancel_during_ready_error_is_cancelled() {
+        use crate::test_support::{FakeServer, Reply};
+        let dir = tempfile::tempdir().unwrap();
+        let (show, _) = copy_fixture_to(dir.path(), "Show", "E01.mkv");
+        let (in_ready_tx, in_ready_rx) = mpsc::channel::<()>();
+        let (release_ready_tx, release_ready_rx) = mpsc::channel::<()>();
+        let in_ready_tx = Mutex::new(Some(in_ready_tx));
+        let release_ready_rx = Mutex::new(release_ready_rx);
+        let server_cancel =
+            FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/v1/models") => {
+                    if let Some(tx) = in_ready_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_ready_rx.lock().unwrap().recv_timeout(LIMIT);
+                    Reply::status(500, "{\"error\":\"unavailable\"}")
+                }
+                _ => Reply::status(404, "{}"),
+            });
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!("[llm.ready_slow]\nurl = \"{}\"\n", server_cancel.url),
+        )
+        .unwrap();
+        let (s, observe) = open_empty_session(dir.path(), config);
+        s.send(start_scan_req(show, "ready_slow"));
+        in_ready_rx.recv_timeout(LIMIT).unwrap();
+        s.send(Action::CancelJob);
+        loop {
+            if let Some(Event::Changed { summary, .. }) = next(&s)
+                && matches!(
+                    summary.job,
+                    Some(Job::PreparingScan {
+                        cancelling: true,
+                        ..
+                    })
+                )
+            {
+                break;
+            }
+        }
+        s.send(Action::Dismiss);
+        while !matches!(next(&s), Some(Event::Answered { .. })) {}
+        let _ = release_ready_tx.send(());
+        let cancelled = loop {
+            let (_, summary) = next_change(&s);
+            if !summary.busy {
+                assert_eq!(summary.status, Some(Status::ScanCancelled));
+                break summary;
+            }
+        };
+        assert!(!cancelled.has_review);
+        assert!(observe.newest_scan().unwrap().is_none());
+        s.send(Action::Quit);
+        to_the_end(&s);
+    }
+
+    #[test]
+    fn start_scan_cancel_or_sizing_failure_leaves_no_empty_scan_row() {
+        use crate::test_support::{FakeServer, Reply, closed_port_url};
+
+        // 1. Unreachable server -> Failure::Scan, 0 scan rows, previous view intact.
+        let dir1 = tempfile::tempdir().unwrap();
+        let (show1, _) = copy_fixture_to(dir1.path(), "Show", "E01.mkv");
+        let config1 = dir1.path().join("config.toml");
+        std::fs::write(
+            &config1,
+            format!("[llm.down]\nurl = \"{}\"\n", closed_port_url()),
+        )
+        .unwrap();
+        assert_scan_failure_leaves_no_row(dir1.path(), show1, config1, "down");
+
+        // 2. Sizing failure after begin_scan -> Failure::Scan and empty scan row deleted.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (show2, _) = copy_fixture_to(dir2.path(), "Show", "E01.mkv");
+        let models_body = serde_json::json!({
+            "object": "list",
+            "data": [{"id": "m", "object": "model"}]
+        })
+        .to_string();
+        let ps_body = serde_json::json!({"models": []}).to_string();
+        let server_fail = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => Reply::ok(models_body.clone()),
+            ("GET", "/api/ps") => Reply::ok(ps_body.clone()),
+            ("POST", "/api/generate") => Reply::status(500, "{\"error\":\"oom\"}"),
+            _ => Reply::status(404, "{}"),
+        });
+        let config2 = dir2.path().join("config.toml");
+        std::fs::write(
+            &config2,
+            format!("[llm.ollama_fail]\nurl = \"{}\"\n", server_fail.url),
+        )
+        .unwrap();
+        assert_scan_failure_leaves_no_row(dir2.path(), show2, config2, "ollama_fail");
+
+        // 3. Cancel during episode 0 -> ScanEnded(Cancelled), 0-check scan row deleted, folder gone.
+        assert_cancel_during_episode_zero_cleans_up();
+
+        // 4. Cancel during prepare (during sized ok & error, and during ready error) ->
+        // Status::ScanCancelled and empty scan deleted.
+        assert_cancel_during_sizing_cleans_up(200, "{\"done\":true}");
+        assert_cancel_during_sizing_cleans_up(500, "{\"error\":\"oom\"}");
+        assert_cancel_during_ready_error_is_cancelled();
     }
 }

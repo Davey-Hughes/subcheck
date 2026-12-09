@@ -181,6 +181,8 @@ Dialog {
             DescCell { text: qsTr("Close video") }
 
             SectionTitle { text: qsTr("Reviews, View & Jobs") }
+            KeyCell { text: dialog.bridge.nativeShortcut("Ctrl+N") }
+            DescCell { text: qsTr("Check a Folder…") }
             KeyCell { text: dialog.bridge.nativeShortcut("Ctrl+O") }
             DescCell { text: qsTr("Open review") }
             KeyCell {

@@ -71,6 +71,29 @@ impl Store {
         tx.commit()
     }
 
+    /// Delete `scan_id` and its `scan_files` rows when it recorded neither checks nor LLM usage;
+    /// returns `true` if a scan row was deleted.
+    pub fn delete_empty_scan(&mut self, scan_id: i64) -> rusqlite::Result<bool> {
+        let tx = self.write()?;
+        let checks: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM checks WHERE scan = ?1",
+            [scan_id],
+            |r| r.get(0),
+        )?;
+        let usage: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM usage WHERE scan = ?1",
+            [scan_id],
+            |r| r.get(0),
+        )?;
+        if checks == 0 && usage == 0 {
+            tx.execute("DELETE FROM scan_files WHERE scan = ?1", [scan_id])?;
+            let deleted = tx.execute("DELETE FROM scans WHERE id = ?1", [scan_id])?;
+            tx.commit()?;
+            return Ok(deleted > 0);
+        }
+        Ok(false)
+    }
+
     /// The scan named `name`.
     pub fn scan_named(&self, name: &str) -> rusqlite::Result<Option<ScanRow>> {
         self.conn
@@ -89,7 +112,7 @@ impl Store {
 
     /// Every scan, the one that started last first. Ordered by start as a time: as text it would
     /// not sort, a second's fraction having as many digits as it needs.
-    pub(super) fn scans_newest_first(&self) -> rusqlite::Result<Vec<ScanRow>> {
+    pub(crate) fn scans_newest_first(&self) -> rusqlite::Result<Vec<ScanRow>> {
         let mut stmt = self
             .conn
             .prepare(&format!("SELECT {SCAN_COLUMNS} FROM scans"))?;
@@ -98,6 +121,15 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         scans.sort_by_key(|s| std::cmp::Reverse((s.header.started, s.id)));
         Ok(scans)
+    }
+
+    /// Whether `scan_id` has recorded at least one check row.
+    pub(crate) fn scan_has_checks(&self, scan_id: i64) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM checks WHERE scan = ?1)",
+            [scan_id],
+            |r| r.get(0),
+        )
     }
 
     /// Of the scans that named `path`, the one that started last: by its start as a time, then
@@ -2009,5 +2041,54 @@ pub(super) mod tests {
             [Decided::Gone]
         );
         assert_eq!(rows(&store), before);
+    }
+
+    #[test]
+    fn delete_empty_scan_removes_only_scans_without_checks_or_usage() {
+        let (_dir, mut store) = store();
+        let empty = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[A.into()])
+            .unwrap();
+        assert!(store.delete_empty_scan(empty.id).unwrap());
+        assert_eq!(store.scan_named(&empty.name).unwrap(), None);
+        assert_eq!(store.show_folders().unwrap(), []);
+
+        let with_check = store
+            .begin_scan(&header("2026-10-17T10:01:00Z"), &[A.into()])
+            .unwrap();
+        store
+            .save(
+                &attempt(with_check.id, A, &[track("cues")], "2026-10-17T10:01:30Z"),
+                vec![Made {
+                    with: llm(),
+                    lines: 4,
+                    findings: vec![],
+                }],
+            )
+            .unwrap();
+        assert!(!store.delete_empty_scan(with_check.id).unwrap());
+        assert_eq!(
+            store.scan_named(&with_check.name).unwrap(),
+            Some(with_check)
+        );
+
+        let with_usage = store
+            .begin_scan(&header("2026-10-17T10:02:00Z"), &[A.into()])
+            .unwrap();
+        store
+            .add_usage(
+                with_usage.id,
+                &[LlmCall {
+                    file: A.into(),
+                    lines: 4,
+                    usage: None,
+                }],
+            )
+            .unwrap();
+        assert!(!store.delete_empty_scan(with_usage.id).unwrap());
+        assert_eq!(
+            store.scan_named(&with_usage.name).unwrap(),
+            Some(with_usage)
+        );
     }
 }

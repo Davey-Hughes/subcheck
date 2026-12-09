@@ -347,6 +347,9 @@ pub struct FindOutcome {
 // `stamping` is, yet no part of its moment: a newer press replaces the moment and keeps `held`.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Review {
+    /// Whether a review view is open; `false` on an empty-store launch before any scan or view
+    /// has opened, so `SwitchView` and initial file-note checks stay inert.
+    pub has_review: bool,
     pub run: Run,
     pub rows: Vec<Row>,
     /// Each finding's track as the list tells it apart, by index ([`ListTrack`]); worked out once,
@@ -603,6 +606,7 @@ impl Review {
         let labels = labels(&run);
         let progress = Progress::of_run(&run);
         let mut m = Review {
+            has_review: true,
             run,
             rows,
             tracks,
@@ -656,6 +660,13 @@ impl Review {
             .iter()
             .position(|&e| m.has_pending(e))
             .unwrap_or(0);
+        m
+    }
+
+    /// An empty model with no loaded view, for launching when no scan has recorded checks yet.
+    pub fn empty() -> Review {
+        let mut m = Review::new(Run::default(), HashMap::new());
+        m.has_review = false;
         m
     }
 
@@ -870,6 +881,7 @@ impl Review {
         self.tracks = tracks;
         self.labels = labels(&view);
         self.progress.show(&view);
+        self.has_review = true;
         self.run = view;
         self.notes.clear();
         self.fresh.clear();

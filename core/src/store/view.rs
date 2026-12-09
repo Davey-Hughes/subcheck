@@ -129,15 +129,42 @@ impl Store {
     /// The folders that hold the files `scan` named, as a paths view: every file recorded under
     /// them, whichever runs checked them. They are folders whether or not they are on disk now.
     pub fn folders_view(&self, scan: &ScanRow) -> anyhow::Result<Run> {
-        let files = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT path FROM scan_files WHERE scan = ?1 ORDER BY rowid")?;
-            stmt.query_map([scan.id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let files = self.scan_files(scan.id)?;
         let shown: Vec<(PathBuf, bool)> = folders(&files).into_iter().map(|f| (f, true)).collect();
         self.shown_paths(&shown)
+    }
+
+    /// Folder view for an opening scan: includes existing checks under `scan`'s folders plus
+    /// `scan_files` paths before any new checks are saved, returning an empty `Run` instead of
+    /// failing when nothing is recorded yet.
+    pub fn opening_folders_view(&self, scan: &ScanRow) -> anyhow::Result<Run> {
+        let files = self.scan_files(scan.id)?;
+        let folders = folders(&files);
+        let tx = self.conn.unchecked_transaction()?;
+        start_showing(&tx)?;
+        for folder in &folders {
+            insert_under_checks(&tx, folder)?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO temp.shown(path, pos)
+             SELECT path, rowid FROM scan_files WHERE scan = ?1",
+            [scan.id],
+        )?;
+        let mut run = shown(&tx)?;
+        run.name = shell_quoted_paths(&folders);
+        run.of_paths = true;
+        run.paths = folders;
+        add_paths_calls(&tx, &mut run)?;
+        tx.commit()?;
+        Ok(run)
+    }
+
+    fn scan_files(&self, scan_id: i64) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM scan_files WHERE scan = ?1 ORDER BY rowid")?;
+        stmt.query_map([scan_id], |r| r.get::<_, String>(0))?
+            .collect()
     }
 
     /// Every file recorded under `folder`, as a paths view, whether or not it is on disk now: one
@@ -195,15 +222,10 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         start_showing(&tx)?;
         for (p, folder) in paths {
-            let text = p.to_string_lossy();
             if *folder {
-                let (from, to) = under(p);
-                tx.execute(
-                    "INSERT OR IGNORE INTO temp.shown(path, pos)
-                     SELECT DISTINCT path, 0 FROM checks WHERE path >= ?1 AND path < ?2",
-                    params![from, to],
-                )?;
+                insert_under_checks(&tx, p)?;
             } else {
+                let text = p.to_string_lossy();
                 tx.execute(
                     "INSERT OR IGNORE INTO temp.shown(path, pos)
                      SELECT DISTINCT path, 0 FROM checks WHERE path = ?1",
@@ -211,11 +233,8 @@ impl Store {
                 )?;
             }
         }
-        let named: Vec<String> = paths
-            .iter()
-            .map(|(p, _)| shell_quote(&p.to_string_lossy()))
-            .collect();
-        let named = named.join(" ");
+        let path_list: Vec<PathBuf> = paths.iter().map(|(p, _)| p.clone()).collect();
+        let named = shell_quoted_paths(&path_list);
         let any: i64 = tx.query_row("SELECT COUNT(*) FROM temp.shown", [], |r| r.get(0))?;
         if any == 0 {
             bail!("nothing recorded under {named}");
@@ -223,23 +242,45 @@ impl Store {
         let mut run = shown(&tx)?;
         run.name = named;
         run.of_paths = true;
-        run.paths = paths.iter().map(|(p, _)| p.clone()).collect();
-        add_calls(
-            &tx,
-            &mut run,
-            &format!(
-                "SELECT {CALL_COLUMNS} FROM usage WHERE id IN (
-                     SELECT u.id FROM temp.shown s
-                     JOIN checks c ON c.path = s.path AND c.kind = 'llm'
-                         AND c.replaced_by IS NULL AND c.error IS NULL
-                     JOIN usage u ON u.scan = c.scan AND u.path = c.path)
-                 ORDER BY id"
-            ),
-            params![],
-        )?;
+        run.paths = path_list;
+        add_paths_calls(&tx, &mut run)?;
         tx.commit()?;
         Ok(run)
     }
+}
+
+fn insert_under_checks(tx: &Transaction, dir: &Path) -> rusqlite::Result<()> {
+    let (from, to) = under(dir);
+    tx.execute(
+        "INSERT OR IGNORE INTO temp.shown(path, pos)
+         SELECT DISTINCT path, 0 FROM checks WHERE path >= ?1 AND path < ?2",
+        params![from, to],
+    )?;
+    Ok(())
+}
+
+fn shell_quoted_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| shell_quote(&p.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn add_paths_calls(tx: &Transaction, run: &mut Run) -> rusqlite::Result<()> {
+    add_calls(
+        tx,
+        run,
+        &format!(
+            "SELECT {CALL_COLUMNS} FROM usage WHERE id IN (
+                 SELECT u.id FROM temp.shown s
+                 JOIN checks c ON c.path = s.path AND c.kind = 'llm'
+                     AND c.replaced_by IS NULL AND c.error IS NULL
+                 JOIN usage u ON u.scan = c.scan AND u.path = c.path)
+             ORDER BY id"
+        ),
+        params![],
+    )
 }
 
 /// A layout belongs to the old finding, but even a changed suggestion for the same styled line
@@ -1053,5 +1094,32 @@ mod tests {
         assert_eq!(view.applied, [ids[0]].into());
         let nothing = store.file_view("/m/E03.mkv").unwrap();
         assert!(nothing.files.is_empty() && nothing.findings.is_empty());
+    }
+
+    #[test]
+    fn opening_folders_view_opens_brand_new_folder_and_merges_existing_checks() {
+        let (_dir, mut store) = store();
+        let show = PathBuf::from("/m/Show");
+        let e01 = "/m/Show/E01.mkv";
+        let e02 = "/m/Show/E02.mkv";
+
+        let scan1 = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[e01.into()])
+            .unwrap();
+        let fresh = store.opening_folders_view(&scan1).unwrap();
+        assert!(fresh.of_paths);
+        assert_eq!(fresh.paths, vec![show.clone()]);
+        assert_eq!(fresh.files, []);
+        assert_eq!(fresh.findings, []);
+
+        let ids = checked(&mut store, &scan1, e01, &[("befor", "before")]);
+        let scan2 = store
+            .begin_scan(&header("2026-10-17T11:00:00Z"), &[e02.into()])
+            .unwrap();
+        let merged = store.opening_folders_view(&scan2).unwrap();
+        assert!(merged.of_paths);
+        assert_eq!(merged.paths, vec![show]);
+        assert_eq!(paths(&merged), [e01]);
+        assert_eq!(found(&merged), [(ids[0], "befor")]);
     }
 }

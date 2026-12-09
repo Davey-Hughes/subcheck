@@ -187,10 +187,24 @@ pub struct UnderWay {
     pub stage: Checking,
 }
 
+/// Where a scan is while preparing, before planning finishes and files are queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareStage {
+    Starting,
+    ScanningFolders,
+    Waiting(Wait),
+}
+
 /// The job under way, or the last to end, as a UI shows it ([`Progress::job`]): what the status
 /// line says of it, kept until the next job starts, or the view changes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
+    /// A scan preparing (loading config, checking server, or scanning folders) before files are
+    /// queued.
+    PreparingScan {
+        stage: PrepareStage,
+        cancelling: bool,
+    },
     /// A scan running into run `run`; `adding` when it adds to that run, as a re-check does. Of the
     /// files it checks, those done, and of those the ones that failed; the findings it found; the
     /// files it is on; and what its LLM calls have used.
@@ -233,6 +247,10 @@ pub enum Job {
 pub enum Scan {
     /// None was started: `review`.
     None,
+    /// Resolving settings, checking LLM server, or scanning folders before files are queued.
+    Preparing {
+        stage: PrepareStage,
+    },
     Running,
     Ended(JobEnd<scan::Summary>),
 }
@@ -633,13 +651,58 @@ impl Progress {
         }
     }
 
+    /// Mark a scan as preparing before planning finishes and files are queued.
+    pub fn start_preparing(&mut self) {
+        debug_assert!(
+            !self.busy(),
+            "a scan prepares only once no job runs, or the last one's outro would be lost"
+        );
+        if matches!(self.scan, Scan::Ended(_)) {
+            self.earlier = self.ended();
+        }
+        self.earlier_failed |=
+            self.failed > 0 || matches!(self.scan, Scan::Ended(JobEnd::Failed(_)));
+        self.scan = Scan::Preparing {
+            stage: PrepareStage::Starting,
+        };
+        self.scan_cancelling = false;
+        self.apply_latest = false;
+        self.waiting = None;
+        self.run.clear();
+        self.resume.clear();
+        self.adding = false;
+        self.queued = 0;
+        self.done = 0;
+        self.failed = 0;
+        self.findings = 0;
+        self.spent = Spent::default();
+        for f in &mut self.files {
+            f.queued = false;
+        }
+    }
+
+    /// Update the preparing stage while a scan is preparing.
+    pub fn prepare_stage(&mut self, stage: PrepareStage) {
+        if matches!(self.scan, Scan::Preparing { .. }) {
+            self.scan = Scan::Preparing { stage };
+        }
+    }
+
+    /// Clear preparing state when preparation ends without a running scan, or before switching
+    /// to the prepared scan's view.
+    pub fn finish_preparing_without_scan(&mut self) {
+        self.scan = Scan::None;
+        self.scan_cancelling = false;
+        self.waiting = None;
+    }
+
     /// A scan into run `run` from now: running, with nothing counted, and none of the files known
     /// to be its own until it says (`Event::Queued`). `resume` is the command that finishes it
     /// should it stop; `adding`, whether it adds to a run (`--run`). What the last scan ended with
     /// is kept for the outro.
     pub fn start(&mut self, run: &str, resume: String, adding: bool) {
         debug_assert!(
-            !self.busy(),
+            !self.applying() && !matches!(self.scan, Scan::Running),
             "a scan is started only once no job runs, or the last one's outro would be lost"
         );
         if matches!(self.scan, Scan::Ended(_)) {
@@ -990,7 +1053,12 @@ impl Progress {
     }
 
     pub fn running(&self) -> bool {
-        self.scan == Scan::Running
+        matches!(self.scan, Scan::Preparing { .. } | Scan::Running)
+    }
+
+    /// Whether a scan is currently preparing before files are queued.
+    pub fn preparing(&self) -> bool {
+        matches!(self.scan, Scan::Preparing { .. })
     }
 
     /// While the scan runs, where it is with `path`. `None` once the scan has ended, even if it
@@ -1011,9 +1079,9 @@ impl Progress {
 
     /// Where the scan is with `file`, while it runs: the one rule of [`Progress::checking`] and
     /// [`Progress::checked`]. A scan that ended, as one that failed, can leave files queued that
-    /// it will never check.
+    /// it will never check; a scan still preparing has not queued any files yet.
     fn under_scan(&self, file: &FileProgress) -> Option<Checking> {
-        if !self.running() {
+        if self.scan != Scan::Running {
             return None;
         }
         Checking::of(&file.stage)
@@ -1041,6 +1109,10 @@ impl Progress {
         }
         match &self.scan {
             Scan::None => None,
+            Scan::Preparing { stage } => Some(Job::PreparingScan {
+                stage: stage.clone(),
+                cancelling: self.scan_cancelling,
+            }),
             Scan::Running => Some(Job::Scanning {
                 run: self.run.clone(),
                 adding: self.adding,
@@ -1114,13 +1186,24 @@ impl Progress {
     /// For the list's title while a job runs: `scanning 7/24 ⠙`, `applying 3/9 ⠙`,
     /// `dry run 3/9 ⠙`. The char after the counts is `spinner`.
     pub fn title(&self, spinner: char) -> Option<String> {
-        if self.running() {
-            let verb = if self.scan_cancelling {
-                "cancelling scan"
-            } else {
-                "scanning"
-            };
-            return Some(format!("{verb} {}/{} {spinner}", self.done, self.queued));
+        match &self.scan {
+            Scan::Preparing { .. } => {
+                let verb = if self.scan_cancelling {
+                    "cancelling scan"
+                } else {
+                    "scanning"
+                };
+                return Some(format!("{verb} {spinner}"));
+            }
+            Scan::Running => {
+                let verb = if self.scan_cancelling {
+                    "cancelling scan"
+                } else {
+                    "scanning"
+                };
+                return Some(format!("{verb} {}/{} {spinner}", self.done, self.queued));
+            }
+            Scan::None | Scan::Ended(_) => {}
         }
         let a = self.apply.as_ref().filter(|a| a.ended.is_none())?;
         if a.cancelling {
@@ -1146,6 +1229,15 @@ impl Progress {
         }
         match &self.scan {
             Scan::None => None,
+            Scan::Preparing { stage } => Some(if self.scan_cancelling {
+                "cancelling scan…".into()
+            } else {
+                match stage {
+                    PrepareStage::Starting => "starting scan…".into(),
+                    PrepareStage::ScanningFolders => "scanning folders…".into(),
+                    PrepareStage::Waiting(wait) => wait.line().to_string(),
+                }
+            }),
             Scan::Running => {
                 let head = if self.scan_cancelling {
                     format!("cancelling scan {}/{}", self.done, self.queued)
@@ -1188,7 +1280,7 @@ impl Progress {
     /// What earlier scans ended with comes first; with no scan, nothing else.
     fn ended(&self) -> Vec<String> {
         let mut lines = self.earlier.clone();
-        if self.scan == Scan::None {
+        if matches!(self.scan, Scan::None | Scan::Preparing { .. }) {
             return lines;
         }
         lines.extend(
@@ -1218,7 +1310,7 @@ impl Progress {
                 lines.push(format!("the scan failed: {e}"));
                 lines.push(format!("Finish it with: {}", self.resume));
             }
-            Scan::Running | Scan::None => {
+            Scan::Running | Scan::None | Scan::Preparing { .. } => {
                 lines.push(format!(
                     "run {}: stopped at {}/{} files, {} failed; {}",
                     self.run,
@@ -2650,5 +2742,107 @@ mod tests {
             ..scan::Summary::default()
         }));
         assert_restored(&p.files[1], &e02);
+    }
+
+    #[test]
+    fn preparing_scan_is_busy_reports_stage_and_handles_cancel() {
+        let mut p = Progress::of_run(&Run::default());
+        p.start_preparing();
+        assert!(p.busy());
+        assert!(p.running());
+        assert!(p.preparing());
+        assert_eq!(
+            p.job(&short),
+            Some(Job::PreparingScan {
+                stage: PrepareStage::Starting,
+                cancelling: false,
+            })
+        );
+        assert_eq!(p.line().as_deref(), Some("starting scan…"));
+        assert_eq!(p.title('⠋').as_deref(), Some("scanning ⠋"));
+        assert_eq!(p.outro(), Vec::<String>::new());
+
+        p.prepare_stage(PrepareStage::ScanningFolders);
+        assert_eq!(
+            p.job(&short),
+            Some(Job::PreparingScan {
+                stage: PrepareStage::ScanningFolders,
+                cancelling: false,
+            })
+        );
+        assert_eq!(p.line().as_deref(), Some("scanning folders…"));
+
+        let asking = Wait::Asking("srv: asking http://h/v1 what it serves".into());
+        p.prepare_stage(PrepareStage::Waiting(asking.clone()));
+        assert_eq!(
+            p.job(&short),
+            Some(Job::PreparingScan {
+                stage: PrepareStage::Waiting(asking.clone()),
+                cancelling: false,
+            })
+        );
+        assert_eq!(
+            p.line().as_deref(),
+            Some("srv: asking http://h/v1 what it serves")
+        );
+
+        assert!(p.request_cancel());
+        assert_eq!(
+            p.job(&short),
+            Some(Job::PreparingScan {
+                stage: PrepareStage::Waiting(asking),
+                cancelling: true,
+            })
+        );
+        assert_eq!(p.line().as_deref(), Some("cancelling scan…"));
+        assert_eq!(p.title('⠋').as_deref(), Some("cancelling scan ⠋"));
+        assert!(!p.request_cancel());
+
+        p.finish_preparing_without_scan();
+        assert!(!p.busy());
+        assert!(!p.running());
+        assert!(!p.preparing());
+        assert_eq!(p.job(&short), None);
+        assert_eq!(p.line(), None);
+        assert_eq!(p.title('⠋'), None);
+    }
+
+    #[test]
+    fn preparing_scan_preserves_earlier_outro_and_failed_state() {
+        let mut p = Progress::of_run(&Run::default());
+        p.start("first", "subcheck scan --run first /m".into(), false);
+        p.scan_event(&Event::Queued(vec![
+            "/m/E01.mkv".into(),
+            "/m/E02.mkv".into(),
+        ]));
+        p.scan_event(&Event::Finished {
+            path: "/m/E01.mkv".into(),
+            error: Some("LLM: boom".into()),
+            findings: 0,
+            lines: vec![],
+        });
+        p.scan = Scan::Ended(JobEnd::Failed("disk full".into()));
+
+        p.start_preparing();
+        assert_eq!(p.checking("/m/E02.mkv"), None);
+        assert!(p.checked().is_empty());
+        let expected_earlier = vec![
+            "/m/E01.mkv: FAILED: LLM: boom".to_string(),
+            "the scan failed: disk full".to_string(),
+            "Finish it with: subcheck scan --run first /m".to_string(),
+        ];
+        assert_eq!(p.outro(), expected_earlier);
+        assert!(p.earlier_failed);
+
+        p.finish_preparing_without_scan();
+        assert_eq!(p.outro(), expected_earlier);
+        assert!(p.earlier_failed);
+
+        p.start_preparing();
+        p.finish_preparing_without_scan();
+        p.show(&Run::default());
+        p.start("second", "subcheck scan --run second /m".into(), false);
+        assert!(p.earlier_failed);
+        assert_eq!(p.earlier, expected_earlier);
     }
 }

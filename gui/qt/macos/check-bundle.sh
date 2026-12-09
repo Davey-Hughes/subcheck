@@ -22,11 +22,13 @@
 #   the name it shows, and a minimum macOS no lower than any file inside was built for, so that a
 #   Mac too old for one of its libraries refuses the app in the Finder rather than failing in dyld.
 # starts: the window, on cocoa as from the Finder, in a near-empty environment and with a home,
-#   store and settings of the check's own, says `subcheck-qt: no runs yet` on stderr and is still
-#   running, in its dialog, 5 s later. The QML loads before the session says that, so the line
-#   means every library, the platform plugin and every QML import loaded; a dyld, plugin or QML
-#   error ends the app first. Started from here, its parent is not launchd, so it reads no login
-#   shell. Its home is the check's too, so that nothing it writes reaches the real one.
+#   store and settings of the check's own, stays running 5 s in its empty welcome state with no
+#   `subcheck-qt: ` error on stderr; and given `no-such-run`, says
+#   `subcheck-qt: no run named no-such-run` on stderr and stays running 5 s in its fatal dialog.
+#   The QML loads before the session answers, so both together prove every library, the platform
+#   plugin, every QML import, and the FFI session wiring loaded; a dyld, plugin or QML error ends
+#   the app first. Started from here, its parent is not launchd, so it reads no login shell. Its
+#   home is the check's too, so that nothing it writes reaches the real one.
 # cli: Contents/MacOS/subcheck --version runs in a near-empty environment and says its version.
 # licenses: Contents/Resources/licenses/, which licenses.sh writes, has a line in manifest.tsv for
 #   each Mach-O file in Contents/ but the two executables in Contents/MacOS, which are subcheck's
@@ -370,27 +372,26 @@ check_signed() {
   fi
 }
 
-check_starts() {
-  local exe=$macos/subcheck-qt home status=0 _
-  [ -f "$exe" ] && [ -x "$exe" ] || {
-    fail starts "there is no executable Contents/MacOS/subcheck-qt"
-    return
-  }
-  home=$(mktemp -d "$work/home.XXXXXX")
-  # No QT_QPA_PLATFORM, so cocoa, as from the Finder. CFFIXED_USER_HOME is the home macOS's own
-  # settings store takes, which the window's settings use when XDG_CONFIG_HOME is not set.
-  # QT_FORCE_STDERR_LOGGING, as with no terminal macOS's Qt sends its warnings and fatal errors to
-  # the system log: a plugin that does not load or a QML import that fails would end the app with
-  # nothing here to say why. It moves only where Qt's messages go.
-  env -i HOME="$home" CFFIXED_USER_HOME="$home" PATH=/usr/bin:/bin SUBCHECK_DB="$home/subcheck.db" \
-    XDG_STATE_HOME="$home/state" SUBCHECK_CONFIG="$home/config.toml" QT_FORCE_STDERR_LOGGING=1 \
-    "$exe" >/dev/null 2>"$work/starts.err" &
+run_starts_probe() {
+  local exe=$1 home=$2 err_file=$3 label='subcheck-qt'
+  shift 3
+  local status=0 _
+  if [ "$#" -gt 0 ]; then
+    label="$label $*"
+    env -i HOME="$home" CFFIXED_USER_HOME="$home" PATH=/usr/bin:/bin SUBCHECK_DB="$home/subcheck.db" \
+      XDG_STATE_HOME="$home/state" SUBCHECK_CONFIG="$home/config.toml" QT_FORCE_STDERR_LOGGING=1 \
+      "$exe" "$@" >/dev/null 2>"$err_file" &
+  else
+    env -i HOME="$home" CFFIXED_USER_HOME="$home" PATH=/usr/bin:/bin SUBCHECK_DB="$home/subcheck.db" \
+      XDG_STATE_HOME="$home/state" SUBCHECK_CONFIG="$home/config.toml" QT_FORCE_STDERR_LOGGING=1 \
+      "$exe" >/dev/null 2>"$err_file" &
+  fi
   pid=$!
   sleep 5
   if kill -0 "$pid" 2>/dev/null; then
     # The shell says that a job a signal ended was `Terminated` when it next looks at its jobs,
     # which can be after any of these commands, so the block's stderr goes nowhere: the app's own
-    # is in starts.err, and none of these commands has a failure to tell.
+    # is in err_file, and none of these commands has a failure to tell.
     {
       kill "$pid" || true
       for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -401,15 +402,39 @@ check_starts() {
       wait "$pid" || true
     } 2>/dev/null
     pid=
-    if ! grep -qxF 'subcheck-qt: no runs yet' "$work/starts.err"; then
-      fail starts "subcheck-qt ran 5 s and did not say \`subcheck-qt: no runs yet\`; it said:"
+    return 0
+  fi
+  wait "$pid" 2>/dev/null || status=$?
+  pid=
+  fail starts "$label ended, with status $status, within 5 s; it said:"
+  indent <"$err_file"
+  return 1
+}
+
+check_starts() {
+  local exe=$macos/subcheck-qt home
+  [ -f "$exe" ] && [ -x "$exe" ] || {
+    fail starts "there is no executable Contents/MacOS/subcheck-qt"
+    return
+  }
+  home=$(mktemp -d "$work/home.XXXXXX")
+  # No QT_QPA_PLATFORM, so cocoa, as from the Finder. CFFIXED_USER_HOME is the home macOS's own
+  # settings store takes, which the window's settings use when XDG_CONFIG_HOME is not set.
+  # QT_FORCE_STDERR_LOGGING, as with no terminal macOS's Qt sends its warnings and fatal errors to
+  # the system log: a plugin that does not load or a QML import that fails would end the app with
+  # nothing here to say why. It moves only where Qt's messages go.
+  if run_starts_probe "$exe" "$home" "$work/starts.err"; then
+    if grep -qF 'subcheck-qt: ' "$work/starts.err"; then
+      fail starts "subcheck-qt ran 5 s on an empty store and reported an error on stderr:"
       indent <"$work/starts.err"
     fi
-  else
-    wait "$pid" 2>/dev/null || status=$?
-    pid=
-    fail starts "subcheck-qt ended, with status $status, within 5 s; it said:"
-    indent <"$work/starts.err"
+  fi
+  if run_starts_probe "$exe" "$home" "$work/starts-missing.err" no-such-run; then
+    if ! grep -qxF 'subcheck-qt: no run named no-such-run' "$work/starts-missing.err"; then
+      fail starts "subcheck-qt no-such-run ran 5 s and did not say" \
+        "\`subcheck-qt: no run named no-such-run\`; it said:"
+      indent <"$work/starts-missing.err"
+    fi
   fi
 }
 

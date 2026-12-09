@@ -93,6 +93,25 @@ inline QString told(const subcheck_ffi::Action &action) {
             [](const Action::kApply &a) {
                 return a.dry_run ? QStringLiteral("Apply dry") : QStringLiteral("Apply");
             },
+            [&](const Action::kStartScan &a) {
+                QStringList paths;
+                for (const std::string &path : a.request.paths) {
+                    paths << q(path);
+                }
+                QStringList langs;
+                for (const std::string &lang : a.request.langs) {
+                    langs << q(lang);
+                }
+                QString words =
+                    QStringLiteral("StartScan paths=[%1] llm=%2 langs=[%3]")
+                        .arg(paths.join(QStringLiteral(", ")),
+                             a.request.llm ? q(*a.request.llm) : QStringLiteral("<default>"),
+                             langs.join(QStringLiteral(", ")));
+                if (a.request.force) {
+                    words += QStringLiteral(" force");
+                }
+                return words;
+            },
             [](const Action::kCancelJob &) { return QStringLiteral("CancelJob"); },
             [](const Action::kPlay &) { return QStringLiteral("Play"); },
             [](const Action::kSetFollowing &a) {

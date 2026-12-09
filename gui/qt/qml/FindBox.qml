@@ -56,7 +56,7 @@ Control {
         }
     }
 
-    enabled: !box.bridge.editing
+    enabled: box.bridge.hasReview && !box.bridge.editing
     // No room of its own around its parts, as the toolbar's row has its margins: each side set, as
     // a style's Control can set each over `padding` (Breeze's does).
     leftPadding: 0

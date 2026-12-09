@@ -7,6 +7,7 @@
 #include "window_settings.h"
 #include "words.h"
 
+#include <QDir>
 #include <QFile>
 #include <QFont>
 #include <QFontInfo>
@@ -17,8 +18,10 @@
 #include <QScreen>
 #include <QSignalBlocker>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUrl>
 #include <QVariantMap>
 
 #include <chrono>
@@ -1061,6 +1064,47 @@ private slots:
                      .fileName(),
                  file);
 #endif
+    }
+
+    void lastScanDirPersistsAndFallsBackToHomeWhenMissing() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QUrl homeUrl =
+            QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+        const QString sub = dir.filePath("shows");
+        QVERIFY(QDir().mkpath(sub));
+
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QCOMPARE(settings.lastScanDir(), "");
+            QCOMPARE(settings.lastScanFolderUrl(), homeUrl);
+
+            QSignalSpy changed(&settings, &WindowSettings::lastScanDirChanged);
+            settings.setLastScanDir(sub);
+            QCOMPARE(changed.count(), 1);
+            QCOMPARE(settings.lastScanDir(), sub);
+            QCOMPARE(settings.lastScanFolderUrl(), QUrl::fromLocalFile(sub));
+
+            // Setting the same path again emits nothing.
+            settings.setLastScanDir(sub);
+            QCOMPARE(changed.count(), 1);
+        }
+
+        WindowSettings again(in(dir), "offscreen");
+        QCOMPARE(again.lastScanDir(), sub);
+        QCOMPARE(in(dir)->value("scan/lastDir").toString(), sub);
+        QCOMPARE(again.lastScanFolderUrl(), QUrl::fromLocalFile(sub));
+
+        // Removing the directory makes lastScanFolderUrl fall back to home.
+        QVERIFY(QDir().rmdir(sub));
+        QCOMPARE(again.lastScanFolderUrl(), homeUrl);
+
+        // Clearing lastScanDir emits and keeps the home fallback.
+        QSignalSpy cleared(&again, &WindowSettings::lastScanDirChanged);
+        again.setLastScanDir("");
+        QCOMPARE(cleared.count(), 1);
+        QCOMPARE(again.lastScanDir(), "");
+        QCOMPARE(again.lastScanFolderUrl(), homeUrl);
     }
 };
 

@@ -10,12 +10,17 @@
 
 #include <QClipboard>
 #include <QDateTime>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QKeySequence>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
+#include <QUrl>
+#include <QVariantMap>
 
 #include <chrono>
 #include <functional>
@@ -81,6 +86,27 @@ QStringList current(SessionBridge &bridge) {
     }
     return marked;
 }
+
+// Restores an environment variable (unsetting it if it was unset before) on scope exit.
+struct ScopedEnv {
+    const char *name;
+    bool had;
+    QByteArray prev;
+
+    ScopedEnv(const char *var, const QByteArray &next)
+        : name(var), had(qEnvironmentVariableIsSet(var)), prev(qgetenv(var)) {
+        qputenv(name, next);
+    }
+    ~ScopedEnv() {
+        if (had) {
+            qputenv(name, prev);
+        } else {
+            qunsetenv(name);
+        }
+    }
+    ScopedEnv(const ScopedEnv &) = delete;
+    ScopedEnv &operator=(const ScopedEnv &) = delete;
+};
 
 // A bridge on `selector`, its end's text in `out` and `err`, the actions it sent in `bridge.sent`,
 // and its player, which has no mpv until a test gives it one. A short wait after a quit, so that
@@ -3073,6 +3099,7 @@ private slots:
 
         // Simulate a Question::Quit left in the UI right after core already finished the job.
         Summary stale{};
+        stale.has_review = true;
         stale.title = "media";
         stale.selected = 0;
         stale.pending = 4;
@@ -3811,6 +3838,166 @@ private slots:
         const qsizetype afterQuit = s.bridge.sent.size();
         s.bridge.cancelJob();
         QCOMPARE(s.bridge.sent.mid(afterQuit), QStringList{});
+    }
+
+    void emptyStoreSessionHasNoReviewAndQuitsCleanly() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const ScopedEnv dbEnv("SUBCHECK_DB", dir.filePath("subcheck.db").toUtf8());
+        const ScopedEnv stateEnv("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+
+        Opened o({});
+        QVERIFY(!o.bridge.hasReview());
+        QVERIFY(!o.bridge.canStartScan());
+        QVERIFY(!o.bridge.canPlayPause());
+        QCOMPARE(o.bridge.title(), "subcheck");
+
+        QSignalSpy finished(&o.bridge, &SessionBridge::finished);
+        o.bridge.start();
+        QTRY_VERIFY(o.bridge.canStartScan());
+        QVERIFY(!o.bridge.hasReview());
+        QCOMPARE(o.bridge.title(), "Subcheck");
+        QCOMPARE(o.bridge.counts(), "");
+        QCOMPARE(o.bridge.heading(), "");
+        QCOMPARE(o.bridge.emptyWords(), "");
+        QCOMPARE(o.bridge.toolbarSubtitle(), "");
+        QCOMPARE(o.bridge.statusLine(), "");
+        QVERIFY(!o.bridge.canRecheck());
+        QVERIFY(!o.bridge.canApply());
+        QVERIFY(!o.bridge.canPlayPause());
+        QVERIFY(!o.bridge.canEdit());
+        QVERIFY(!o.bridge.canExpand());
+        QVERIFY(!o.bridge.canCopy());
+        QCOMPARE(o.bridge.findings()->rowCount(), 0);
+        QCOMPARE(o.bridge.folders()->rowCount(), 0);
+
+        o.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+        QCOMPARE(o.out.str(), "");
+        QCOMPARE(o.err.str(), "");
+    }
+
+    void loadScanConfigAndUrlHelpers() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath("config.toml");
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("default = \"local\"\n\n"
+                    "[llm.local]\ncommand = \"echo\"\n\n"
+                    "[llm.extra]\ncommand = \"echo\"\n");
+        }
+
+        Opened o({media()});
+        const QVariantMap valid = o.bridge.loadScanConfig();
+        QCOMPARE(valid.value("entries").toStringList(), (QStringList{"extra", "local"}));
+        QCOMPARE(valid.value("defaultLlm").toString(), "local");
+        QCOMPARE(valid.value("presets").toStringList(), (QStringList{"claude", "gpt"}));
+        QCOMPARE(valid.value("configError").toString(), "");
+
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("not valid toml = [\n");
+        }
+        const QVariantMap invalid = o.bridge.loadScanConfig();
+        QVERIFY(!invalid.value("configError").toString().isEmpty());
+        QCOMPARE(invalid.value("defaultLlm").toString(), "claude");
+        QCOMPARE(invalid.value("presets").toStringList(), (QStringList{"claude", "gpt"}));
+
+        QCOMPARE(o.bridge.urlToLocalPath(QUrl::fromLocalFile("/tmp/show folder/ep 01.mkv")),
+                 "/tmp/show folder/ep 01.mkv");
+        QCOMPARE(o.bridge.urlToLocalPath(QUrl("file:///tmp/a%20b/")), "/tmp/a b");
+        QCOMPARE(o.bridge.urlToLocalPath(QUrl("https://example.com/file.mkv")), "");
+        QCOMPARE(o.bridge.urlToLocalPath(QUrl()), "");
+        const QList<QUrl> urls{
+            QUrl::fromLocalFile("/tmp/one"),
+            QUrl("https://example.com/skip"),
+            QUrl("file:///tmp/two%20folder/"),
+            QUrl(),
+        };
+        QCOMPARE(o.bridge.urlsToLocalPaths(urls), (QStringList{"/tmp/one", "/tmp/two folder"}));
+    }
+
+    void preparingScanProgressAndCapabilities() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.bridge.hasReview());
+        QVERIFY(s.bridge.canStartScan());
+        QVERIFY(s.last && s.last->summary.file_selected);
+        const uint64_t file = *s.last->summary.file_selected;
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+        QSignalSpy summaryChanged(&s.bridge, &SessionBridge::summaryChanged);
+        const auto applySummary = [&](const Summary &next) {
+            const qsizetype before = summaryChanged.count();
+            s.last->summary = next;
+            s.answer(count, file, 0);
+            return QTest::qWaitFor([&] { return summaryChanged.count() > before; });
+        };
+
+        s.bridge.openRowMenu(0);
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+        QVERIFY(!s.bridge.jobPreparing());
+
+        Summary next = s.last->summary;
+        next.busy = true;
+        next.job = Job(Job::kPreparingScan{PrepareStage(PrepareStage::kScanningFolders{}), false});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobRunning());
+        QVERIFY(s.bridge.jobPreparing());
+        QVERIFY(!s.bridge.jobCancelling());
+        QVERIFY(s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+        QVERIFY(!s.bridge.canRecheck());
+        QVERIFY(!s.bridge.rowMenuCanRecheck());
+        QVERIFY(!s.bridge.canStartScan());
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Scanning folders…");
+
+        next.job = Job(Job::kPreparingScan{PrepareStage(PrepareStage::kStarting{}), true});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobPreparing());
+        QVERIFY(s.bridge.jobCancelling());
+        QVERIFY(s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Cancelling check…");
+
+        next.job =
+            Job(Job::kScanning{"r1", false, 0, 2, 0, 0, {}, Spent{0, 0, 0, 0, 0, 0.0}, false});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobPreparing());
+        QVERIFY(s.bridge.canRecheck());
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+
+        // On an empty review (!has_review), toolbarSubtitle shows jobText only while busy.
+        next.has_review = false;
+        next.job = Job(Job::kPreparingScan{PrepareStage(PrepareStage::kStarting{}), false});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.hasReview());
+        QVERIFY(s.bridge.jobPreparing());
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Starting check…");
+
+        next.busy = false;
+        next.job.reset();
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobPreparing());
+        QCOMPARE(s.bridge.toolbarSubtitle(), "");
+        QVERIFY(s.bridge.canStartScan());
+    }
+
+    void startScanIgnoresEmptyPathsAndNormalizesBlankLlmAndLangs() {
+        Opened o({media()});
+        o.bridge.startScan({}, "claude", "eng", false);
+        o.bridge.startScan({""}, "claude", "eng", false);
+        QCOMPARE(o.bridge.sent, QStringList{});
+
+        o.bridge.startScan({"/tmp/show"}, "  ", "", false);
+        QCOMPARE(o.bridge.sent, QStringList{"StartScan paths=[/tmp/show] llm=<default> langs=[]"});
     }
 };
 

@@ -7,8 +7,10 @@
 
 #include <QClipboard>
 #include <QDateTime>
+#include <QDir>
 #include <QGuiApplication>
 #include <QKeySequence>
+#include <QRegularExpression>
 
 #include <algorithm>
 #include <chrono>
@@ -100,30 +102,32 @@ JobProgress jobProgress(const std::optional<Job> &job, bool busy) {
     if (!job) {
         return {false, busy, 0.0};
     }
-    return std::visit(Overloaded{
-                          [](const Job::kScanning &s) -> JobProgress {
-                              if (s.queued == 1 && s.under_way.size() == 1) {
-                                  if (const auto *asking = std::get_if<Checking::kAsking>(
-                                          &s.under_way[0].stage.get_variant());
-                                      asking && asking->chunks > 0) {
-                                      return {s.cancelling, false,
-                                              clampedRatio(asking->answered, asking->chunks)};
-                                  }
-                              }
-                              if (s.queued > 1) {
-                                  return {s.cancelling, false, clampedRatio(s.done, s.queued)};
-                              }
-                              return {s.cancelling, true, 0.0};
-                          },
-                          [](const Job::kApplying &a) -> JobProgress {
-                              if (a.queued > 1) {
-                                  return {a.cancelling, false, clampedRatio(a.done, a.queued)};
-                              }
-                              return {a.cancelling, true, 0.0};
-                          },
-                          [](const auto &) -> JobProgress { return {false, false, 0.0}; },
-                      },
-                      job->get_variant());
+    return std::visit(
+        Overloaded{
+            [](const Job::kPreparingScan &p) -> JobProgress { return {p.cancelling, true, 0.0}; },
+            [](const Job::kScanning &s) -> JobProgress {
+                if (s.queued == 1 && s.under_way.size() == 1) {
+                    if (const auto *asking =
+                            std::get_if<Checking::kAsking>(&s.under_way[0].stage.get_variant());
+                        asking && asking->chunks > 0) {
+                        return {s.cancelling, false,
+                                clampedRatio(asking->answered, asking->chunks)};
+                    }
+                }
+                if (s.queued > 1) {
+                    return {s.cancelling, false, clampedRatio(s.done, s.queued)};
+                }
+                return {s.cancelling, true, 0.0};
+            },
+            [](const Job::kApplying &a) -> JobProgress {
+                if (a.queued > 1) {
+                    return {a.cancelling, false, clampedRatio(a.done, a.queued)};
+                }
+                return {a.cancelling, true, 0.0};
+            },
+            [](const auto &) -> JobProgress { return {false, false, 0.0}; },
+        },
+        job->get_variant());
 }
 
 } // namespace
@@ -225,11 +229,14 @@ DetailView *SessionBridge::sample() { return &example; }
 PlayerPort *SessionBridge::player() { return &port; }
 
 QString SessionBridge::title() const {
-    return opened ? QString::fromStdString(summary.title) : QStringLiteral("subcheck");
+    if (!opened) {
+        return QStringLiteral("subcheck");
+    }
+    return summary.has_review ? text(summary.title) : QStringLiteral("Subcheck");
 }
 
 QString SessionBridge::counts() const {
-    if (!opened) {
+    if (!hasReview()) {
         return {};
     }
     return QStringLiteral("%1 to review · %2 accepted · %3 rejected")
@@ -238,7 +245,7 @@ QString SessionBridge::counts() const {
         .arg(summary.rejected);
 }
 
-QString SessionBridge::heading() const { return opened ? shows.heading() : QString(); }
+QString SessionBridge::heading() const { return hasReview() ? shows.heading() : QString(); }
 
 QString SessionBridge::switchLabel() const {
     return summary.of_paths ? QStringLiteral("Show Newest Check") : QStringLiteral("Show Folders");
@@ -260,7 +267,7 @@ int SessionBridge::selected() const {
 }
 
 QString SessionBridge::emptyWords() const {
-    if (!opened || list.rowCount() > 0) {
+    if (!hasReview() || list.rowCount() > 0) {
         return {};
     }
     // Review's counts are the whole view's, whatever the filter shows.
@@ -393,7 +400,9 @@ bool SessionBridge::showsPlay() const {
     return videoWaits() ? videoIsPaused && !opensPlaying() : videoIsPaused;
 }
 
-bool SessionBridge::canPlayPause() const { return !showsQuietEpisode() || summary.video_open; }
+bool SessionBridge::canPlayPause() const {
+    return hasReview() && (!showsQuietEpisode() || summary.video_open);
+}
 
 QString SessionBridge::videoLabel() const { return videoName; }
 
@@ -429,8 +438,18 @@ bool SessionBridge::questionCanPreview() const { return currentQuestion.canPrevi
 
 bool SessionBridge::jobRunning() const { return summary.busy; }
 
+bool SessionBridge::hasReview() const { return opened && summary.has_review; }
+
+bool SessionBridge::canStartScan() const {
+    return !quitting && opened && !editing() && !summary.busy && fatalText.isEmpty();
+}
+
 bool SessionBridge::jobApplying() const {
     return summary.job && std::holds_alternative<Job::kApplying>(summary.job->get_variant());
+}
+
+bool SessionBridge::jobPreparing() const {
+    return summary.job && std::holds_alternative<Job::kPreparingScan>(summary.job->get_variant());
 }
 
 bool SessionBridge::jobCancelling() const {
@@ -455,6 +474,9 @@ QString SessionBridge::toolbarSubtitle() const {
     if (!opened) {
         return {};
     }
+    if (!hasReview()) {
+        return jobRunning() ? jobText() : QString();
+    }
     const QString job = jobText();
     if (jobRunning()) {
         return job;
@@ -466,12 +488,12 @@ QString SessionBridge::toolbarSubtitle() const {
 }
 
 bool SessionBridge::canRecheck() const {
-    return !quitting && opened && !editing() && !jobApplying() && !jobCancelling() &&
-           !currentEpisodePath().empty();
+    return hasReview() && !quitting && !editing() && !jobApplying() && !jobPreparing() &&
+           !jobCancelling() && !currentEpisodePath().empty();
 }
 
 bool SessionBridge::canApply() const {
-    return !quitting && opened && !editing() && !summary.busy && summary.accepted > 0;
+    return hasReview() && !quitting && !editing() && !summary.busy && summary.accepted > 0;
 }
 
 bool SessionBridge::rowMenuValid() const { return menuEntry() != nullptr; }
@@ -501,7 +523,8 @@ bool SessionBridge::rowMenuCanCopy() const {
 }
 
 bool SessionBridge::rowMenuCanRecheck() const {
-    return menuEntry() != nullptr && !editing() && !quitting && !jobApplying() && !jobCancelling();
+    return menuEntry() != nullptr && !editing() && !quitting && !jobApplying() && !jobPreparing() &&
+           !jobCancelling();
 }
 
 void SessionBridge::select(int row) {
@@ -626,6 +649,84 @@ void SessionBridge::applyFixes() {
 void SessionBridge::previewFixes() {
     pendingMenu.reset();
     send(Action(Action::kApply{true}));
+}
+
+QVariantMap SessionBridge::loadScanConfig() const {
+    try {
+        const ScanConfig cfg = scan_config();
+        QStringList entries;
+        entries.reserve(static_cast<qsizetype>(cfg.entries.size()));
+        for (const std::string &entry : cfg.entries) {
+            entries << text(entry);
+        }
+        QStringList presets;
+        presets.reserve(static_cast<qsizetype>(cfg.presets.size()));
+        for (const std::string &preset : cfg.presets) {
+            presets << text(preset);
+        }
+        return {
+            {QStringLiteral("entries"), entries},
+            {QStringLiteral("defaultLlm"), text(cfg.default_llm)},
+            {QStringLiteral("presets"), presets},
+            {QStringLiteral("configError"), cfg.config_error ? text(*cfg.config_error) : QString()},
+        };
+    } catch (const std::exception &e) {
+        return {
+            {QStringLiteral("entries"), QStringList{}},
+            {QStringLiteral("defaultLlm"), QString()},
+            {QStringLiteral("presets"), QStringList{}},
+            {QStringLiteral("configError"), QString::fromUtf8(e.what())},
+        };
+    }
+}
+
+void SessionBridge::startScan(const QStringList &paths, const QString &llm,
+                              const QString &langsText, bool force) {
+    std::vector<std::string> reqPaths;
+    reqPaths.reserve(static_cast<size_t>(paths.size()));
+    for (const QString &path : paths) {
+        if (!path.isEmpty()) {
+            reqPaths.push_back(path.toStdString());
+        }
+    }
+    if (reqPaths.empty()) {
+        return;
+    }
+    const QString trimmedLlm = llm.trimmed();
+    std::optional<std::string> reqLlm;
+    if (!trimmedLlm.isEmpty()) {
+        reqLlm = trimmedLlm.toStdString();
+    }
+    static const QRegularExpression langSep(QStringLiteral("[,\\s]+"));
+    const QStringList splitLangs = langsText.split(langSep, Qt::SkipEmptyParts);
+    std::vector<std::string> reqLangs;
+    reqLangs.reserve(static_cast<size_t>(splitLangs.size()));
+    for (const QString &lang : splitLangs) {
+        reqLangs.push_back(lang.toStdString());
+    }
+    pendingMenu.reset();
+    send(Action(Action::kStartScan{
+        ScanRequest{std::move(reqPaths), std::move(reqLlm), std::move(reqLangs), force}}));
+}
+
+QString SessionBridge::urlToLocalPath(const QUrl &url) const {
+    if (!url.isLocalFile()) {
+        return {};
+    }
+    const QString local = url.toLocalFile();
+    return local.isEmpty() ? QString() : QDir::cleanPath(local);
+}
+
+QStringList SessionBridge::urlsToLocalPaths(const QList<QUrl> &urls) const {
+    QStringList paths;
+    paths.reserve(urls.size());
+    for (const QUrl &url : urls) {
+        const QString path = urlToLocalPath(url);
+        if (!path.isEmpty()) {
+            paths << path;
+        }
+    }
+    return paths;
 }
 
 void SessionBridge::cancelJob() {
@@ -1308,9 +1409,11 @@ void SessionBridge::ended(const Event::kEnded &end) {
         fail(*end.fatal);
         return;
     }
-    out << summary.title << ": " << summary.accepted << " accepted, " << summary.rejected
-        << " rejected, " << summary.pending << " pending\n";
-    out.flush();
+    if (summary.has_review) {
+        out << summary.title << ": " << summary.accepted << " accepted, " << summary.rejected
+            << " rejected, " << summary.pending << " pending\n";
+        out.flush();
+    }
     finish(0);
 }
 
@@ -1340,6 +1443,7 @@ void SessionBridge::fail(const std::string &why) {
         fatalText += QStringLiteral("\n\n") + launchNote;
     }
     emit fatalChanged();
+    emit summaryChanged();
 }
 
 void SessionBridge::giveUp() {

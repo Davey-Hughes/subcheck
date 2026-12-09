@@ -10,11 +10,14 @@
 #include "sidebar_models.h"
 #include "subcheck_ffi.hpp"
 
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
 #include <chrono>
@@ -137,8 +140,11 @@ class SessionBridge : public QObject {
     Q_PROPERTY(QString questionCancelLabel READ questionCancelLabel NOTIFY questionChanged)
     Q_PROPERTY(bool questionCanPreview READ questionCanPreview NOTIFY questionChanged)
     // Running or completed job status and command eligibility.
+    Q_PROPERTY(bool hasReview READ hasReview NOTIFY summaryChanged)
+    Q_PROPERTY(bool canStartScan READ canStartScan NOTIFY summaryChanged)
     Q_PROPERTY(bool jobRunning READ jobRunning NOTIFY summaryChanged)
     Q_PROPERTY(bool jobApplying READ jobApplying NOTIFY summaryChanged)
+    Q_PROPERTY(bool jobPreparing READ jobPreparing NOTIFY summaryChanged)
     Q_PROPERTY(bool jobCancelling READ jobCancelling NOTIFY summaryChanged)
     Q_PROPERTY(bool jobProgressIndeterminate READ jobProgressIndeterminate NOTIFY summaryChanged)
     Q_PROPERTY(double jobProgressValue READ jobProgressValue NOTIFY summaryChanged)
@@ -222,7 +228,10 @@ public:
     QString questionCancelLabel() const;
     bool questionCanPreview() const;
     bool jobRunning() const;
+    bool hasReview() const;
+    bool canStartScan() const;
     bool jobApplying() const;
+    bool jobPreparing() const;
     bool jobCancelling() const;
     bool jobProgressIndeterminate() const;
     double jobProgressValue() const;
@@ -266,6 +275,13 @@ public:
     Q_INVOKABLE void recheckPath(const QString &path);
     Q_INVOKABLE void applyFixes();
     Q_INVOKABLE void previewFixes();
+    // Reads `config.toml` via core: `entries`, `defaultLlm`, `presets`, and `configError`.
+    Q_INVOKABLE QVariantMap loadScanConfig() const;
+    // Splits `langsText` on commas/whitespace and dispatches `Action::StartScan` to core.
+    Q_INVOKABLE void startScan(const QStringList &paths, const QString &llm,
+                               const QString &langsText, bool force);
+    Q_INVOKABLE QString urlToLocalPath(const QUrl &url) const;
+    Q_INVOKABLE QStringList urlsToLocalPaths(const QList<QUrl> &urls) const;
     Q_INVOKABLE void cancelJob();
     Q_INVOKABLE void answerQuestion(bool yes);
     Q_INVOKABLE void previewFromApplyQuestion();

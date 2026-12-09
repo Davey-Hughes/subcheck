@@ -18,6 +18,7 @@ ColumnLayout {
     required property SessionBridge bridge
 
     signal episodeMenuAsked(string path, Item from, point at)
+    signal checkFolderAsked()
 
     spacing: 0
 
@@ -140,13 +141,13 @@ ColumnLayout {
             }
         }
     }
-    // Sub-project 4's way to start a check, drawn until it is built.
     Entry {
         id: check
 
         objectName: "checkAFolder"
         text: qsTr("Check a Folder…")
-        enabled: false
+        enabled: sidebar.bridge.canStartScan
+        onClicked: sidebar.checkFolderAsked()
     }
 
     Heading {
@@ -164,7 +165,8 @@ ColumnLayout {
             objectName: "filter" + index
             text: name
             side: count
-            highlighted: current
+            enabled: sidebar.bridge.hasReview
+            highlighted: sidebar.bridge.hasReview && current
             onClicked: sidebar.bridge.setFilter(index)
         }
     }

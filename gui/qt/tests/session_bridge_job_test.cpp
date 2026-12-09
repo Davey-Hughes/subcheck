@@ -5,10 +5,13 @@
 // finding each.
 #include "offscreen_main.h"
 #include "session_bridge.h"
+#include "told.h"
 
+#include <QDir>
 #include <QFile>
 #include <QRegularExpression>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
 
 #include <chrono>
@@ -22,6 +25,27 @@
 using namespace subcheck_ffi;
 
 namespace {
+
+// Restores an environment variable (unsetting it if it was unset before) on scope exit.
+struct ScopedEnv {
+    const char *name;
+    bool had;
+    QByteArray prev;
+
+    ScopedEnv(const char *var, const QByteArray &next)
+        : name(var), had(qEnvironmentVariableIsSet(var)), prev(qgetenv(var)) {
+        qputenv(name, next);
+    }
+    ~ScopedEnv() {
+        if (had) {
+            qputenv(name, prev);
+        } else {
+            qunsetenv(name);
+        }
+    }
+    ScopedEnv(const ScopedEnv &) = delete;
+    ScopedEnv &operator=(const ScopedEnv &) = delete;
+};
 
 // The seeded run's folder: the session's selector.
 std::string media() { return qEnvironmentVariable("SUBCHECK_TEST_MEDIA").toStdString(); }
@@ -246,6 +270,114 @@ private slots:
         QVERIFY(o.bridge->jobRunning());
         QVERIFY(o.bridge->jobProgressIndeterminate());
         QCOMPARE(o.bridge->jobProgressValue(), 0.0);
+    }
+
+    // Starting a scan from an empty session transitions hasReview false -> true, streams findings,
+    // drives jobRunning true -> false, and populates the sidebar folders.
+    void startScanFromEmptySessionTransitionsToReview() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString showDir = dir.filePath("Show");
+        QVERIFY(QDir().mkpath(showDir));
+        QVERIFY(QFile::copy(QStringLiteral(SUBCHECK_REPO_ROOT "/core/tests/fixtures/typos.mkv"),
+                            showDir + "/Show - E01.mkv"));
+        const QString cfgPath = dir.filePath("config.toml");
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("[llm.fake]\ncommand = \"'" SUBCHECK_REPO_ROOT "/core/tests/fake-llm.sh'\"\n");
+        }
+        const ScopedEnv dbEnv("SUBCHECK_DB", dir.filePath("subcheck.db").toUtf8());
+        const ScopedEnv stateEnv("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        std::ostringstream out;
+        std::ostringstream err;
+        PlayerPort player{std::chrono::milliseconds(100)};
+        SessionBridge bridge({}, player, out, err, std::chrono::seconds(1));
+
+        bool sawJobRunning = false;
+        QObject::connect(&bridge, &SessionBridge::summaryChanged, &bridge, [&] {
+            if (bridge.jobRunning()) {
+                sawJobRunning = true;
+            }
+        });
+
+        bridge.start();
+        QTRY_VERIFY(bridge.canStartScan());
+        QVERIFY(!bridge.hasReview());
+        QCOMPARE(bridge.folders()->rowCount(), 0);
+
+        bridge.startScan({showDir}, "fake", "eng", false);
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.hasReview() && !bridge.jobRunning() &&
+                                     bridge.findings()->rowCount() == 2,
+                                 15000);
+        QVERIFY(sawJobRunning);
+        QVERIFY(bridge.canStartScan());
+        QCOMPARE(bridge.folders()->rowCount(), 1);
+        QCOMPARE(bridge.folders()->data(bridge.folders()->index(0), FoldersModel::NameRole),
+                 "Show");
+        QCOMPARE(bridge.folders()->data(bridge.folders()->index(0), FoldersModel::CountRole), 2);
+        QCOMPARE(bridge.folders()->data(bridge.folders()->index(0), FoldersModel::OpenRole), true);
+
+        QSignalSpy finished(&bridge, &SessionBridge::finished);
+        bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // startScan splits "eng, und  jpn" cleanly and lets blank langs default to "eng" in core.
+    void startScanSplitsLangsAndDefaultsBlankToEng() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString showDir = dir.filePath("LangShow");
+        QVERIFY(QDir().mkpath(showDir));
+        QVERIFY(QFile::copy(QStringLiteral(SUBCHECK_REPO_ROOT "/core/tests/fixtures/typos.mkv"),
+                            showDir + "/LangShow - E01.mkv"));
+        const QString cfgPath = dir.filePath("config.toml");
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("[llm.fake]\ncommand = \"'" SUBCHECK_REPO_ROOT "/core/tests/fake-llm.sh'\"\n");
+        }
+        const ScopedEnv dbEnv("SUBCHECK_DB", dir.filePath("subcheck.db").toUtf8());
+        const ScopedEnv stateEnv("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        std::ostringstream out;
+        std::ostringstream err;
+        PlayerPort player{std::chrono::milliseconds(100)};
+        Telling bridge({}, player, out, err, std::chrono::seconds(1));
+
+        bridge.start();
+        QTRY_VERIFY(bridge.canStartScan());
+
+        bridge.startScan({showDir}, "fake", "eng, und  jpn", false);
+        QCOMPARE(
+            bridge.sent.last(),
+            QStringLiteral("StartScan paths=[%1] llm=fake langs=[eng, und, jpn]").arg(showDir));
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.hasReview() && !bridge.jobRunning() &&
+                                     bridge.findings()->rowCount() == 2,
+                                 15000);
+
+        // Blank langsText passes empty langs; core defaults it to ["eng"] and re-scans the English
+        // track when force is true.
+        bool sawSecondRun = false;
+        QObject::connect(&bridge, &SessionBridge::summaryChanged, &bridge, [&] {
+            if (bridge.jobRunning()) {
+                sawSecondRun = true;
+            }
+        });
+        bridge.startScan({showDir}, "fake", " ,  ", true);
+        QCOMPARE(bridge.sent.last(),
+                 QStringLiteral("StartScan paths=[%1] llm=fake langs=[] force").arg(showDir));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            sawSecondRun && !bridge.jobRunning() && bridge.findings()->rowCount() == 2, 15000);
+
+        QSignalSpy finished(&bridge, &SessionBridge::finished);
+        bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
     }
 };
 

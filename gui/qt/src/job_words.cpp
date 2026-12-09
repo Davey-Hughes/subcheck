@@ -49,6 +49,15 @@ QString checkingWord(const Checking &stage) {
                       stage.get_variant());
 }
 
+QString waitLine(const Wait &wait) {
+    return std::visit(Overloaded{
+                          [](const Wait::kKeyCommand &w) { return text(w.line); },
+                          [](const Wait::kAsking &w) { return text(w.line); },
+                          [](const Wait::kLoading &w) { return text(w.line); },
+                      },
+                      wait.get_variant());
+}
+
 QString markKindWord(MarkKind kind) {
     switch (kind) {
     case MarkKind::kByHand:
@@ -92,6 +101,9 @@ QString quitHeading(const Stopping &stopping) {
     return std::visit(
         Overloaded{
             [](const Stopping::kScan &s) {
+                if (s.queued == 0) {
+                    return QStringLiteral("A check is starting. Stop it and quit?");
+                }
                 QString line =
                     QStringLiteral("A check is on %1 of %2").arg(s.done).arg(episodes(s.queued));
                 if (s.again > 0) {
@@ -258,6 +270,22 @@ QuestionWords questionWords(const Question &q) {
 QString jobSummary(const Job &job) {
     return std::visit(
         Overloaded{
+            [](const Job::kPreparingScan &p) {
+                if (p.cancelling) {
+                    return QStringLiteral("Cancelling check…");
+                }
+                return std::visit(
+                    Overloaded{
+                        [](const PrepareStage::kStarting &) {
+                            return QStringLiteral("Starting check…");
+                        },
+                        [](const PrepareStage::kScanningFolders &) {
+                            return QStringLiteral("Scanning folders…");
+                        },
+                        [](const PrepareStage::kWaiting &w) { return waitLine(w.wait); },
+                    },
+                    p.stage.get_variant());
+            },
             [](const Job::kScanning &s) {
                 if (s.cancelling) {
                     return s.queued > 1 ? QStringLiteral("Cancelling check… · %1/%2")

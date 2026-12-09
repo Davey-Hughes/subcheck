@@ -45,8 +45,8 @@ ApplicationWindow {
 
     // A transient modal can leave this window active, so its keys could still match this window's
     // shortcuts. A menu bar outside the window could also run its items by key or click.
-    readonly property bool localDialogOpen: openReviewDialog.visible || shortcutsDialog.visible
-                                            || llmCostsDialog.visible
+    readonly property bool localDialogOpen: openReviewDialog.visible || checkFolderDialog.visible
+                                            || shortcutsDialog.visible || llmCostsDialog.visible
     readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
                                          && !questionDialog.visible && !window.localDialogOpen
 
@@ -55,8 +55,8 @@ ApplicationWindow {
     // its place. Not while an edit is open, which Cancel and the edit's Accept decide, in Reject's
     // and Accept's places under the video: a decision would decide the plain fix and drop the typed
     // wording.
-    readonly property bool canDecide: keysToReview && !bridge.showingEpisode && bridge.detail.shown
-                                      && !bridge.editing
+    readonly property bool canDecide: keysToReview && bridge.hasReview && !bridge.showingEpisode
+                                      && bridge.detail.shown && !bridge.editing
 
     // Whether the video's pane draws in a window of its own, which the details panel holds at the
     // video's place, rather than in this window's scene at that place. Pop Out needs it: only a
@@ -68,12 +68,12 @@ ApplicationWindow {
     // Whether the video can go out, and come back in: only from a window of its own, and not once
     // review has ended in an error, while the video's window stays hidden. The View menu's item,
     // the row's control bar and the pop-out's follow it alike.
-    readonly property bool canPopOut: videoWindowed && bridge.fatal === ""
+    readonly property bool canPopOut: videoWindowed && bridge.hasReview && bridge.fatal === ""
 
     // Whether ‹ Previous and Next › under One by One's line step: as review's keys, not while
     // Settings is open; and not while an edit is open, as a move selects another row, which ends
     // the edit and drops its typed wording, and they lie a click beside the field.
-    readonly property bool canStep: keysToReview && !bridge.editing
+    readonly property bool canStep: keysToReview && bridge.hasReview && !bridge.editing
 
     // Whether the window shows One by One, the findings as a slim list beside the details panel,
     // rather than List's three columns. One by One's main area is the details panel itself, made
@@ -148,6 +148,15 @@ ApplicationWindow {
         window.settings.keepVideo();
         window.videoOut = false;
         window.requestActivate();
+    }
+
+    function restoreReviewFocus() {
+        findBox.release();
+        if (window.bridge.hasReview) {
+            list.forceActiveFocus();
+        } else {
+            welcomeCheckFolder.forceActiveFocus();
+        }
     }
 
     // An open menu has the keys, each of which is otherwise one of the window's shortcuts: a menu
@@ -245,6 +254,13 @@ ApplicationWindow {
             font: window.font
 
             Action {
+                objectName: "checkAFolderAction"
+                enabled: window.keysToReview && window.bridge.canStartScan
+                text: qsTr("Check a &Folder…")
+                shortcut: "Ctrl+N"
+                onTriggered: checkFolderDialog.openDialog()
+            }
+            Action {
                 objectName: "openReview"
                 enabled: window.keysToReview && !window.bridge.editing && !window.bridge.jobRunning
                 text: qsTr("&Open Review…")
@@ -336,7 +352,7 @@ ApplicationWindow {
             // the typing.
             Action {
                 objectName: "undo"
-                enabled: window.keysToReview && !window.bridge.editing
+                enabled: window.keysToReview && window.bridge.hasReview && !window.bridge.editing
                 text: qsTr("&Undo")
                 shortcut: "Ctrl+Z"
                 onTriggered: window.bridge.undo()
@@ -350,8 +366,8 @@ ApplicationWindow {
                 id: copyLineAction
 
                 objectName: "copyLine"
-                enabled: window.keysToReview && !window.bridge.showingEpisode
-                         && window.bridge.canCopy
+                enabled: window.keysToReview && window.bridge.hasReview
+                         && !window.bridge.showingEpisode && window.bridge.canCopy
                 text: qsTr("&Copy Subtitle Line")
                 shortcut: "Ctrl+C"
                 onTriggered: window.bridge.copyLine(window.bridge.selected)
@@ -365,7 +381,7 @@ ApplicationWindow {
             // the box.
             Action {
                 objectName: "find"
-                enabled: window.keysToReview && !window.bridge.editing
+                enabled: window.keysToReview && window.bridge.hasReview && !window.bridge.editing
                 text: qsTr("&Find…")
                 shortcut: "Ctrl+F"
                 onTriggered: {
@@ -387,7 +403,7 @@ ApplicationWindow {
             // key typed into Settings would lay out the window behind it.
             Action {
                 objectName: "layoutList"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("&List")
                 shortcut: "Ctrl+1"
                 checkable: true
@@ -397,7 +413,7 @@ ApplicationWindow {
             }
             Action {
                 objectName: "layoutOneByOne"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("&One by One")
                 shortcut: "Ctrl+2"
                 checkable: true
@@ -421,7 +437,7 @@ ApplicationWindow {
                         required property bool current
 
                         objectName: "show" + index
-                        enabled: window.keysToReview
+                        enabled: window.keysToReview && window.bridge.hasReview
                         text: name
                         checkable: true
                         checked: current
@@ -443,6 +459,7 @@ ApplicationWindow {
                     id: rowsCompactAction
 
                     objectName: "rowsCompact"
+                    enabled: window.keysToReview && window.bridge.hasReview
                     text: qsTr("&Compact")
                     checkable: true
                     checked: window.settings.rowStyle === "compact"
@@ -453,6 +470,7 @@ ApplicationWindow {
                     id: rowsTwoLinesAction
 
                     objectName: "rowsTwoLines"
+                    enabled: window.keysToReview && window.bridge.hasReview
                     text: qsTr("&Two Lines")
                     checkable: true
                     checked: window.settings.rowStyle === "twoLines"
@@ -463,6 +481,7 @@ ApplicationWindow {
                     id: rowsRichAction
 
                     objectName: "rowsRich"
+                    enabled: window.keysToReview && window.bridge.hasReview
                     text: qsTr("&Rich")
                     checkable: true
                     checked: window.settings.rowStyle === "rich"
@@ -479,7 +498,7 @@ ApplicationWindow {
             }
             Action {
                 objectName: "switchView"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: window.bridge.switchLabel
                 shortcut: "V"
                 onTriggered: window.bridge.switchView()
@@ -564,7 +583,8 @@ ApplicationWindow {
                 id: playAction
 
                 objectName: "play"
-                enabled: window.keysToReview && !window.bridge.showingEpisode
+                enabled: window.keysToReview && window.bridge.hasReview
+                         && !window.bridge.showingEpisode
                 text: qsTr("Show in &Video")
                 shortcut: "O"
                 onTriggered: window.bridge.play()
@@ -574,8 +594,8 @@ ApplicationWindow {
                 id: showEachEpisodeAction
 
                 objectName: "showEachEpisode"
-                enabled: window.keysToReview && !window.bridge.showingEpisode
-                         && window.bridge.canExpand
+                enabled: window.keysToReview && window.bridge.hasReview
+                         && !window.bridge.showingEpisode && window.bridge.canExpand
                 text: qsTr("&Show Each Episode")
                 shortcut: "Return"
                 checkable: true
@@ -585,14 +605,14 @@ ApplicationWindow {
             MenuSeparator {}
             Action {
                 objectName: "nextEpisode"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("&Next Episode")
                 shortcut: "N"
                 onTriggered: window.bridge.nextEpisode()
             }
             Action {
                 objectName: "previousEpisode"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("&Previous Episode")
                 shortcut: "P"
                 onTriggered: window.bridge.previousEpisode()
@@ -612,42 +632,42 @@ ApplicationWindow {
             }
             Action {
                 objectName: "back5"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("&Back 5 s")
                 shortcut: "Left"
                 onTriggered: window.bridge.seek(-5)
             }
             Action {
                 objectName: "forward5"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("&Forward 5 s")
                 shortcut: "Right"
                 onTriggered: window.bridge.seek(5)
             }
             Action {
                 objectName: "back1"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("Back 1 s")
                 shortcut: ","
                 onTriggered: window.bridge.seek(-1)
             }
             Action {
                 objectName: "forward1"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("Forward 1 s")
                 shortcut: "."
                 onTriggered: window.bridge.seek(1)
             }
             Action {
                 objectName: "previousFrame"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("Pre&vious Frame")
                 shortcut: "["
                 onTriggered: window.bridge.previousFrame()
             }
             Action {
                 objectName: "nextFrame"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("Ne&xt Frame")
                 shortcut: "]"
                 onTriggered: window.bridge.nextFrame()
@@ -655,7 +675,7 @@ ApplicationWindow {
             MenuSeparator {}
             Action {
                 objectName: "closeVideo"
-                enabled: window.keysToReview
+                enabled: window.keysToReview && window.bridge.hasReview
                 text: qsTr("&Close Video")
                 shortcut: "Shift+O"
                 onTriggered: window.bridge.closePlayer()
@@ -685,34 +705,34 @@ ApplicationWindow {
     // The terminal's keys that no menu item has, and the keypad's Enter beside Show Each Episode's
     // Return.
     Shortcut {
-        enabled: window.keysToReview
+        enabled: window.keysToReview && window.bridge.hasReview
         sequences: ["J", "Down"]
         onActivated: window.bridge.move(1)
     }
     Shortcut {
-        enabled: window.keysToReview
+        enabled: window.keysToReview && window.bridge.hasReview
         sequences: ["K", "Up"]
         onActivated: window.bridge.move(-1)
     }
     // Moves, like J and K. A text field takes Home, End, PgUp, PgDn and letters itself, so these
     // reach the list only when no field has the focus.
     Shortcut {
-        enabled: window.keysToReview
+        enabled: window.keysToReview && window.bridge.hasReview
         sequences: ["Home", "G"]
         onActivated: window.bridge.select(0)
     }
     Shortcut {
-        enabled: window.keysToReview
+        enabled: window.keysToReview && window.bridge.hasReview
         sequences: ["End", "Shift+G"]
         onActivated: window.bridge.select(list.count - 1)
     }
     Shortcut {
-        enabled: window.keysToReview
+        enabled: window.keysToReview && window.bridge.hasReview
         sequence: "PgUp"
         onActivated: window.bridge.move(-list.pageRows)
     }
     Shortcut {
-        enabled: window.keysToReview
+        enabled: window.keysToReview && window.bridge.hasReview
         sequence: "PgDown"
         onActivated: window.bridge.move(list.pageRows)
     }
@@ -724,12 +744,12 @@ ApplicationWindow {
         onActivated: window.bridge.toggle()
     }
     Shortcut {
-        enabled: window.keysToReview
+        enabled: window.keysToReview && window.bridge.hasReview
         sequence: "F"
         onActivated: window.bridge.cycleFilter()
     }
     Shortcut {
-        enabled: window.keysToReview && !window.bridge.editing
+        enabled: window.keysToReview && window.bridge.hasReview && !window.bridge.editing
         sequence: "U"
         onActivated: window.bridge.undo()
     }
@@ -866,7 +886,7 @@ ApplicationWindow {
         // one it has now: a narrow window squeezes a column the drag did not touch. In One by One
         // the slim list's, the one column a drag sizes there, apart from List's columns.
         onResizingChanged: {
-            if (!resizing) {
+            if (!resizing && window.bridge.hasReview) {
                 if (window.oneByOne) {
                     window.settings.keepListWidth(listColumn.SplitView.preferredWidth);
                 } else {
@@ -887,16 +907,21 @@ ApplicationWindow {
             SplitView.maximumWidth: columns.width - window.listLeast - window.detailsLeast
                                     - window.handles
             onEpisodeMenuAsked: (path, from, at) => episodeMenu.openFor(path, from, at)
+            onCheckFolderAsked: checkFolderDialog.openDialog()
         }
 
         // In List the list takes what the other two leave, so that it gives way first; in One by
         // One it is the slim list, at a width of its own, and the details panel takes the rest. A
         // Control, so that the labels in it take the list's size of text; its hover stays on, as a
-        // Control's is by default, so that what is in it still follows the pointer.
+        // Control's is by default, so that what is in it still follows the pointer. Kept visible in
+        // SplitView so the two handles and saved column widths stay intact while emptyWelcome
+        // covers the review area.
         Control {
             id: listColumn
 
             objectName: "listColumn"
+            opacity: window.bridge.hasReview ? 1 : 0
+            enabled: window.bridge.hasReview
             SplitView.fillWidth: !window.oneByOne
             SplitView.preferredWidth: window.settings.listWidth
             SplitView.minimumWidth: window.listLeast
@@ -1098,6 +1123,8 @@ ApplicationWindow {
             id: details
 
             objectName: "details"
+            opacity: window.bridge.hasReview ? 1 : 0
+            enabled: window.bridge.hasReview
             bridge: window.bridge
             separator: window.separator
             canDecide: window.canDecide
@@ -1117,6 +1144,61 @@ ApplicationWindow {
             SplitView.minimumWidth: window.detailsLeast
             onMenuAsked: at => rowMenu.openFor(window.bridge.selected, details, at)
             onPopAsked: window.popOut()
+        }
+    }
+
+    // Empty-store welcome pane covering the Findings/Details area beside the sidebar while no
+    // review is open and no fatal error is showing. Kept outside SplitView so SplitView keeps its
+    // two handles and saved column geometry unchanged across empty launch and live scan start.
+    Rectangle {
+        id: emptyWelcome
+
+        objectName: "emptyWelcome"
+        x: sidebar.visible ? sidebar.x + sidebar.width + window.handleWidth : 0
+        y: columns.y
+        width: Math.max(0, columns.width - x)
+        height: columns.height
+        z: 1
+        color: window.palette.window
+        visible: !window.bridge.hasReview && window.bridge.fatal === ""
+
+        MouseArea {
+            anchors.fill: parent
+        }
+
+        ColumnLayout {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 48, 420)
+            spacing: 12
+
+            Label {
+                text: qsTr("No reviews yet")
+                textFormat: Text.PlainText
+                font.bold: true
+                font.pointSize: window.font.pointSize + 4
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            Label {
+                text: qsTr("Pick a folder or MKV files to check their subtitles.")
+                textFormat: Text.PlainText
+                opacity: 0.7
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            Button {
+                id: welcomeCheckFolder
+
+                objectName: "welcomeCheckFolder"
+                text: qsTr("Check a Folder…")
+                highlighted: true
+                enabled: window.bridge.canStartScan
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: 4
+                onClicked: checkFolderDialog.openDialog()
+            }
         }
     }
 
@@ -1151,6 +1233,15 @@ ApplicationWindow {
         // Which window has the keys tells, not whether it is active: transient for the main
         // window, it reads active whenever that one does. Nothing here asks the keys for it while an
         // edit is open, so that the two windows never ask for them in turn.
+        onActiveChanged: {
+            if (videoWindow.active && !window.videoOut) {
+                if (settingsWindow.visible) {
+                    settingsWindow.requestActivate();
+                } else if (window.visible && window.keysToReview) {
+                    window.requestActivate();
+                }
+            }
+        }
         onActiveFocusItemChanged: {
             if (videoWindow.activeFocusItem !== null && window.bridge.editing) {
                 window.requestActivate();
@@ -1183,16 +1274,21 @@ ApplicationWindow {
     Binding {
         target: videoContainer
         property: "window"
-        value: window.videoWindowed && !window.videoOut && window.bridge.fatal === ""
-               ? videoWindow : null
+        value: window.videoWindowed && !window.videoOut && window.bridge.hasReview
+               && window.bridge.fatal === "" ? videoWindow : null
     }
-    // Once review has ended in an error, the video's window hides, held or out: let go by the
-    // container, a window stays shown, on its own at the place it was held. This and the binding
-    // above both follow the error's one change, before the window's next frame, so that whichever
-    // runs first, no frame shows the video's window let go.
+    // Once review has ended in an error or has no open review, the video's window hides, held or
+    // out: let go by the container, a window stays shown, on its own at the place it was held.
     Connections {
         target: window.bridge
 
+        function onSummaryChanged() {
+            if (!window.bridge.hasReview) {
+                videoWindow.visible = false;
+            } else if (videoContainer.window === videoWindow) {
+                videoContainer.ensurePolished();
+            }
+        }
         function onFatalChanged() {
             if (window.bridge.fatal !== "") {
                 videoWindow.visible = false;
@@ -1429,9 +1525,9 @@ ApplicationWindow {
         MenuItem {
             objectName: "episodeRecheck"
             text: qsTr("Check Episode &Again…")
-            enabled: window.keysToReview && !window.bridge.editing
-                     && !window.bridge.jobApplying && !window.bridge.jobCancelling
-                     && episodeMenu.path !== ""
+            enabled: window.keysToReview && window.bridge.hasReview && !window.bridge.editing
+                     && !window.bridge.jobApplying && !window.bridge.jobPreparing
+                     && !window.bridge.jobCancelling && episodeMenu.path !== ""
             onTriggered: window.bridge.recheckPath(episodeMenu.path)
         }
     }
@@ -1546,8 +1642,7 @@ ApplicationWindow {
                 if (lineBreakDialog.restoreActivation) {
                     window.requestActivate();
                 }
-                findBox.release();
-                list.forceActiveFocus();
+                window.restoreReviewFocus();
             }
         })
 
@@ -1628,10 +1723,7 @@ ApplicationWindow {
             rowMenu.close();
             episodeMenu.close();
         }
-        onRestoreFocus: {
-            findBox.release();
-            list.forceActiveFocus();
-        }
+        onRestoreFocus: window.restoreReviewFocus()
     }
 
     OpenReviewDialog {
@@ -1640,17 +1732,31 @@ ApplicationWindow {
         bridge: window.bridge
         parentWindow: window
         otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
-                          || questionDialog.visible || shortcutsDialog.visible
-                          || llmCostsDialog.visible
+                          || questionDialog.visible || checkFolderDialog.visible
+                          || shortcutsDialog.visible || llmCostsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
             episodeMenu.close();
         }
-        onRestoreFocus: {
-            findBox.release();
-            list.forceActiveFocus();
+        onRestoreFocus: window.restoreReviewFocus()
+    }
+
+    CheckFolderDialog {
+        id: checkFolderDialog
+
+        bridge: window.bridge
+        settings: window.settings
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || openReviewDialog.visible
+                          || shortcutsDialog.visible || llmCostsDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
         }
+        onRestoreFocus: window.restoreReviewFocus()
     }
 
     ShortcutsDialog {
@@ -1660,16 +1766,13 @@ ApplicationWindow {
         parentWindow: window
         otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
                           || questionDialog.visible || openReviewDialog.visible
-                          || llmCostsDialog.visible
+                          || checkFolderDialog.visible || llmCostsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
             episodeMenu.close();
         }
-        onRestoreFocus: {
-            findBox.release();
-            list.forceActiveFocus();
-        }
+        onRestoreFocus: window.restoreReviewFocus()
     }
 
     LlmCostsDialog {
@@ -1679,16 +1782,13 @@ ApplicationWindow {
         parentWindow: window
         otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
                           || questionDialog.visible || openReviewDialog.visible
-                          || shortcutsDialog.visible
+                          || checkFolderDialog.visible || shortcutsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
             episodeMenu.close();
         }
-        onRestoreFocus: {
-            findBox.release();
-            list.forceActiveFocus();
-        }
+        onRestoreFocus: window.restoreReviewFocus()
     }
 
     // What ended review in an error; closing it ends the program. Drawn in the window's scene,
@@ -1713,6 +1813,7 @@ ApplicationWindow {
             lineBreakDialog.close();
             questionDialog.close();
             openReviewDialog.close();
+            checkFolderDialog.close();
             shortcutsDialog.close();
             llmCostsDialog.close();
         }

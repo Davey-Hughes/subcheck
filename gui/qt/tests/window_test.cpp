@@ -321,7 +321,7 @@ struct Shown {
         if (!slot || !pane || !video || !bar) {
             return QStringLiteral("no videoSlot, videoPane, video or the bar shown");
         }
-        if (!bar->window()->isVisible()) {
+        if (!bar->window()->isVisible() || !bar->isVisible()) {
             return {};
         }
         auto *flow = bar->property("contentItem").value<QQuickItem *>();
@@ -1928,7 +1928,7 @@ struct IsolatedStore {
         }
     }
 
-    bool scan(const QString &dir = {}) const {
+    bool scan(const QString &dir = {}, const QString &llm = {}) const {
         QProcess proc;
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert("SUBCHECK_DB", dbPath());
@@ -1936,9 +1936,14 @@ struct IsolatedStore {
         env.insert("SUBCHECK_CONFIG", configPath());
         proc.setProcessEnvironment(env);
         const QString target = dir.isEmpty() ? mediaPath() : dir;
-        proc.start(
-            QCoreApplication::applicationDirPath() + "/subcheck",
-            {"scan", "--no-tui", "--llm-cmd", QStringLiteral("'%1'").arg(llmScript()), target});
+        QStringList args{"scan", "--no-tui"};
+        if (llm.isEmpty()) {
+            args << "--llm-cmd" << QStringLiteral("'%1'").arg(llmScript());
+        } else {
+            args << "--llm" << llm;
+        }
+        args << target;
+        proc.start(QCoreApplication::applicationDirPath() + "/subcheck", args);
         if (!proc.waitForFinished(30000)) {
             return false;
         }
@@ -2665,7 +2670,7 @@ private slots:
 
         // The line-break item has its own seeded case.
         const std::vector<std::pair<const char *, int>> counts = {
-            {"&File", 11}, {"&Edit", 4},     {"&View", 8},  {"&Show", 4},
+            {"&File", 12}, {"&Edit", 4},     {"&View", 8},  {"&Show", 4},
             {"&Rows", 3},  {"F&inding", 11}, {"Vi&deo", 9}, {"&Help", 2}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
@@ -2679,6 +2684,7 @@ private slots:
         QCOMPARE(w.find("edit")->property("shortcut").toString(), "E");
         QCOMPARE(copyLine->property("shortcut").toString(), "Ctrl+C");
         QCOMPARE(find->property("shortcut").toString(), "Ctrl+F");
+        QCOMPARE(w.find("checkAFolderAction")->property("shortcut").toString(), "Ctrl+N");
         QCOMPARE(w.find("openReview")->property("shortcut").toString(), "Ctrl+O");
         QCOMPARE(w.find("keyboardShortcuts")->property("shortcut").toString(), "?");
     }
@@ -4149,8 +4155,8 @@ Window {
     }
 
     // The sidebar: a review opens its folder, a filter is set, an episode selected and then its
-    // first finding; Check a Folder… is drawn, and does nothing. A click takes no keys from the
-    // window, so a key after it still sends its action.
+    // first finding; Check a Folder… opens its dialog and Escape dismisses it cleanly. A click
+    // takes no keys from the window, so a key after it still sends its action.
     void theSidebarsEntriesAskReviewAndLeaveTheKeysWorking() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -4163,10 +4169,18 @@ Window {
         QQuickItem *filter = w.item("filter2");
         QQuickItem *episode = w.item("episode1");
         QQuickItem *check = w.item("checkAFolder");
-        QVERIFY(review && filter && episode && check);
+        QObject *checkDialog = w.find("checkFolderDialog");
+        QVERIFY(review && filter && episode && check && checkDialog);
         QCOMPARE(review->property("text").toString(), "clean");
-        QVERIFY(!check->isEnabled());
+        QVERIFY(check->isEnabled());
         w.click(check);
+        QTRY_VERIFY(checkDialog->property("opened").toBool());
+        QQuickItem *cancelBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderCancel");
+        QVERIFY(cancelBtn);
+        QTest::keyClick(cancelBtn->window(), Qt::Key_Escape);
+        QTRY_VERIFY(!checkDialog->property("visible").toBool());
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
         QCOMPARE(w.bridge.sent, QStringList{"SetFollowing on"});
 
         w.click(episode);
@@ -11266,7 +11280,8 @@ Window {
     void theControlBarDrawsInTheStylesPalette() {
         const auto restore = qScopeGuard([] { useColours(Colours::Default); });
         Shown w({media()});
-        QVERIFY(w.show());
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
         QVERIFY(w.item("rowBar") && w.videoItem("controlBar"));
         for (QQuickItem *bar : {w.item("rowBar"), w.videoItem("controlBar")}) {
             QQuickItem *play = Shown::item(bar, "playButton");
@@ -12023,16 +12038,16 @@ Window {
         QFETCH(QString, before);
         const bool fatal = before == "fatal";
         const bool greyed = before.startsWith("greyed log");
-        Shown w(fatal    ? std::vector<std::string>{"no-such-run"}
-                : greyed ? std::vector<std::string>{clean(), media()}
-                         : std::vector<std::string>{media()});
+        Shown w(greyed ? std::vector<std::string>{clean(), media()}
+                       : std::vector<std::string>{media()});
         QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
         if (fatal) {
             QObject *dialog = w.find("fatal");
             QVERIFY(dialog);
+            emit w.bridge.eventArrived(
+                subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal error"), {}}));
             QTRY_VERIFY(dialog->property("opened").toBool());
-        } else {
-            QTRY_COMPARE(w.rows(), 2);
         }
         const QPointer<QQuickWindow> video = w.videoWindow();
         const QPointer<QQuickItem> mpv = w.videoItem("video");
@@ -14876,20 +14891,21 @@ Window {
                                       Q_ARG(int, index));
             return at;
         };
-        for (int i = 0; i <= 10; ++i) {
+        for (int i = 0; i <= 11; ++i) {
             QVERIFY(entry(i));
         }
-        QCOMPARE(entry(0)->property("action").value<QObject *>(), w.find("openReview"));
-        QVERIFY(entry(1)->inherits("QQuickMenuSeparator"));
-        QCOMPARE(entry(2)->property("action").value<QObject *>(), w.find("recheckEpisode"));
-        QCOMPARE(entry(3)->property("action").value<QObject *>(), w.find("applyFixes"));
-        QCOMPARE(entry(4)->property("action").value<QObject *>(), w.find("previewFixes"));
-        QCOMPARE(entry(5)->property("action").value<QObject *>(), w.find("cancelJob"));
-        QVERIFY(entry(6)->inherits("QQuickMenuSeparator"));
-        QCOMPARE(entry(7)->property("action").value<QObject *>(), w.find("settings"));
-        QVERIFY(entry(8)->inherits("QQuickMenuSeparator"));
-        QCOMPARE(entry(9)->property("action").value<QObject *>(), w.find("close"));
-        QCOMPARE(entry(10)->property("action").value<QObject *>(), w.find("quit"));
+        QCOMPARE(entry(0)->property("action").value<QObject *>(), w.find("checkAFolderAction"));
+        QCOMPARE(entry(1)->property("action").value<QObject *>(), w.find("openReview"));
+        QVERIFY(entry(2)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(3)->property("action").value<QObject *>(), w.find("recheckEpisode"));
+        QCOMPARE(entry(4)->property("action").value<QObject *>(), w.find("applyFixes"));
+        QCOMPARE(entry(5)->property("action").value<QObject *>(), w.find("previewFixes"));
+        QCOMPARE(entry(6)->property("action").value<QObject *>(), w.find("cancelJob"));
+        QVERIFY(entry(7)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(8)->property("action").value<QObject *>(), w.find("settings"));
+        QVERIFY(entry(9)->inherits("QQuickMenuSeparator"));
+        QCOMPARE(entry(10)->property("action").value<QObject *>(), w.find("close"));
+        QCOMPARE(entry(11)->property("action").value<QObject *>(), w.find("quit"));
         QObject *item = w.find("settings");
         QCOMPARE(item->property("text").toString(), "&Settings…");
         QCOMPARE(item->property("shortcut").toString(), "Ctrl+,");
@@ -15737,15 +15753,15 @@ Window {
             const char *round = before == Before::FirstFrame ? "before the first frame"
                                 : before == Before::Held     ? "held"
                                                              : "out";
-            Shown w({"no-such-run"});
+            Shown w(before == Before::FirstFrame ? std::vector<std::string>{"no-such-run"}
+                                                 : std::vector<std::string>{media()});
             QObject *dialog = w.find("fatal");
             QObject *container = w.find("videoContainer");
             QObject *popOut = w.find("popOutVideo");
             QVERIFY2(dialog && container && popOut, round);
-            if (before == Before::FirstFrame) {
-                QVERIFY2(w.start(), round);
-            } else {
-                QVERIFY2(w.show(), round);
+            QVERIFY2(w.start(), round);
+            if (before != Before::FirstFrame) {
+                QTRY_COMPARE(w.rows(), 2);
                 QQuickWindow *video = w.videoWindow();
                 QVERIFY2(video, round);
                 QTRY_VERIFY2(video->isVisible(), round);
@@ -15757,7 +15773,8 @@ Window {
                 } else {
                     QCOMPARE(container->property("window").value<QWindow *>(), video);
                 }
-                w.bridge.start();
+                emit w.bridge.eventArrived(subcheck_ffi::Event(
+                    subcheck_ffi::Event::kEnded{std::string("fatal error"), {}}));
             }
             QTRY_VERIFY2(dialog->property("opened").toBool(), round);
             QVERIFY2(!container->property("window").value<QWindow *>(), round);
@@ -17004,11 +17021,18 @@ Window {
         QTRY_COMPARE(jobProgress->property("value").toReal(), 0.25);
         QVERIFY(!jobProgress->property("indeterminate").toBool());
 
-        // Open episodeMenu and rowMenu before scan cancelling transitions to true.
+        // Open episodeMenu and rowMenu before preparing / scan cancelling transitions.
         w.rightClick(w.item("episode1"));
         QTRY_VERIFY(epMenu->property("opened").toBool());
         QQuickItem *epRecheck = rowMenuItem(w, "episodeRecheck");
         QVERIFY(epRecheck && epRecheck->property("enabled").toBool());
+
+        // PreparingScan disables episodeRecheck and Check Episode Again….
+        busy.job = subcheck_ffi::Job(subcheck_ffi::Job::kPreparingScan{
+            subcheck_ffi::PrepareStage(subcheck_ffi::PrepareStage::kScanningFolders{}), false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!epRecheck->property("enabled").toBool());
+        QVERIFY(!recheckAction->property("enabled").toBool());
 
         // Scan cancelling: Cancel Job reads "Cancelling…" and disables along with File ▸ Cancel
         // Job, Check Episode Again…, and episodeRecheck.
@@ -17294,6 +17318,8 @@ Window {
                  QStringLiteral("Video"),
                  QStringLiteral("Reviews, View & Jobs"),
                  w.bridge.nativeShortcut(QStringLiteral("Return")),
+                 w.bridge.nativeShortcut(QStringLiteral("Ctrl+N")),
+                 QStringLiteral("Check a Folder…"),
                  w.bridge.nativeShortcut(QStringLiteral("Ctrl+O")),
                  w.bridge.nativeShortcut(QStringLiteral("Shift+A")),
                  QStringLiteral("?"),
@@ -17643,7 +17669,8 @@ Window {
         }
 
         // Fatal error closes any open local dialog and shows the fatal dialog.
-        for (const char *name : {"openReviewDialog", "shortcutsDialog", "llmCostsDialog"}) {
+        for (const char *name :
+             {"openReviewDialog", "checkFolderDialog", "shortcutsDialog", "llmCostsDialog"}) {
             Shown w({media()});
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
@@ -17652,6 +17679,8 @@ Window {
             QVERIFY(local && fatalDialog);
             if (qstrcmp(name, "openReviewDialog") == 0) {
                 QVERIFY(QMetaObject::invokeMethod(w.find("openReview"), "trigger"));
+            } else if (qstrcmp(name, "checkFolderDialog") == 0) {
+                QVERIFY(QMetaObject::invokeMethod(w.find("checkAFolderAction"), "trigger"));
             } else if (qstrcmp(name, "shortcutsDialog") == 0) {
                 QVERIFY(QMetaObject::invokeMethod(w.find("keyboardShortcuts"), "trigger"));
             } else {
@@ -17663,6 +17692,278 @@ Window {
             QTRY_VERIFY2(fatalDialog->property("opened").toBool(), name);
             QTRY_VERIFY2(!local->property("visible").toBool(), name);
         }
+    }
+
+    // Launching against an empty store shows the welcome panel, keeps the embedded video window
+    // hidden, enables Check a Folder…, disables review-only controls, and quits cleanly.
+    void emptyStoreShowsWelcomeAndHidesVideo() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        const auto env = store.isolateEnv();
+
+        Shown w({});
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.canStartScan());
+
+        QVERIFY(!w.bridge.hasReview());
+        QCOMPARE(w.bridge.title(), QStringLiteral("Subcheck"));
+        QQuickItem *emptyWelcome = w.item("emptyWelcome");
+        QQuickItem *welcomeCheck = w.item("welcomeCheckFolder");
+        QQuickItem *sidebarCheck = w.item("checkAFolder");
+        QQuickItem *listColumn = w.item("listColumn");
+        QQuickItem *details = w.item("details");
+        QQuickItem *findBox = w.item("findBox");
+        QObject *checkAction = w.find("checkAFolderAction");
+        QObject *recheckAction = w.find("recheckEpisode");
+        QObject *applyAction = w.find("applyFixes");
+        QObject *previewAction = w.find("previewFixes");
+        QObject *findAction = w.find("find");
+        QObject *undoAction = w.find("undo");
+        QObject *layoutList = w.find("layoutList");
+        QObject *layoutOneByOne = w.find("layoutOneByOne");
+        QObject *switchView = w.find("switchView");
+        QObject *popOut = w.find("popOutVideo");
+        QObject *container = w.find("videoContainer");
+        QQuickWindow *video = w.videoWindow();
+        QVERIFY(emptyWelcome && welcomeCheck && sidebarCheck && listColumn && details && findBox &&
+                checkAction && recheckAction && applyAction && previewAction && findAction &&
+                undoAction && layoutList && layoutOneByOne && switchView && popOut && container &&
+                video);
+
+        QVERIFY(emptyWelcome->isVisible());
+        QCOMPARE(listColumn->opacity(), 0.0);
+        QVERIFY(!listColumn->isEnabled());
+        QCOMPARE(details->opacity(), 0.0);
+        QVERIFY(!details->isEnabled());
+        QVERIFY(!video->isVisible());
+        QVERIFY(!container->property("window").value<QWindow *>());
+        QVERIFY(!w.window->property("canPopOut").toBool());
+
+        QVERIFY(welcomeCheck->isVisible() && welcomeCheck->isEnabled());
+        QVERIFY(sidebarCheck->isVisible() && sidebarCheck->isEnabled());
+        QVERIFY(checkAction->property("enabled").toBool());
+
+        QVERIFY(!recheckAction->property("enabled").toBool());
+        QVERIFY(!applyAction->property("enabled").toBool());
+        QVERIFY(!previewAction->property("enabled").toBool());
+        QVERIFY(!findBox->isEnabled());
+        QVERIFY(!findAction->property("enabled").toBool());
+        QVERIFY(!undoAction->property("enabled").toBool());
+        QVERIFY(!layoutList->property("enabled").toBool());
+        QVERIFY(!layoutOneByOne->property("enabled").toBool());
+        QVERIFY(!switchView->property("enabled").toBool());
+        QVERIFY(!popOut->property("enabled").toBool());
+        QQuickItem *filter0 = w.item("filter0");
+        QVERIFY(filter0);
+        QVERIFY(!filter0->isEnabled());
+        QVERIFY(!filter0->property("highlighted").toBool());
+
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+        QCOMPARE(w.out.str(), "");
+        QCOMPARE(w.err.str(), "");
+    }
+
+    // CheckFolderDialog opens via Ctrl+N and the welcome button, surfaces config.toml parse errors
+    // while keeping presets available, loads configured LLM entries, gates Start Check on paths and
+    // non-empty Ollama model names, deduplicates added paths, and transitions an empty window into
+    // a live folder review with streamed findings.
+    void checkFolderDialogValidatesAndStartsLiveScan() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        const QString showDir = store.root.filePath("LiveShow");
+        QVERIFY(QDir().mkpath(showDir));
+        const QString fixture =
+            QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures/typos.mkv");
+        QVERIFY(QFile::copy(fixture, showDir + "/LiveShow - E01.mkv"));
+
+        // Start with broken config.toml to verify inline configError reporting.
+        {
+            QFile cfg(store.configPath());
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            cfg.write("default = [\n");
+        }
+        const auto env = store.isolateEnv();
+
+        Shown w({});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.canStartScan());
+
+        QObject *dialog = w.find("checkFolderDialog");
+        QVERIFY(dialog);
+        QCOMPARE(dialog->property("popupType").toInt(), 1); // Popup.Window
+
+        // Open via Ctrl+N: broken config.toml displays configErrorLabel and still lists presets.
+        QTest::keyClick(w.window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QQuickItem *pathList = popupDialogItem(w, "checkFolderDialog", "checkFolderPathList");
+        QQuickItem *addFolderBtn = popupDialogItem(w, "checkFolderDialog", "addFolderButton");
+        QQuickItem *addFilesBtn = popupDialogItem(w, "checkFolderDialog", "addFilesButton");
+        QQuickItem *llmCombo = popupDialogItem(w, "checkFolderDialog", "llmCombo");
+        QQuickItem *ollamaField = popupDialogItem(w, "checkFolderDialog", "ollamaModelField");
+        QQuickItem *configErr = popupDialogItem(w, "checkFolderDialog", "configErrorLabel");
+        QQuickItem *langsField = popupDialogItem(w, "checkFolderDialog", "langsField");
+        QQuickItem *forceCheck = popupDialogItem(w, "checkFolderDialog", "forceCheck");
+        QQuickItem *cancelBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderCancel");
+        QQuickItem *startBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderStart");
+        QVERIFY(pathList && addFolderBtn && addFilesBtn && llmCombo && ollamaField && configErr &&
+                langsField && forceCheck && cancelBtn && startBtn);
+
+        QVERIFY(configErr->isVisible());
+        QVERIFY(!configErr->property("text").toString().isEmpty());
+        QVERIFY(llmCombo->property("count").toInt() >= 3); // claude, gpt, Ollama model…
+        QCOMPARE(langsField->property("text").toString(), QStringLiteral("eng"));
+        QVERIFY(!forceCheck->property("checked").toBool());
+        QVERIFY(!startBtn->isEnabled());
+
+        w.click(cancelBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+        // Write a valid config.toml with the local fake LLM script as default.
+        {
+            QFile cfg(store.configPath());
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray toml =
+                QByteArrayLiteral("default = \"fake\"\n\n[llm.fake]\ncommand = \"'") +
+                store.llmScript().toUtf8() + QByteArrayLiteral("'\"\n");
+            QCOMPARE(cfg.write(toml), toml.size());
+        }
+
+        // Open via welcomeCheckFolder button.
+        QQuickItem *welcomeCheck = w.item("welcomeCheckFolder");
+        QVERIFY(welcomeCheck);
+        w.click(welcomeCheck);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(!configErr->isVisible());
+        QCOMPARE(llmCombo->property("count").toInt(), 4); // fake, claude, gpt, Ollama model…
+        QCOMPARE(llmCombo->property("currentIndex").toInt(), 0);
+        QVERIFY(llmCombo->property("currentText").toString().startsWith("fake"));
+        QVERIFY(!ollamaField->isVisible());
+        QVERIFY(!startBtn->isEnabled());
+
+        // Deduplicate paths added via addPaths and preserve leading/trailing spaces verbatim.
+        const QString spacedPath = QStringLiteral("  /tmp/ show with spaces /  ");
+        const QStringList duplicatePaths{showDir, showDir, QString(), spacedPath};
+        QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, duplicatePaths)));
+        QCOMPARE(pathList->property("count").toInt(), 2);
+        QCOMPARE(dialog->property("paths").toStringList(), (QStringList{showDir, spacedPath}));
+        QVERIFY(QMetaObject::invokeMethod(dialog, "removePath", Q_ARG(int, 1)));
+        QCOMPARE(pathList->property("count").toInt(), 1);
+        QCOMPARE(dialog->property("paths").toStringList(), QStringList{showDir});
+        QVERIFY(startBtn->isEnabled());
+
+        // Selecting Ollama model… reveals ollamaModelField and requires a non-empty model name.
+        const int ollamaIndex = llmCombo->property("count").toInt() - 1;
+        llmCombo->setProperty("currentIndex", ollamaIndex);
+        QTRY_VERIFY(ollamaField->isVisible());
+        QVERIFY(!startBtn->isEnabled());
+        ollamaField->setProperty("text", QStringLiteral("   "));
+        QVERIFY(!startBtn->isEnabled());
+        ollamaField->setProperty("text", QStringLiteral("qwen2.5:14b"));
+        QVERIFY(startBtn->isEnabled());
+
+        // Switch back to configured fake LLM and start the live scan.
+        llmCombo->setProperty("currentIndex", 0);
+        QTRY_VERIFY(!ollamaField->isVisible());
+        QVERIFY(startBtn->isEnabled());
+
+        w.click(startBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(w.bridge.hasReview() && !w.bridge.jobRunning() && w.rows() == 2,
+                                 15000);
+
+        QVERIFY(!w.item("emptyWelcome")->isVisible());
+        QCOMPARE(w.item("listColumn")->opacity(), 1.0);
+        QVERIFY(w.item("listColumn")->isEnabled());
+        QCOMPARE(w.item("details")->opacity(), 1.0);
+        QVERIFY(w.item("details")->isEnabled());
+        QCOMPARE(w.bridge.title(), QStringLiteral("LiveShow"));
+        QCOMPARE(w.bridge.folders()->rowCount(), 1);
+        QCOMPARE(w.bridge.folders()->openRow(), 0);
+        QTRY_VERIFY(w.item("review0") && w.item("review0")->property("highlighted").toBool());
+        QVERIFY(w.item("findBox")->isEnabled());
+        QVERIFY(w.find("recheckEpisode")->property("enabled").toBool());
+
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // Scanning an empty folder keeps the current view and reports "No MKV files found."; scanning
+    // an already-checked folder opens its folder view and reports "All 1 file is already checked.".
+    void checkFolderAlreadyCheckedAndEmptyFolder() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        const QString showA = store.root.filePath("ShowA");
+        const QString showB = store.root.filePath("ShowB");
+        const QString emptyDir = store.root.filePath("EmptyFolder");
+        QVERIFY(QDir().mkpath(showA) && QDir().mkpath(showB) && QDir().mkpath(emptyDir));
+        const QString fixture =
+            QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures/typos.mkv");
+        QVERIFY(QFile::copy(fixture, showA + "/ShowA - E01.mkv"));
+        QVERIFY(QFile::copy(fixture, showB + "/ShowB - E01.mkv"));
+        {
+            QFile cfg(store.configPath());
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray toml =
+                QByteArrayLiteral("default = \"fake\"\n\n[llm.fake]\ncommand = \"'") +
+                store.llmScript().toUtf8() + QByteArrayLiteral("'\"\n");
+            QCOMPARE(cfg.write(toml), toml.size());
+        }
+        QVERIFY(store.scan(showA, QStringLiteral("fake")));
+        QVERIFY(store.scan(showB, QStringLiteral("fake")));
+
+        const auto env = store.isolateEnv();
+        Shown w({showA.toStdString()});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+        QCOMPARE(w.bridge.title(), QStringLiteral("ShowA"));
+
+        QObject *dialog = w.find("checkFolderDialog");
+        QQuickItem *sidebarCheck = w.item("checkAFolder");
+        QVERIFY(dialog && sidebarCheck);
+        // Wait for the sidebar's reviews list to finish laying out before clicking below it.
+        QTRY_VERIFY(w.item("review1") && sidebarCheck->isEnabled());
+
+        // 1. Empty folder keeps ShowA open and reports "No MKV files found.".
+        w.click(sidebarCheck);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QQuickItem *startBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderStart");
+        QVERIFY(startBtn);
+        const QStringList emptyPaths{emptyDir};
+        QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, emptyPaths)));
+        QVERIFY(startBtn->isEnabled());
+        w.click(startBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(w.bridge.statusLine(), QStringLiteral("No MKV files found."),
+                                  10000);
+        QVERIFY(!w.bridge.jobRunning());
+        QCOMPARE(w.bridge.title(), QStringLiteral("ShowA"));
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+        // 2. Already-checked ShowB switches to ShowB's folder view with its cached status message.
+        w.click(sidebarCheck);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        const QStringList showBPaths{showB};
+        QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, showBPaths)));
+        QVERIFY(startBtn->isEnabled());
+        w.click(startBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(w.bridge.title(), QStringLiteral("ShowB"), 10000);
+        QTRY_COMPARE(w.bridge.statusLine(), QStringLiteral("All 1 file is already checked."));
+        QVERIFY(!w.bridge.jobRunning());
+        QCOMPARE(w.rows(), 2);
+
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
     }
 };
 

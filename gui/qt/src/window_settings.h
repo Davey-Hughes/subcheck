@@ -18,6 +18,7 @@
 #include <QSize>
 #include <QString>
 #include <QTimer>
+#include <QUrl>
 #include <QVariantList>
 #include <QtQml/qqmlregistration.h>
 
@@ -70,6 +71,8 @@ class WindowSettings : public QObject {
     // stays on the row it was opened for. On until set off: a kept value is off only if it is
     // false.
     Q_PROPERTY(bool videoFollows READ videoFollows WRITE setVideoFollows NOTIFY videoFollowsChanged)
+    // The last folder chosen for Check Folder; used to seed the folder picker when it still exists.
+    Q_PROPERTY(QString lastScanDir READ lastScanDir WRITE setLastScanDir NOTIFY lastScanDirChanged)
 
 public:
     // `store` is where they stick: the app's own settings (appStore), or a test's file. `platform`
@@ -198,6 +201,12 @@ public:
     // Kept at once.
     void setVideoFollows(bool on);
 
+    QString lastScanDir() const;
+    // Kept at once.
+    void setLastScanDir(const QString &dir);
+    // `lastScanDir` as a file URL when it is an existing directory, else the home directory URL.
+    Q_INVOKABLE QUrl lastScanFolderUrl() const;
+
 signals:
     void columnsChanged();
     void coloursChanged();
@@ -206,6 +215,7 @@ signals:
     void rowStyleChanged();
     void layoutChanged();
     void videoFollowsChanged();
+    void lastScanDirChanged();
 
 private:
     // The window as it last said it was, read whole at each thing it says: a platform can report a

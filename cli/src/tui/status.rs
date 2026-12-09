@@ -62,6 +62,10 @@ pub fn words(status: &Status) -> String {
         Status::CheckingAgain { label } => format!("checking {label} again…"),
         Status::NoSuchFile { label } => format!("{label}: no such file"),
         Status::OpeningView => "opening the view…".into(),
+        Status::ScanNothing { files: 0, .. } => "no MKV files found".into(),
+        Status::ScanNothing { files: 1, .. } => "all 1 file is already checked".into(),
+        Status::ScanNothing { files, .. } => format!("all {files} files are already checked"),
+        Status::ScanCancelled => "scan cancelled".into(),
         Status::Opening { label, at_ms, play } => {
             let then = if *play { ", will play" } else { "" };
             format!("opening {label} at {}{then}", timestamp_ms(*at_ms))
@@ -94,17 +98,23 @@ pub fn words(status: &Status) -> String {
         Status::NoAnswer => "mpv did not answer".into(),
         Status::HungUp => "mpv closed the connection without answering".into(),
         Status::NoVideo => "the video pane could not show video".into(),
-        Status::Failed { what, error } => match what {
-            Failure::Save => format!("not saved: {error}"),
-            Failure::Switch => format!("could not switch views: {error}"),
-            Failure::ReadBack { label } => format!("could not read {label} back: {error}"),
-            Failure::Mpv => format!("mpv: {error}"),
-            Failure::Recheck | Failure::Player => error.clone(),
-        },
+        Status::Failed { what, error } => failed(what, error),
         // The warnings are printed above the screen too, so `+n more` points at what the user can
         // scroll up to.
         Status::Warned { first, more: 0 } => first.clone(),
         Status::Warned { first, more } => format!("{first} · +{more} more"),
+    }
+}
+
+/// Why an operation failed, as the status line says it.
+fn failed(what: &Failure, error: &str) -> String {
+    match what {
+        Failure::Save => format!("not saved: {error}"),
+        Failure::Switch => format!("could not switch views: {error}"),
+        Failure::ReadBack { label } => format!("could not read {label} back: {error}"),
+        Failure::Mpv => format!("mpv: {error}"),
+        Failure::Scan => format!("could not start scan: {error}"),
+        Failure::Recheck | Failure::Player => error.to_string(),
     }
 }
 
@@ -332,6 +342,28 @@ mod tests {
             ),
             (Status::OpeningView, "opening the view…"),
             (
+                Status::ScanNothing {
+                    files: 0,
+                    cached: 0,
+                },
+                "no MKV files found",
+            ),
+            (
+                Status::ScanNothing {
+                    files: 1,
+                    cached: 1,
+                },
+                "all 1 file is already checked",
+            ),
+            (
+                Status::ScanNothing {
+                    files: 5,
+                    cached: 5,
+                },
+                "all 5 files are already checked",
+            ),
+            (Status::ScanCancelled, "scan cancelled"),
+            (
                 Status::Opening {
                     label: label("E14"),
                     at_ms: 165_060,
@@ -435,6 +467,10 @@ mod tests {
             (
                 failed(Failure::Recheck, "run r: no LLM is called gpt"),
                 "run r: no LLM is called gpt",
+            ),
+            (
+                failed(Failure::Scan, "broken config"),
+                "could not start scan: broken config",
             ),
             (
                 failed(Failure::Mpv, "invalid parameter"),

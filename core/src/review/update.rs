@@ -5,6 +5,7 @@
 //! and `screen`.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
 
@@ -13,7 +14,7 @@ use super::model::{
     Confirm, Edit, Entry, EntryKey, FindOutcome, LineBreakPhase, LineBreakRequest, Mark, OpenCheck,
     Pane, Review, UndoGuard, UndoRecord, UndoStep, note_for,
 };
-use super::progress::Stage;
+use super::progress::{PrepareStage, Stage};
 use super::status::{Asked, Failure, Kept, Refusal, Status};
 use crate::apply;
 use crate::list::{self, Filter};
@@ -110,6 +111,10 @@ pub enum Input {
     /// A job warned of something before its first step, in the words the status line shows: a
     /// recheck, that its server did not say its context size.
     Warned(String),
+    /// A preparing scan moved to another stage before planning finished.
+    ScanPreparing(PrepareStage),
+    /// A preparing scan finished planning and either started running or settled without a run.
+    ScanPrepared(ScanPrepared),
     /// What the scan under way just did.
     Scan(scan::Event),
     /// The scan ended: finished, cancelled, or why it failed.
@@ -256,6 +261,8 @@ pub enum Action {
     Apply {
         dry_run: bool,
     },
+    /// Start a new scan on a background worker thread and switch into its folder view once planned.
+    StartScan(ScanRequest),
     /// Cooperatively cancel the active scan/recheck or apply/dry-run job between steps.
     CancelJob,
     /// Open the focused finding in mpv.
@@ -311,12 +318,48 @@ pub enum Action {
     Dismiss,
 }
 
-/// A scan `Recheck` started.
+/// A scan `Recheck` or `StartScan` started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub run: String,
     /// The command that finishes it, should it stop.
     pub resume: String,
+}
+
+/// What [`Action::StartScan`] asks to check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanRequest {
+    pub paths: Vec<PathBuf>,
+    /// `None` or empty uses `config.toml`'s default (else `"claude"`).
+    pub llm: Option<String>,
+    /// Empty defaults to `["eng"]`.
+    pub langs: Vec<String>,
+    pub force: bool,
+}
+
+/// Outcome of preparing a [`Task::StartScan`] on the worker thread before execution starts.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // sent once per prepared scan; boxing adds indirection noise
+pub enum ScanPrepared {
+    /// A scan run was created and `execute_until` is now running on the worker thread.
+    Scan {
+        run: Run,
+        job: Job,
+        warnings: Vec<String>,
+    },
+    /// Planning found nothing to check (`files == 0`, or all files already checked).
+    /// When `files > 0` and files exist in the store, `view` carries the folder/paths `Run`
+    /// to switch into.
+    Nothing {
+        files: usize,
+        cached: usize,
+        view: Option<Run>,
+        warnings: Vec<String>,
+    },
+    /// Cancelled before `execute_until` started (no run created).
+    Cancelled,
+    /// Failed during config/ready/plan/size before `execute_until` started.
+    Failed(String),
 }
 
 /// The view `SwitchView`, `OpenView` or `OpenFolder` opens.
@@ -396,6 +439,8 @@ pub enum Task {
         dry_run: bool,
         karaoke: bool,
     },
+    /// Resolve settings/LLM, walk folders, size, and execute a fresh scan on a worker thread.
+    StartScan(ScanRequest),
     /// Ask the runner to flip the active job's cooperative cancellation flag.
     CancelJob,
 }
@@ -546,6 +591,11 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             m.status = Some(Status::Warned { first, more: 0 });
             Vec::new()
         }
+        Input::ScanPreparing(stage) => {
+            m.progress.prepare_stage(stage);
+            Vec::new()
+        }
+        Input::ScanPrepared(prepared) => scan_prepared(m, prepared),
         Input::Scan(event) => scanned(m, event),
         Input::ScanEnded(end) => {
             let cancelled = matches!(end, JobEnd::Cancelled(_));
@@ -589,6 +639,9 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
 pub fn first_effects(m: &mut Review) -> Vec<Effect> {
     // Whatever review set before this ask, the check's answer is newer.
     m.fresh.clear();
+    if !m.has_review {
+        return Vec::new();
+    }
     let shown: HashSet<&str> = m.run.findings.iter().map(|f| f.file.as_str()).collect();
     let mut asked = HashSet::new();
     let paths: Vec<String> = m
@@ -718,6 +771,7 @@ fn answers_later(action: &Action) -> bool {
         | Action::OpenView(_)
         | Action::OpenFolder(_)
         | Action::Apply { .. }
+        | Action::StartScan(_)
         | Action::CancelJob
         | Action::Play
         | Action::SetFollowing(_)
@@ -783,6 +837,7 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::OpenView(words) => return open_view(m, words),
         Action::OpenFolder(folder) => return open_folder(m, folder),
         Action::Apply { dry_run } => return apply_key(m, dry_run),
+        Action::StartScan(req) => return start_scan(m, req),
         Action::CancelJob => return cancel_job(m),
         Action::Play => return open(m, false),
         Action::ToggleFollowing => {
@@ -897,7 +952,7 @@ fn answer(m: &mut Review, yes: bool) -> Vec<Effect> {
             Vec::new()
         }
         Confirm::Recheck { path, run, .. } => {
-            if m.progress.scan_cancelling {
+            if m.progress.scan_cancelling || m.progress.preparing() {
                 m.status = Some(Status::Refused(Refusal::ScanRunning));
                 return Vec::new();
             }
@@ -2009,7 +2064,11 @@ fn of_the_video(status: &Status) -> bool {
         | Status::NoVideo => true,
         Status::Failed { what, .. } => match what {
             Failure::Mpv | Failure::Player => true,
-            Failure::Save | Failure::Switch | Failure::ReadBack { .. } | Failure::Recheck => false,
+            Failure::Save
+            | Failure::Switch
+            | Failure::ReadBack { .. }
+            | Failure::Recheck
+            | Failure::Scan => false,
         },
         Status::Refused(refusal) => match refusal {
             Refusal::FileMissing { .. } | Refusal::NothingToOpen => true,
@@ -2041,6 +2100,8 @@ fn of_the_video(status: &Status) -> bool {
         | Status::CheckingAgain { .. }
         | Status::NoSuchFile { .. }
         | Status::OpeningView
+        | Status::ScanNothing { .. }
+        | Status::ScanCancelled
         | Status::Following { .. }
         | Status::Warned { .. } => false,
     }
@@ -2292,6 +2353,89 @@ fn apply_key(m: &mut Review, dry_run: bool) -> Vec<Effect> {
     Vec::new()
 }
 
+/// Start a fresh scan in the background if no job or edit is active and paths were chosen.
+fn start_scan(m: &mut Review, req: ScanRequest) -> Vec<Effect> {
+    if refused_while_a_job_runs(m) {
+        return Vec::new();
+    }
+    if m.editing.is_some() {
+        return Vec::new();
+    }
+    if req.paths.is_empty() {
+        m.status = Some(Status::Failed {
+            what: Failure::Scan,
+            error: "no files or folders selected".into(),
+        });
+        return Vec::new();
+    }
+    m.invalidate_line_break();
+    drop_switch(m);
+    m.progress.start_preparing();
+    vec![Effect::Task(Task::StartScan(req))]
+}
+
+/// Apply the worker thread's preparation outcome in FIFO order with any user cancel request.
+fn scan_prepared(m: &mut Review, prepared: ScanPrepared) -> Vec<Effect> {
+    match prepared {
+        ScanPrepared::Scan { run, job, warnings } => {
+            let was_cancelling = m.progress.scan_cancelling;
+            m.progress.finish_preparing_without_scan();
+            m.switch(run);
+            m.progress.start(&job.run, job.resume, false);
+            if was_cancelling {
+                m.progress.scan_cancelling = true;
+            }
+            if let Some(first) = warnings.first() {
+                m.status = Some(Status::Warned {
+                    first: first.clone(),
+                    more: warnings.len() - 1,
+                });
+            }
+            first_effects(m)
+        }
+        ScanPrepared::Nothing {
+            files,
+            cached,
+            view,
+            warnings,
+        } => {
+            m.progress.finish_preparing_without_scan();
+            let effects = match view {
+                Some(run) => {
+                    m.switch(run);
+                    first_effects(m)
+                }
+                None => Vec::new(),
+            };
+            m.status = Some(if files == 0 && !warnings.is_empty() {
+                Status::Warned {
+                    first: warnings[0].clone(),
+                    more: warnings.len() - 1,
+                }
+            } else {
+                Status::ScanNothing { files, cached }
+            });
+            settle_quit(m, &[]);
+            effects
+        }
+        ScanPrepared::Cancelled => {
+            m.progress.finish_preparing_without_scan();
+            m.status = Some(Status::ScanCancelled);
+            settle_quit(m, &[]);
+            Vec::new()
+        }
+        ScanPrepared::Failed(error) => {
+            m.progress.finish_preparing_without_scan();
+            m.status = Some(Status::Failed {
+                what: Failure::Scan,
+                error,
+            });
+            settle_quit(m, &[]);
+            Vec::new()
+        }
+    }
+}
+
 /// Request cooperative cancellation when a job is running and not yet cancelling.
 fn cancel_job(m: &mut Review) -> Vec<Effect> {
     if m.progress.request_cancel() {
@@ -2429,6 +2573,9 @@ fn ask_for_view(m: &mut Review, to: Switch) -> Vec<Effect> {
 /// first member's), or in the files view, or with nothing selected in the list, the selected
 /// file's. Not while a job runs: its progress belongs to the view it started in.
 fn switch_view(m: &mut Review) -> Vec<Effect> {
+    if !m.has_review {
+        return Vec::new();
+    }
     if refused_while_a_job_runs(m) {
         return Vec::new();
     }
@@ -2502,7 +2649,7 @@ fn refused_while_a_job_runs(m: &mut Review) -> bool {
 /// `Recheck` on the selected file: find the run it is checked again into, then ask. A file the scan
 /// is checking is being checked already, and one `Recheck` queued is queued already.
 fn recheck(m: &mut Review) -> Vec<Effect> {
-    if m.progress.scan_cancelling {
+    if m.progress.scan_cancelling || m.progress.preparing() {
         m.status = Some(Status::Refused(Refusal::ScanRunning));
         return Vec::new();
     }
@@ -2525,7 +2672,7 @@ fn recheck(m: &mut Review) -> Vec<Effect> {
 /// `RecheckFile` (and `Recheck` after resolving `file_selected`): check `path` again into its
 /// run, validating that `path` belongs to the view and is not busy or already queued.
 fn recheck_path(m: &mut Review, path: String) -> Vec<Effect> {
-    if m.progress.scan_cancelling {
+    if m.progress.scan_cancelling || m.progress.preparing() {
         m.status = Some(Status::Refused(Refusal::ScanRunning));
         return Vec::new();
     }
@@ -2578,7 +2725,7 @@ fn again(m: &mut Review, path: String, run: String) -> Vec<Effect> {
 /// The question is `Recheck`'s answer, and clears the line `Recheck` kept, so that a no leaves it
 /// blank, not with the message from before `Recheck`.
 fn run_found(m: &mut Review, path: String, found: Result<(String, String), String>) -> Vec<Effect> {
-    if m.progress.scan_cancelling {
+    if m.progress.scan_cancelling || m.progress.preparing() {
         m.status = Some(Status::Refused(Refusal::ScanRunning));
         return Vec::new();
     }
@@ -9421,5 +9568,254 @@ mod tests {
         assert_eq!(m.confirm, None);
         assert!(!m.progress.scan_cancelling);
         assert_eq!(m.status, Some(Status::Opened { paused: true }));
+    }
+
+    #[test]
+    fn empty_review_has_no_first_effects_and_guards_actions_safely() {
+        let mut m = Review::empty();
+        assert!(!m.has_review);
+        assert_eq!(first_effects(&mut m), []);
+        assert_eq!(act(&mut m, Action::SwitchView), []);
+        assert_eq!(act(&mut m, Action::Accept), []);
+        assert_eq!(act(&mut m, Action::Apply { dry_run: false }), []);
+        assert_eq!(m.outro(), Vec::<String>::new());
+    }
+
+    fn scan_request(paths: Vec<PathBuf>) -> ScanRequest {
+        ScanRequest {
+            paths,
+            llm: Some("claude".into()),
+            langs: vec!["eng".into()],
+            force: false,
+        }
+    }
+
+    #[test]
+    fn start_scan_refused_while_busy_or_editing_and_with_empty_paths() {
+        let req = scan_request(vec![PathBuf::from("/m/Show")]);
+
+        // Empty paths fails with Failure::Scan.
+        let mut empty = Review::empty();
+        assert_eq!(act(&mut empty, Action::StartScan(scan_request(vec![]))), []);
+        assert!(!empty.progress.busy());
+        assert_eq!(
+            empty.status,
+            Some(Status::Failed {
+                what: Failure::Scan,
+                error: "no files or folders selected".into(),
+            })
+        );
+
+        // Busy with running scan.
+        let mut busy_scan = scanning();
+        assert_eq!(act(&mut busy_scan, Action::StartScan(req.clone())), []);
+        assert_eq!(
+            busy_scan.status,
+            Some(Status::Refused(Refusal::ScanRunning))
+        );
+
+        // Busy with preparing scan.
+        let mut preparing = Review::empty();
+        assert_eq!(
+            act(&mut preparing, Action::StartScan(req.clone())),
+            [Effect::Task(Task::StartScan(req.clone()))]
+        );
+        assert!(preparing.progress.preparing());
+        assert_eq!(act(&mut preparing, Action::StartScan(req.clone())), []);
+        assert_eq!(
+            preparing.status,
+            Some(Status::Refused(Refusal::ScanRunning))
+        );
+
+        // Busy with apply.
+        let mut busy_apply = sample();
+        decide_as(&mut busy_apply, &[3], State::Accepted, None);
+        act(&mut busy_apply, Action::Apply { dry_run: true });
+        assert_eq!(act(&mut busy_apply, Action::StartScan(req.clone())), []);
+        assert_eq!(
+            busy_apply.status,
+            Some(Status::Refused(Refusal::ApplyRunning))
+        );
+
+        // Refused while editing.
+        let mut editing = sample();
+        act(&mut editing, Action::Edit);
+        assert!(editing.editing.is_some());
+        assert_eq!(act(&mut editing, Action::StartScan(req)), []);
+        assert!(editing.editing.is_some());
+        assert!(!editing.progress.busy());
+    }
+
+    #[test]
+    fn scan_prepared_carries_cancelling_flag_into_running_scan() {
+        let mut m = Review::empty();
+        let req = scan_request(vec![PathBuf::from("/m/Show")]);
+        assert_eq!(
+            act(&mut m, Action::StartScan(req.clone())),
+            [Effect::Task(Task::StartScan(req))]
+        );
+        assert_eq!(
+            act(&mut m, Action::CancelJob),
+            [Effect::Task(Task::CancelJob)]
+        );
+        assert!(m.progress.scan_cancelling);
+
+        let mut run = tests_support::run();
+        run.of_paths = true;
+        run.paths = vec![PathBuf::from("/m/Show")];
+        let effects = update(
+            &mut m,
+            Input::ScanPrepared(ScanPrepared::Scan {
+                run,
+                job: Job {
+                    run: "r-new".into(),
+                    resume: "subcheck scan --run r-new /m/Show".into(),
+                },
+                warnings: vec![],
+            }),
+            now(),
+        );
+        assert!(m.has_review);
+        assert_ne!(effects, []);
+        assert!(matches!(
+            m.progress.job(&|p| m.label(p)),
+            Some(crate::review::progress::Job::Scanning {
+                cancelling: true,
+                adding: false,
+                ..
+            })
+        ));
+
+        let ended = update(
+            &mut m,
+            Input::ScanEnded(super::super::jobs::JobEnd::Cancelled(
+                scan::Summary::default(),
+            )),
+            now(),
+        );
+        assert_eq!(ended, []);
+        assert!(!m.progress.busy());
+    }
+
+    #[test]
+    fn recheck_and_recheck_file_are_refused_while_scan_is_preparing() {
+        let mut m = sample();
+        let req = scan_request(vec![PathBuf::from("/m/Other")]);
+        assert_eq!(
+            act(&mut m, Action::StartScan(req.clone())),
+            [Effect::Task(Task::StartScan(req))]
+        );
+        assert!(m.progress.preparing());
+
+        act(&mut m, Action::ShowPane(Pane::Files));
+        assert_eq!(act(&mut m, Action::Recheck), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ScanRunning)));
+        assert_eq!(m.progress.again, vec![]);
+
+        m.status = None;
+        assert_eq!(act(&mut m, Action::RecheckFile(path(1))), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ScanRunning)));
+        assert_eq!(m.progress.again, vec![]);
+    }
+
+    #[test]
+    fn scan_prepared_nothing_cancelled_and_failed_set_expected_status_and_view() {
+        let mut m = Review::empty();
+        let req = scan_request(vec![PathBuf::from("/m/Empty")]);
+        act(&mut m, Action::StartScan(req.clone()));
+        assert_eq!(
+            update(
+                &mut m,
+                Input::ScanPrepared(ScanPrepared::Nothing {
+                    files: 0,
+                    cached: 0,
+                    view: None,
+                    warnings: vec![],
+                }),
+                now(),
+            ),
+            []
+        );
+        assert!(!m.has_review);
+        assert!(!m.progress.busy());
+        assert_eq!(
+            m.status,
+            Some(Status::ScanNothing {
+                files: 0,
+                cached: 0
+            })
+        );
+
+        // Warning surfaced when files == 0 and warnings non-empty.
+        act(&mut m, Action::StartScan(req.clone()));
+        update(
+            &mut m,
+            Input::ScanPrepared(ScanPrepared::Nothing {
+                files: 0,
+                cached: 0,
+                view: None,
+                warnings: vec!["warning: /m/Empty: skipped".into()],
+            }),
+            now(),
+        );
+        assert_eq!(
+            m.status,
+            Some(Status::Warned {
+                first: "warning: /m/Empty: skipped".into(),
+                more: 0,
+            })
+        );
+
+        // Already checked with view switches into folder view and keeps ScanNothing status.
+        act(&mut m, Action::StartScan(req.clone()));
+        let mut checked_view = tests_support::run();
+        checked_view.of_paths = true;
+        checked_view.paths = vec![PathBuf::from("/m/K-On!")];
+        let effects = update(
+            &mut m,
+            Input::ScanPrepared(ScanPrepared::Nothing {
+                files: 3,
+                cached: 3,
+                view: Some(checked_view),
+                warnings: vec![],
+            }),
+            now(),
+        );
+        assert!(m.has_review);
+        assert!(!m.progress.busy());
+        assert_ne!(effects, []);
+        assert_eq!(
+            m.status,
+            Some(Status::ScanNothing {
+                files: 3,
+                cached: 3
+            })
+        );
+
+        // Cancelled settles open Quit question.
+        act(&mut m, Action::StartScan(req.clone()));
+        act(&mut m, Action::Quit);
+        assert_eq!(m.confirm, Some(Confirm::Quit));
+        update(&mut m, Input::ScanPrepared(ScanPrepared::Cancelled), now());
+        assert!(!m.progress.busy());
+        assert_eq!(m.confirm, None);
+        assert_eq!(m.status, Some(Status::ScanCancelled));
+
+        // Failed keeps existing view and sets Failure::Scan.
+        act(&mut m, Action::StartScan(req));
+        update(
+            &mut m,
+            Input::ScanPrepared(ScanPrepared::Failed("bad llm".into())),
+            now(),
+        );
+        assert!(m.has_review);
+        assert!(!m.progress.busy());
+        assert_eq!(
+            m.status,
+            Some(Status::Failed {
+                what: Failure::Scan,
+                error: "bad llm".into(),
+            })
+        );
     }
 }
