@@ -230,6 +230,25 @@ struct Change {
     karaoke: Vec<RespacedRow>,
 }
 
+impl Change {
+    fn patch_block(
+        &mut self,
+        track: &Track,
+        block: usize,
+        original: &str,
+        fixed: &str,
+    ) -> Result<(), Outcome> {
+        let new = patch_event(track, block, original, fixed)?;
+        self.edits
+            .entry(track.id)
+            .or_default()
+            .changed
+            .insert(block, new);
+        self.owned.insert((track.id, block));
+        Ok(())
+    }
+}
+
 /// What every fix of a file reads.
 struct Context<'a> {
     tracks: &'a [Track<'a>],
@@ -363,6 +382,16 @@ impl Context<'_> {
                     if rows.iter().any(|(_, line)| *line == fix.text) {
                         continue;
                     }
+                    if let Some((i, e)) =
+                        fallback_occurrence(events, track, o, &f.style, &f.original, &fix.text)
+                    {
+                        if e.text == fix.text {
+                            continue;
+                        }
+                        writable(track).map_err(Outcome::ByHand)?;
+                        change.patch_block(track, i, &f.original, &fix.text)?;
+                        continue;
+                    }
                     return Err(Outcome::NotFound);
                 }
                 writable(track).map_err(Outcome::ByHand)?;
@@ -408,14 +437,7 @@ impl Context<'_> {
             }
             writable(track).map_err(Outcome::ByHand)?;
             for i in original {
-                let new = patch_event(track, i, &f.original, &fix.text)?;
-                change
-                    .edits
-                    .entry(o.track)
-                    .or_default()
-                    .changed
-                    .insert(i, new);
-                change.owned.insert((o.track, i));
+                change.patch_block(track, i, &f.original, &fix.text)?;
             }
         }
         Ok(change)
@@ -486,6 +508,35 @@ fn occurrence<'e>(
         Timing::AsScanned | Timing::Unsure(_) => recorded,
     };
     Ok(at(start, end))
+}
+
+const EXTERNAL_RETIME_WINDOW_MS: i64 = 5_000;
+
+/// Unique SRT event matching `original` or `target` in `style` within ±5 s of `o.start_ms` when
+/// the track is at scanned timing. Restricted to SRT because external ASR retiming only targets
+/// SRT tracks, whereas ASS/SSA tracks require frame-exact timestamp matching.
+fn fallback_occurrence<'e>(
+    events: &'e [Option<Event>],
+    track: &Track,
+    o: &Occurrence,
+    style: &str,
+    original: &str,
+    target: &str,
+) -> Option<(usize, &'e Event)> {
+    if track.kind != Kind::Srt || !matches!(track.timing, Timing::AsScanned) {
+        return None;
+    }
+    let mut matches = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| Some((i, e.as_ref()?)))
+        .filter(|(_, e)| {
+            e.style == style
+                && e.start_ms.abs_diff(o.start_ms) <= EXTERNAL_RETIME_WINDOW_MS as u64
+                && (e.text == original || e.text == target)
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 /// Offer one layout only when it describes every original event of this file finding.
@@ -2844,5 +2895,154 @@ mod tests {
         );
         assert_eq!(fixes(&run), []);
         assert_eq!(super::super::shift::fixes(&run), [&run.findings[0]]);
+    }
+
+    fn srt_block(start_ms: i64, end_ms: i64, text: &str) -> Block {
+        Block {
+            track: 1,
+            position: 0,
+            timestamp: start_ms,
+            duration: Some(u64::try_from(end_ms - start_ms).unwrap()),
+            payload: text.as_bytes().to_vec(),
+        }
+    }
+
+    fn srt_track(id: usize, blocks: &[Block]) -> Track<'_> {
+        Track {
+            kind: Kind::Srt,
+            header: b"",
+            ..track(id, blocks)
+        }
+    }
+
+    fn srt_finding(id: u64, original: &str, at: &[(usize, i64, i64)]) -> Finding {
+        Finding {
+            occurrences: at
+                .iter()
+                .map(|&(track, start_ms, end_ms)| Occurrence {
+                    track,
+                    start_ms,
+                    end_ms,
+                })
+                .collect(),
+            ..finding(id, "", original, &[])
+        }
+    }
+
+    #[test]
+    fn external_retime_fallback_patches_unique_nearby_original() {
+        let blocks = [srt_block(11_400, 13_100, "Teh cat.")];
+        let t = srt_track(1, &blocks);
+        let f = srt_finding(1, "Teh cat.", &[(1, 10_000, 12_000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "The cat.".into(),
+            layout: None,
+        };
+        let p = plan(&[t], &[fix], false);
+        assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
+        assert_eq!(payload(&p, 1, 0), "The cat.");
+        assert_eq!(p.edits[&1].changed.len(), 1);
+    }
+
+    #[test]
+    fn external_retime_fallback_marks_unique_nearby_already_applied() {
+        let blocks = [srt_block(11_400, 13_100, "The cat.")];
+        let t = srt_track(1, &blocks);
+        let f = srt_finding(1, "Teh cat.", &[(1, 10_000, 12_000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "The cat.".into(),
+            layout: None,
+        };
+        let p = plan(&[t], &[fix], false);
+        assert_eq!(p.outcomes, [(1, Outcome::AlreadyApplied)]);
+        assert!(p.edits.is_empty());
+    }
+
+    #[test]
+    fn external_retime_fallback_rejects_duplicate_within_window() {
+        let blocks = [
+            srt_block(10_500, 11_500, "Wait!"),
+            srt_block(12_000, 13_000, "Wait!"),
+        ];
+        let t = srt_track(1, &blocks);
+        let f = srt_finding(1, "Wait!", &[(1, 10_000, 11_000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "Wait.".into(),
+            layout: None,
+        };
+        let p = plan(&[t], &[fix], false);
+        assert_eq!(p.outcomes, [(1, Outcome::NotFound)]);
+        assert!(p.edits.is_empty());
+    }
+
+    #[test]
+    fn external_retime_fallback_rejects_outside_5s_window() {
+        let blocks = [srt_block(15_001, 17_001, "Teh cat.")];
+        let t = srt_track(1, &blocks);
+        let f = srt_finding(1, "Teh cat.", &[(1, 10_000, 12_000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "The cat.".into(),
+            layout: None,
+        };
+        let p = plan(&[t], &[fix], false);
+        assert_eq!(p.outcomes, [(1, Outcome::NotFound)]);
+        assert!(p.edits.is_empty());
+    }
+
+    #[test]
+    fn external_retime_fallback_does_not_run_when_timing_unsure() {
+        use crate::store::{Basis, FixStretch, TimingFix};
+        let shift = TimingFix {
+            track: 1,
+            frame_ns: 40_000_000,
+            stretches: vec![FixStretch {
+                from_ms: None,
+                to_ms: None,
+                frames: 1,
+                first: None,
+                last: None,
+                frame_ms: None,
+            }],
+            unshifted: vec![],
+            scope: None,
+            basis: Basis::Cuts {
+                times: 2,
+                agreeing: 0,
+                windows: 0,
+            },
+        };
+        let blocks = [srt_block(11_400, 13_100, "Teh cat.")];
+        let t = Track {
+            timing: Timing::Unsure(&shift),
+            ..srt_track(1, &blocks)
+        };
+        let f = srt_finding(1, "Teh cat.", &[(1, 10_000, 12_000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "The cat.".into(),
+            layout: None,
+        };
+        let p = plan(&[t], &[fix], false);
+        assert!(matches!(p.outcomes[..], [(1, Outcome::ByHand(_))]));
+        assert!(p.edits.is_empty());
+    }
+
+    #[test]
+    fn external_retime_fallback_does_not_run_on_ass_tracks() {
+        let blocks = [block(11_400, 0, "D", "Teh cat.")];
+        let t = track(1, &blocks);
+        let f = finding(1, "D", "Teh cat.", &[(1, 10_000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "The cat.".into(),
+            layout: None,
+        };
+        let p = plan(&[t], &[fix], false);
+        assert_eq!(p.outcomes, [(1, Outcome::NotFound)]);
+        assert!(p.edits.is_empty());
     }
 }
