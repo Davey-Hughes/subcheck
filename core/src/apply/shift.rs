@@ -1528,6 +1528,7 @@ mod tests {
             before: vec![],
             after: vec![],
             timing: None,
+            retime: None,
         };
         let (one, two) = (typo(1, 1), typo(2, 2));
         let accepted = Finding {
@@ -1552,6 +1553,8 @@ mod tests {
             name: "generated".into(),
             fixes: &fixes,
             timing: &[&accepted],
+            retimes: &[],
+            applied_retimes: &[],
             mode: &Mode::DryRun,
             karaoke: false,
             state: Path::new("."),
@@ -1567,7 +1570,10 @@ mod tests {
                     ..track(&other)
                 },
             ];
-            job.plan(&mut views, &source, &mut Vec::new()).unwrap().0
+            let mut maps = std::collections::BTreeMap::new();
+            job.plan(&mut views, &source, &mut Vec::new(), &mut maps)
+                .unwrap()
+                .0
         };
 
         let p = planned(&blocks);
@@ -1590,7 +1596,10 @@ mod tests {
             timing: patch::Timing::Recheck,
             ..track(&blocks)
         }];
-        let (no_proof, _) = job.plan(&mut views, &source, &mut Vec::new()).unwrap();
+        let mut maps = std::collections::BTreeMap::new();
+        let (no_proof, _) = job
+            .plan(&mut views, &source, &mut Vec::new(), &mut maps)
+            .unwrap();
         assert!(!no_proof.edits.contains_key(&1));
         assert_eq!(no_proof.outcomes[0], (1, Outcome::ByHand(RECHECK.into())));
     }

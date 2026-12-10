@@ -144,6 +144,7 @@ fn measure(
         force: true,
         verbose: false,
         into: None,
+        asr: None,
     };
     let mut store = Store::open_at(store)?;
     // The plan writes warnings alone.

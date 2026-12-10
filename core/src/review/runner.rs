@@ -418,15 +418,32 @@ fn start_scan<T: From<Input> + Send + 'static>(
 }
 
 /// The options to check run `run`'s files again with: its backend and languages, and that
-/// backend's jobs and chunk size as `settings` have them now.
+/// backend's jobs and chunk size as `settings` have them now. Re-runs `Check::Asr` only when the
+/// original run itself recorded an `asr_backend`.
 fn recheck_options(
     scan: &ScanRow,
     run: &str,
     settings: &Settings,
 ) -> Result<scan::Options, String> {
+    let asr_mode = scan::resolve_resume_asr(scan, crate::asr::AsrToggle::Default, settings)?;
+    let asr = match asr_mode {
+        crate::asr::AsrMode::Off => None,
+        mode @ (crate::asr::AsrMode::WithLlm | crate::asr::AsrMode::AsrOnly) => {
+            let asr_settings = settings.asr.as_ref().ok_or_else(|| {
+                format!(
+                    "{}: ASR requested, but [asr] is not configured",
+                    settings.path.display()
+                )
+            })?;
+            Some(scan::AsrOptions::from_settings(asr_settings, mode, None)?)
+        }
+    };
     let (backend, langs) = scan::resume(scan, None, None, &[], settings)?;
-    // An LLM that cannot be built again would fail every file at the LLM: refused here instead.
-    if let Via::Unknown(why) = &backend.via {
+    // An LLM that cannot be built again would fail every file at the LLM: refused here instead,
+    // except for ASR-only runs that never invoke an LLM.
+    if asr_mode != crate::asr::AsrMode::AsrOnly
+        && let Via::Unknown(why) = &backend.via
+    {
         return Err(format!("run {run} was scanned with {why}"));
     }
     Ok(scan::Options {
@@ -437,6 +454,7 @@ fn recheck_options(
         force: true,
         verbose: false,
         into: Some(run.to_string()),
+        asr,
     })
 }
 
@@ -878,6 +896,7 @@ mod tests {
             prompt_version: 1,
             version: "0".into(),
             langs: vec!["eng".into()],
+            asr_backend: None,
         };
         let name = store.begin_scan(&header, &[]).unwrap().name;
         // A file on disk, a finding recorded in it.
@@ -936,6 +955,7 @@ mod tests {
             prompt_version: 1,
             version: "0".into(),
             langs: vec!["eng".into()],
+            asr_backend: None,
         };
         let record = model::tests_support::file(1);
         let scan = store
@@ -1217,9 +1237,49 @@ mod tests {
                     edited: None,
                     layout: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
+                    retime_skipped: Vec::new(),
                 }])
                 .unwrap();
         }
         store.run_view(&scan).unwrap()
+    }
+
+    #[test]
+    fn recheck_runs_asr_only_when_original_scan_used_asr() {
+        let settings = Settings::parse(
+            Path::new("/c/config.toml"),
+            "[asr]\nenabled = true\ncommand = \"my-asr\"\n",
+        )
+        .unwrap();
+        let make_row = |backend: &str, asr_backend: Option<&str>| ScanRow {
+            id: 1,
+            name: "r1".into(),
+            header: crate::store::RunHeader {
+                started: jiff::Timestamp::UNIX_EPOCH,
+                backend: backend.into(),
+                command: vec![],
+                prompt_version: 1,
+                version: "0.1.0".into(),
+                langs: vec!["eng".into()],
+                asr_backend: asr_backend.map(str::to_owned),
+            },
+        };
+
+        let llm_only = recheck_options(&make_row("claude", None), "r1", &settings).unwrap();
+        assert!(llm_only.asr.is_none());
+
+        let llm_asr =
+            recheck_options(&make_row("claude", Some("cmd:my-asr")), "r1", &settings).unwrap();
+        assert_eq!(
+            llm_asr.asr.as_ref().map(|a| a.mode),
+            Some(crate::asr::AsrMode::WithLlm)
+        );
+
+        let asr_only =
+            recheck_options(&make_row("asr", Some("cmd:my-asr")), "r1", &settings).unwrap();
+        assert_eq!(
+            asr_only.asr.as_ref().map(|a| a.mode),
+            Some(crate::asr::AsrMode::AsrOnly)
+        );
     }
 }

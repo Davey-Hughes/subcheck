@@ -252,6 +252,7 @@ fn finding(path: &Path, prefix_duration: i64) -> Finding {
                 windows: 1,
             },
         }),
+        retime: None,
     }
 }
 
@@ -496,6 +497,7 @@ fn follow_up_layout_retry_requires_a_proved_codec_private() {
                 edited: None,
                 layout: Some(layout),
                 at: Timestamp::now(),
+                retime_skipped: Vec::new(),
             }])
             .unwrap();
         rows[1].text = exactly_written.as_bytes();
@@ -667,6 +669,8 @@ fn job<'a>(path: &'a Path, timing: &'a [&'a Finding], mode: &'a Mode, tool: &'a 
         name: "synthetic".into(),
         fixes: &[],
         timing,
+        retimes: &[],
+        applied_retimes: &[],
         mode,
         karaoke: false,
         state: path.parent().unwrap(),
@@ -782,6 +786,7 @@ fn accept_many(
                 prompt_version: 1,
                 version: "0".into(),
                 langs: langs.clone(),
+                asr_backend: None,
             },
             &[path.to_owned()],
         )
@@ -820,6 +825,7 @@ fn accept_many(
                     edited: None,
                     layout: None,
                     at: Timestamp::now(),
+                    retime_skipped: Vec::new(),
                 })
                 .collect::<Vec<_>>(),
         )

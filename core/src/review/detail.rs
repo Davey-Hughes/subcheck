@@ -126,10 +126,11 @@ impl Review {
         let i = self.focus()?;
         let entry = self.selected_entry()?;
         let f = self.finding(i);
-        // A timing finding is a whole track's, not one line's.
-        let (occurrence, track) = match &f.timing {
-            Some(t) => (None, list::track_of(&self.run, f, t.track)),
-            None => list::shown_at(&self.run, f),
+        // Timing and ASR retime findings are whole-track findings, not single lines.
+        let (occurrence, track) = match (&f.timing, &f.retime) {
+            (Some(t), _) => (None, list::track_of(&self.run, f, t.track)),
+            (_, Some(r)) => (None, list::track_of(&self.run, f, r.track)),
+            (None, None) => list::shown_at(&self.run, f),
         };
         let wording = self.wording(i);
         let (original_changed, wording_changed) = self.changes(i);
@@ -165,7 +166,7 @@ impl Review {
             group: self.group(entry),
             at_ms: occurrence.map(|o| o.start_ms),
             track: track.map(Track::of),
-            more: if f.timing.is_some() {
+            more: if f.timing.is_some() || f.retime.is_some() {
                 0
             } else {
                 f.occurrences.len().saturating_sub(1)
@@ -232,7 +233,7 @@ impl Review {
     pub fn changes(&self, i: usize) -> (Range<usize>, Range<usize>) {
         let f = self.finding(i);
         let wording = self.wording(i);
-        if f.timing.is_some() {
+        if f.timing.is_some() || f.retime.is_some() {
             (0..f.original.chars().count(), 0..wording.chars().count())
         } else {
             let (a, b) = changed(&f.original, wording);

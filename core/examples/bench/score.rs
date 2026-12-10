@@ -182,6 +182,7 @@ line = "Morning, Aoi-senpai!"
             before: Vec::new(),
             after: Vec::new(),
             timing: None,
+            retime: None,
         }
     }
 

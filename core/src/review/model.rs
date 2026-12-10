@@ -12,7 +12,7 @@ use crate::apply::patch::Outcome;
 use crate::list::{self, Filter};
 use crate::mkv;
 use crate::player::Moment;
-use crate::store::{AssLayout, Decision, Finding, Run, State, TrackRecord};
+use crate::store::{AssLayout, Check, Decision, Finding, Run, State, TrackRecord};
 use crate::timing::frame_count;
 
 /// How review ends now, whichever UI ends it ([`Review::ending`]).
@@ -1230,7 +1230,7 @@ impl Review {
         !self
             .to_decide(e)
             .iter()
-            .any(|&i| self.finding(i).timing.is_some())
+            .any(|&i| self.finding(i).timing.is_some() || self.finding(i).retime.is_some())
     }
 
     pub fn selected_entry(&self) -> Option<Entry> {
@@ -1283,7 +1283,7 @@ impl Review {
             }
         };
         let finding = self.finding(i);
-        if finding.timing.is_some() {
+        if finding.timing.is_some() || finding.retime.is_some() {
             return Err(select);
         }
         if self.switching.is_some()
@@ -1527,7 +1527,10 @@ fn list_tracks(run: &Run) -> Vec<Option<ListTrack>> {
         .iter()
         .map(|f| {
             let tracks = by_path.get(f.file.as_str()).copied().unwrap_or(&[]);
-            f.timing.as_ref().map(|t| ListTrack::of(tracks, t.track))
+            f.timing
+                .as_ref()
+                .map(|t| ListTrack::of(tracks, t.track))
+                .or_else(|| f.retime.as_ref().map(|r| ListTrack::of(tracks, r.track)))
         })
         .collect()
 }
@@ -1572,9 +1575,9 @@ pub fn fix_label(f: &Finding) -> String {
 #[derive(PartialEq, Eq, Hash)]
 enum Key<'a> {
     Text(&'a str, &'a str),
-    /// A folder and a track's [`ListTrack::label`], which carries the ID where the name alone is
-    /// not the track's.
-    Track(&'a str, &'a str),
+    /// A folder, a track's [`ListTrack::label`], and the check kind so frame-shift timing and ASR
+    /// retime findings on the same track stay in separate rows.
+    Track(&'a str, &'a str, Check),
 }
 
 /// The run's findings as rows (see [`Row`]), each where its first member is; and each finding's
@@ -1595,9 +1598,9 @@ pub fn group(run: &Run) -> (Vec<Row>, Vec<Option<ListTrack>>) {
     let mut by_key: HashMap<Key, usize> = HashMap::new();
     for i in order {
         let f = &run.findings[i];
-        let key = if f.timing.is_some() {
+        let key = if f.timing.is_some() || f.retime.is_some() {
             let folder = f.file.rsplit_once('/').map_or("", |(folder, _)| folder);
-            Key::Track(folder, names[i].as_str())
+            Key::Track(folder, names[i].as_str(), f.check())
         } else {
             Key::Text(f.original.as_str(), f.suggestion.as_str())
         };
@@ -1801,6 +1804,7 @@ pub mod tests_support {
             before: vec!["The line before.".into()],
             after: vec!["The line after.".into()],
             timing: None,
+            retime: None,
         }
     }
 
@@ -1907,6 +1911,7 @@ pub mod tests_support {
                     windows: 9,
                 },
             }),
+            retime: None,
         }
     }
 

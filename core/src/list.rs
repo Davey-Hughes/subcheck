@@ -72,11 +72,12 @@ pub fn render(run: &Run, filter: Filter, mpv: bool) -> String {
         } else {
             ""
         };
-        let at = match &f.timing {
-            Some(t) => track_label(run, f, t.track),
+        let at = match (&f.timing, &f.retime) {
+            (Some(t), _) => track_label(run, f, t.track),
+            (_, Some(r)) => retime_track_label(run, f, r),
             // A track with no styles (an OCR'd one) would leave a gap of spaces on every line.
-            None if f.style.is_empty() => format!("{when}{more}"),
-            None => format!("{when}{more}  {}", f.style),
+            (None, None) if f.style.is_empty() => format!("{when}{more}"),
+            (None, None) => format!("{when}{more}  {}", f.style),
         };
         let _ = writeln!(out, "  #{}  {at}  [{}{applied}]", f.id, label(state));
         let _ = writeln!(out, "      - {}", f.original);
@@ -110,6 +111,11 @@ pub fn render(run: &Run, filter: Filter, mpv: bool) -> String {
             let _ = writeln!(out, "  {}: {}", f.path, f.error.as_deref().unwrap_or(""));
         }
     }
+    write_truncated(&mut out, run);
+    out
+}
+
+fn write_truncated(out: &mut String, run: &Run) {
     let truncated: Vec<(&str, Truncated)> = run
         .files
         .iter()
@@ -121,7 +127,6 @@ pub fn render(run: &Run, filter: Filter, mpv: bool) -> String {
             let _ = writeln!(out, "  {path}: {}", t.shortfall());
         }
     }
-    out
 }
 
 /// A state's name, as `list` and `review` show it.
@@ -172,6 +177,19 @@ pub fn mpv_command(run: &Run, f: &Finding) -> String {
         timestamp((start - LEAD_MS).max(0)),
         shell_quote(&f.file)
     )
+}
+
+fn retime_track_label(run: &Run, f: &Finding, r: &crate::store::RetimeFix) -> String {
+    let mut label = track_label(run, f, r.track);
+    if !r.paired.is_empty() {
+        let paired: Vec<String> = r
+            .paired
+            .iter()
+            .map(|p| track_label(run, f, p.track))
+            .collect();
+        let _ = write!(label, " + {}", paired.join(" + "));
+    }
+    label
 }
 
 /// The track a timing finding is on: "track 5 English Full [Semisu]", or "track 5 (eng)" when it
@@ -317,6 +335,7 @@ mod tests {
             before: vec![],
             after: vec![],
             timing: None,
+            retime: None,
         };
         let mut run = Run {
             name: "2026-10-17T14-03-22".into(),
@@ -340,6 +359,7 @@ mod tests {
                 edited: Some("Before it".into()),
                 layout: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
+                retime_skipped: Vec::new(),
             },
         );
         run

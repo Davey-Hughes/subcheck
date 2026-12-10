@@ -69,7 +69,7 @@ At run time:
 | `claude` or `codex`, Ollama's server with the model pulled (for `ollama:<model>`), or a server or command of your own (`--llm-cmd`, or an entry in the [settings file](#llm-settings)) | `scan` |
 | `mpv` | `o` in review |
 | mkvtoolnix | `apply` |
-| ffmpeg | `audio`, `retime` (ASR) |
+| ffmpeg | `audio`, `retime`, `scan --asr` |
 
 On an Apple Silicon Mac, [the macOS app](#the-macos-app) is the window with the CLI inside it,
 ready to download.
@@ -1219,9 +1219,15 @@ times and its reason.
   SDH superset and its plain subset, say) are grouped together; placement runs once on the superset
   and derives subset times from it, while each distinct audio stream is decoded and transcribed at
   most once per file.
+- **Scan and apply:** `subcheck scan` runs ASR retiming alongside LLM proofreading when `[asr]` has
+  `enabled = true` (default when `[asr]` is configured). Use `--asr` to enable it when
+  `enabled = false`, `--no-asr` to skip it, `--asr-only` to run ASR and timing without an LLM, and
+  `--ffmpeg` to override `[asr].ffmpeg`. Accepted ASR findings are applied by `subcheck apply`
+  atomically across primary and paired subset tracks, compose with accepted wording fixes in any
+  order, and refuse to apply alongside an accepted frame-shift timing fix on the same track.
 - **Off by default:** Zero Python, no downloads at run time, and completely inactive when `[asr]`
-  is absent from `config.toml` (`subcheck` behaves identically to before; `subcheck retime` errors
-  naming `config.toml`).
+  is absent from `config.toml` (`subcheck` behaves identically to before; `subcheck retime`,
+  `--asr`, and `--asr-only` error naming `config.toml`).
 
 ### Models
 

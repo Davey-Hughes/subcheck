@@ -55,6 +55,7 @@ mod tests {
             prompt_version: 1,
             version: "0".into(),
             langs: vec!["eng".into()],
+            asr_backend: None,
         };
         let scan = store
             .begin_scan(&header, std::slice::from_ref(&e01))

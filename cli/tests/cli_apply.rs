@@ -107,6 +107,7 @@ fn findings(path: &Path, lines: &[Line]) -> Vec<Finding> {
             before: vec![],
             after: vec![],
             timing: None,
+            retime: None,
         })
         .collect()
 }
@@ -119,6 +120,7 @@ fn decided(finding: u64, state: State) -> Decision {
         edited: None,
         layout: None,
         at: jiff::Timestamp::UNIX_EPOCH,
+        retime_skipped: Vec::new(),
     }
 }
 
@@ -163,6 +165,7 @@ impl Setup {
             prompt_version: 1,
             version: "0".into(),
             langs: vec!["eng".into()],
+            asr_backend: None,
         };
         store
             .begin_scan(&header, std::slice::from_ref(&s.file))
@@ -254,6 +257,7 @@ impl Setup {
         let with = match check {
             Check::Llm => CheckedWith::new("claude", &["eng".into()], 1),
             Check::Timing => CheckedWith::timing(&["eng".into()], 1),
+            Check::Asr => CheckedWith::asr("mock:asr", &["eng".into()], 1),
         };
         let attempt = Attempt {
             scan: scan.id,

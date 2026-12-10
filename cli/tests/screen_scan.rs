@@ -74,6 +74,7 @@ fn a_scan_on_the_screen_fills_the_list_and_passes_decisions_on() {
         force: false,
         verbose: false,
         into: None,
+        asr: None,
     };
     let Planned::Scan(plan) = scan::plan(
         &[dir.path().to_path_buf()],
@@ -157,6 +158,7 @@ fn a_file_whose_llm_check_stands_shows_the_timing_check_alone() {
             force: false,
             verbose: false,
             into,
+            asr: None,
         }
     };
     let plan = |store: &mut Store, opts: &scan::Options| {
@@ -232,6 +234,7 @@ fn a_skipped_files_findings_are_on_the_screen_from_the_start() {
             force: false,
             verbose: false,
             into: None,
+            asr: None,
         }
     };
     let plan = |store: &mut Store, opts: &scan::Options| {
@@ -332,6 +335,7 @@ fn options(backend: Backend, force: bool) -> scan::Options {
         force,
         verbose: false,
         into: None,
+        asr: None,
     }
 }
 
@@ -354,6 +358,7 @@ fn scanned_and_rejected(store: &mut Store, file: &Path) -> subcheck_core::store:
             edited: None,
             layout: None,
             at: jiff::Timestamp::now(),
+            retime_skipped: Vec::new(),
         }])
         .unwrap();
     first

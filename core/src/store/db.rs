@@ -10,7 +10,7 @@ use super::state_dir_from;
 
 /// The schema this subcheck makes and reads, kept in the database's `user_version`. A later
 /// change is a migration keyed on the number.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// How long a writer waits for another's transaction before it gives up.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,7 +31,8 @@ CREATE TABLE scans (
     langs TEXT NOT NULL,
     prompt_version INTEGER NOT NULL,
     version TEXT NOT NULL,
-    command TEXT NOT NULL
+    command TEXT NOT NULL,
+    asr_backend TEXT
 );
 CREATE TABLE scan_files (
     scan INTEGER NOT NULL REFERENCES scans(id),
@@ -42,7 +43,7 @@ CREATE TABLE checks (
     id INTEGER PRIMARY KEY,
     scan INTEGER NOT NULL REFERENCES scans(id),
     path TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('llm', 'timing')),
+    kind TEXT NOT NULL CHECK (kind IN ('llm', 'timing', 'asr')),
     size INTEGER NOT NULL,
     mtime TEXT NOT NULL,
     backend TEXT NOT NULL,
@@ -70,7 +71,8 @@ CREATE TABLE findings (
     occurrences TEXT NOT NULL,
     "before" TEXT NOT NULL,
     "after" TEXT NOT NULL,
-    timing TEXT
+    timing TEXT,
+    retime TEXT
 );
 CREATE INDEX findings_check ON findings("check");
 CREATE TABLE decisions (
@@ -79,7 +81,8 @@ CREATE TABLE decisions (
     state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'rejected')),
     edited TEXT,
     at TEXT NOT NULL,
-    ass_layout TEXT
+    ass_layout TEXT,
+    retime_skipped TEXT
 );
 CREATE INDEX decisions_finding ON decisions(finding);
 CREATE TABLE applied (
@@ -100,6 +103,39 @@ CREATE TABLE usage (
 );
 CREATE INDEX usage_scan ON usage(scan);
 "#;
+
+const MIGRATE_V2_TO_V3: &str = r"
+ALTER TABLE scans ADD COLUMN asr_backend TEXT;
+ALTER TABLE findings ADD COLUMN retime TEXT;
+ALTER TABLE decisions ADD COLUMN retime_skipped TEXT;
+CREATE TABLE checks_new (
+    id INTEGER PRIMARY KEY,
+    scan INTEGER NOT NULL REFERENCES scans(id),
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('llm', 'timing', 'asr')),
+    size INTEGER NOT NULL,
+    mtime TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    langs TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    lines INTEGER NOT NULL,
+    tracks TEXT NOT NULL,
+    truncated TEXT,
+    error TEXT,
+    at TEXT NOT NULL,
+    replaced_by INTEGER REFERENCES checks(id) DEFERRABLE INITIALLY DEFERRED
+);
+INSERT INTO checks_new(id, scan, path, kind, size, mtime, backend, langs, version, lines,
+    tracks, truncated, error, at, replaced_by)
+SELECT id, scan, path, kind, size, mtime, backend, langs, version, lines,
+    tracks, truncated, error, at, replaced_by
+FROM checks;
+DROP TABLE checks;
+ALTER TABLE checks_new RENAME TO checks;
+CREATE UNIQUE INDEX checks_current ON checks(path, kind)
+    WHERE replaced_by IS NULL AND error IS NULL;
+CREATE INDEX checks_path ON checks(path);
+";
 
 /// Where the database is, and whether `SUBCHECK_DB` said so: an error opening it names both.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,18 +275,42 @@ impl Store {
     /// Create or migrate the schema under the write lock: concurrent opens may have read
     /// the same version, but only the first one needs to change it.
     fn make_schema(conn: &mut Connection) -> anyhow::Result<()> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        match version {
-            SCHEMA_VERSION => return Ok(()),
-            0 if Store::has_tables(&tx)? => bail!("not a subcheck database"),
-            0 => tx.execute_batch(SCHEMA)?,
-            1 => tx.execute_batch("ALTER TABLE decisions ADD COLUMN ass_layout TEXT")?,
-            v if v > SCHEMA_VERSION => bail!("subcheck.db was made by a later subcheck"),
-            v => bail!("subcheck.db has schema version {v}, which no subcheck made"),
+        // Rebuilding `checks` to expand its `kind` CHECK constraint requires foreign keys off
+        // outside the transaction; restore unconditionally before returning.
+        conn.pragma_update(None, "foreign_keys", false)?;
+        let migrated = (|| -> anyhow::Result<bool> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            match version {
+                SCHEMA_VERSION => return Ok(false),
+                0 if Store::has_tables(&tx)? => bail!("not a subcheck database"),
+                0 => tx.execute_batch(SCHEMA)?,
+                1 | 2 => {
+                    if version == 1 {
+                        tx.execute_batch("ALTER TABLE decisions ADD COLUMN ass_layout TEXT;")?;
+                    }
+                    tx.execute_batch(MIGRATE_V2_TO_V3)?;
+                }
+                v if v > SCHEMA_VERSION => bail!("subcheck.db was made by a later subcheck"),
+                v => bail!("subcheck.db has schema version {v}, which no subcheck made"),
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+            Ok(matches!(version, 1 | 2))
+        })();
+        let reenable = conn.pragma_update(None, "foreign_keys", true);
+        let ran_migration = migrated?;
+        reenable?;
+        if ran_migration {
+            let violation: Option<String> = conn
+                .prepare("PRAGMA foreign_key_check")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .next()
+                .transpose()?;
+            if let Some(table) = violation {
+                bail!("subcheck.db failed foreign_key_check on {table} after migration");
+            }
         }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -504,9 +564,185 @@ mod tests {
         // A failed attempt, a check of the other kind, and one replaced are no current check.
         check("llm", Some("boom"), None).unwrap();
         check("timing", None, None).unwrap();
+        check("asr", None, None).unwrap();
+        let e = check("asr", None, None).unwrap_err();
+        assert!(e.to_string().contains("UNIQUE constraint failed"), "{e}");
         check("llm", None, Some(1)).unwrap();
         // A kind there is none of.
         assert!(check("audio", None, None).is_err());
+    }
+
+    const V1_SCHEMA: &str = r#"
+CREATE TABLE scans (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    started TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    langs TEXT NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    command TEXT NOT NULL
+);
+CREATE TABLE scan_files (
+    scan INTEGER NOT NULL REFERENCES scans(id),
+    path TEXT NOT NULL,
+    PRIMARY KEY (scan, path)
+);
+CREATE TABLE checks (
+    id INTEGER PRIMARY KEY,
+    scan INTEGER NOT NULL REFERENCES scans(id),
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('llm', 'timing')),
+    size INTEGER NOT NULL,
+    mtime TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    langs TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    lines INTEGER NOT NULL,
+    tracks TEXT NOT NULL,
+    truncated TEXT,
+    error TEXT,
+    at TEXT NOT NULL,
+    replaced_by INTEGER REFERENCES checks(id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE UNIQUE INDEX checks_current ON checks(path, kind)
+    WHERE replaced_by IS NULL AND error IS NULL;
+CREATE INDEX checks_path ON checks(path);
+CREATE TABLE findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    "check" INTEGER NOT NULL REFERENCES checks(id),
+    path TEXT NOT NULL,
+    style TEXT NOT NULL,
+    original TEXT NOT NULL,
+    suggestion TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    source TEXT NOT NULL,
+    occurrences TEXT NOT NULL,
+    "before" TEXT NOT NULL,
+    "after" TEXT NOT NULL,
+    timing TEXT
+);
+CREATE INDEX findings_check ON findings("check");
+CREATE TABLE decisions (
+    id INTEGER PRIMARY KEY,
+    finding INTEGER NOT NULL REFERENCES findings(id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'rejected')),
+    edited TEXT,
+    at TEXT NOT NULL
+);
+CREATE INDEX decisions_finding ON decisions(finding);
+CREATE TABLE applied (
+    finding INTEGER NOT NULL REFERENCES findings(id),
+    at TEXT NOT NULL
+);
+CREATE INDEX applied_finding ON applied(finding);
+CREATE TABLE usage (
+    id INTEGER PRIMARY KEY,
+    scan INTEGER NOT NULL REFERENCES scans(id),
+    path TEXT NOT NULL,
+    lines INTEGER NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    cost_usd REAL
+);
+CREATE INDEX usage_scan ON usage(scan);
+"#;
+
+    #[test]
+    fn migrates_v1_and_v2_databases_to_v3_preserving_rows_and_foreign_keys() {
+        for old_version in [1_i64, 2] {
+            let (_dir, path) = temp();
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            conn.execute_batch(V1_SCHEMA).unwrap();
+            if old_version == 2 {
+                conn.execute_batch("ALTER TABLE decisions ADD COLUMN ass_layout TEXT;")
+                    .unwrap();
+            }
+            conn.execute_batch(
+                r#"
+INSERT INTO scans(id, name, started, backend, langs, prompt_version, version, command)
+    VALUES (1, 'run-1', '2026-10-17T10:00:00Z', 'claude', '["eng"]', 1, '0.1.0', '[]');
+INSERT INTO scan_files(scan, path) VALUES (1, '/m/E01.mkv');
+INSERT INTO checks(id, scan, path, kind, size, mtime, backend, langs, version, lines, tracks, error, at, replaced_by)
+    VALUES (2, 1, '/m/E01.mkv', 'llm', 100, '2026-10-17T10:00:00Z', 'claude', '["eng"]', 1, 10, '[]', NULL, '2026-10-17T10:01:00Z', NULL);
+INSERT INTO checks(id, scan, path, kind, size, mtime, backend, langs, version, lines, tracks, error, at, replaced_by)
+    VALUES (1, 1, '/m/E01.mkv', 'llm', 100, '2026-10-17T10:00:00Z', 'claude', '["eng"]', 1, 10, '[]', NULL, '2026-10-17T10:00:00Z', 2);
+INSERT INTO findings(id, "check", path, style, original, suggestion, reason, source, occurrences, "before", "after", timing)
+    VALUES (1, 2, '/m/E01.mkv', 'Default', 'teh', 'the', 'typo', 'llm', '[]', '[]', '[]', NULL);
+INSERT INTO decisions(id, finding, state, edited, at)
+    VALUES (1, 1, 'accepted', NULL, '2026-10-17T10:02:00Z');
+INSERT INTO applied(finding, at) VALUES (1, '2026-10-17T10:03:00Z');
+INSERT INTO usage(scan, path, lines, input_tokens, output_tokens) VALUES (1, '/m/E01.mkv', 10, 50, 5);
+"#,
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", old_version)
+                .unwrap();
+            drop(conn);
+
+            let store = Store::open_at(&path).unwrap();
+            let c = &store.conn;
+            let version: i64 = c
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 3, "migrated from v{old_version}");
+            let fk_on: i64 = c
+                .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+                .unwrap();
+            assert_eq!(fk_on, 1);
+            let mut fk_check = c.prepare("PRAGMA foreign_key_check").unwrap();
+            let violations: Vec<String> = fk_check
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(violations.is_empty(), "v{old_version}: {violations:?}");
+
+            // Preserved rows and self-reference chain.
+            let replaced_by: Option<i64> = c
+                .query_row("SELECT replaced_by FROM checks WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(replaced_by, Some(2));
+            let scan_asr: Option<String> = c
+                .query_row("SELECT asr_backend FROM scans WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(scan_asr, None);
+            let finding_retime: Option<String> = c
+                .query_row("SELECT retime FROM findings WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(finding_retime, None);
+            let skipped: Option<String> = c
+                .query_row(
+                    "SELECT retime_skipped FROM decisions WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(skipped, None);
+
+            // Accepts 'asr' check kind and rejects unknown kinds.
+            c.execute(
+                "INSERT INTO checks(scan, path, kind, size, mtime, backend, langs, version, lines, tracks, error, at, replaced_by)
+                 VALUES (1, '/m/E01.mkv', 'asr', 100, '2026-10-17T10:00:00Z', 'whisper:small.en', '[\"eng\"]', 1, 0, '[]', NULL, '2026-10-17T10:04:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+            assert!(
+                c.execute(
+                    "INSERT INTO checks(scan, path, kind, size, mtime, backend, langs, version, lines, tracks, error, at, replaced_by)
+                     VALUES (1, '/m/E01.mkv', 'audio', 100, '2026-10-17T10:00:00Z', '', '[]', 1, 0, '[]', NULL, '2026-10-17T10:04:00Z', NULL)",
+                    [],
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

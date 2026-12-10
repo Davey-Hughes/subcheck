@@ -22,6 +22,7 @@ fn options() -> scan::Options {
         force: false,
         verbose: false,
         into: None,
+        asr: None,
     }
 }
 

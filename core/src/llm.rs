@@ -267,6 +267,17 @@ impl Backend {
         }
     }
 
+    /// Placeholder backend for `--asr-only` scans that never invoke an LLM.
+    pub fn asr_only() -> Backend {
+        Backend {
+            label: "asr".to_string(),
+            via: Via::Unknown("ASR-only scan (no LLM)".into()),
+            chunk_lines: None,
+            jobs: JOBS,
+            timeout: TIMEOUT,
+        }
+    }
+
     /// Any command, run through `sh -c`.
     pub fn shell(command: &str) -> Backend {
         Backend {

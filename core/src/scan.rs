@@ -16,12 +16,14 @@ use std::thread;
 
 use jiff::Timestamp;
 
+use crate::asr::provider::{self, AsrProvider};
+use crate::asr::{self, AsrMode, AsrToggle, PlaceConfig};
 use crate::blocks::{self, ReadPath};
 use crate::ebml::Reader;
 use crate::list::shell_quote;
 use crate::llm::{self, Answer, Backend, Spent, Suggestion, TooBig, Usage, Used, Via, Waits};
 use crate::mkv::{self, Layout, TRACK_TYPE_SUBTITLE, Track, Truncated};
-use crate::settings::Settings;
+use crate::settings::{AsrSettings, Settings};
 use crate::store::{
     self, Attempt, Check, CheckedWith, FileRecord, Finding, LlmCall, Made, Record, RunHeader,
     Saved, ScanRow, Store, TrackRecord,
@@ -105,6 +107,37 @@ pub fn config() -> ScanConfig {
     load_config(None)
 }
 
+/// Resolved ASR retiming configuration for a scan.
+pub struct AsrOptions {
+    pub mode: AsrMode,
+    pub backend_label: String,
+    pub provider: Arc<dyn AsrProvider>,
+    pub place: PlaceConfig,
+    pub ffmpeg: PathBuf,
+}
+
+impl AsrOptions {
+    /// Construct [`AsrOptions`] from `[asr]` settings without loading model weights.
+    pub fn from_settings(
+        settings: &AsrSettings,
+        mode: AsrMode,
+        ffmpeg_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let provider = provider::from_settings(settings)?;
+        let backend_label = settings.backend_label();
+        let ffmpeg = ffmpeg_override
+            .or_else(|| settings.ffmpeg.clone())
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        Ok(Self {
+            mode,
+            backend_label,
+            provider: Arc::from(provider),
+            place: settings.place_config(),
+            ffmpeg,
+        })
+    }
+}
+
 pub struct Options {
     pub backend: Backend,
     /// `--chunk-lines`: the lines in a chunk, at most as many as fit the context the server
@@ -119,6 +152,8 @@ pub struct Options {
     pub verbose: bool,
     /// The run to add to (`--run`), by name, instead of starting a run.
     pub into: Option<String>,
+    /// Active ASR retiming options when ASR is enabled for this scan.
+    pub asr: Option<AsrOptions>,
 }
 
 impl Options {
@@ -151,6 +186,8 @@ pub struct Summary {
     pub findings: usize,
     /// Of the findings, those of the timing check.
     pub timing: usize,
+    /// Of the findings, those of the ASR retime check.
+    pub asr: usize,
     /// What this scan's LLM calls used.
     pub spent: Spent,
     /// The paths the scan was given, absolute: what `subcheck review` takes to show their files.
@@ -233,6 +270,14 @@ impl Plan {
     /// Whether some file the scan checks needs the LLM's check.
     pub fn needs_llm(&self) -> bool {
         needs_llm(&self.start.todo)
+    }
+
+    /// Whether some file the scan checks needs the ASR retime check.
+    pub fn needs_asr(&self) -> bool {
+        self.start
+            .todo
+            .iter()
+            .any(|(_, checks)| checks.contains(&Check::Asr))
     }
 }
 
@@ -359,12 +404,37 @@ struct Prepared {
     /// The timing check's findings, numbered 0, and its notes (always shown).
     timing: Vec<Finding>,
     timing_notes: Vec<String>,
+    /// The ASR retime check's findings, numbered 0, and its notes (always shown).
+    asr: Vec<Finding>,
+    asr_notes: Vec<String>,
+    cancelled: bool,
     error: Option<String>,
     /// The file is shorter than its Segment says. Its check is never fresh, so every scan says so
     /// until the copy is replaced; nor is one with a track that could not be read.
     truncated: Option<Truncated>,
     /// Shown with `-v`.
     notes: Vec<String>,
+}
+
+impl Prepared {
+    fn empty(path: &Path, checks: &[Check]) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            size: 0,
+            mtime: Timestamp::UNIX_EPOCH,
+            checks: checks.to_vec(),
+            tracks: Vec::new(),
+            lines: Vec::new(),
+            timing: Vec::new(),
+            timing_notes: Vec::new(),
+            asr: Vec::new(),
+            asr_notes: Vec::new(),
+            cancelled: false,
+            error: None,
+            truncated: None,
+            notes: Vec::new(),
+        }
+    }
 }
 
 /// A file's size and modification time: what a check's freshness and review compare.
@@ -374,20 +444,14 @@ pub fn file_stamp(path: &Path) -> io::Result<(u64, Timestamp)> {
     Ok((meta.len(), mtime))
 }
 
-fn prepare(path: &Path, langs: &[String], checks: &[Check]) -> Prepared {
-    let mut p = Prepared {
-        path: path.to_path_buf(),
-        size: 0,
-        mtime: Timestamp::UNIX_EPOCH,
-        checks: checks.to_vec(),
-        tracks: Vec::new(),
-        lines: Vec::new(),
-        timing: Vec::new(),
-        timing_notes: Vec::new(),
-        error: None,
-        truncated: None,
-        notes: Vec::new(),
-    };
+fn prepare(
+    path: &Path,
+    langs: &[String],
+    checks: &[Check],
+    asr: Option<&AsrOptions>,
+    cancel: &AtomicBool,
+) -> Prepared {
+    let mut p = Prepared::empty(path, checks);
     match file_stamp(path) {
         Ok((size, mtime)) => (p.size, p.mtime) = (size, mtime),
         Err(e) => {
@@ -467,10 +531,51 @@ fn prepare(path: &Path, langs: &[String], checks: &[Check]) -> Prepared {
             Err(reason) => p.notes.push(format!("timing: unsupported: {reason}")),
         }
     }
+    if checks.contains(&Check::Asr)
+        && let Some(asr) = asr
+        && !run_asr_check(&mut p, path, &r, &layout, langs, asr, cancel)
+    {
+        return p;
+    }
     if checks.contains(&Check::Llm) {
         p.lines = text::lines(events.into_iter().flat_map(|(_, e)| e).collect());
     }
     p
+}
+
+fn run_asr_check(
+    p: &mut Prepared,
+    path: &Path,
+    r: &Reader,
+    layout: &Layout,
+    langs: &[String],
+    asr: &AsrOptions,
+    cancel: &AtomicBool,
+) -> bool {
+    match asr::run::check_file(
+        path,
+        r,
+        layout,
+        langs,
+        asr.ffmpeg.as_os_str(),
+        asr.provider.as_ref(),
+        &asr.place,
+        cancel,
+    ) {
+        Ok(Some((found, notes))) => {
+            p.asr = found;
+            p.asr_notes = notes;
+            true
+        }
+        Ok(None) => {
+            p.cancelled = true;
+            false
+        }
+        Err(err) => {
+            p.error = Some(format!("ASR: {err}"));
+            false
+        }
+    }
 }
 
 /// The timing check of one file's tracks (mkvmerge ID and events each): its findings, numbered
@@ -576,16 +681,141 @@ fn needs_llm(todo: &[Todo]) -> bool {
     todo.iter().any(|(_, checks)| checks.contains(&Check::Llm))
 }
 
+fn active_checks(opts: &Options) -> Vec<Check> {
+    match opts.asr.as_ref().map(|a| a.mode) {
+        None | Some(AsrMode::Off) => vec![Check::Llm, Check::Timing],
+        Some(AsrMode::WithLlm) => vec![Check::Llm, Check::Timing, Check::Asr],
+        Some(AsrMode::AsrOnly) => vec![Check::Timing, Check::Asr],
+    }
+}
+
+fn needs_check_for_paths(
+    paths: &[PathBuf],
+    opts: &Options,
+    store: &Store,
+    check: Check,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<bool>> {
+    if !active_checks(opts).contains(&check) {
+        return Ok(Some(false));
+    }
+    let Some((all, _)) = mkv_files_until(paths, cancel)? else {
+        return Ok(None);
+    };
+    if all.is_empty() {
+        return Ok(Some(false));
+    }
+    if opts.force {
+        return Ok(Some(true));
+    }
+    let with = checked_with(opts, check);
+    for path in &all {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let key = path.to_string_lossy();
+        let fresh = match file_stamp(path).ok() {
+            Some((size, mtime)) => store.is_fresh(&key, size, mtime, &with)?,
+            None => false,
+        };
+        if !fresh {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+
+/// Whether any MKV file under `paths` currently needs `Check::Llm` under `opts`.
+/// Used to defer `Backend::ready()` when adding `Check::Asr` to already-LLM-scanned folders.
+pub fn needs_llm_for_paths(
+    paths: &[PathBuf],
+    opts: &Options,
+    store: &Store,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<bool>> {
+    needs_check_for_paths(paths, opts, store, Check::Llm, cancel)
+}
+
+/// Whether any MKV file under `paths` currently needs `Check::Asr` under `opts`.
+/// Used to run `ffmpeg` and ASR provider preflight before `plan` mutates the store.
+pub fn needs_asr_for_paths(
+    paths: &[PathBuf],
+    opts: &Options,
+    store: &Store,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<bool>> {
+    needs_check_for_paths(paths, opts, store, Check::Asr, cancel)
+}
+
+/// Resolve the ASR mode when resuming or adding to `scan` (`scan --run <name>`).
+pub fn resolve_resume_asr(
+    scan: &ScanRow,
+    toggle: AsrToggle,
+    settings: &Settings,
+) -> Result<AsrMode, String> {
+    let was_asr_only = scan.header.backend == "asr";
+    let had_asr = scan.header.asr_backend.is_some() || was_asr_only;
+    let require_asr = || {
+        if settings.asr.is_none() {
+            Err(format!(
+                "{}: ASR requested, but [asr] is not configured",
+                settings.path.display()
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    match toggle {
+        AsrToggle::Default => {
+            if was_asr_only {
+                require_asr()?;
+                Ok(AsrMode::AsrOnly)
+            } else if had_asr {
+                require_asr()?;
+                Ok(AsrMode::WithLlm)
+            } else {
+                Ok(AsrMode::Off)
+            }
+        }
+        AsrToggle::Off => {
+            if was_asr_only {
+                Err(format!(
+                    "run {} is an ASR-only run; cannot combine --run with --no-asr",
+                    scan.name
+                ))
+            } else {
+                Ok(AsrMode::Off)
+            }
+        }
+        AsrToggle::On => {
+            require_asr()?;
+            Ok(if was_asr_only {
+                AsrMode::AsrOnly
+            } else {
+                AsrMode::WithLlm
+            })
+        }
+        AsrToggle::Only => {
+            require_asr()?;
+            Ok(AsrMode::AsrOnly)
+        }
+    }
+}
+
 /// Each file with the checks it needs, and how many files need none: each file's current check
 /// of each kind is fresh ([`Store::is_fresh`]), the LLM's made with the same backend, languages
-/// and prompt, the timing check's with the same languages and rules. `--force` needs them all.
+/// and prompt, the timing check's with the same languages and rules, and the ASR check's with the
+/// same ASR backend, languages and placement rules. `--force` needs them all.
 fn to_check(
     all: &[PathBuf],
     opts: &Options,
     store: &Store,
     cancel: &AtomicBool,
 ) -> anyhow::Result<Option<(Vec<Todo>, usize)>> {
-    let withs = [Check::Llm, Check::Timing].map(|c| (c, checked_with(opts, c)));
+    let withs: Vec<(Check, CheckedWith)> = active_checks(opts)
+        .into_iter()
+        .map(|c| (c, checked_with(opts, c)))
+        .collect();
     let mut cached = 0;
     let mut todo = Vec::new();
     for path in all {
@@ -617,6 +847,10 @@ fn checked_with(opts: &Options, check: Check) -> CheckedWith {
     match check {
         Check::Llm => CheckedWith::new(&opts.backend.label, &opts.langs, llm::PROMPT_VERSION),
         Check::Timing => CheckedWith::timing(&opts.langs, timing::RULES_VERSION),
+        Check::Asr => {
+            let label = opts.asr.as_ref().map_or("", |a| a.backend_label.as_str());
+            CheckedWith::asr(label, &opts.langs, asr::ASR_RULES_VERSION)
+        }
     }
 }
 
@@ -669,8 +903,9 @@ pub fn dry_run(
         )?;
     }
     let mut chunker = Chunker::new(opts.lines_per_chunk());
+    let no_cancel = AtomicBool::new(false);
     for path in todo {
-        let p = prepare(&path, &opts.langs, &[Check::Llm]);
+        let p = prepare(&path, &opts.langs, &[Check::Llm], None, &no_cancel);
         if let Some(t) = p.truncated {
             writeln!(log, "{}", t.warning(&path))?;
         }
@@ -913,7 +1148,10 @@ fn read(
             return;
         }
         report(Event::Reading(path.clone()));
-        let prepared = prepare(path, &opts.langs, checks);
+        let prepared = prepare(path, &opts.langs, checks, opts.asr.as_ref(), cancel);
+        if prepared.cancelled {
+            return;
+        }
         let (refs, chunks) = if prepared.error.is_none() {
             chunker.assign(&prepared.lines)
         } else {
@@ -973,15 +1211,19 @@ pub fn resume(
             scan.name, header.backend
         ));
     }
-    // An LLM that cannot be built again is refused when a file needs it: the command the run
-    // recorded may not work as it did, and an entry changed since is not what the run called.
-    let backend = Backend::from_label(&header.backend, settings).unwrap_or_else(|why| Backend {
-        label: header.backend.clone(),
-        via: Via::Unknown(why),
-        chunk_lines: None,
-        jobs: llm::JOBS,
-        timeout: llm::TIMEOUT,
-    });
+    let backend = if header.backend == "asr" {
+        Backend::asr_only()
+    } else {
+        // An LLM that cannot be built again is refused when a file needs it: the command the run
+        // recorded may not work as it did, and an entry changed since is not what the run called.
+        Backend::from_label(&header.backend, settings).unwrap_or_else(|why| Backend {
+            label: header.backend.clone(),
+            via: Via::Unknown(why),
+            chunk_lines: None,
+            jobs: llm::JOBS,
+            timeout: llm::TIMEOUT,
+        })
+    };
     let set = |l: &[String]| CheckedWith::new("", l, 0).langs;
     if !langs.is_empty() && set(langs) != set(&header.langs) {
         return Err(format!(
@@ -1026,13 +1268,26 @@ fn start_new(
     if cancel.load(Ordering::Acquire) {
         return Ok(PlanStart::Cancelled);
     }
+    let asr_only = opts
+        .asr
+        .as_ref()
+        .is_some_and(|a| a.mode == AsrMode::AsrOnly);
     let header = RunHeader {
         started: Timestamp::now(),
-        backend: opts.backend.label.clone(),
-        command: opts.backend.command_line(),
+        backend: if asr_only {
+            "asr".to_string()
+        } else {
+            opts.backend.label.clone()
+        },
+        command: if asr_only {
+            Vec::new()
+        } else {
+            opts.backend.command_line()
+        },
         prompt_version: llm::PROMPT_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
         langs: opts.langs.clone(),
+        asr_backend: opts.asr.as_ref().map(|a| a.backend_label.clone()),
     };
     let scan = store.begin_scan(&header, all)?;
     Ok(PlanStart::Scan(Start { todo, scan }))
@@ -1052,7 +1307,7 @@ fn start_adding(
     if cancel.load(Ordering::Acquire) {
         return Ok(PlanStart::Cancelled);
     }
-    let scan = store
+    let mut scan = store
         .scan_named(name)?
         .ok_or_else(|| anyhow::anyhow!("no run named {name}"))?;
     summary.run.clone_from(&scan.name);
@@ -1081,6 +1336,12 @@ fn start_adding(
         return Ok(PlanStart::Cancelled);
     }
     store.add_files(scan.id, all)?;
+    if let Some(asr) = &opts.asr
+        && scan.header.asr_backend.is_none()
+    {
+        store.set_asr_backend(scan.id, &asr.backend_label)?;
+        scan.header.asr_backend = Some(asr.backend_label.clone());
+    }
     if todo.is_empty() {
         return Ok(PlanStart::Nothing);
     }
@@ -1245,7 +1506,7 @@ pub fn summary_lines(s: &Summary, adding: bool) -> Vec<String> {
         s.failed,
         s.cached,
         s.findings,
-        of_timing(s.timing)
+        of_checks(s.timing, s.asr)
     )];
     lines.extend(s.spent.line(", "));
     lines.push(review_hint(&s.run));
@@ -1276,19 +1537,20 @@ fn added_lines(s: &Summary) -> Vec<String> {
         files(s.checked + s.failed),
         s.failed,
         s.findings,
-        of_timing(s.timing)
+        of_checks(s.timing, s.asr)
     )];
     lines.extend(s.spent.line(", "));
     lines.push(review_hint(&s.run));
     lines
 }
 
-/// ` (3 timing)`: how many of the findings are the timing check's; nothing when none are.
-fn of_timing(n: usize) -> String {
-    if n > 0 {
-        format!(" ({n} timing)")
-    } else {
-        String::new()
+/// ` (3 timing)`, ` (1 ASR)`, or ` (3 timing, 1 ASR)`: nothing when neither has findings.
+fn of_checks(timing: usize, asr: usize) -> String {
+    match (timing, asr) {
+        (0, 0) => String::new(),
+        (t, 0) => format!(" ({t} timing)"),
+        (0, a) => format!(" ({a} ASR)"),
+        (t, a) => format!(" ({t} timing, {a} ASR)"),
     }
 }
 
@@ -1435,6 +1697,7 @@ impl Collector<'_> {
             .map(|e| format!("LLM: {e}"));
         let mut error = p.error.clone().or(llm_error);
         let timing = p.timing.len();
+        let asr_count = p.asr.len();
         let mut found = 0;
         if let Some(e) = &error {
             self.failed(&p, &path, e)?;
@@ -1444,6 +1707,7 @@ impl Collector<'_> {
                 let findings = match check {
                     Check::Llm => findings(&self.answers, &p.lines, &refs, &path),
                     Check::Timing => std::mem::take(&mut p.timing),
+                    Check::Asr => std::mem::take(&mut p.asr),
                 };
                 made.push(Made {
                     with: checked_with(self.opts, check),
@@ -1470,18 +1734,29 @@ impl Collector<'_> {
             self.summary.checked += 1;
             self.summary.findings += found;
             self.summary.timing += timing;
+            self.summary.asr += asr_count;
             let line = if p.checks.contains(&Check::Llm) {
                 format!(
                     "{progress}: {} lines, {found} findings{}",
                     p.lines.len(),
-                    of_timing(timing)
+                    of_checks(timing, asr_count)
                 )
+            } else if p.checks.contains(&Check::Asr) && p.checks.contains(&Check::Timing) {
+                format!(
+                    "{progress}: ASR + timing, {found} findings{}",
+                    of_checks(timing, asr_count)
+                )
+            } else if p.checks.contains(&Check::Asr) {
+                format!("{progress}: ASR only, {found} findings")
             } else {
                 format!("{progress}: timing only, {found} findings")
             };
             say(log, &mut said, line)?;
         }
         for note in &p.timing_notes {
+            say(log, &mut said, format!("    {note}"))?;
+        }
+        for note in &p.asr_notes {
             say(log, &mut said, format!("    {note}"))?;
         }
         if self.opts.verbose {
@@ -1611,6 +1886,7 @@ fn findings(
                 before: context(i.saturating_sub(2), i),
                 after: context(i + 1, i + 3),
                 timing: None,
+                retime: None,
             });
         }
     }
@@ -1807,6 +2083,7 @@ mod tests {
             force: false,
             verbose: false,
             into: None,
+            asr: None,
         }
     }
 
@@ -2086,7 +2363,14 @@ mod tests {
             "{out}"
         );
         // The prompts the scan sends for the same chunks.
-        let lines = prepare(&fixture("typos.mkv"), &opts.langs, &[Check::Llm]).lines;
+        let lines = prepare(
+            &fixture("typos.mkv"),
+            &opts.langs,
+            &[Check::Llm],
+            None,
+            &AtomicBool::new(false),
+        )
+        .lines;
         let (_, queued) = Chunker::new(opts.lines_per_chunk()).assign(&lines);
         for chunk in &queued {
             let (result, _) = ask(
@@ -2141,6 +2425,9 @@ mod tests {
                 lines: Vec::new(),
                 timing: Vec::new(),
                 timing_notes: Vec::new(),
+                asr: Vec::new(),
+                asr_notes: Vec::new(),
+                cancelled: false,
                 error: None,
                 truncated: None,
                 notes: Vec::new(),
@@ -2167,6 +2454,7 @@ mod tests {
             force: false,
             verbose: false,
             into: None,
+            asr: None,
         };
         let events = Mutex::new(Vec::new());
         let report = |e: Event| events.lock().unwrap().push(e);
@@ -3241,5 +3529,313 @@ mod tests {
         let ended = plan_until(&[folder], &opts, &mut store, &mut io::sink(), &cancel).unwrap();
         assert!(matches!(ended, PlanEnd::Cancelled));
         assert!(store.newest_scan().unwrap().is_none());
+    }
+
+    struct StubAsrProvider {
+        label: String,
+        result: Result<crate::asr::AsrOutput, String>,
+    }
+
+    impl crate::asr::provider::AsrProvider for StubAsrProvider {
+        fn label(&self) -> String {
+            self.label.clone()
+        }
+
+        fn ready(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn transcribe(
+            &self,
+            _audio: &crate::asr::audio::DecodedAudio,
+            _language: Option<&str>,
+        ) -> Result<crate::asr::AsrOutput, String> {
+            self.result.clone()
+        }
+    }
+
+    fn make_asr_fixture_mkv(dir: &Path) -> (PathBuf, PathBuf, crate::asr::AsrOutput) {
+        use crate::asr::{AsrOutput, AsrWord, SpeechSegment};
+
+        let dialogue: [(i64, i64, &str); 6] = [
+            (1_000, 2_500, "alpha bravo charlie delta"),
+            (4_000, 5_500, "echo foxtrot golf hotel"),
+            (7_000, 8_500, "india juliet kilo lima"),
+            (10_000, 11_500, "mike november oscar papa"),
+            (13_000, 14_500, "quebec romeo sierra tango"),
+            (16_000, 17_500, "uniform victor whiskey xray"),
+        ];
+        let el = |id: &[u8], data: &[u8]| -> Vec<u8> {
+            let mut out = id.to_vec();
+            let len = data.len();
+            if len < 0x7F {
+                out.push(0x80 | u8::try_from(len).unwrap());
+            } else if len < 0x3FFF {
+                out.extend_from_slice(&(0x4000 | u16::try_from(len).unwrap()).to_be_bytes());
+            } else {
+                out.extend_from_slice(&(0x1000_0000 | u32::try_from(len).unwrap()).to_be_bytes());
+            }
+            out.extend_from_slice(data);
+            out
+        };
+        let track_entry = |num: u8, kind: u8, codec: &str, name: &str| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&el(&[0xD7], &[num]));
+            body.extend_from_slice(&el(&[0x73, 0xC5], &(u64::from(num) * 100).to_be_bytes()));
+            body.extend_from_slice(&el(&[0x83], &[kind]));
+            body.extend_from_slice(&el(&[0x86], codec.as_bytes()));
+            body.extend_from_slice(&el(&[0x22, 0xB5, 0x9C], b"eng"));
+            body.extend_from_slice(&el(&[0x88], &[1]));
+            body.extend_from_slice(&el(&[0x53, 0x6E], name.as_bytes()));
+            el(&[0xAE], &body)
+        };
+        let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        let info = el(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &el(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
+        );
+        let tracks = el(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &[
+                track_entry(1, 2, "A_FLAC", "English"),
+                track_entry(2, 17, "S_TEXT/UTF8", "English SRT"),
+            ]
+            .concat(),
+        );
+        let mut clusters = Vec::new();
+        let mut words = Vec::new();
+        let mut speech = Vec::new();
+        for &(s, e, text) in &dialogue {
+            let mut cb = el(&[0xE7], &s.to_be_bytes());
+            let mut bb = vec![0x82];
+            bb.extend_from_slice(&0i16.to_be_bytes());
+            bb.push(0x00);
+            bb.extend_from_slice(text.as_bytes());
+            let group = el(
+                &[0xA0],
+                &[
+                    el(&[0xA1], &bb),
+                    el(&[0x9B], &u64::try_from(e - s).unwrap().to_be_bytes()),
+                ]
+                .concat(),
+            );
+            cb.extend_from_slice(&group);
+            clusters.extend_from_slice(&el(&[0x1F, 0x43, 0xB6, 0x75], &cb));
+            let onset = s + 400 + 150;
+            speech.push(SpeechSegment {
+                start_ms: onset,
+                end_ms: onset + 1_000,
+            });
+            for (wi, w) in text.split_whitespace().enumerate() {
+                let ws = onset + i64::try_from(wi).unwrap() * 220;
+                words.push(AsrWord {
+                    start_ms: ws,
+                    end_ms: ws + 190,
+                    text: w.to_owned(),
+                    prob: 0.95,
+                });
+            }
+        }
+        let seg = el(
+            &[0x18, 0x53, 0x80, 0x67],
+            &[info, tracks, clusters].concat(),
+        );
+        let mkv = dir.join("ep01.mkv");
+        std::fs::write(&mkv, [ebml, seg].concat()).unwrap();
+        let ffmpeg = crate::test_support::script(dir, "ffmpeg", "printf '\\000\\000\\000\\000'\n");
+        (mkv, ffmpeg, AsrOutput { words, speech })
+    }
+
+    #[test]
+    fn scan_asr_only_records_asr_header_and_skips_llm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, output) = make_asr_fixture_mkv(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+
+        let opts = Options {
+            backend: Backend::asr_only(),
+            chunk_lines: None,
+            jobs: 1,
+            langs: vec!["eng".into()],
+            force: false,
+            verbose: false,
+            into: None,
+            asr: Some(AsrOptions {
+                mode: crate::asr::AsrMode::AsrOnly,
+                backend_label: "mock:asr".into(),
+                provider: Arc::new(StubAsrProvider {
+                    label: "mock:asr".into(),
+                    result: Ok(output),
+                }),
+                place: crate::asr::PlaceConfig::default(),
+                ffmpeg,
+            }),
+        };
+
+        let Planned::Scan(plan) = plan(
+            std::slice::from_ref(&mkv),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("expected Planned::Scan");
+        };
+        assert!(!plan.needs_llm());
+        assert!(plan.needs_asr());
+        assert_eq!(plan.scan().header.backend, "asr");
+        assert_eq!(plan.scan().header.asr_backend.as_deref(), Some("mock:asr"));
+
+        let summary = execute(plan, &opts, &mut store, &mut io::sink(), &|_| {}).unwrap();
+        assert_eq!(summary.checked, 1);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.asr, 1);
+        assert_eq!(summary.findings, 1);
+
+        let view = store
+            .run_view(&store.newest_scan().unwrap().unwrap())
+            .unwrap();
+        assert_eq!(view.files[0].checks, vec![Check::Timing, Check::Asr]);
+        assert_eq!(view.findings.len(), 1);
+        assert_eq!(view.findings[0].source, "asr");
+        assert!(view.findings[0].retime.is_some());
+    }
+
+    #[test]
+    fn scan_asr_caches_until_backend_label_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, output) = make_asr_fixture_mkv(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let fake = FakeServer::llm(&["m"]);
+        let mut opts = through(&fake, "", 1, None);
+        opts.asr = Some(AsrOptions {
+            mode: crate::asr::AsrMode::WithLlm,
+            backend_label: "whisper:small.en".into(),
+            provider: Arc::new(StubAsrProvider {
+                label: "whisper:small.en".into(),
+                result: Ok(output.clone()),
+            }),
+            place: crate::asr::PlaceConfig::default(),
+            ffmpeg: ffmpeg.clone(),
+        });
+
+        let Planned::Scan(first) = plan(
+            std::slice::from_ref(&mkv),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("expected first scan");
+        };
+        execute(first, &opts, &mut store, &mut io::sink(), &|_| {}).unwrap();
+
+        // Identical backend label -> cached.
+        let again = plan(
+            std::slice::from_ref(&mkv),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap();
+        assert!(matches!(again, Planned::Nothing(s) if s.cached == 1));
+
+        // Changed ASR backend label -> needs only Check::Asr, not Check::Llm.
+        opts.asr.as_mut().unwrap().backend_label = "whisper:medium.en".into();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            needs_llm_for_paths(std::slice::from_ref(&mkv), &opts, &store, &cancel).unwrap(),
+            Some(false)
+        );
+        let Planned::Scan(changed) = plan(
+            std::slice::from_ref(&mkv),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("expected rescan for changed ASR label");
+        };
+        assert!(!changed.needs_llm());
+        assert!(changed.needs_asr());
+        assert_eq!(changed.todo()[0].1, vec![Check::Asr]);
+    }
+
+    #[test]
+    fn resolve_resume_asr_follows_run_default_and_handles_overrides() {
+        use crate::asr::{AsrMode, AsrToggle};
+
+        let make_row = |backend: &str, asr_backend: Option<&str>| ScanRow {
+            id: 1,
+            name: "r1".into(),
+            header: RunHeader {
+                started: Timestamp::UNIX_EPOCH,
+                backend: backend.into(),
+                command: vec![],
+                prompt_version: 1,
+                version: "0.1.0".into(),
+                langs: vec!["eng".into()],
+                asr_backend: asr_backend.map(str::to_owned),
+            },
+        };
+        let configured =
+            Settings::parse(Path::new("/c/config.toml"), "[asr]\ncommand = \"asr\"\n").unwrap();
+        let unconfigured = Settings::parse(Path::new("/c/config.toml"), "").unwrap();
+
+        let llm_only = make_row("claude", None);
+        let llm_asr = make_row("claude", Some("cmd:asr"));
+        let asr_only = make_row("asr", Some("cmd:asr"));
+
+        assert_eq!(
+            resolve_resume_asr(&llm_only, AsrToggle::Default, &configured),
+            Ok(AsrMode::Off)
+        );
+        assert_eq!(
+            resolve_resume_asr(&llm_asr, AsrToggle::Default, &configured),
+            Ok(AsrMode::WithLlm)
+        );
+        assert_eq!(
+            resolve_resume_asr(&asr_only, AsrToggle::Default, &configured),
+            Ok(AsrMode::AsrOnly)
+        );
+        assert_eq!(
+            resolve_resume_asr(&llm_only, AsrToggle::Only, &configured),
+            Ok(AsrMode::AsrOnly)
+        );
+        assert!(resolve_resume_asr(&asr_only, AsrToggle::Off, &configured).is_err());
+        assert!(resolve_resume_asr(&llm_only, AsrToggle::On, &unconfigured).is_err());
+    }
+
+    #[test]
+    fn scan_asr_provider_error_fails_file_without_spending_llm_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, _) = make_asr_fixture_mkv(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let fake = FakeServer::llm(&["m"]);
+        let mut opts = through(&fake, "", 1, None);
+        opts.asr = Some(AsrOptions {
+            mode: crate::asr::AsrMode::WithLlm,
+            backend_label: "mock:failing".into(),
+            provider: Arc::new(StubAsrProvider {
+                label: "mock:failing".into(),
+                result: Err("transcribe boom".into()),
+            }),
+            place: crate::asr::PlaceConfig::default(),
+            ffmpeg,
+        });
+
+        let Planned::Scan(p) = plan(
+            std::slice::from_ref(&mkv),
+            &opts,
+            &mut store,
+            &mut io::sink(),
+        )
+        .unwrap() else {
+            panic!("expected Planned::Scan");
+        };
+        let summary = execute(p, &opts, &mut store, &mut io::sink(), &|_| {}).unwrap();
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.checked, 0);
+        assert!(fake.completions().is_empty());
     }
 }

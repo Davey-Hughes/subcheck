@@ -32,7 +32,9 @@ pub fn wording(finding: &Finding, decision: Option<&Decision>) -> String {
 pub fn fixes(run: &Run) -> Vec<Fix<'_>> {
     run.findings
         .iter()
-        .filter(|f| run.state_of(f.id) == State::Accepted && f.timing.is_none())
+        .filter(|f| {
+            run.state_of(f.id) == State::Accepted && f.timing.is_none() && f.retime.is_none()
+        })
         .map(|f| {
             let decision = run.decisions.get(&f.id);
             Fix {
@@ -54,6 +56,12 @@ pub enum Outcome {
     /// A timing fix: this many events move by whole frames, and those in `cut` start at 0 because
     /// the shift moves their start before the frame at 0.
     Shifted { events: usize, cut: Vec<LineRef> },
+    /// An ASR retime fix: per-cue millisecond retime on an SRT track and any paired subset tracks.
+    Retimed {
+        events: usize,
+        skipped: usize,
+        paired_events: usize,
+    },
     /// Its events read the fix already.
     AlreadyApplied,
     /// Left for a fix by hand, and why.
@@ -82,6 +90,16 @@ pub struct Track<'a> {
     pub writable: Result<Early, Unwritable>,
 }
 
+/// One scanned-to-retimed cue span mapping: `((old_start_ms, old_end_ms), (new_start_ms, new_end_ms))`.
+pub type RetimePair = ((i64, i64), (i64, i64));
+
+/// Exact mapping from scanned `(old_start_ms, old_end_ms)` to resolved post-retime
+/// `(new_start_ms, new_end_ms)` for a track retimed by `subcheck`.
+#[derive(Debug, Clone, Copy)]
+pub struct RetimeMap<'a> {
+    pub pairs: &'a [RetimePair],
+}
+
 /// Where a track's typos are, by its timing fix.
 #[derive(Debug, Clone, Copy)]
 pub enum Timing<'a> {
@@ -89,6 +107,8 @@ pub enum Timing<'a> {
     AsScanned,
     /// Its timing fix is in: a typo found before the shift is at its times shifted.
     Moved(Shifts<'a>),
+    /// Its ASR retime is in: a typo found before the retime sits at its exact post-retime slot.
+    Retimed(RetimeMap<'a>),
     /// Its timing fix reads as neither in nor to do, or could not be read: a typo on a line it
     /// moves could be at either time, where a sign set frame by frame has another copy of it, so
     /// is left for a hand fix; one on a line it does not move is where the scan found it.
@@ -497,12 +517,27 @@ fn occurrence<'e>(
     };
     let recorded = (o.start_ms, o.end_ms);
     let unknown = || Err("its track's timing fix leaves its time unknown".into());
+    if let Timing::Retimed(map) = track.timing {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &(old, (start, end)) in map.pairs {
+            if old == recorded {
+                for item in at(start, end) {
+                    if seen.insert(item.0) {
+                        found.push(item);
+                    }
+                }
+            }
+        }
+        return Ok(found);
+    }
     let (start, end) = match track.timing {
         Timing::Moved(s) => match s.times(o.start_ms, o.end_ms) {
             Ok(times) => times.unwrap_or(recorded),
             // Moved by frames the keyframes leave at either of two times, the file not saying.
             Err(_) => return unknown(),
         },
+        Timing::Retimed(_) => unreachable!("handled above"),
         Timing::Unsure(t) if shift::moves(t, o.start_ms, o.end_ms) => return unknown(),
         Timing::Recheck => return Err(shift::RECHECK.into()),
         Timing::AsScanned | Timing::Unsure(_) => recorded,
@@ -566,7 +601,7 @@ fn layout_slots<'a>(
     events: &'a HashMap<usize, Vec<Option<Event>>>,
     finding: &Finding,
 ) -> Result<Vec<LayoutSlot<'a>>, String> {
-    if finding.timing.is_some() || finding.occurrences.is_empty() {
+    if finding.timing.is_some() || finding.retime.is_some() || finding.occurrences.is_empty() {
         return Err("no ASS text occurrences to approve".into());
     }
     let distinct: BTreeSet<_> = finding.occurrences.iter().copied().collect();
@@ -1427,6 +1462,7 @@ mod tests {
             before: vec![],
             after: vec![],
             timing: None,
+            retime: None,
         }
     }
 
@@ -1546,6 +1582,7 @@ mod tests {
                     edited: Some("  Grapefruit ".into()),
                     layout: Some(approved),
                     at: jiff::Timestamp::UNIX_EPOCH,
+                    retime_skipped: Vec::new(),
                 },
             )]
             .into(),
@@ -2851,6 +2888,7 @@ mod tests {
             edited: edited.map(Into::into),
             layout: None,
             at: jiff::Timestamp::UNIX_EPOCH,
+            retime_skipped: Vec::new(),
         };
         run.decisions.insert(1, decide(1, State::Accepted, None));
         run.decisions
@@ -2891,6 +2929,7 @@ mod tests {
                 edited: None,
                 layout: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
+                retime_skipped: Vec::new(),
             },
         );
         assert_eq!(fixes(&run), []);
@@ -3044,5 +3083,97 @@ mod tests {
         let p = plan(&[t], &[fix], false);
         assert_eq!(p.outcomes, [(1, Outcome::NotFound)]);
         assert!(p.edits.is_empty());
+    }
+
+    #[test]
+    fn timing_retimed_translates_scanned_occurrence_to_exact_post_retime_slot() {
+        // Move exceeds ±5 s external fallback window to prove Timing::Retimed locates it exactly.
+        let pairs = [((10_000, 12_000), (22_400, 24_100))];
+        let blocks = [srt_block(22_400, 24_100, "Teh cat.")];
+        let t = Track {
+            timing: Timing::Retimed(RetimeMap { pairs: &pairs }),
+            ..srt_track(1, &blocks)
+        };
+        let f = srt_finding(1, "Teh cat.", &[(1, 10_000, 12_000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "The cat.".into(),
+            layout: None,
+        };
+        let p = plan(&[t], std::slice::from_ref(&fix), false);
+        assert_eq!(p.outcomes, [(1, Outcome::Patched)]);
+        assert_eq!(p.edits[&1].changed[&0], b"The cat.");
+
+        let already_blocks = [srt_block(22_400, 24_100, "The cat.")];
+        let already_track = Track {
+            timing: Timing::Retimed(RetimeMap { pairs: &pairs }),
+            ..srt_track(1, &already_blocks)
+        };
+        let p2 = plan(&[already_track], &[fix], false);
+        assert_eq!(p2.outcomes, [(1, Outcome::AlreadyApplied)]);
+        assert!(p2.edits.is_empty());
+    }
+
+    #[test]
+    fn fixes_excludes_retime_findings_and_layout_slots_refuses_retime() {
+        use crate::asr::place::{PlaceSummary, PlacementClass};
+        use crate::store::{RetimeCue, RetimeFix};
+
+        let mut f = srt_finding(1, "drift", &[(1, 1_000, 2_000)]);
+        f.source = "asr".into();
+        f.retime = Some(Box::new(RetimeFix {
+            track: 1,
+            audio_track: 0,
+            audio_name: "English".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: 1,
+                total_words: 2,
+                matched_words: 2,
+                word_match_pct: 100,
+                has_vad: true,
+                median_move_ms: 400,
+                p90_move_ms: 400,
+                max_move_ms: 400,
+                vad_confirmed: 1,
+                word_only: 0,
+                gap_filled: 0,
+                shifted: 0,
+                sound: 0,
+                flagged: 0,
+            },
+            cues: vec![RetimeCue {
+                block: 0,
+                raw: "Hello.".into(),
+                before_ns: (1_000_000_000, 2_000_000_000),
+                after_ns: (1_400_000_000, 2_400_000_000),
+                old_start_ms: 1_000,
+                old_end_ms: 2_000,
+                new_start_ms: 1_400,
+                new_end_ms: 2_400,
+                class: PlacementClass::VadConfirmed,
+                flags: vec![],
+                move_ms: 400,
+                text_preview: String::new(),
+            }],
+            flagged_order: vec![],
+            paired: vec![],
+        }));
+        let mut run = Run::default();
+        run.findings.push(f.clone());
+        run.decisions.insert(
+            1,
+            Decision {
+                finding: 1,
+                state: State::Accepted,
+                edited: None,
+                layout: None,
+                retime_skipped: vec![],
+                at: jiff::Timestamp::UNIX_EPOCH,
+            },
+        );
+        assert_eq!(fixes(&run), []);
+        assert!(offer_layout(&[], &f, "retime").is_err());
     }
 }

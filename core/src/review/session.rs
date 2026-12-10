@@ -2035,6 +2035,7 @@ mod tests {
             prompt_version: 1,
             version: "0".into(),
             langs: vec!["eng".into()],
+            asr_backend: None,
         }
     }
 
@@ -2092,6 +2093,7 @@ mod tests {
             edited: None,
             layout: Some(apply::preview_layout(view, finding).unwrap()),
             at: now(),
+            retime_skipped: Vec::new(),
         };
         assert_eq!(
             peer.decide_layout(&[(decision.clone(), view.decisions.get(&finding.id).cloned())])
@@ -2108,6 +2110,7 @@ mod tests {
             edited: None,
             layout: None,
             at: now(),
+            retime_skipped: Vec::new(),
         }
     }
 
@@ -2347,6 +2350,7 @@ mod tests {
                 edited: None,
                 layout: None,
                 at: now(),
+                retime_skipped: Vec::new(),
             }])
             .unwrap();
         }
@@ -2658,6 +2662,7 @@ mod tests {
                         at: now(),
                         edited: None,
                         layout: None,
+                        retime_skipped: Vec::new(),
                     }])
                     .unwrap();
             }
@@ -3128,6 +3133,7 @@ mod tests {
                 edited: None,
                 layout: None,
                 at: Timestamp::UNIX_EPOCH,
+                retime_skipped: Vec::new(),
             }])
             .unwrap();
         // The accept's message gives way to the view opening, while the view is still to read: the
@@ -4270,6 +4276,7 @@ mod tests {
                     edited: None,
                     layout: None,
                     at: Timestamp::UNIX_EPOCH,
+                    retime_skipped: Vec::new(),
                 })
                 .collect();
             other.decide(&decisions).unwrap();
@@ -4343,6 +4350,7 @@ mod tests {
             edited: None,
             layout: None,
             at: Timestamp::UNIX_EPOCH,
+            retime_skipped: Vec::new(),
         };
         store.decide(&[accepted]).unwrap();
         (store, scan.name)
@@ -5168,6 +5176,7 @@ mod tests {
             force: false,
             verbose: false,
             into: None,
+            asr: None,
         };
         let scan::Planned::Scan(plan) = scan::plan(
             std::slice::from_ref(&show.to_path_buf()),

@@ -281,11 +281,12 @@ pub struct EntryView {
     pub editable: bool,
 }
 
-/// What found a finding ([`store::Check`]): the LLM, or the timing check.
+/// What found a finding ([`store::Check`]): the LLM, timing, or ASR retime check.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     Llm,
     Timing,
+    Asr,
 }
 
 /// A kind of mark, and how many of the findings an entry shows have it.
@@ -1610,6 +1611,7 @@ impl From<store::Check> for Check {
         match check {
             store::Check::Llm => Check::Llm,
             store::Check::Timing => Check::Timing,
+            store::Check::Asr => Check::Asr,
         }
     }
 }
@@ -2031,6 +2033,7 @@ impl From<scan::Summary> for ScanSummary {
             cached,
             findings,
             timing,
+            asr: _,
             spent,
             paths,
         } = summary;
@@ -3493,6 +3496,7 @@ mod tests {
             cached: 2,
             findings: 31,
             timing: 4,
+            asr: 0,
             spent: core_spent(),
             paths: vec!["/m/K-On!".into(), "/m/E01 字幕.mkv".into()],
         };
@@ -4690,6 +4694,7 @@ mod tests {
             prompt_version: 1,
             version: "0".into(),
             langs: vec!["eng".into()],
+            asr_backend: None,
         };
         let scan = store.begin_scan(&header, &paths).unwrap();
         for record in &sample.files {
@@ -4721,6 +4726,7 @@ mod tests {
             edited: None,
             layout: None,
             at: jiff::Timestamp::UNIX_EPOCH,
+            retime_skipped: Vec::new(),
         };
         store.decide(&[accepted]).unwrap();
         scan.name

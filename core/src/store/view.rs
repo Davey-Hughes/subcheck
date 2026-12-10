@@ -347,7 +347,7 @@ fn start_showing(tx: &Transaction) -> rusqlite::Result<()> {
 
 /// A finding's columns, of `findings f`, in the order [`finding`] reads them.
 pub(super) const FINDING_COLUMNS: &str = "f.id, f.path, f.style, f.original, f.suggestion, \
-     f.reason, f.source, f.occurrences, f.\"before\", f.\"after\", f.timing";
+     f.reason, f.source, f.occurrences, f.\"before\", f.\"after\", f.timing, f.retime";
 
 /// The files in `temp.shown` as a view shows them, in its order (see [`Store::run_view`]): no
 /// name, header or cost yet.
@@ -382,7 +382,7 @@ fn shown(tx: &Transaction) -> rusqlite::Result<Run> {
         run.findings.push(f?);
     }
     let mut decisions = tx.prepare(&format!(
-        "SELECT d.finding, d.state, d.edited, d.at, d.ass_layout {current}
+        "SELECT d.finding, d.state, d.edited, d.at, d.ass_layout, d.retime_skipped {current}
          JOIN decisions d ON d.finding = f.id ORDER BY d.id"
     ))?;
     for d in decisions.query_map([], |r| decision(r, 0))? {
@@ -407,7 +407,7 @@ pub(super) struct LayoutRecord<T> {
 
 pub(super) const LAYOUT_VERSION: u32 = 1;
 
-/// A decision's columns starting at `i`: finding, state, edited, at, ass_layout.
+/// A decision's columns starting at `i`: finding, state, edited, at, ass_layout, retime_skipped.
 pub(super) fn decision(r: &Row, i: usize) -> rusqlite::Result<Decision> {
     let layout = nullable_json::<LayoutRecord<super::AssLayout>>(r, i + 4)?;
     if let Some(record) = &layout
@@ -419,12 +419,14 @@ pub(super) fn decision(r: &Row, i: usize) -> rusqlite::Result<Decision> {
             format!("unsupported ASS layout version {}", record.version).into(),
         ));
     }
+    let retime_skipped = nullable_json::<Vec<usize>>(r, i + 5)?.unwrap_or_default();
     Ok(Decision {
         finding: r.get(i)?,
         state: state_of(r, i + 1)?,
         edited: r.get(i + 2)?,
         at: time(r, i + 3)?,
         layout: layout.map(|record| record.layout),
+        retime_skipped,
     })
 }
 
@@ -470,6 +472,7 @@ pub(super) fn finding(r: &Row) -> rusqlite::Result<Finding> {
         before: from_json(r, 8)?,
         after: from_json(r, 9)?,
         timing: nullable_json(r, 10)?,
+        retime: nullable_json(r, 11)?.map(Box::new),
     })
 }
 
@@ -488,6 +491,7 @@ fn check_of(r: &Row, i: usize) -> rusqlite::Result<Check> {
     match text.as_str() {
         "llm" => Ok(Check::Llm),
         "timing" => Ok(Check::Timing),
+        "asr" => Ok(Check::Asr),
         other => Err(rusqlite::Error::FromSqlConversionFailure(
             i,
             Type::Text,

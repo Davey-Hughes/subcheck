@@ -9,6 +9,7 @@ pub mod karaoke;
 mod line_break;
 pub mod patch;
 pub mod remux;
+pub mod retime;
 pub mod shift;
 pub mod verify;
 
@@ -32,8 +33,9 @@ use crate::scan::file_stamp;
 use crate::store::{self, Applied, AssLayout, Finding, Run, Store, Swapped};
 use crate::subs::{self, Kind};
 use crate::text::{timestamp, timestamp_ms};
-use patch::{Fix, Outcome};
+use patch::{Fix, Outcome, RetimeMap};
 use remux::Replacement;
+use retime::{RetimeEntry, RetimePairs};
 use shift::{Grid, Lines, Shifts};
 use verify::Languages;
 
@@ -230,7 +232,9 @@ pub fn run_until(
     }
     let accepted = patch::fixes(run);
     let timing = shift::fixes(run);
-    if accepted.is_empty() && timing.is_empty() {
+    let retimes = retime::fixes(run);
+    let applied_retimes = retime::applied_only(run);
+    if accepted.is_empty() && timing.is_empty() && retimes.is_empty() {
         writeln!(out, "No accepted fixes in {}.", run.called())?;
         return Ok(ApplyEnd::Done(summary));
     }
@@ -239,7 +243,7 @@ pub fn run_until(
         remux::run(mkvmerge, &["--version".into()]).map_err(anyhow::Error::msg)?;
     }
     let marking = matches!(mode, Mode::Apply { .. });
-    let paths = with_fixes(run, &accepted, &timing);
+    let paths = with_fixes(run, &accepted, &timing, &retimes);
     let names = track_names(&paths);
     report(Event::Queued(
         paths.iter().map(ToString::to_string).collect(),
@@ -258,6 +262,16 @@ pub fn run_until(
             .cloned()
             .collect();
         let shifts: Vec<&Finding> = timing.iter().filter(|f| f.file == *path).copied().collect();
+        let my_retimes: Vec<RetimeEntry> = retimes
+            .iter()
+            .filter(|r| r.finding.file == *path)
+            .copied()
+            .collect();
+        let my_applied_retimes: Vec<RetimeEntry> = applied_retimes
+            .iter()
+            .filter(|r| r.finding.file == *path)
+            .copied()
+            .collect();
         report(Event::File((*path).to_string()));
         writeln!(out, "{path}")?;
         let job = Job {
@@ -265,6 +279,8 @@ pub fn run_until(
             name,
             fixes: &mine,
             timing: &shifts,
+            retimes: &my_retimes,
+            applied_retimes: &my_applied_retimes,
             mode,
             karaoke,
             state,
@@ -275,12 +291,16 @@ pub fn run_until(
             .iter()
             .map(|f| f.finding.id)
             .chain(shifts.iter().map(|f| f.id))
+            .chain(my_retimes.iter().map(|r| r.finding.id))
             .collect();
         let event = match job.run(&mut out) {
             Ok(done) => {
                 for (_, o) in &done.outcomes {
                     match o {
-                        Outcome::Patched | Outcome::Respaced { .. } | Outcome::Shifted { .. } => {
+                        Outcome::Patched
+                        | Outcome::Respaced { .. }
+                        | Outcome::Shifted { .. }
+                        | Outcome::Retimed { .. } => {
                             summary.fixed += 1;
                         }
                         Outcome::AlreadyApplied => summary.already += 1,
@@ -302,6 +322,7 @@ pub fn run_until(
                                     | Outcome::Patched
                                     | Outcome::Respaced { .. }
                                     | Outcome::Shifted { .. }
+                                    | Outcome::Retimed { .. }
                             )
                         })
                         .map(|&(finding, _)| Applied { finding, at })
@@ -358,11 +379,17 @@ pub fn run_until(
 }
 
 /// The files with fixes, in the order the scan checked them.
-fn with_fixes<'r>(run: &store::Run, accepted: &[Fix<'r>], timing: &[&'r Finding]) -> Vec<&'r str> {
+fn with_fixes<'r>(
+    run: &store::Run,
+    accepted: &[Fix<'r>],
+    timing: &[&'r Finding],
+    retimes: &[RetimeEntry<'r>],
+) -> Vec<&'r str> {
     let mut files: Vec<&str> = accepted
         .iter()
         .map(|f| f.finding.file.as_str())
         .chain(timing.iter().map(|f| f.file.as_str()))
+        .chain(retimes.iter().map(|r| r.finding.file.as_str()))
         .collect();
     files.sort_by_cached_key(|p| {
         run.files
@@ -420,6 +447,10 @@ struct Job<'a> {
     fixes: &'a [Fix<'a>],
     /// Its accepted timing findings.
     timing: &'a [&'a Finding],
+    /// Its accepted ASR retime findings.
+    retimes: &'a [RetimeEntry<'a>],
+    /// Already-applied ASR retimes that are no longer accepted, for `Timing::Retimed` lookup.
+    applied_retimes: &'a [RetimeEntry<'a>],
     mode: &'a Mode,
     karaoke: bool,
     state: &'a Path,
@@ -931,12 +962,15 @@ impl Job<'_> {
             .iter()
             .flat_map(|f| f.finding.occurrences.iter().map(|o| o.track))
             .chain(self.timing.iter().map(|f| timing_fix(f).track))
+            .chain(self.retimes.iter().flat_map(RetimeEntry::track_ids))
+            .chain(self.applied_retimes.iter().flat_map(RetimeEntry::track_ids))
             .collect();
         let (mut source, headers) = Source::open(self.path, candidate_stamp, &ids, guarded)?;
         let chosen = chosen(&source.layout, &source.refused, headers, &ids)?;
-        let mut views = source.views(&chosen);
         let mut known = Vec::new();
-        let (plan, grid) = self.plan(&mut views, &source, &mut known)?;
+        let mut retime_maps = BTreeMap::new();
+        let mut views = source.views(&chosen);
+        let (plan, grid) = self.plan(&mut views, &source, &mut known, &mut retime_maps)?;
         self.report(&plan, &views, grid.as_ref(), out)
             .map_err(|e| e.to_string())?;
         let mut fixed: Vec<Fixed> = chosen
@@ -1054,7 +1088,12 @@ impl Job<'_> {
         source: &Source,
     ) -> Result<OutputScopes<'_>, String> {
         let mut output = BTreeMap::new();
-        for (f, (_, outcome)) in self.timing.iter().zip(&plan.outcomes[self.fixes.len()..]) {
+        let timing_end = self.fixes.len() + self.timing.len();
+        for (f, (_, outcome)) in self
+            .timing
+            .iter()
+            .zip(&plan.outcomes[self.fixes.len()..timing_end])
+        {
             let fix = timing_fix(f);
             let Some(scope) = &fix.scope else { continue };
             if !matches!(outcome, Outcome::Shifted { .. } | Outcome::AlreadyApplied) {
@@ -1114,19 +1153,75 @@ impl Job<'_> {
         Ok(output)
     }
 
+    #[allow(clippy::too_many_lines)] // conflict guards, timing, retime, and wording plan in order
     fn plan<'v>(
         &'v self,
         views: &mut [patch::Track<'v>],
         source: &Source,
         known: &'v mut Vec<(i128, i128)>,
+        retime_maps: &'v mut BTreeMap<usize, RetimePairs>,
     ) -> Result<(patch::Plan, Option<Grid<'v>>), String> {
-        let (shifted, grid) = prepare_timing(self.timing, self.fixes, views, source, known)?;
+        let timing_tracks: BTreeSet<usize> =
+            self.timing.iter().map(|f| timing_fix(f).track).collect();
+        let mut retime_track_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for entry in self.retimes {
+            for tid in entry.track_ids() {
+                *retime_track_counts.entry(tid).or_default() += 1;
+            }
+        }
+
+        let active_timing: Vec<&'v Finding> = self
+            .timing
+            .iter()
+            .copied()
+            .filter(|f| !retime_track_counts.contains_key(&timing_fix(f).track))
+            .collect();
+        let (active_shifted, grid) =
+            prepare_timing(&active_timing, self.fixes, views, source, known)?;
+        let mut active_iter = active_shifted.into_iter();
+        let shifted: Vec<shift::Plan> = self
+            .timing
+            .iter()
+            .map(|f| {
+                let tid = timing_fix(f).track;
+                if retime_track_counts.contains_key(&tid) {
+                    shift::Plan {
+                        outcome: Outcome::ByHand(format!(
+                            "both frame-shift timing and ASR retime accepted on track {tid}"
+                        )),
+                        times: Vec::new(),
+                        lines: Lines::Unsure,
+                        unsure: Vec::new(),
+                    }
+                } else {
+                    active_iter
+                        .next()
+                        .expect("each non-conflicting timing finding has a plan")
+                }
+            })
+            .collect();
+
+        let planned_retimes = self.plan_retimes(
+            views,
+            source,
+            &timing_tracks,
+            &retime_track_counts,
+            retime_maps,
+        );
+        let retime_maps: &'v BTreeMap<usize, RetimePairs> = retime_maps;
+        for view in views.iter_mut() {
+            if let Some(pairs) = retime_maps.get(&view.id) {
+                view.timing = patch::Timing::Retimed(RetimeMap { pairs });
+            }
+        }
+
         let mut plan = patch::plan(views, self.fixes, self.karaoke);
         let retry_grid = self.layout_retry_grid(source, &shifted);
         let retry_grid = retry_grid.as_ref().map(|(grid, cued)| grid.knowing(cued));
         for (f, mut p) in self.timing.iter().zip(shifted) {
             let fix = timing_fix(f);
             if fix.scope.is_some()
+                && !retime_track_counts.contains_key(&fix.track)
                 && p.lines == Lines::Unsure
                 && !source.refused.contains(&fix.track)
                 && let Some(grid) = &retry_grid
@@ -1171,7 +1266,98 @@ impl Job<'_> {
             }
             plan.outcomes.push((f.id, p.outcome));
         }
+        for (entry, p) in self.retimes.iter().zip(planned_retimes) {
+            for (tid, times) in p.times {
+                if !times.is_empty() {
+                    let dst = &mut plan.edits.entry(tid).or_default().times;
+                    dst.extend(times.into_iter().map(|(i, t, d)| (i, (t, d))));
+                }
+            }
+            plan.outcomes.push((entry.finding.id, p.outcome));
+        }
         Ok((plan, grid))
+    }
+
+    fn plan_retimes(
+        &self,
+        views: &mut [patch::Track<'_>],
+        source: &Source,
+        timing_tracks: &BTreeSet<usize>,
+        retime_track_counts: &BTreeMap<usize, usize>,
+        retime_maps: &mut BTreeMap<usize, RetimePairs>,
+    ) -> Vec<retime::Plan> {
+        let mut planned = Vec::with_capacity(self.retimes.len());
+        for entry in self.retimes {
+            let mut p = if let Some(tid) = entry.track_ids().find(|tid| timing_tracks.contains(tid))
+            {
+                retime::Plan {
+                    outcome: Outcome::ByHand(format!(
+                        "both frame-shift timing and ASR retime accepted on track {tid}"
+                    )),
+                    times: BTreeMap::new(),
+                    applied_maps: BTreeMap::new(),
+                }
+            } else if let Some(tid) = entry
+                .track_ids()
+                .find(|tid| retime_track_counts.get(tid).copied().unwrap_or(0) > 1)
+            {
+                retime::Plan {
+                    outcome: Outcome::ByHand(format!("two ASR retimes on track {tid}")),
+                    times: BTreeMap::new(),
+                    applied_maps: BTreeMap::new(),
+                }
+            } else {
+                retime::plan(entry, views, self.fixes)
+            };
+
+            if matches!(p.outcome, Outcome::Retimed { .. }) {
+                let mut writability_err: Option<String> = None;
+                let mut checked = Vec::new();
+                for (&tid, times) in &p.times {
+                    let Some(view) = views.iter().find(|v| v.id == tid) else {
+                        writability_err = Some(retime::RECHECK.into());
+                        break;
+                    };
+                    let moved: BTreeMap<usize, (i64, Option<u64>)> =
+                        times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
+                    let w = exact::writable(view, &moved, source.writable);
+                    if let Err(why) = w {
+                        writability_err = Some(why.to_string());
+                        break;
+                    }
+                    checked.push((tid, w));
+                }
+                if let Some(why) = writability_err {
+                    p.outcome = Outcome::ByHand(why);
+                    p.times.clear();
+                } else {
+                    for (tid, w) in checked {
+                        if let Some(view) = views.iter_mut().find(|v| v.id == tid) {
+                            view.writable = w;
+                        }
+                    }
+                }
+            }
+
+            if matches!(p.outcome, Outcome::AlreadyApplied) {
+                retime_maps.extend(std::mem::take(&mut p.applied_maps));
+            }
+            planned.push(p);
+        }
+
+        for entry in self.applied_retimes {
+            if entry
+                .track_ids()
+                .any(|tid| timing_tracks.contains(&tid) || retime_maps.contains_key(&tid))
+            {
+                continue;
+            }
+            let p = retime::plan(entry, views, self.fixes);
+            if matches!(p.outcome, Outcome::AlreadyApplied) {
+                retime_maps.extend(p.applied_maps);
+            }
+        }
+        planned
     }
 
     fn layout_retry_grid(
@@ -1514,7 +1700,8 @@ impl Job<'_> {
         grid: Option<&Grid>,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        let (typos, shifts) = plan.outcomes.split_at(self.fixes.len());
+        let (typos, rest) = plan.outcomes.split_at(self.fixes.len());
+        let (shifts, retimes) = rest.split_at(self.timing.len());
         for (fix, (_, outcome)) in self.fixes.iter().zip(typos) {
             let f = fix.finding;
             let when = f.occurrences.first().map_or(0, |o| o.start_ms);
@@ -1576,6 +1763,7 @@ impl Job<'_> {
                 }
             }
         }
+        self.report_retimes(retimes, out)?;
         if *self.mode == Mode::DryRun {
             for (id, edits) in &plan.edits {
                 let view = views
@@ -1603,6 +1791,46 @@ impl Job<'_> {
                         r.now,
                         letter_counts(r)
                     )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn report_retimes(&self, retimes: &[(u64, Outcome)], out: &mut impl Write) -> io::Result<()> {
+        for (entry, (_, outcome)) in self.retimes.iter().zip(retimes) {
+            let what = format!("{} → {}", entry.finding.original, entry.finding.suggestion);
+            writeln!(
+                out,
+                "  track {}  {what}  {}",
+                entry.fix.track,
+                status(outcome)
+            )?;
+            if *self.mode == Mode::DryRun
+                && matches!(outcome, Outcome::Retimed { .. })
+                && let Ok(resolved) = entry.fix.resolve(entry.skipped)
+            {
+                let mut shown = 0usize;
+                for (cue, &(ns, ne)) in entry.fix.cues.iter().zip(&resolved.primary) {
+                    if (ns, ne) == (cue.old_start_ms, cue.old_end_ms) {
+                        continue;
+                    }
+                    if shown < 5 {
+                        writeln!(
+                            out,
+                            "    track {}: {} – {} → {} – {}  {}",
+                            entry.fix.track,
+                            time(Kind::Srt, cue.old_start_ms),
+                            time(Kind::Srt, cue.old_end_ms),
+                            time(Kind::Srt, ns),
+                            time(Kind::Srt, ne),
+                            crate::text::collapse(line_text(Kind::Srt, &cue.raw))
+                        )?;
+                    }
+                    shown += 1;
+                }
+                if shown > 5 {
+                    writeln!(out, "    ... and {} more moved cues", shown - 5)?;
                 }
             }
         }
@@ -2142,6 +2370,27 @@ fn status(outcome: &Outcome) -> String {
         Outcome::Respaced { rows } => respaced(rows),
         Outcome::Shifted { events: 1, .. } => "ok (1 event moved)".into(),
         Outcome::Shifted { events, .. } => format!("ok ({events} events moved)"),
+        Outcome::Retimed {
+            events,
+            skipped,
+            paired_events,
+        } => {
+            let mut parts = vec![format!(
+                "{events} {}",
+                if *events == 1 {
+                    "cue moved"
+                } else {
+                    "cues moved"
+                }
+            )];
+            if *skipped > 0 {
+                parts.push(format!("{skipped} skipped"));
+            }
+            if *paired_events > 0 {
+                parts.push(format!("{paired_events} paired"));
+            }
+            format!("ok ({})", parts.join(", "))
+        }
         Outcome::AlreadyApplied => "already applied".into(),
         Outcome::ByHand(why) => format!("by hand: {why}"),
         Outcome::NotFound => "not found: the file changed since the scan".into(),
@@ -2283,6 +2532,7 @@ mod tests {
             before: vec![],
             after: vec![],
             timing: None,
+            retime: None,
         };
         let record = |path: &str| store::FileRecord {
             path: path.into(),
@@ -2311,7 +2561,7 @@ mod tests {
         }];
         let timing = [&run.findings[1], &run.findings[2]];
         assert_eq!(
-            with_fixes(&run, &typos, &timing),
+            with_fixes(&run, &typos, &timing, &[]),
             ["a.mkv", "b.mkv", "c.mkv"]
         );
     }
@@ -2415,6 +2665,7 @@ mod tests {
             before: vec![],
             after: vec![],
             timing: None,
+            retime: None,
         };
         let (two_tracks, one_track) = (finding(1, "go troug", 2), finding(2, "go fa", 2));
         let fixes = [
@@ -2458,6 +2709,8 @@ mod tests {
                 name: "a".into(),
                 fixes: &fixes,
                 timing: &[],
+                retimes: &[],
+                applied_retimes: &[],
                 mode,
                 karaoke: true,
                 state: Path::new("state"),
@@ -2629,6 +2882,7 @@ mod tests {
                     prompt_version: 1,
                     version: "0".into(),
                     langs: langs.clone(),
+                    asr_backend: None,
                 },
                 &paths,
             )
@@ -2662,6 +2916,7 @@ mod tests {
                 before: vec![],
                 after: vec![],
                 timing: None,
+                retime: None,
             };
             let saved = store
                 .save(
@@ -2680,6 +2935,7 @@ mod tests {
                     edited: None,
                     layout: None,
                     at: Timestamp::now(),
+                    retime_skipped: Vec::new(),
                 }])
                 .unwrap();
         }
@@ -2798,5 +3054,297 @@ mod tests {
             );
             assert!(out.is_empty(), "{mode:?}");
         }
+    }
+
+    fn test_source() -> Source<'static> {
+        let fixture = crate::test_support::fixture("typos.mkv");
+        let (r, mut layout) = mkv::open(&fixture).unwrap();
+        let mut video = layout.tracks[0].clone();
+        video.kind = mkv::TRACK_TYPE_VIDEO;
+        video.default_duration = Some(40_000_000);
+        video.number = 100;
+        layout.tracks = vec![video];
+        layout.timestamp_scale = 1_000_000;
+        layout.cues = (0..=100)
+            .map(|n| mkv::Cue {
+                time: n * 2000,
+                track: 100,
+                cluster: 0,
+                relative: None,
+            })
+            .collect();
+        Source {
+            r,
+            layout,
+            read: BTreeMap::new(),
+            preserve: BTreeSet::new(),
+            writable: Ok(()),
+            refused: BTreeSet::new(),
+            guarded: BTreeSet::new(),
+            scopes: BTreeMap::new(),
+        }
+    }
+
+    fn srt_block(start_ms: i64, end_ms: i64, text: &str) -> Block {
+        Block {
+            track: 1,
+            timestamp: start_ms,
+            duration: Some(u64::try_from(end_ms - start_ms).unwrap()),
+            payload: text.as_bytes().to_vec(),
+            position: 0,
+        }
+    }
+
+    fn srt_view(id: usize, blocks: &[Block]) -> patch::Track<'_> {
+        patch::Track {
+            id,
+            kind: Kind::Srt,
+            blocks,
+            header: b"",
+            scale: 1_000_000,
+            default_duration: None,
+            timing: patch::Timing::AsScanned,
+            writable: Ok(exact::Early::NONE),
+        }
+    }
+
+    fn sample_retime_finding(
+        id: u64,
+        primary_track: usize,
+        paired_track: Option<usize>,
+    ) -> Finding {
+        use crate::asr::place::{PlaceSummary, PlacementClass};
+        use crate::store::{PairedCue, PairedRetimeTrack, RetimeCue, RetimeFix};
+
+        let paired = paired_track
+            .map(|tid| {
+                vec![PairedRetimeTrack {
+                    track: tid,
+                    name: "English".into(),
+                    cues: vec![PairedCue {
+                        block: 0,
+                        raw: "Hello there".into(),
+                        old_start_ms: 1_000,
+                        old_end_ms: 2_500,
+                        before_ns: (1_000_000_000, 2_500_000_000),
+                        superset_index: 0,
+                        exact_time: true,
+                    }],
+                }]
+            })
+            .unwrap_or_default();
+
+        Finding {
+            id,
+            file: "a.mkv".into(),
+            style: String::new(),
+            original: "old".into(),
+            suggestion: "new".into(),
+            reason: "ASR retime".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(RetimeFix {
+                track: primary_track,
+                audio_track: 1,
+                audio_name: "English".into(),
+                audio_language: "eng".into(),
+                lead_ms: 150,
+                cues: vec![RetimeCue {
+                    block: 0,
+                    raw: "Hello there".into(),
+                    old_start_ms: 1_000,
+                    old_end_ms: 2_500,
+                    before_ns: (1_000_000_000, 2_500_000_000),
+                    after_ns: (1_500_000_000, 3_000_000_000),
+                    new_start_ms: 1_500,
+                    new_end_ms: 3_000,
+                    class: PlacementClass::VadConfirmed,
+                    flags: vec![],
+                    move_ms: 500,
+                    text_preview: String::new(),
+                }],
+                flagged_order: vec![],
+                paired,
+                summary: PlaceSummary {
+                    total_cues: 1,
+                    total_words: 2,
+                    matched_words: 2,
+                    word_match_pct: 100,
+                    has_vad: true,
+                    median_move_ms: 500,
+                    p90_move_ms: 500,
+                    max_move_ms: 500,
+                    vad_confirmed: 1,
+                    word_only: 0,
+                    gap_filled: 0,
+                    shifted: 0,
+                    sound: 0,
+                    flagged: 0,
+                },
+            })),
+        }
+    }
+
+    #[test]
+    fn conflict_guard_blocks_frame_shift_and_asr_retime_on_same_or_paired_track() {
+        let source = test_source();
+        let blocks = [srt_block(1_000, 2_500, "Hello there")];
+        let retime_finding = sample_retime_finding(20, 2, Some(1));
+        let retime_entry = RetimeEntry {
+            finding: &retime_finding,
+            fix: retime_finding.retime.as_deref().unwrap(),
+            skipped: &[],
+        };
+
+        for conflict_track in [2usize, 1usize] {
+            let timing_finding = Finding {
+                id: 10,
+                file: "a.mkv".into(),
+                style: String::new(),
+                original: "0:00:01.00".into(),
+                suggestion: "0:00:01.04".into(),
+                reason: "frame shift".into(),
+                source: "timing".into(),
+                occurrences: vec![],
+                before: vec![],
+                after: vec![],
+                timing: Some(store::TimingFix {
+                    track: conflict_track,
+                    frame_ns: 40_000_000,
+                    stretches: vec![store::FixStretch {
+                        from_ms: None,
+                        to_ms: None,
+                        frames: 1,
+                        first: Some(store::LineRef {
+                            start_ms: 1_000,
+                            end_ms: 2_500,
+                            raw: "Hello there".into(),
+                        }),
+                        last: None,
+                        frame_ms: None,
+                    }],
+                    unshifted: vec![],
+                    scope: None,
+                    basis: store::Basis::Cuts {
+                        times: 1,
+                        agreeing: 1,
+                        windows: 1,
+                    },
+                }),
+                retime: None,
+            };
+
+            let timing_slice = [&timing_finding];
+            let retime_slice = [retime_entry];
+            let job = Job {
+                path: Path::new("a.mkv"),
+                name: "a".into(),
+                fixes: &[],
+                timing: &timing_slice,
+                retimes: &retime_slice,
+                applied_retimes: &[],
+                mode: &Mode::DryRun,
+                karaoke: false,
+                state: Path::new("."),
+                mkvmerge: OsStr::new("mkvmerge"),
+                report: &|_| {},
+            };
+            let mut known = Vec::new();
+            let mut retime_maps = BTreeMap::new();
+            let mut views = [srt_view(1, &blocks), srt_view(2, &blocks)];
+            let (plan, _) = job
+                .plan(&mut views, &source, &mut known, &mut retime_maps)
+                .unwrap();
+
+            let expected = Outcome::ByHand(format!(
+                "both frame-shift timing and ASR retime accepted on track {conflict_track}"
+            ));
+            assert_eq!(plan.outcomes, vec![(10, expected.clone()), (20, expected)]);
+            assert!(plan.edits.is_empty(), "conflict track {conflict_track}");
+        }
+    }
+
+    #[test]
+    fn combined_text_and_retime_edits_merge_on_one_track() {
+        let source = test_source();
+        let blocks = [srt_block(1_000, 2_500, "<i>Helo there</i>")];
+        let mut retime_finding = sample_retime_finding(20, 2, None);
+        retime_finding.retime.as_deref_mut().unwrap().cues[0].raw = "<i>Helo there</i>".into();
+        let retime_entry = RetimeEntry {
+            finding: &retime_finding,
+            fix: retime_finding.retime.as_deref().unwrap(),
+            skipped: &[],
+        };
+        let typo_finding = Finding {
+            id: 10,
+            file: "a.mkv".into(),
+            style: String::new(),
+            original: "Helo there".into(),
+            suggestion: "Hello there".into(),
+            reason: "typo".into(),
+            source: "llm".into(),
+            occurrences: vec![crate::text::Occurrence {
+                track: 2,
+                start_ms: 1_000,
+                end_ms: 2_500,
+            }],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: None,
+        };
+        let fixes = [Fix {
+            finding: &typo_finding,
+            text: "Hello there".into(),
+            layout: None,
+        }];
+        let retimes = [retime_entry];
+        let job = Job {
+            path: Path::new("a.mkv"),
+            name: "a".into(),
+            fixes: &fixes,
+            timing: &[],
+            retimes: &retimes,
+            applied_retimes: &[],
+            mode: &Mode::DryRun,
+            karaoke: false,
+            state: Path::new("."),
+            mkvmerge: OsStr::new("mkvmerge"),
+            report: &|_| {},
+        };
+
+        let mut known = Vec::new();
+        let mut retime_maps = BTreeMap::new();
+        let mut views = [srt_view(2, &blocks)];
+        let (plan, _) = job
+            .plan(&mut views, &source, &mut known, &mut retime_maps)
+            .unwrap();
+
+        assert_eq!(
+            plan.outcomes,
+            vec![
+                (10, Outcome::Patched),
+                (
+                    20,
+                    Outcome::Retimed {
+                        events: 1,
+                        skipped: 0,
+                        paired_events: 0,
+                    }
+                )
+            ]
+        );
+        let edits = plan.edits.get(&2).expect("track 2 edits");
+        assert!(edits.changed.contains_key(&0));
+        assert_eq!(edits.times.get(&0), Some(&(1_500, Some(1_500))));
+
+        let patched = patch::edited(Kind::Srt, &blocks, edits);
+        assert_eq!(patched.len(), 1);
+        assert_eq!(patched[0].timestamp, 1_500);
+        assert_eq!(patched[0].duration, Some(1_500));
+        assert_eq!(patched[0].payload, b"<i>Hello there</i>");
     }
 }

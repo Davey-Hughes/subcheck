@@ -2293,6 +2293,7 @@ mod tests {
                 edited: None,
                 layout: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
+                retime_skipped: Vec::new(),
             },
         );
         let screen = render(&m, 160, 20);
@@ -2329,6 +2330,7 @@ mod tests {
                     edited: None,
                     layout: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
+                    retime_skipped: Vec::new(),
                 },
             );
         };

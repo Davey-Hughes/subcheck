@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::asr::CueInput;
+use crate::asr::pair::{self, TwinMapping};
+use crate::asr::place::{self, CueFlag, PlaceSummary, PlacedCue, PlacementClass, SkipConflict};
 use crate::llm::{Spent, Usage};
 use crate::mkv::{self, Truncated};
 use crate::text::Occurrence;
@@ -81,6 +84,7 @@ pub fn state_dir() -> io::Result<PathBuf> {
 
 /// What a scan saved, as its events carry it to review's model ([`Run::add`]).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Finding is 8 bytes past the 200-byte delta over FileRecord
 pub enum Record {
     File(FileRecord),
     Finding(Finding),
@@ -98,6 +102,8 @@ pub struct RunHeader {
     pub version: String,
     /// The languages checked, as given (`scan --lang`).
     pub langs: Vec<String>,
+    /// The ASR backend label when ASR ran for this scan; `None` when ASR was off.
+    pub asr_backend: Option<String>,
 }
 
 /// One of the checks `scan` makes of a file.
@@ -108,6 +114,8 @@ pub enum Check {
     Llm,
     /// Tracks shifted by whole frames (`timing`).
     Timing,
+    /// SRT tracks retimed line by line against speech audio (`asr`).
+    Asr,
 }
 
 /// A file as a view shows it, put together from its checks ([`FileRecord::merge`]).
@@ -162,7 +170,7 @@ pub struct Finding {
     pub original: String,
     pub suggestion: String,
     pub reason: String,
-    /// What produced it: `llm` or `timing`.
+    /// What produced it: `llm`, `timing`, or `asr`.
     pub source: String,
     pub occurrences: Vec<Occurrence>,
     /// Up to two lines on either side, in time order, for context.
@@ -170,7 +178,12 @@ pub struct Finding {
     pub after: Vec<String>,
     /// A timing finding's fix (source `timing`).
     pub timing: Option<TimingFix>,
+    /// An ASR retime finding's fix (source `asr`).
+    pub retime: Option<Box<RetimeFix>>,
 }
+
+/// Canonical per-cue identity for a paired subset track in [`CarryKey::Asr`].
+pub type PairedCarryCues = Vec<(usize, i64, i64, usize, bool)>;
 
 /// What makes a finding the same as another of its file, so that a decision on one carries to the
 /// other ([`Finding::carry_key`]).
@@ -192,47 +205,92 @@ pub enum CarryKey {
         scope: Option<TimingScope>,
         exclusions: Vec<(i64, i64)>,
     },
+    /// An ASR retime fix: primary track, planned cue moves, and paired track mappings.
+    Asr {
+        path: String,
+        track: usize,
+        cues: Vec<(usize, i64, i64, i64, i64)>,
+        paired: Vec<(usize, PairedCarryCues)>,
+    },
 }
 
 impl Finding {
     /// The check that made it, by its source.
     pub fn check(&self) -> Check {
-        if self.source == "timing" {
-            Check::Timing
-        } else {
-            Check::Llm
+        match self.source.as_str() {
+            "timing" => Check::Timing,
+            "asr" => Check::Asr,
+            _ => Check::Llm,
         }
     }
 
     /// Its [`CarryKey`].
     pub fn carry_key(&self) -> CarryKey {
-        match &self.timing {
-            Some(t) => {
-                let scope = t.scope.as_ref().map(TimingScope::canonical);
-                let mut exclusions = Vec::new();
-                if scope.is_some() {
-                    exclusions.extend(t.unshifted.iter().map(|l| (l.start_ms, l.end_ms)));
-                    exclusions.sort_unstable();
-                    exclusions.dedup();
-                }
-                CarryKey::Timing {
-                    path: self.file.clone(),
-                    track: t.track,
-                    frame_ns: t.frame_ns,
-                    stretches: t
-                        .stretches
-                        .iter()
-                        .map(|s| (s.from_ms, s.to_ms, s.frames))
-                        .collect(),
-                    scope,
-                    exclusions,
-                }
+        if let Some(t) = &self.timing {
+            let scope = t.scope.as_ref().map(TimingScope::canonical);
+            let mut exclusions = Vec::new();
+            if scope.is_some() {
+                exclusions.extend(t.unshifted.iter().map(|l| (l.start_ms, l.end_ms)));
+                exclusions.sort_unstable();
+                exclusions.dedup();
             }
-            None => CarryKey::Text {
+            return CarryKey::Timing {
                 path: self.file.clone(),
-                original: self.original.clone(),
-                suggestion: self.suggestion.clone(),
-            },
+                track: t.track,
+                frame_ns: t.frame_ns,
+                stretches: t
+                    .stretches
+                    .iter()
+                    .map(|s| (s.from_ms, s.to_ms, s.frames))
+                    .collect(),
+                scope,
+                exclusions,
+            };
+        }
+        if let Some(r) = &self.retime {
+            return CarryKey::Asr {
+                path: self.file.clone(),
+                track: r.track,
+                cues: r
+                    .cues
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.block,
+                            c.old_start_ms,
+                            c.old_end_ms,
+                            c.new_start_ms,
+                            c.new_end_ms,
+                        )
+                    })
+                    .collect(),
+                paired: r
+                    .paired
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.track,
+                            p.cues
+                                .iter()
+                                .map(|c| {
+                                    (
+                                        c.block,
+                                        c.old_start_ms,
+                                        c.old_end_ms,
+                                        c.superset_index,
+                                        c.exact_time,
+                                    )
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            };
+        }
+        CarryKey::Text {
+            path: self.file.clone(),
+            original: self.original.clone(),
+            suggestion: self.suggestion.clone(),
         }
     }
 }
@@ -324,6 +382,135 @@ pub enum Basis {
     },
 }
 
+/// An SRT track (and any paired subset tracks) retimed line by line against speech audio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetimeFix {
+    /// Primary mkvmerge track ID.
+    pub track: usize,
+    /// Audio track mkvmerge ID used for ASR alignment.
+    pub audio_track: usize,
+    pub audio_name: String,
+    pub audio_language: String,
+    pub lead_ms: i64,
+    pub summary: PlaceSummary,
+    pub cues: Vec<RetimeCue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flagged_order: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired: Vec<PairedRetimeTrack>,
+}
+
+/// One cue of a [`RetimeFix`] on the primary track, with scanned bytes and exact nanosecond times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetimeCue {
+    pub block: usize,
+    pub raw: String,
+    pub before_ns: (i64, i64),
+    pub after_ns: (i64, i64),
+    pub old_start_ms: i64,
+    pub old_end_ms: i64,
+    pub new_start_ms: i64,
+    pub new_end_ms: i64,
+    pub class: PlacementClass,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<CueFlag>,
+    pub move_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text_preview: String,
+}
+
+/// A paired subset SRT track whose cue times derive atomically from its superset [`RetimeFix`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedRetimeTrack {
+    pub track: usize,
+    pub name: String,
+    pub cues: Vec<PairedCue>,
+}
+
+/// One cue of a [`PairedRetimeTrack`], storing its scanned identity and superset twin link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedCue {
+    pub block: usize,
+    pub raw: String,
+    pub before_ns: (i64, i64),
+    pub old_start_ms: i64,
+    pub old_end_ms: i64,
+    pub superset_index: usize,
+    pub exact_time: bool,
+}
+
+/// Resolved `(start_ms, end_ms)` pairs for the primary track and each paired track after applying skips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRetime {
+    pub primary: Vec<(i64, i64)>,
+    pub paired: Vec<(usize, Vec<(i64, i64)>)>,
+}
+
+impl RetimeFix {
+    /// Resolve primary and paired cue times with `skipped` cue indices reverted and safely clamped.
+    pub fn resolve(&self, skipped: &[usize]) -> Result<ResolvedRetime, SkipConflict> {
+        let placed: Vec<PlacedCue> = self
+            .cues
+            .iter()
+            .enumerate()
+            .map(|(index, c)| PlacedCue {
+                index,
+                old_start_ms: c.old_start_ms,
+                old_end_ms: c.old_end_ms,
+                new_start_ms: c.new_start_ms,
+                new_end_ms: c.new_end_ms,
+                class: c.class,
+                flags: c.flags.clone(),
+                move_ms: c.move_ms,
+                text_preview: c.text_preview.clone(),
+            })
+            .collect();
+        let primary = place::resolve_with_skips(&placed, skipped)?;
+        let superset_orig: Vec<CueInput> = self
+            .cues
+            .iter()
+            .enumerate()
+            .map(|(index, c)| CueInput {
+                index,
+                start_ms: c.old_start_ms,
+                end_ms: c.old_end_ms,
+                text: c.raw.clone(),
+            })
+            .collect();
+        let paired = self
+            .paired
+            .iter()
+            .map(|p| {
+                let subset_orig: Vec<CueInput> = p
+                    .cues
+                    .iter()
+                    .enumerate()
+                    .map(|(index, c)| CueInput {
+                        index,
+                        start_ms: c.old_start_ms,
+                        end_ms: c.old_end_ms,
+                        text: c.raw.clone(),
+                    })
+                    .collect();
+                let twins: Vec<TwinMapping> = p
+                    .cues
+                    .iter()
+                    .enumerate()
+                    .map(|(subset_index, c)| TwinMapping {
+                        subset_index,
+                        superset_index: c.superset_index,
+                        exact_time: c.exact_time,
+                    })
+                    .collect();
+                let times =
+                    pair::derive_subset_times(&primary, &superset_orig, &subset_orig, &twins);
+                (p.track, times)
+            })
+            .collect();
+        Ok(ResolvedRetime { primary, paired })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Pending,
@@ -339,6 +526,8 @@ pub struct Decision {
     pub edited: Option<String>,
     /// Explicit approval of the ASS changes to these events.
     pub layout: Option<AssLayout>,
+    /// Sorted skipped cue indices on the primary track of a [`RetimeFix`].
+    pub retime_skipped: Vec<usize>,
     pub at: Timestamp,
 }
 
@@ -519,6 +708,14 @@ impl CheckedWith {
             ..CheckedWith::new("", langs, version)
         }
     }
+
+    /// The ASR retime check, by `backend` and placement rules of `version`.
+    pub fn asr(backend: &str, langs: &[String], version: u32) -> CheckedWith {
+        CheckedWith {
+            check: Check::Asr,
+            ..CheckedWith::new(backend, langs, version)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -662,5 +859,205 @@ mod tests {
         assert_eq!(failed, record(&[], 0, Some("still cannot")));
         failed.merge(record(&[Check::Timing], 0, None));
         assert_eq!(failed, record(&[Check::Timing], 0, None));
+    }
+
+    fn sample_retime_fix() -> RetimeFix {
+        use crate::asr::place::{CueFlag, PlaceSummary, PlacementClass};
+
+        RetimeFix {
+            track: 6,
+            audio_track: 1,
+            audio_name: "English".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: 3,
+                total_words: 12,
+                matched_words: 11,
+                word_match_pct: 91,
+                has_vad: true,
+                median_move_ms: 400,
+                p90_move_ms: 500,
+                max_move_ms: 500,
+                vad_confirmed: 2,
+                word_only: 1,
+                gap_filled: 0,
+                shifted: 0,
+                sound: 0,
+                flagged: 1,
+            },
+            cues: vec![
+                RetimeCue {
+                    block: 0,
+                    raw: "First line.".into(),
+                    before_ns: (1_000_000_000, 2_500_000_000),
+                    after_ns: (1_400_000_000, 2_900_000_000),
+                    old_start_ms: 1_000,
+                    old_end_ms: 2_500,
+                    new_start_ms: 1_400,
+                    new_end_ms: 2_900,
+                    class: PlacementClass::VadConfirmed,
+                    flags: vec![],
+                    move_ms: 400,
+                    text_preview: String::new(),
+                },
+                RetimeCue {
+                    block: 1,
+                    raw: "Second line.".into(),
+                    before_ns: (4_000_000_000, 5_500_000_000),
+                    after_ns: (4_500_000_000, 6_000_000_000),
+                    old_start_ms: 4_000,
+                    old_end_ms: 5_500,
+                    new_start_ms: 4_500,
+                    new_end_ms: 6_000,
+                    class: PlacementClass::WordOnly,
+                    flags: vec![CueFlag::LowConfWordOnly],
+                    move_ms: 500,
+                    text_preview: "Second line.".into(),
+                },
+                RetimeCue {
+                    block: 2,
+                    raw: "[door slams]".into(),
+                    before_ns: (8_000_000_000, 9_000_000_000),
+                    after_ns: (8_400_000_000, 9_400_000_000),
+                    old_start_ms: 8_000,
+                    old_end_ms: 9_000,
+                    new_start_ms: 8_400,
+                    new_end_ms: 9_400,
+                    class: PlacementClass::Sound,
+                    flags: vec![],
+                    move_ms: 400,
+                    text_preview: String::new(),
+                },
+            ],
+            flagged_order: vec![1],
+            paired: vec![PairedRetimeTrack {
+                track: 4,
+                name: "English Plain".into(),
+                cues: vec![
+                    PairedCue {
+                        block: 0,
+                        raw: "First line.".into(),
+                        before_ns: (1_000_000_000, 2_500_000_000),
+                        old_start_ms: 1_000,
+                        old_end_ms: 2_500,
+                        superset_index: 0,
+                        exact_time: true,
+                    },
+                    PairedCue {
+                        block: 1,
+                        raw: "Second line.".into(),
+                        before_ns: (4_000_000_000, 5_500_000_000),
+                        old_start_ms: 4_000,
+                        old_end_ms: 5_500,
+                        superset_index: 1,
+                        exact_time: true,
+                    },
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn retime_fix_json_roundtrip_and_resolve_with_skips() {
+        let fix = sample_retime_fix();
+        let json = serde_json::to_string(&fix).unwrap();
+        assert_eq!(serde_json::from_str::<RetimeFix>(&json).unwrap(), fix);
+
+        let all_applied = fix.resolve(&[]).unwrap();
+        assert_eq!(
+            all_applied.primary,
+            vec![(1_400, 2_900), (4_500, 6_000), (8_400, 9_400)]
+        );
+        assert_eq!(
+            all_applied.paired,
+            vec![(4, vec![(1_400, 2_900), (4_500, 6_000)])]
+        );
+
+        let skipped_one = fix.resolve(&[1]).unwrap();
+        assert_eq!(
+            skipped_one.primary,
+            vec![(1_400, 2_900), (4_000, 5_500), (8_400, 9_400)]
+        );
+        assert_eq!(
+            skipped_one.paired,
+            vec![(4, vec![(1_400, 2_900), (4_000, 5_500)])]
+        );
+    }
+
+    #[test]
+    fn finding_check_and_carry_key_for_asr() {
+        use crate::asr::place::{PlaceSummary, PlacementClass};
+
+        let make = |new_start_ms: i64, paired_track: usize| Finding {
+            id: 1,
+            file: "/m/E01.mkv".into(),
+            style: String::new(),
+            original: "drift".into(),
+            suggestion: "retime".into(),
+            reason: "91% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(RetimeFix {
+                track: 6,
+                audio_track: 1,
+                audio_name: "English".into(),
+                audio_language: "eng".into(),
+                lead_ms: 150,
+                summary: PlaceSummary {
+                    total_cues: 1,
+                    total_words: 2,
+                    matched_words: 2,
+                    word_match_pct: 100,
+                    has_vad: true,
+                    median_move_ms: 400,
+                    p90_move_ms: 400,
+                    max_move_ms: 400,
+                    vad_confirmed: 1,
+                    word_only: 0,
+                    gap_filled: 0,
+                    shifted: 0,
+                    sound: 0,
+                    flagged: 0,
+                },
+                cues: vec![RetimeCue {
+                    block: 0,
+                    raw: "Hello there.".into(),
+                    before_ns: (1_000_000_000, 2_000_000_000),
+                    after_ns: (new_start_ms * 1_000_000, (new_start_ms + 1_000) * 1_000_000),
+                    old_start_ms: 1_000,
+                    old_end_ms: 2_000,
+                    new_start_ms,
+                    new_end_ms: new_start_ms + 1_000,
+                    class: PlacementClass::VadConfirmed,
+                    flags: vec![],
+                    move_ms: new_start_ms - 1_000,
+                    text_preview: String::new(),
+                }],
+                flagged_order: vec![],
+                paired: vec![PairedRetimeTrack {
+                    track: paired_track,
+                    name: "Plain".into(),
+                    cues: vec![PairedCue {
+                        block: 0,
+                        raw: "Hello there.".into(),
+                        before_ns: (1_000_000_000, 2_000_000_000),
+                        old_start_ms: 1_000,
+                        old_end_ms: 2_000,
+                        superset_index: 0,
+                        exact_time: true,
+                    }],
+                }],
+            })),
+        };
+
+        let a = make(1_400, 4);
+        assert_eq!(a.check(), Check::Asr);
+        assert_eq!(a.carry_key(), make(1_400, 4).carry_key());
+        assert_ne!(a.carry_key(), make(1_500, 4).carry_key());
+        assert_ne!(a.carry_key(), make(1_400, 5).carry_key());
     }
 }

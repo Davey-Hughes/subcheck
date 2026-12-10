@@ -1124,6 +1124,7 @@ fn line_break_read(
                 state: State::Accepted,
                 edited: request.decision.as_ref().and_then(|d| d.edited.clone()),
                 layout: Some(layout),
+                retime_skipped: Vec::new(),
                 at: now,
             };
             decision_write(
@@ -1186,12 +1187,16 @@ fn changes(
         }) {
             continue;
         }
+        let retime_skipped = current
+            .map(|d| d.retime_skipped.clone())
+            .unwrap_or_default();
         before.push((id, current.cloned()));
         decisions.push(Decision {
             finding: id,
             state,
             edited: edited.map(str::to_string),
             layout: None,
+            retime_skipped,
             at: now,
         });
     }
@@ -1248,6 +1253,7 @@ fn undo(m: &mut Review, now: Timestamp) -> Vec<Effect> {
                 state: State::Pending,
                 edited: None,
                 layout: None,
+                retime_skipped: Vec::new(),
                 at: now,
             });
             restored.at = now;
@@ -2902,6 +2908,7 @@ fn inherit(
     for &i in new {
         let f = m.finding(i);
         if f.timing.is_some()
+            || f.retime.is_some()
             || m.run.decisions.contains_key(&f.id)
             || layout_replacements.contains(&f.id)
         {
@@ -2937,6 +2944,7 @@ fn inherit(
             state: first.state,
             edited: first.edited.clone(),
             layout: None,
+            retime_skipped: Vec::new(),
             at: now,
         });
     }
@@ -3035,6 +3043,7 @@ pub mod tests_support {
                     edited: edited.map(Into::into),
                     layout: None,
                     at: now(),
+                    retime_skipped: Vec::new(),
                 },
             );
         }
@@ -3090,6 +3099,7 @@ mod tests {
                 events: vec![],
             }),
             at: now(),
+            retime_skipped: Vec::new(),
         };
         m.take_decision(&decision);
         decision
@@ -3556,6 +3566,7 @@ mod tests {
             edited: None,
             layout: None,
             at: now(),
+            retime_skipped: Vec::new(),
         };
         let mut view = tests_support::read_back(&m, 4, vec![finding(5, 4, TYPO, FIXED, 165_060)]);
         view.decisions.insert(5, carried);
@@ -4100,6 +4111,7 @@ mod tests {
                     edited: None,
                     layout: None,
                     at: now(),
+                    retime_skipped: Vec::new(),
                 },
             );
         }
@@ -4663,6 +4675,7 @@ mod tests {
                 edited: None,
                 layout: None,
                 at: now(),
+                retime_skipped: Vec::new(),
             },
         );
         update(
@@ -4901,6 +4914,7 @@ mod tests {
             edited: None,
             layout: None,
             at: now(),
+            retime_skipped: Vec::new(),
         };
         let opened = |ids: &[u64]| {
             let mut run = crate::review::model::tests_support::run();
@@ -7304,6 +7318,7 @@ mod tests {
                     edited: None,
                     layout: None,
                     at: now(),
+                    retime_skipped: Vec::new(),
                 },
             );
             act(&mut m, Action::SetFollowing(true));
@@ -8869,6 +8884,7 @@ mod tests {
                     edited: None,
                     layout: None,
                     at: now(),
+                    retime_skipped: Vec::new(),
                 },
             );
         }
@@ -9817,5 +9833,106 @@ mod tests {
                 error: "bad llm".into(),
             })
         );
+    }
+
+    #[test]
+    fn accept_reject_and_clear_preserve_retime_skipped() {
+        use crate::asr::place::{PlaceSummary, PlacementClass};
+        use crate::store::{RetimeCue, RetimeFix};
+
+        let make_asr = |id: u64, file: &str| crate::store::Finding {
+            id,
+            file: file.into(),
+            style: String::new(),
+            original: "median 400 ms".into(),
+            suggestion: "retime 1 cue".into(),
+            reason: "95% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(RetimeFix {
+                track: 6,
+                audio_track: 1,
+                audio_name: "English".into(),
+                audio_language: "eng".into(),
+                lead_ms: 150,
+                summary: PlaceSummary {
+                    total_cues: 2,
+                    total_words: 4,
+                    matched_words: 4,
+                    word_match_pct: 100,
+                    has_vad: true,
+                    median_move_ms: 400,
+                    p90_move_ms: 400,
+                    max_move_ms: 400,
+                    vad_confirmed: 2,
+                    word_only: 0,
+                    gap_filled: 0,
+                    shifted: 0,
+                    sound: 0,
+                    flagged: 0,
+                },
+                cues: vec![RetimeCue {
+                    block: 0,
+                    raw: "Hello.".into(),
+                    before_ns: (1_000_000_000, 2_000_000_000),
+                    after_ns: (1_400_000_000, 2_400_000_000),
+                    old_start_ms: 1_000,
+                    old_end_ms: 2_000,
+                    new_start_ms: 1_400,
+                    new_end_ms: 2_400,
+                    class: PlacementClass::VadConfirmed,
+                    flags: vec![],
+                    move_ms: 400,
+                    text_preview: String::new(),
+                }],
+                flagged_order: vec![],
+                paired: vec![],
+            })),
+        };
+
+        let mut run = crate::store::Run {
+            files: vec![tests_support::file(1)],
+            findings: vec![make_asr(1, "/m/E01.mkv")],
+            ..crate::store::Run::default()
+        };
+        run.decisions.insert(
+            1,
+            Decision {
+                finding: 1,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                retime_skipped: vec![1, 3],
+                at: now(),
+            },
+        );
+        let mut m = Review::new(run, HashMap::new());
+        assert!(!m.rewordable(Entry::Row(0)));
+
+        let write_decisions = |effects: Vec<Effect>| -> Vec<Decision> {
+            effects
+                .into_iter()
+                .find_map(|e| match e {
+                    Effect::Task(Task::Write { decisions, .. }) => Some(decisions),
+                    _ => None,
+                })
+                .expect("expected Task::Write")
+        };
+
+        for (action, expected_state) in [
+            (Action::Accept, State::Accepted),
+            (Action::Reject, State::Rejected),
+            (Action::Clear, State::Pending),
+        ] {
+            let effects = act(&mut m, action);
+            let decisions = write_decisions(effects);
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(decisions[0].state, expected_state);
+            assert_eq!(decisions[0].retime_skipped, vec![1, 3]);
+            m.run.decisions.insert(1, decisions[0].clone());
+        }
     }
 }

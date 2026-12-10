@@ -224,6 +224,7 @@ pub fn scan_row(backend: &str, langs: &[&str]) -> ScanRow {
             prompt_version: llm::PROMPT_VERSION,
             version: String::new(),
             langs: langs.iter().map(|l| (*l).to_string()).collect(),
+            asr_backend: None,
         },
     }
 }

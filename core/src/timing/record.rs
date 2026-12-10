@@ -401,6 +401,7 @@ fn dialogue(
         before: Vec::new(),
         after: Vec::new(),
         timing: Some(fix),
+        retime: None,
     })
 }
 
@@ -532,6 +533,7 @@ pub(crate) fn findings_with_mixed(
                 scope: None,
                 basis,
             }),
+            retime: None,
         });
     }
     (out, notes)

@@ -38,6 +38,7 @@ pub struct PriorFile {
     pub stage: Stage,
     pub lines: Option<usize>,
     pub timing_only: bool,
+    pub checks_label: Option<&'static str>,
     pub log: Vec<String>,
     pub applying: Option<ApplyStage>,
     pub apply_log: Vec<String>,
@@ -52,10 +53,10 @@ pub struct FileProgress {
     pub prior: Option<PriorFile>,
     /// Distinct lines checked, from its record.
     pub lines: Option<usize>,
-    /// Checked for timing alone, with no LLM check to count lines for: by the scan, as the record
-    /// of what it made says, though the file's LLM check from an earlier scan stands; or, for a
-    /// file the screen has not scanned since this view was shown, as its record says.
+    /// Checked for timing alone, with no LLM or ASR check to count lines for.
     pub timing_only: bool,
+    /// Short label for non-LLM checks (`"ASR + timing"`, `"ASR only"`, `"timing only"`).
+    pub checks_label: Option<&'static str>,
     /// The scan checks it: a file of the run that the scan leaves alone is as recorded.
     pub queued: bool,
     /// What the scan wrote to its log for it; for a file the screen has not scanned since this view
@@ -86,13 +87,18 @@ impl FileProgress {
             Stage::QueuedAgain => "queued again".into(),
             Stage::Reading => format!("{spinner} reading"),
             Stage::Asking { answered, chunks } => format!("{spinner} LLM {answered}/{chunks}"),
-            Stage::Done { findings } if self.timing_only => {
-                format!("✓ timing only · {}", findings_text(*findings))
+            Stage::Done { findings } => {
+                if let Some(kind) = self.checks_label {
+                    format!("✓ {kind} · {}", findings_text(*findings))
+                } else if self.timing_only {
+                    format!("✓ timing only · {}", findings_text(*findings))
+                } else {
+                    match self.lines {
+                        Some(lines) => format!("✓ {lines} lines · {}", findings_text(*findings)),
+                        None => format!("✓ {}", findings_text(*findings)),
+                    }
+                }
             }
-            Stage::Done { findings } => match self.lines {
-                Some(lines) => format!("✓ {lines} lines · {}", findings_text(*findings)),
-                None => format!("✓ {}", findings_text(*findings)),
-            },
             Stage::Failed(e) => format!("✗ FAILED: {e}"),
         }
     }
@@ -112,6 +118,7 @@ impl FileProgress {
             stage: self.stage.clone(),
             lines: self.lines,
             timing_only: self.timing_only,
+            checks_label: self.checks_label,
             log: self.log.clone(),
             applying: self.applying.clone(),
             apply_log: self.apply_log.clone(),
@@ -135,6 +142,7 @@ impl FileProgress {
             self.stage = prior.stage;
             self.lines = prior.lines;
             self.timing_only = prior.timing_only;
+            self.checks_label = prior.checks_label;
             self.log = prior.log;
             self.applying = prior.applying;
             self.apply_log = prior.apply_log;
@@ -271,7 +279,10 @@ impl Counts {
         let mut c = Counts::default();
         for o in outcomes {
             match o {
-                Outcome::Patched | Outcome::Respaced { .. } | Outcome::Shifted { .. } => {
+                Outcome::Patched
+                | Outcome::Respaced { .. }
+                | Outcome::Shifted { .. }
+                | Outcome::Retimed { .. } => {
                     c.applied += 1;
                 }
                 Outcome::AlreadyApplied => c.already += 1,
@@ -538,7 +549,14 @@ impl Progress {
                     },
                     prior: None,
                     lines: r.error.is_none().then_some(r.lines),
-                    timing_only: r.error.is_none() && !r.checks.contains(&Check::Llm),
+                    timing_only: r.error.is_none()
+                        && !r.checks.contains(&Check::Llm)
+                        && !r.checks.contains(&Check::Asr),
+                    checks_label: r
+                        .error
+                        .is_none()
+                        .then(|| non_llm_label(&r.checks))
+                        .flatten(),
                     queued: false,
                     log: record_log(r, findings),
                     applying: None,
@@ -586,6 +604,7 @@ impl Progress {
                         prior,
                         lines: None,
                         timing_only: false,
+                        checks_label: None,
                         queued: true,
                         log: Vec::new(),
                         applying: None,
@@ -617,7 +636,9 @@ impl Progress {
                         Record::File(f) => {
                             if let Some(file) = self.file_mut(&f.path) {
                                 file.lines = Some(f.lines);
-                                file.timing_only = !f.checks.contains(&Check::Llm);
+                                file.timing_only = !f.checks.contains(&Check::Llm)
+                                    && !f.checks.contains(&Check::Asr);
+                                file.checks_label = non_llm_label(&f.checks);
                             }
                         }
                         _ => {}
@@ -1395,12 +1416,29 @@ pub fn findings_text(n: usize) -> String {
     }
 }
 
+fn non_llm_label(checks: &[Check]) -> Option<&'static str> {
+    if checks.contains(&Check::Llm) {
+        return None;
+    }
+    match (
+        checks.contains(&Check::Asr),
+        checks.contains(&Check::Timing),
+    ) {
+        (true, true) => Some("ASR + timing"),
+        (true, false) => Some("ASR only"),
+        (false, _) => Some("timing only"),
+    }
+}
+
 /// What a file's record says, for the detail pane of a file the screen has not scanned since this
 /// view was shown.
 fn record_log(r: &FileRecord, findings: usize) -> Vec<String> {
     let mut log = vec![match &r.error {
         Some(e) => format!("FAILED: {e}"),
-        None => format!("{} lines, {}", r.lines, findings_text(findings)),
+        None => match non_llm_label(&r.checks) {
+            Some(kind) => format!("{kind}, {}", findings_text(findings)),
+            None => format!("{} lines, {}", r.lines, findings_text(findings)),
+        },
     }];
     log.extend(
         r.tracks
@@ -1566,6 +1604,7 @@ mod tests {
                 before: vec![],
                 after: vec![],
                 timing: None,
+                retime: None,
             }],
             ..Run::default()
         };
@@ -1716,6 +1755,46 @@ mod tests {
             ..Run::default()
         });
         assert_eq!(p.files[0].label('⠙'), "✓ timing only · 0 findings");
+    }
+
+    #[test]
+    fn asr_only_files_label_as_asr_instead_of_timing_only() {
+        let checked = |path, checks: &[Check]| FileRecord {
+            checks: checks.to_vec(),
+            ..record(path, 0, None)
+        };
+        let run = Run {
+            files: vec![
+                checked("/m/E01.mkv", &[Check::Timing, Check::Asr]),
+                checked("/m/E02.mkv", &[Check::Asr]),
+                checked("/m/E03.mkv", &[Check::Timing]),
+            ],
+            ..Run::default()
+        };
+        let p = Progress::of_run(&run);
+        assert_eq!(p.files[0].label('⠙'), "✓ ASR + timing · 0 findings");
+        assert!(!p.files[0].timing_only);
+        assert_eq!(p.files[0].log, ["ASR + timing, 0 findings"]);
+        assert_eq!(p.files[1].label('⠙'), "✓ ASR only · 0 findings");
+        assert!(!p.files[1].timing_only);
+        assert_eq!(p.files[1].log, ["ASR only, 0 findings"]);
+        assert_eq!(p.files[2].label('⠙'), "✓ timing only · 0 findings");
+        assert!(p.files[2].timing_only);
+        assert_eq!(p.files[2].log, ["timing only, 0 findings"]);
+
+        let mut live = queued();
+        live.scan_event(&Event::Appended(vec![Record::File(checked(
+            "/m/E01.mkv",
+            &[Check::Timing, Check::Asr],
+        ))]));
+        live.scan_event(&Event::Finished {
+            path: "/m/E01.mkv".into(),
+            error: None,
+            findings: 1,
+            lines: vec![],
+        });
+        assert_eq!(live.files[0].label('⠙'), "✓ ASR + timing · 1 finding");
+        assert!(!live.files[0].timing_only);
     }
 
     #[test]
@@ -2450,6 +2529,7 @@ mod tests {
                     before: vec![],
                     after: vec![],
                     timing: None,
+                    retime: None,
                 },
                 Finding {
                     id: 2,
@@ -2463,6 +2543,7 @@ mod tests {
                     before: vec![],
                     after: vec![],
                     timing: None,
+                    retime: None,
                 },
                 Finding {
                     id: 3,
@@ -2476,6 +2557,7 @@ mod tests {
                     before: vec![],
                     after: vec![],
                     timing: None,
+                    retime: None,
                 },
             ],
             ..Run::default()
@@ -2630,6 +2712,7 @@ mod tests {
                 before: vec![],
                 after: vec![],
                 timing: None,
+                retime: None,
             }],
             ..Run::default()
         });

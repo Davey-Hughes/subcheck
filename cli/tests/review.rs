@@ -37,6 +37,7 @@ fn finding(file: &str, original: &str, suggestion: &str) -> Finding {
         before: vec![],
         after: vec![],
         timing: None,
+        retime: None,
     }
 }
 
@@ -120,6 +121,7 @@ fn decisions_made_in_review_are_in_the_store() {
         prompt_version: 1,
         version: "0".into(),
         langs: vec!["eng".into()],
+        asr_backend: None,
     };
     let scan = store
         .begin_scan(&header, &[FILE.into(), OTHER.into()])
@@ -225,6 +227,7 @@ fn a_decision_on_a_finding_checked_again_follows_it_through_the_loop() {
         prompt_version: 1,
         version: "0".into(),
         langs: vec!["eng".into()],
+        asr_backend: None,
     };
     let scan = store.begin_scan(&header, &[FILE.into()]).unwrap();
     let typo = || vec![finding(FILE, "gets trough", "gets through")];
@@ -272,6 +275,7 @@ fn v_switches_between_a_run_and_its_folders_through_the_store() {
         prompt_version: 1,
         version: "0".into(),
         langs: vec!["eng".into()],
+        asr_backend: None,
     };
     // A season's scan of both files, then a forced one of FILE alone.
     let season = store

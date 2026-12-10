@@ -71,6 +71,16 @@ impl Store {
         tx.commit()
     }
 
+    /// Record `backend` on scan `scan` when its `asr_backend` is not yet set (`scan --run --asr`).
+    pub fn set_asr_backend(&mut self, scan: i64, backend: &str) -> rusqlite::Result<()> {
+        let tx = self.write()?;
+        tx.execute(
+            "UPDATE scans SET asr_backend = ?1 WHERE id = ?2 AND asr_backend IS NULL",
+            params![backend, scan],
+        )?;
+        tx.commit()
+    }
+
     /// Delete `scan_id` and its `scan_files` rows when it recorded neither checks nor LLM usage;
     /// returns `true` if a scan row was deleted.
     pub fn delete_empty_scan(&mut self, scan_id: i64) -> rusqlite::Result<bool> {
@@ -161,8 +171,8 @@ pub(super) fn insert_scan(
     header: &RunHeader,
 ) -> rusqlite::Result<Option<i64>> {
     let made = tx.execute(
-        "INSERT INTO scans(name, started, backend, langs, prompt_version, version, command)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(name) DO NOTHING",
+        "INSERT INTO scans(name, started, backend, langs, prompt_version, version, command, asr_backend)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(name) DO NOTHING",
         params![
             name,
             header.started.to_string(),
@@ -171,6 +181,7 @@ pub(super) fn insert_scan(
             header.prompt_version,
             header.version,
             json(&header.command)?,
+            header.asr_backend,
         ],
     )?;
     Ok((made == 1).then(|| tx.last_insert_rowid()))
@@ -187,7 +198,8 @@ pub(super) fn add_files(tx: &Transaction, scan: i64, files: &[PathBuf]) -> rusql
     Ok(())
 }
 
-const SCAN_COLUMNS: &str = "id, name, started, backend, langs, prompt_version, version, command";
+const SCAN_COLUMNS: &str =
+    "id, name, started, backend, langs, prompt_version, version, command, asr_backend";
 
 fn scan_row(r: &Row) -> rusqlite::Result<ScanRow> {
     Ok(ScanRow {
@@ -200,6 +212,7 @@ fn scan_row(r: &Row) -> rusqlite::Result<ScanRow> {
             prompt_version: r.get(5)?,
             version: r.get(6)?,
             command: from_json(r, 7)?,
+            asr_backend: r.get(8)?,
         },
     })
 }
@@ -460,7 +473,7 @@ impl Store {
                 }
             }
             let mut latest = tx.prepare_cached(
-                "SELECT finding, state, edited, at, ass_layout FROM decisions
+                "SELECT finding, state, edited, at, ass_layout, retime_skipped FROM decisions
                  WHERE finding = ?1 ORDER BY id DESC LIMIT 1",
             )?;
             for (d, expected) in writes {
@@ -587,8 +600,8 @@ pub(super) fn insert_check(
 pub(super) fn insert_finding(tx: &Transaction, check: i64, f: &Finding) -> rusqlite::Result<u64> {
     tx.prepare_cached(
         r#"INSERT INTO findings("check", path, style, original, suggestion, reason, source,
-               occurrences, "before", "after", timing)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id"#,
+               occurrences, "before", "after", timing, retime)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) RETURNING id"#,
     )?
     .query_row(
         params![
@@ -603,28 +616,33 @@ pub(super) fn insert_finding(tx: &Transaction, check: i64, f: &Finding) -> rusql
             json(&f.before)?,
             json(&f.after)?,
             f.timing.as_ref().map(json).transpose()?,
+            f.retime.as_deref().map(json).transpose()?,
         ],
         |r| r.get(0),
     )
 }
 
 /// Carry decisions over from check `old` to check `new`, which replaced it: each finding of `new`
-/// takes the current decision of `old`'s finding of the same [`CarryKey`], with its wording and
-/// time. Never over a decision the finding has, or onto a replacement of an approved layout.
-/// Of the ordinary, non-pending decisions that match, use the one decided last.
+/// takes the current decision of `old`'s finding of the same [`CarryKey`], with its wording,
+/// skipped cues and time. Never over a decision the finding has, or onto a replacement of an
+/// approved layout. Of the ordinary decisions that match (non-pending, or pending with non-empty
+/// `retime_skipped`), use the one decided last.
 fn carry(tx: &Transaction, path: &str, old: i64, new: i64) -> rusqlite::Result<Vec<Decision>> {
     // `old`'s findings decided, each by its latest decision, and of one key the one decided last:
     // decisions are numbered as they are made.
     let mut decided: HashMap<CarryKey, (i64, Decision)> = HashMap::new();
     let mut stmt = tx.prepare_cached(&format!(
-        r#"SELECT {FINDING_COLUMNS}, d.id, d.finding, d.state, d.edited, d.at, d.ass_layout
+        r#"SELECT {FINDING_COLUMNS}, d.id, d.finding, d.state, d.edited, d.at, d.ass_layout,
+                  d.retime_skipped
            FROM findings f
            JOIN decisions d ON d.id = (SELECT MAX(id) FROM decisions WHERE finding = f.id)
-           WHERE f."check" = ?1 AND d.state != 'pending' AND d.ass_layout IS NULL"#
+           WHERE f."check" = ?1
+             AND (d.state != 'pending' OR d.retime_skipped IS NOT NULL)
+             AND d.ass_layout IS NULL"#
     ))?;
     let rows = stmt.query_map([old], |r| {
-        let decision = decision_row(r, 12)?;
-        Ok((finding(r)?, r.get::<_, i64>(11)?, decision))
+        let decision = decision_row(r, 13)?;
+        Ok((finding(r)?, r.get::<_, i64>(12)?, decision))
     })?;
     for row in rows {
         let (f, number, d) = row?;
@@ -713,15 +731,25 @@ pub(super) fn insert_decision(tx: &Transaction, d: &Decision) -> rusqlite::Resul
             })
         })
         .transpose()?;
+    let retime_skipped = if d.retime_skipped.is_empty() {
+        None
+    } else {
+        let mut sorted = d.retime_skipped.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        Some(json(&sorted)?)
+    };
     tx.prepare_cached(
-        "INSERT INTO decisions(finding, state, edited, at, ass_layout) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO decisions(finding, state, edited, at, ass_layout, retime_skipped)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
     .execute(params![
         d.finding,
         state_text(d.state),
         d.edited,
         d.at.to_string(),
-        layout
+        layout,
+        retime_skipped,
     ])?;
     Ok(())
 }
@@ -788,6 +816,7 @@ pub(super) fn check_text(c: Check) -> &'static str {
     match c {
         Check::Llm => "llm",
         Check::Timing => "timing",
+        Check::Asr => "asr",
     }
 }
 
@@ -826,6 +855,7 @@ pub(super) mod tests {
             prompt_version: 1,
             version: "0.1.0".into(),
             langs: vec!["eng".into()],
+            asr_backend: None,
         }
     }
 
@@ -925,6 +955,7 @@ pub(super) mod tests {
             before: vec![],
             after: vec![],
             timing: None,
+            retime: None,
         }
     }
 
@@ -965,6 +996,7 @@ pub(super) mod tests {
             edited: edited.map(Into::into),
             layout: None,
             at: at("2026-10-17T11:00:00Z"),
+            retime_skipped: Vec::new(),
         }
     }
 
@@ -1020,7 +1052,12 @@ pub(super) mod tests {
         let path = store.path().to_path_buf();
         store
             .conn
-            .execute_batch("ALTER TABLE decisions DROP COLUMN ass_layout")
+            .execute_batch(
+                "ALTER TABLE decisions DROP COLUMN ass_layout;
+                 ALTER TABLE decisions DROP COLUMN retime_skipped;
+                 ALTER TABLE findings DROP COLUMN retime;
+                 ALTER TABLE scans DROP COLUMN asr_backend;",
+            )
             .unwrap();
         store.conn.pragma_update(None, "user_version", 1).unwrap();
         drop(store);
@@ -1549,6 +1586,7 @@ pub(super) mod tests {
             verbose: false,
             into: Some(run.name),
             chunk_lines: None,
+            asr: None,
         };
         let mut log = std::io::sink();
         assert!(matches!(
@@ -2089,6 +2127,208 @@ pub(super) mod tests {
         assert_eq!(
             store.scan_named(&with_usage.name).unwrap(),
             Some(with_usage)
+        );
+    }
+
+    fn sample_asr_finding(new_start_ms: i64) -> Finding {
+        use crate::asr::place::{PlaceSummary, PlacementClass};
+        use crate::store::{RetimeCue, RetimeFix};
+
+        Finding {
+            id: 0,
+            file: A.into(),
+            style: String::new(),
+            original: "median 400 ms".into(),
+            suggestion: "retime 2 cues".into(),
+            reason: "95% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(RetimeFix {
+                track: 6,
+                audio_track: 1,
+                audio_name: "English".into(),
+                audio_language: "eng".into(),
+                lead_ms: 150,
+                summary: PlaceSummary {
+                    total_cues: 2,
+                    total_words: 4,
+                    matched_words: 4,
+                    word_match_pct: 100,
+                    has_vad: true,
+                    median_move_ms: 400,
+                    p90_move_ms: 400,
+                    max_move_ms: 400,
+                    vad_confirmed: 2,
+                    word_only: 0,
+                    gap_filled: 0,
+                    shifted: 0,
+                    sound: 0,
+                    flagged: 0,
+                },
+                cues: vec![
+                    RetimeCue {
+                        block: 0,
+                        raw: "Line one.".into(),
+                        before_ns: (1_000_000_000, 2_000_000_000),
+                        after_ns: (new_start_ms * 1_000_000, (new_start_ms + 1_000) * 1_000_000),
+                        old_start_ms: 1_000,
+                        old_end_ms: 2_000,
+                        new_start_ms,
+                        new_end_ms: new_start_ms + 1_000,
+                        class: PlacementClass::VadConfirmed,
+                        flags: vec![],
+                        move_ms: new_start_ms - 1_000,
+                        text_preview: String::new(),
+                    },
+                    RetimeCue {
+                        block: 1,
+                        raw: "Line two.".into(),
+                        before_ns: (4_000_000_000, 5_000_000_000),
+                        after_ns: (4_400_000_000, 5_400_000_000),
+                        old_start_ms: 4_000,
+                        old_end_ms: 5_000,
+                        new_start_ms: 4_400,
+                        new_end_ms: 5_400,
+                        class: PlacementClass::VadConfirmed,
+                        flags: vec![],
+                        move_ms: 400,
+                        text_preview: String::new(),
+                    },
+                ],
+                flagged_order: vec![],
+                paired: vec![],
+            })),
+        }
+    }
+
+    #[test]
+    fn asr_check_roundtrips_retime_fix_and_carries_pending_nonempty_skips() {
+        let (_dir, mut store) = store();
+        let mut h = header("2026-10-17T10:00:00Z");
+        h.asr_backend = Some("whisper:ggml-small.en-q5_1".into());
+        let scan = store.begin_scan(&h, &[A.into()]).unwrap();
+        assert_eq!(
+            store
+                .scan_named(&scan.name)
+                .unwrap()
+                .unwrap()
+                .header
+                .asr_backend,
+            Some("whisper:ggml-small.en-q5_1".into())
+        );
+
+        let tracks = [track("cues")];
+        let asr_with = CheckedWith::asr("whisper:ggml-small.en-q5_1", &["eng".into()], 1);
+        let first = store
+            .save(
+                &attempt(scan.id, A, &tracks, "2026-10-17T10:01:00Z"),
+                vec![Made {
+                    with: asr_with.clone(),
+                    lines: 0,
+                    findings: vec![sample_asr_finding(1_400)],
+                }],
+            )
+            .unwrap();
+        let fid = first.findings[0].id;
+        assert!(
+            store
+                .is_fresh(A, 10, at("2026-10-17T10:00:00Z"), &asr_with)
+                .unwrap()
+        );
+
+        let pending_skips = Decision {
+            finding: fid,
+            state: State::Pending,
+            edited: None,
+            layout: None,
+            retime_skipped: vec![1],
+            at: at("2026-10-17T10:02:00Z"),
+        };
+        store.decide(std::slice::from_ref(&pending_skips)).unwrap();
+        let view = store.run_view(&scan).unwrap();
+        assert_eq!(view.findings[0].retime, first.findings[0].retime);
+        assert_eq!(view.decisions[&fid].retime_skipped, vec![1]);
+
+        let second = store
+            .save(
+                &attempt(scan.id, A, &tracks, "2026-10-17T10:03:00Z"),
+                vec![Made {
+                    with: asr_with.clone(),
+                    lines: 0,
+                    findings: vec![sample_asr_finding(1_400)],
+                }],
+            )
+            .unwrap();
+        assert_eq!(second.carried.len(), 1);
+        assert_eq!(second.carried[0].finding, second.findings[0].id);
+        assert_eq!(second.carried[0].state, State::Pending);
+        assert_eq!(second.carried[0].retime_skipped, vec![1]);
+
+        let second_id = second.findings[0].id;
+        store
+            .decide(&[Decision {
+                finding: second_id,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                retime_skipped: vec![],
+                at: at("2026-10-17T10:03:30Z"),
+            }])
+            .unwrap();
+        let empty_pending = store
+            .save(
+                &attempt(scan.id, A, &tracks, "2026-10-17T10:03:45Z"),
+                vec![Made {
+                    with: asr_with.clone(),
+                    lines: 0,
+                    findings: vec![sample_asr_finding(1_400)],
+                }],
+            )
+            .unwrap();
+        assert_eq!(empty_pending.carried, []);
+
+        store
+            .decide(&[Decision {
+                finding: empty_pending.findings[0].id,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                retime_skipped: vec![1],
+                at: at("2026-10-17T10:03:50Z"),
+            }])
+            .unwrap();
+        let third = store
+            .save(
+                &attempt(scan.id, A, &tracks, "2026-10-17T10:04:00Z"),
+                vec![Made {
+                    with: asr_with,
+                    lines: 0,
+                    findings: vec![sample_asr_finding(1_600)],
+                }],
+            )
+            .unwrap();
+        assert_eq!(third.carried, []);
+    }
+
+    #[test]
+    fn set_asr_backend_updates_null_scans_row() {
+        let (_dir, mut store) = store();
+        let scan = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[A.into()])
+            .unwrap();
+        assert_eq!(scan.header.asr_backend, None);
+        store.set_asr_backend(scan.id, "whisper:small.en").unwrap();
+        assert_eq!(
+            store
+                .scan_named(&scan.name)
+                .unwrap()
+                .unwrap()
+                .header
+                .asr_backend,
+            Some("whisper:small.en".into())
         );
     }
 }

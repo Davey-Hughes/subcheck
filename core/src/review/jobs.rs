@@ -99,23 +99,36 @@ fn check<T: From<Input> + Send + 'static>(
             };
             let ran = panic::catch_unwind(AssertUnwindSafe(|| -> JobEnd<scan::Summary> {
                 if ready_first && !cancel.load(Ordering::Acquire) {
-                    let waits = |wait| report(scan::Event::Waiting(wait));
-                    let ready = match opts.backend.ready(&waits) {
-                        Ok((backend, _)) => backend,
-                        Err(e) => return JobEnd::Failed(e),
-                    };
-                    if cancel.load(Ordering::Acquire) {
-                        opts.backend = ready;
-                    } else {
-                        let sized = match ready.sized(&waits) {
-                            Ok(backend) => backend,
+                    if plan.needs_llm() {
+                        let waits = |wait| report(scan::Event::Waiting(wait));
+                        let ready = match opts.backend.ready(&waits) {
+                            Ok((backend, _)) => backend,
                             Err(e) => return JobEnd::Failed(e),
                         };
-                        opts.backend = sized;
-                        if !cancel.load(Ordering::Acquire)
-                            && let Some(w) = opts.size_warning()
-                        {
-                            let _ = tx.send(Input::Warned(format!("warning: {w}")).into());
+                        if cancel.load(Ordering::Acquire) {
+                            opts.backend = ready;
+                        } else {
+                            let sized = match ready.sized(&waits) {
+                                Ok(backend) => backend,
+                                Err(e) => return JobEnd::Failed(e),
+                            };
+                            opts.backend = sized;
+                            if !cancel.load(Ordering::Acquire)
+                                && let Some(w) = opts.size_warning()
+                            {
+                                let _ = tx.send(Input::Warned(format!("warning: {w}")).into());
+                            }
+                        }
+                    }
+                    if plan.needs_asr()
+                        && !cancel.load(Ordering::Acquire)
+                        && let Some(asr) = &opts.asr
+                    {
+                        if let Err(e) = crate::audio::decode::check(asr.ffmpeg.as_os_str()) {
+                            return JobEnd::Failed(e);
+                        }
+                        if let Err(e) = asr.provider.ready() {
+                            return JobEnd::Failed(e);
                         }
                     }
                 }
@@ -227,32 +240,7 @@ fn prepare_scan<T: From<Input> + Send + 'static>(
         send(Input::ScanPrepared(ScanPrepared::Cancelled));
         return None;
     }
-    let waits = |wait: Option<llm::Wait>| {
-        if let Some(wait) = wait {
-            send(Input::ScanPreparing(PrepareStage::Waiting(wait)));
-        }
-    };
-    let (backend, ready_warnings) = match backend.ready(&waits) {
-        Ok(res) => res,
-        Err(error) => {
-            if cancel.load(Ordering::Acquire) {
-                send(Input::ScanPrepared(ScanPrepared::Cancelled));
-            } else {
-                send(Input::ScanPrepared(ScanPrepared::Failed(error)));
-            }
-            return None;
-        }
-    };
-    let mut warnings: Vec<String> = ready_warnings
-        .into_iter()
-        .map(|w| format!("warning: {w}"))
-        .collect();
-    if cancel.load(Ordering::Acquire) {
-        send(Input::ScanPrepared(ScanPrepared::Cancelled));
-        return None;
-    }
-    send(Input::ScanPreparing(PrepareStage::ScanningFolders));
-    let opts = Options {
+    let mut opts = Options {
         chunk_lines: None,
         jobs: backend.jobs,
         backend,
@@ -260,7 +248,51 @@ fn prepare_scan<T: From<Input> + Send + 'static>(
         force: request.force,
         verbose: false,
         into: None,
+        asr: None,
     };
+    let needs_llm = match scan::needs_llm_for_paths(&request.paths, &opts, store, cancel) {
+        Ok(Some(needs)) => needs,
+        Ok(None) => {
+            send(Input::ScanPrepared(ScanPrepared::Cancelled));
+            return None;
+        }
+        Err(error) => {
+            if cancel.load(Ordering::Acquire) {
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
+            } else {
+                send(Input::ScanPrepared(ScanPrepared::Failed(format!(
+                    "{error:#}"
+                ))));
+            }
+            return None;
+        }
+    };
+    let mut warnings = Vec::new();
+    if needs_llm {
+        let waits = |wait: Option<llm::Wait>| {
+            if let Some(wait) = wait {
+                send(Input::ScanPreparing(PrepareStage::Waiting(wait)));
+            }
+        };
+        let (backend, ready_warnings) = match opts.backend.ready(&waits) {
+            Ok(res) => res,
+            Err(error) => {
+                if cancel.load(Ordering::Acquire) {
+                    send(Input::ScanPrepared(ScanPrepared::Cancelled));
+                } else {
+                    send(Input::ScanPrepared(ScanPrepared::Failed(error)));
+                }
+                return None;
+            }
+        };
+        opts.backend = backend;
+        warnings.extend(ready_warnings.into_iter().map(|w| format!("warning: {w}")));
+    }
+    if cancel.load(Ordering::Acquire) {
+        send(Input::ScanPrepared(ScanPrepared::Cancelled));
+        return None;
+    }
+    send(Input::ScanPreparing(PrepareStage::ScanningFolders));
     let mut warn_buf = Vec::new();
     let planned = scan::plan_until(&request.paths, &opts, store, &mut warn_buf, cancel);
     warnings.extend(
@@ -540,6 +572,7 @@ mod tests {
             force: false,
             verbose: false,
             into: None,
+            asr: None,
         }
     }
 
@@ -640,5 +673,98 @@ mod tests {
                 ..
             }) if warnings == ["warning: note"]
         ));
+    }
+
+    #[test]
+    fn prepare_scan_defers_backend_ready_when_llm_already_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("E01.mkv");
+        std::fs::write(&media, b"fake").unwrap();
+        let (size, mtime) = scan::file_stamp(&media).unwrap();
+        let path_str = media.to_string_lossy().into_owned();
+
+        let closed = crate::test_support::closed_port_url();
+        let settings_path = dir.path().join("config.toml");
+        std::fs::write(
+            &settings_path,
+            format!("[llm.srv]\nurl = \"{closed}\"\nmodel = \"m\"\n"),
+        )
+        .unwrap();
+
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let scan = store
+            .begin_scan(
+                &crate::store::RunHeader {
+                    started: jiff::Timestamp::UNIX_EPOCH,
+                    backend: "srv@m".into(),
+                    command: vec![],
+                    prompt_version: crate::llm::PROMPT_VERSION,
+                    version: "0.1.0".into(),
+                    langs: vec!["eng".into()],
+                    asr_backend: None,
+                },
+                std::slice::from_ref(&media),
+            )
+            .unwrap();
+        store
+            .save(
+                &crate::store::Attempt {
+                    scan: scan.id,
+                    path: &path_str,
+                    size,
+                    mtime,
+                    tracks: &[],
+                    truncated: None,
+                    at: jiff::Timestamp::UNIX_EPOCH,
+                },
+                vec![
+                    crate::store::Made {
+                        with: crate::store::CheckedWith::new(
+                            "srv@m",
+                            &["eng".into()],
+                            crate::llm::PROMPT_VERSION,
+                        ),
+                        lines: 1,
+                        findings: vec![],
+                    },
+                    crate::store::Made {
+                        with: crate::store::CheckedWith::timing(
+                            &["eng".into()],
+                            crate::timing::RULES_VERSION,
+                        ),
+                        lines: 0,
+                        findings: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = ScanRequest {
+            paths: vec![media],
+            llm: Some("srv".into()),
+            langs: vec!["eng".into()],
+            force: false,
+        };
+        start_scan_until(req, Some(settings_path), store, tx, cancel).unwrap();
+        let prepared = loop {
+            match rx.recv().unwrap() {
+                Input::ScanPreparing(_) => {}
+                Input::ScanPrepared(p) => break p,
+                other => panic!("unexpected input: {other:?}"),
+            }
+        };
+        assert!(
+            matches!(
+                prepared,
+                ScanPrepared::Nothing {
+                    files: 1,
+                    cached: 1,
+                    ..
+                }
+            ),
+            "{prepared:?}"
+        );
     }
 }

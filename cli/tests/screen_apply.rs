@@ -116,6 +116,7 @@ fn ass_line_break_episode(dir: &Path, file: &Path) -> (Tui, Decision) {
         edited: None,
         layout: None,
         at: jiff::Timestamp::now(),
+        retime_skipped: Vec::new(),
     };
     store.decide(std::slice::from_ref(&prior)).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -259,6 +260,7 @@ fn d_then_a_on_the_screen() {
         force: false,
         verbose: false,
         into: None,
+        asr: None,
     };
     let Planned::Scan(plan) = scan::plan(
         std::slice::from_ref(&file),
@@ -280,6 +282,7 @@ fn d_then_a_on_the_screen() {
             edited: None,
             layout: None,
             at: jiff::Timestamp::now(),
+            retime_skipped: Vec::new(),
         })
         .collect();
     store.decide(&accepted).unwrap();
