@@ -11,6 +11,10 @@ license.workspace = true
 [lib]
 name = "subcheck_cli"
 
+[features]
+default = ["asr"]
+asr = ["subcheck-core/asr"]
+
 [dependencies]
 subcheck-core = { path = "../core" }
 anyhow.workspace = true

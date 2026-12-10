@@ -51,6 +51,9 @@ tempfile = "3"
 # metadata this version writes into the cdylib: the two move together. No default features: the
 # one default, `cargo-metadata`, serves a bindgen built from this crate, not ours, a tool apart.
 uniffi = { version = "=0.31.0", default-features = false }
+# Local whisper.cpp transcription (`asr::whisper`): optional behind `core`'s `asr` feature, built
+# from vendored whisper.cpp via cmake and bindgen.
+whisper-rs = { version = "0.16.0", default-features = false }
 
 # CI gates on `cargo clippy --all-targets -- -D warnings`, so pedantic is effectively deny. The
 # next three allows are library-author lints, off because `pub` here marks the seams between this

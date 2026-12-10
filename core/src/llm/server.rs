@@ -191,7 +191,7 @@ enum Told {
 }
 
 /// What a 401 or 403 for a request that sent a key says after the server's words.
-const CHECK_KEY: &str = "; check the entry's key";
+pub(crate) const CHECK_KEY: &str = "; check the entry's key";
 
 /// Which of a server's APIs its calls go through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -790,7 +790,7 @@ fn hide(key: Option<&Key>, text: String) -> String {
 
 /// A response's status and body, the body read whatever the status, since an error's says why.
 /// The key is left in: each path that turns the body into a message hides it there, before any cut.
-fn status_and_text(mut response: Response<Body>) -> Result<(u16, String), ureq::Error> {
+pub(crate) fn status_and_text(mut response: Response<Body>) -> Result<(u16, String), ureq::Error> {
     let status = response.status().as_u16();
     let text = response.body_mut().read_to_string()?;
     Ok((status, text))
@@ -967,28 +967,43 @@ pub(super) fn key_warning(label: &str, url: &str) -> Option<String> {
     ))
 }
 
-/// Why a request to `<url>/<path>` got no answer, and what it may have used: a refused or
-/// unresolvable connection cost nothing; anything else, a timeout too, may have.
-fn failed(url: &str, path: &str, error: &ureq::Error, timeout: Duration) -> (String, Used) {
+/// Why a request to `<url>/<path>` got no answer, and whether the connection failed before any
+/// work ran (true for connection refused / host not found).
+pub(crate) fn transport_error(
+    url: &str,
+    path: &str,
+    error: &ureq::Error,
+    timeout: Duration,
+) -> (String, bool) {
     let nothing = || format!("nothing answering at {url}: is the server running?");
     match error {
         ureq::Error::Timeout(_) => (
             format!("{url}/{path} timed out after {}s", timeout.as_secs()),
-            Used::Unreported,
+            false,
         ),
-        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => (nothing(), Used::Untracked),
-        ureq::Error::Io(io) if io.kind() == ErrorKind::ConnectionRefused => {
-            (nothing(), Used::Untracked)
-        }
-        _ => (format!("{url}: {error}"), Used::Unreported),
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => (nothing(), true),
+        ureq::Error::Io(io) if io.kind() == ErrorKind::ConnectionRefused => (nothing(), true),
+        _ => (format!("{url}: {error}"), false),
     }
+}
+
+/// Why a request to `<url>/<path>` got no answer, and what it may have used: a refused or
+/// unresolvable connection cost nothing; anything else, a timeout too, may have.
+fn failed(url: &str, path: &str, error: &ureq::Error, timeout: Duration) -> (String, Used) {
+    let (message, untracked) = transport_error(url, path, error, timeout);
+    let used = if untracked {
+        Used::Untracked
+    } else {
+        Used::Unreported
+    };
+    (message, used)
 }
 
 /// The agent for calls to `url`, one for this machine and one for the rest, each made once so
 /// calls share its connections. A server on this machine is called directly, as most tools call
 /// one: a proxy set in the environment for the web would otherwise take calls to 127.0.0.1 unless
 /// `NO_PROXY` names it. Others go through the environment's proxy, which honours `NO_PROXY`.
-fn agent(url: &str) -> &'static Agent {
+pub(crate) fn agent(url: &str) -> &'static Agent {
     static DIRECT: OnceLock<Agent> = OnceLock::new();
     static PROXIED: OnceLock<Agent> = OnceLock::new();
     let direct = on_this_machine(url);
@@ -1009,7 +1024,7 @@ fn agent(url: &str) -> &'static Agent {
 /// Whether `url`'s host is this machine: `localhost` in any case, a loopback address, or the
 /// unspecified one (`0.0.0.0`, `[::]`), which a server's start-up log can print as its address
 /// and which a connection takes as this machine.
-pub(super) fn on_this_machine(url: &str) -> bool {
+pub(crate) fn on_this_machine(url: &str) -> bool {
     let Ok(uri) = url.parse::<Uri>() else {
         return false;
     };
@@ -1198,7 +1213,7 @@ fn filled(prompt_tokens: u64, limit: u64) -> bool {
 }
 
 /// `HTTP <status>`, then the server's words when it says any.
-fn error_text(status: u16, body: &str) -> String {
+pub(crate) fn error_text(status: u16, body: &str) -> String {
     match server_said(body) {
         Some(said) => format!("HTTP {status}: {said}"),
         None => format!("HTTP {status}"),

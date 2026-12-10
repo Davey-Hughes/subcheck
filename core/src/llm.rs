@@ -17,8 +17,8 @@ use crate::group;
 use crate::settings::{Entry, EntryKind, MAX_TIMEOUT_MINUTES, Settings};
 use crate::text::{Line, timestamp};
 
-mod key;
-mod server;
+pub(crate) mod key;
+pub(crate) mod server;
 mod wait;
 pub(crate) use server::same_model;
 pub use server::{Context, Server};

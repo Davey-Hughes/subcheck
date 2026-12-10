@@ -38,16 +38,17 @@ jobs:
           [ "$fpr" = D9199745B0545F2E8197062B0F92290A445B9007 ] || { echo "unexpected MKVToolNix key: $fpr" >&2; exit 1; }
           echo "deb [signed-by=$key] https://mkvtoolnix.download/$ID/ $VERSION_CODENAME main" | sudo tee /etc/apt/sources.list.d/mkvtoolnix.list >/dev/null
           sudo apt-get update && sudo apt-get install -y --no-install-recommends 'mkvtoolnix=103.0-*'
-      - name: Install ffmpeg
+      - name: Install ffmpeg and whisper-rs build deps
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y --no-install-recommends ffmpeg
+        run: sudo apt-get install -y --no-install-recommends ffmpeg cmake libclang-dev
       #
-      # Keep these three in step with the job in .forgejo/workflows/ci.yml, all
+      # Keep these four in step with the job in .forgejo/workflows/ci.yml, all
       # but its coverage floor. One check of the floor, in the job that gates, is
       # enough; and on macOS, where the `apply` and `audio` tests skip, the share
       # would be of a smaller suite than the one the floor is set for.
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo check -p subcheck -p subcheck-ffi --no-default-features
       - run: cargo test
         env:
           SUBCHECK_NEED_MKVMERGE: ${{ runner.os == 'Linux' && '1' || '' }}

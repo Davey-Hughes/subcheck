@@ -2,9 +2,52 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::settings::Settings;
+
 pub mod align;
+pub mod audio;
+pub mod command;
 pub mod pair;
 pub mod place;
+pub mod provider;
+pub mod run;
+pub mod server;
+pub mod whisper;
+
+/// CLI or API toggle controlling whether ASR retiming runs during a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrToggle {
+    Default,
+    On,
+    Off,
+    Only,
+}
+
+/// Resolved ASR execution mode for a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrMode {
+    Off,
+    WithLlm,
+    AsrOnly,
+}
+
+/// Resolve how ASR runs for a scan from `[asr]` settings and the caller's [`AsrToggle`].
+pub fn resolve_mode(settings: &Settings, toggle: AsrToggle) -> Result<AsrMode, String> {
+    match (&settings.asr, toggle) {
+        (_, AsrToggle::Off) | (None, AsrToggle::Default) => Ok(AsrMode::Off),
+        (None, AsrToggle::On | AsrToggle::Only) => Err(format!(
+            "{}: ASR requested, but [asr] is not configured",
+            settings.path.display()
+        )),
+        (Some(asr), AsrToggle::Default) => Ok(if asr.enabled {
+            AsrMode::WithLlm
+        } else {
+            AsrMode::Off
+        }),
+        (Some(_), AsrToggle::On) => Ok(AsrMode::WithLlm),
+        (Some(_), AsrToggle::Only) => Ok(AsrMode::AsrOnly),
+    }
+}
 
 /// Version of the ASR placement rules; bumped whenever alignment or placement semantics change.
 pub const ASR_RULES_VERSION: u32 = 1;
@@ -114,5 +157,56 @@ impl Default for PlaceConfig {
             stretch_ms: 600,
             ms_per_char: 90,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn resolve_mode_handles_absent_enabled_disabled_and_overrides() {
+        let absent = Settings::parse(Path::new("/c/config.toml"), "").unwrap();
+        assert_eq!(resolve_mode(&absent, AsrToggle::Default), Ok(AsrMode::Off));
+        assert_eq!(resolve_mode(&absent, AsrToggle::Off), Ok(AsrMode::Off));
+        for toggle in [AsrToggle::On, AsrToggle::Only] {
+            let err = resolve_mode(&absent, toggle).unwrap_err();
+            assert!(
+                err.contains("/c/config.toml") && err.contains("[asr]") && !err.contains('\n'),
+                "{err:?}"
+            );
+        }
+
+        let enabled =
+            Settings::parse(Path::new("/c/config.toml"), "[asr]\nmodel = \"/m.bin\"\n").unwrap();
+        assert_eq!(
+            resolve_mode(&enabled, AsrToggle::Default),
+            Ok(AsrMode::WithLlm)
+        );
+        assert_eq!(resolve_mode(&enabled, AsrToggle::On), Ok(AsrMode::WithLlm));
+        assert_eq!(resolve_mode(&enabled, AsrToggle::Off), Ok(AsrMode::Off));
+        assert_eq!(
+            resolve_mode(&enabled, AsrToggle::Only),
+            Ok(AsrMode::AsrOnly)
+        );
+
+        let disabled = Settings::parse(
+            Path::new("/c/config.toml"),
+            "[asr]\nenabled = false\nmodel = \"/m.bin\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_mode(&disabled, AsrToggle::Default),
+            Ok(AsrMode::Off)
+        );
+        assert_eq!(resolve_mode(&disabled, AsrToggle::On), Ok(AsrMode::WithLlm));
+        assert_eq!(resolve_mode(&disabled, AsrToggle::Off), Ok(AsrMode::Off));
+        assert_eq!(
+            resolve_mode(&disabled, AsrToggle::Only),
+            Ok(AsrMode::AsrOnly)
+        );
     }
 }

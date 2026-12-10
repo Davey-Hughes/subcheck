@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 
 use subcheck_cli::tui;
 use subcheck_core::apply::{self, Mode};
+use subcheck_core::asr;
 use subcheck_core::audio::{self, correlate, decode};
 use subcheck_core::blocks::{self, ReadPath};
 use subcheck_core::ebml;
@@ -169,6 +170,26 @@ enum Command {
         #[arg(long, default_value = "ffmpeg")]
         ffmpeg: PathBuf,
         /// Add every pair's lag and score in every window.
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Preview ASR per-line subtitle retiming on SRT tracks without writing to the store or files.
+    ///
+    /// Reads [asr] from the settings file, decodes the matching-language audio track to 16 kHz mono
+    /// with ffmpeg, aligns each SRT track against ASR word timestamps and VAD speech onsets, and
+    /// prints per-track placement stats. Directories are walked recursively.
+    Retime {
+        /// MKV files, or directories to search for them.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Only tracks in these languages, as ISO 639-2 codes; repeat for more. Default: every
+        /// subtitle track.
+        #[arg(long = "lang")]
+        langs: Vec<String>,
+        /// The ffmpeg program. Overrides `[asr].ffmpeg`; defaults to `ffmpeg`.
+        #[arg(long)]
+        ffmpeg: Option<PathBuf>,
+        /// List flagged cues with old -> new timestamps and reason.
         #[arg(short, long)]
         verbose: bool,
     },
@@ -408,6 +429,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ffmpeg,
             verbose,
         } => Ok(audio(&paths, ffmpeg.as_os_str(), verbose)),
+        Command::Retime {
+            paths,
+            langs,
+            ffmpeg,
+            verbose,
+        } => retime(&paths, &langs, ffmpeg, verbose),
         Command::Apply(args) => apply_run(args),
         Command::List {
             run,
@@ -584,6 +611,57 @@ fn audio(paths: &[PathBuf], ffmpeg: &std::ffi::OsStr, verbose: bool) -> ExitCode
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn retime(
+    paths: &[PathBuf],
+    langs: &[String],
+    ffmpeg: Option<PathBuf>,
+    verbose: bool,
+) -> Result<ExitCode> {
+    let settings = Settings::load().map_err(anyhow::Error::msg)?;
+    let Some(asr) = &settings.asr else {
+        bail!(
+            "{}: [asr] is not configured; add an [asr] table to use `subcheck retime`",
+            settings.path.display()
+        );
+    };
+    let ffmpeg_path = ffmpeg
+        .or_else(|| asr.ffmpeg.clone())
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let ffmpeg = ffmpeg_path.as_os_str();
+    decode::check(ffmpeg).map_err(anyhow::Error::msg)?;
+    let provider = asr::provider::from_settings(asr).map_err(anyhow::Error::msg)?;
+    provider.ready().map_err(anyhow::Error::msg)?;
+
+    let cfg = asr.place_config();
+    let (files, mut failed) = labelled_files(paths);
+    for (file, name) in &files {
+        match asr::run::analyze_file(file, langs, ffmpeg, provider.as_ref(), &cfg) {
+            Ok(report) => {
+                if let Some(t) = report.truncated {
+                    eprintln!("{}", t.warning(file));
+                }
+                if report
+                    .notes
+                    .iter()
+                    .any(|n| matches!(n, asr::run::TrackNote::ReadFailed { .. }))
+                {
+                    failed = true;
+                }
+                print!("{}", asr::run::render(name, &report, verbose));
+            }
+            Err(e) => {
+                eprintln!("subcheck: {}: {e}", file.display());
+                failed = true;
+            }
+        }
+    }
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// The MKV files under `paths`, by path, each with the label its block is headed by, and whether

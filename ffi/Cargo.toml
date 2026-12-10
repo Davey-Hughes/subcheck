@@ -11,6 +11,10 @@ license.workspace = true
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]
 
+[features]
+default = ["asr"]
+asr = ["subcheck-core/asr"]
+
 [dependencies]
 subcheck-core = { path = "../core" }
 uniffi.workspace = true

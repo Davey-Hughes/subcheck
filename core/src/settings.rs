@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::asr::PlaceConfig;
 use crate::llm::{Backend, Output};
 
 /// Where the settings file is, from explicit inputs: `SUBCHECK_CONFIG` (`config`) when it is set
@@ -59,6 +60,23 @@ pub fn config_path() -> Result<PathBuf, String> {
 /// bound, and no call is worth waiting longer for.
 pub const MAX_TIMEOUT_MINUTES: u64 = 1440;
 
+/// Whisper DTW preset names accepted by `[asr]`'s `dtw_preset`.
+pub const KNOWN_DTW_PRESETS: &[&str] = &[
+    "tiny.en",
+    "tiny",
+    "base.en",
+    "base",
+    "small.en",
+    "small",
+    "medium.en",
+    "medium",
+    "large-v1",
+    "large-v2",
+    "large-v3",
+    "large-v3-turbo",
+    "top-most",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Where the file is, or would be when there is none: what a message about it names.
@@ -68,6 +86,104 @@ pub struct Settings {
     pub default: Option<String>,
     /// The `[llm.<name>]` tables, by name.
     pub entries: BTreeMap<String, Entry>,
+    /// The `[asr]` table, when configured.
+    pub asr: Option<AsrSettings>,
+}
+
+/// The `[asr]` table: local whisper.cpp, an external command, or an HTTP transcription server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrSettings {
+    pub enabled: bool,
+    pub backend: AsrBackend,
+    pub lead_ms: Option<i64>,
+    pub min_match_percent: Option<u8>,
+    pub ffmpeg: Option<PathBuf>,
+}
+
+impl AsrSettings {
+    /// Build a [`PlaceConfig`] applying any `[asr]` overrides over the defaults.
+    pub fn place_config(&self) -> PlaceConfig {
+        let mut cfg = PlaceConfig::default();
+        if let Some(lead_ms) = self.lead_ms {
+            cfg.lead_ms = lead_ms;
+        }
+        if let Some(min_match_percent) = self.min_match_percent {
+            cfg.min_match_percent = min_match_percent;
+        }
+        cfg
+    }
+
+    /// Stable label identifying the ASR backend, model, and optional VAD configuration.
+    pub fn backend_label(&self) -> String {
+        let (mut label, vad_model, vad_command) = match &self.backend {
+            AsrBackend::Whisper(w) => (
+                format!("whisper:{}", path_stem(&w.model)),
+                w.vad_model.as_deref(),
+                None,
+            ),
+            AsrBackend::Command(c) => (
+                format!("cmd:{}", c.command),
+                c.vad_model.as_deref(),
+                c.vad_command.as_deref(),
+            ),
+            AsrBackend::Server(srv) => (
+                format!("server:{}@{}", srv.model, srv.url),
+                srv.vad_model.as_deref(),
+                srv.vad_command.as_deref(),
+            ),
+        };
+        if let Some(vad) = vad_model {
+            label.push('+');
+            label.push_str(&path_stem(vad));
+        } else if let Some(cmd) = vad_command {
+            label.push_str("+vad:");
+            label.push_str(cmd);
+        }
+        label
+    }
+}
+
+/// Which transcription backend `[asr]` runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsrBackend {
+    Whisper(WhisperAsrEntry),
+    Command(CommandAsrEntry),
+    Server(ServerAsrEntry),
+}
+
+/// Local whisper.cpp configuration under `[asr]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhisperAsrEntry {
+    pub model: PathBuf,
+    pub vad_model: Option<PathBuf>,
+    pub threads: Option<usize>,
+    pub dtw_preset: Option<String>,
+}
+
+/// External command ASR configuration under `[asr]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandAsrEntry {
+    pub command: String,
+    pub vad_model: Option<PathBuf>,
+    pub vad_command: Option<String>,
+}
+
+/// Remote HTTP transcription server configuration under `[asr]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerAsrEntry {
+    pub url: String,
+    pub model: String,
+    pub key: KeySource,
+    pub vad_model: Option<PathBuf>,
+    pub vad_command: Option<String>,
+    pub timeout: Option<Duration>,
+}
+
+fn path_stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// An `[llm.<name>]` table: a command that reads the prompt on stdin and prints the reply on
@@ -142,6 +258,29 @@ struct FileShape {
     /// name, and a name subcheck refuses is reported as that before anything about its keys.
     #[serde(default)]
     llm: BTreeMap<String, toml::Value>,
+    asr: Option<toml::Value>,
+}
+
+/// `[asr]` as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AsrShape {
+    enabled: Option<bool>,
+    model: Option<String>,
+    vad_model: Option<String>,
+    vad_command: Option<String>,
+    threads: Option<usize>,
+    dtw_preset: Option<String>,
+    command: Option<String>,
+    url: Option<String>,
+    api_key_env: Option<String>,
+    api_key_cmd: Option<String>,
+    /// Read only to be refused, so a key written here is never echoed back.
+    api_key: Option<toml::Value>,
+    timeout_minutes: Option<u64>,
+    lead_ms: Option<i64>,
+    min_match_percent: Option<u8>,
+    ffmpeg: Option<String>,
 }
 
 /// An entry as written.
@@ -258,37 +397,230 @@ impl Settings {
             if shape.chunk_lines == Some(0) {
                 return Err(at("chunk_lines must be at least 1"));
             }
-            let minutes = 1..=MAX_TIMEOUT_MINUTES;
-            if shape.timeout_minutes.is_some_and(|m| !minutes.contains(&m)) {
-                return Err(at(&format!(
-                    "timeout_minutes must be between 1 and {MAX_TIMEOUT_MINUTES}"
-                )));
-            }
+            let timeout = validate_timeout_minutes(shape.timeout_minutes).map_err(|e| at(&e))?;
             let entry = Entry {
                 kind,
                 jobs: shape.jobs,
                 chunk_lines: shape.chunk_lines,
-                timeout: shape.timeout_minutes.map(Duration::from_mins),
+                timeout,
             };
             entries.insert(name, entry);
         }
+        let asr = match file.asr {
+            Some(value) => {
+                let at = |e: &str| format!("{}: [asr]: {e}", path.display());
+                Some(parse_asr(value, &at)?)
+            }
+            None => None,
+        };
         Ok(Settings {
             path: path.to_path_buf(),
             default: file.default,
             entries,
+            asr,
         })
     }
+}
+
+fn validate_timeout_minutes(timeout_minutes: Option<u64>) -> Result<Option<Duration>, String> {
+    let minutes = 1..=MAX_TIMEOUT_MINUTES;
+    if timeout_minutes.is_some_and(|m| !minutes.contains(&m)) {
+        return Err(format!(
+            "timeout_minutes must be between 1 and {MAX_TIMEOUT_MINUTES}"
+        ));
+    }
+    Ok(timeout_minutes.map(Duration::from_mins))
+}
+
+fn reject_empty(key: &str, value: Option<&str>) -> Result<(), String> {
+    if value.is_some_and(|v| v.trim().is_empty()) {
+        return Err(format!("{key} is empty"));
+    }
+    Ok(())
+}
+
+fn reject_disallowed(fields: &[(&str, bool)], context: &str) -> Result<(), String> {
+    if let Some((key, _)) = fields.iter().find(|(_, present)| *present) {
+        return Err(format!("{key} is not valid {context}"));
+    }
+    Ok(())
+}
+
+/// Validate `api_key`, `api_key_env`, and `api_key_cmd` consistently across `[llm.<name>]` and
+/// `[asr]` without echoing any secret value in error messages.
+fn validate_key_source(
+    api_key: Option<&toml::Value>,
+    api_key_env: Option<&str>,
+    api_key_cmd: Option<&str>,
+) -> Result<KeySource, String> {
+    if api_key.is_some() {
+        return Err(
+            "api_key does not go in this file: name a variable with api_key_env, or a \
+             command that prints the key with api_key_cmd"
+                .into(),
+        );
+    }
+    if api_key_env.is_some() && api_key_cmd.is_some() {
+        return Err("api_key_env and api_key_cmd both name a key: keep one".into());
+    }
+    reject_empty("api_key_env", api_key_env)?;
+    reject_empty("api_key_cmd", api_key_cmd)?;
+    // Each message about the key names its variable, so a key written in the variable's place
+    // would be shown. A name any shell can set has only these characters, and the refusal does not
+    // echo the value.
+    let var_name = |v: &str| {
+        v.starts_with(|c: char| !c.is_ascii_digit())
+            && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if api_key_env.is_some_and(|v| !var_name(v)) {
+        return Err(
+            "api_key_env must name an environment variable (letters, digits and _), not \
+             hold the key"
+                .into(),
+        );
+    }
+    Ok(match (api_key_env, api_key_cmd) {
+        (Some(env), _) => KeySource::Env(env.to_string()),
+        (None, Some(cmd)) => KeySource::Command(cmd.to_string()),
+        (None, None) => KeySource::None,
+    })
+}
+
+fn parse_asr(value: toml::Value, at: &dyn Fn(&str) -> String) -> Result<AsrSettings, String> {
+    if !value.is_table() {
+        return Err(at("asr is a table: [asr] then its keys"));
+    }
+    let shape: AsrShape = value.try_into().map_err(|e| at(&one_line(e)))?;
+    parse_asr_shape(&shape).map_err(|e| at(&e))
+}
+
+fn parse_asr_shape(shape: &AsrShape) -> Result<AsrSettings, String> {
+    if shape.api_key.is_some() {
+        validate_key_source(shape.api_key.as_ref(), None, None)?;
+    }
+    for (key, value) in [
+        ("model", shape.model.as_deref()),
+        ("vad_model", shape.vad_model.as_deref()),
+        ("command", shape.command.as_deref()),
+        ("vad_command", shape.vad_command.as_deref()),
+        ("ffmpeg", shape.ffmpeg.as_deref()),
+    ] {
+        reject_empty(key, value)?;
+    }
+    if shape.lead_ms.is_some_and(|v| !(0..=500).contains(&v)) {
+        return Err("lead_ms must be between 0 and 500".into());
+    }
+    if shape
+        .min_match_percent
+        .is_some_and(|v| !(1..=100).contains(&v))
+    {
+        return Err("min_match_percent must be between 1 and 100".into());
+    }
+    if shape.vad_model.is_some() && shape.vad_command.is_some() {
+        return Err("vad_model and vad_command cannot both be set".into());
+    }
+    let backend = match (&shape.url, &shape.command, &shape.model) {
+        (Some(_), Some(_), _) => return Err("asr has a url or a command, not both".into()),
+        (Some(url), None, Some(model)) => AsrBackend::Server(asr_server_entry(shape, url, model)?),
+        (Some(_), None, None) => return Err("url requires model".into()),
+        (None, Some(_), Some(_)) => return Err("model cannot be used with command".into()),
+        (None, Some(command), None) => AsrBackend::Command(asr_command_entry(shape, command)?),
+        (None, None, Some(model)) => AsrBackend::Whisper(asr_whisper_entry(shape, model)?),
+        (None, None, None) => return Err("asr needs model, command, or url".into()),
+    };
+    Ok(AsrSettings {
+        enabled: shape.enabled.unwrap_or(true),
+        backend,
+        lead_ms: shape.lead_ms,
+        min_match_percent: shape.min_match_percent,
+        ffmpeg: shape.ffmpeg.as_deref().map(PathBuf::from),
+    })
+}
+
+fn asr_whisper_entry(shape: &AsrShape, model: &str) -> Result<WhisperAsrEntry, String> {
+    reject_disallowed(
+        &[
+            ("vad_command", shape.vad_command.is_some()),
+            ("api_key_env", shape.api_key_env.is_some()),
+            ("api_key_cmd", shape.api_key_cmd.is_some()),
+            ("timeout_minutes", shape.timeout_minutes.is_some()),
+        ],
+        "for local whisper [asr]",
+    )?;
+    if shape.threads == Some(0) {
+        return Err("threads must be at least 1".into());
+    }
+    let dtw_preset = match shape.dtw_preset.as_deref() {
+        Some(preset) => {
+            let lower = preset.to_ascii_lowercase();
+            if !KNOWN_DTW_PRESETS.contains(&lower.as_str()) {
+                return Err(format!(
+                    "unknown dtw_preset {preset:?}; expected one of: {}",
+                    KNOWN_DTW_PRESETS.join(", ")
+                ));
+            }
+            Some(lower)
+        }
+        None => None,
+    };
+    Ok(WhisperAsrEntry {
+        model: PathBuf::from(model),
+        vad_model: shape.vad_model.as_deref().map(PathBuf::from),
+        threads: shape.threads,
+        dtw_preset,
+    })
+}
+
+fn asr_command_entry(shape: &AsrShape, command: &str) -> Result<CommandAsrEntry, String> {
+    reject_disallowed(
+        &[
+            ("threads", shape.threads.is_some()),
+            ("dtw_preset", shape.dtw_preset.is_some()),
+            ("api_key_env", shape.api_key_env.is_some()),
+            ("api_key_cmd", shape.api_key_cmd.is_some()),
+            ("timeout_minutes", shape.timeout_minutes.is_some()),
+        ],
+        "for a command [asr]",
+    )?;
+    Ok(CommandAsrEntry {
+        command: command.to_string(),
+        vad_model: shape.vad_model.as_deref().map(PathBuf::from),
+        vad_command: shape.vad_command.clone(),
+    })
+}
+
+fn asr_server_entry(shape: &AsrShape, url: &str, model: &str) -> Result<ServerAsrEntry, String> {
+    reject_disallowed(
+        &[
+            ("threads", shape.threads.is_some()),
+            ("dtw_preset", shape.dtw_preset.is_some()),
+        ],
+        "for a server [asr]",
+    )?;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("url must start with http:// or https://".into());
+    }
+    let key = validate_key_source(
+        shape.api_key.as_ref(),
+        shape.api_key_env.as_deref(),
+        shape.api_key_cmd.as_deref(),
+    )?;
+    let timeout = validate_timeout_minutes(shape.timeout_minutes)?;
+    Ok(ServerAsrEntry {
+        url: url.trim_end_matches('/').to_string(),
+        model: model.to_string(),
+        key,
+        vad_model: shape.vad_model.as_deref().map(PathBuf::from),
+        vad_command: shape.vad_command.clone(),
+        timeout,
+    })
 }
 
 /// What `shape` runs, or why it cannot: keys that belong to the other kind are refused rather than
 /// ignored, as a misspelt key is, so no setting silently does nothing.
 fn entry_kind(shape: &EntryShape) -> Result<EntryKind, String> {
     if shape.api_key.is_some() {
-        return Err(
-            "api_key does not go in this file: name a variable with api_key_env, or a \
-                    command that prints the key with api_key_cmd"
-                .into(),
-        );
+        validate_key_source(shape.api_key.as_ref(), None, None)?;
     }
     match (&shape.url, &shape.command) {
         (Some(_), Some(_)) => Err("an entry has a url or a command, not both".into()),
@@ -321,32 +653,12 @@ fn server_entry(shape: &EntryShape, url: &str) -> Result<ServerEntry, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("url must start with http:// or https://".into());
     }
-    if shape.api_key_env.is_some() && shape.api_key_cmd.is_some() {
-        return Err("api_key_env and api_key_cmd both name a key: keep one".into());
-    }
-    for (key, value) in [
-        ("model", &shape.model),
-        ("api_key_env", &shape.api_key_env),
-        ("api_key_cmd", &shape.api_key_cmd),
-    ] {
-        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
-            return Err(format!("{key} is empty"));
-        }
-    }
-    // Each message about the key names its variable, so a key written in the variable's place
-    // would be shown. A name any shell can set has only these characters, and the refusal does not
-    // echo the value.
-    let var_name = |v: &str| {
-        v.starts_with(|c: char| !c.is_ascii_digit())
-            && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    if shape.api_key_env.as_deref().is_some_and(|v| !var_name(v)) {
-        return Err(
-            "api_key_env must name an environment variable (letters, digits and _), not \
-             hold the key"
-                .into(),
-        );
-    }
+    reject_empty("model", shape.model.as_deref())?;
+    let key = validate_key_source(
+        shape.api_key.as_ref(),
+        shape.api_key_env.as_deref(),
+        shape.api_key_cmd.as_deref(),
+    )?;
     let request = match &shape.request {
         Some(table) => match serde_json::to_value(table).map_err(|e| e.to_string())? {
             serde_json::Value::Object(map) => map,
@@ -360,11 +672,6 @@ fn server_entry(shape: &EntryShape, url: &str) -> Result<ServerEntry, String> {
             return Err(format!("request cannot set {key}: subcheck sends it"));
         }
     }
-    let key = match (&shape.api_key_env, &shape.api_key_cmd) {
-        (Some(env), _) => KeySource::Env(env.clone()),
-        (None, Some(cmd)) => KeySource::Command(cmd.clone()),
-        (None, None) => KeySource::None,
-    };
     let thinking = match shape.thinking {
         Some(ThinkingShape::Server) => Thinking::Server,
         Some(ThinkingShape::Off) | None => Thinking::Off,
@@ -719,6 +1026,303 @@ mod tests {
                     "/c/config.toml: [llm.{name}]: {name} is subcheck's own; name the entry something else"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn asr_absent_leaves_settings_asr_none() {
+        for text in [
+            "",
+            "# empty\n",
+            "default = \"claude\"\n[llm.m]\ncommand = \"x\"\n",
+        ] {
+            let s = at(text).unwrap();
+            assert_eq!(s.asr, None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn asr_whisper_reads_every_key_and_defaults_the_rest() {
+        let full = at(
+            "[asr]\nenabled = false\nmodel = \"/models/ggml-small.en-q5_1.bin\"\n\
+             vad_model = \"/models/ggml-silero-v6.2.0.bin\"\nthreads = 6\n\
+             dtw_preset = \"Small.EN\"\nlead_ms = 120\nmin_match_percent = 85\n\
+             ffmpeg = \"/opt/ffmpeg\"\n",
+        )
+        .unwrap();
+        let asr = full.asr.expect("full [asr]");
+        assert_eq!(
+            asr,
+            AsrSettings {
+                enabled: false,
+                backend: AsrBackend::Whisper(WhisperAsrEntry {
+                    model: PathBuf::from("/models/ggml-small.en-q5_1.bin"),
+                    vad_model: Some(PathBuf::from("/models/ggml-silero-v6.2.0.bin")),
+                    threads: Some(6),
+                    dtw_preset: Some("small.en".into()),
+                }),
+                lead_ms: Some(120),
+                min_match_percent: Some(85),
+                ffmpeg: Some(PathBuf::from("/opt/ffmpeg")),
+            }
+        );
+        assert_eq!(
+            asr.backend_label(),
+            "whisper:ggml-small.en-q5_1+ggml-silero-v6.2.0"
+        );
+        let expected_place = PlaceConfig {
+            lead_ms: 120,
+            min_match_percent: 85,
+            ..PlaceConfig::default()
+        };
+        assert_eq!(asr.place_config(), expected_place);
+
+        let minimal = at("[asr]\nmodel = \"/models/ggml-small.en-q5_1.bin\"\n")
+            .unwrap()
+            .asr
+            .expect("minimal [asr]");
+        assert_eq!(
+            minimal,
+            AsrSettings {
+                enabled: true,
+                backend: AsrBackend::Whisper(WhisperAsrEntry {
+                    model: PathBuf::from("/models/ggml-small.en-q5_1.bin"),
+                    vad_model: None,
+                    threads: None,
+                    dtw_preset: None,
+                }),
+                lead_ms: None,
+                min_match_percent: None,
+                ffmpeg: None,
+            }
+        );
+        assert_eq!(minimal.backend_label(), "whisper:ggml-small.en-q5_1");
+        assert_eq!(minimal.place_config(), crate::asr::PlaceConfig::default());
+
+        for preset in KNOWN_DTW_PRESETS {
+            assert!(
+                at(&format!(
+                    "[asr]\nmodel = \"/m.bin\"\ndtw_preset = \"{preset}\"\n"
+                ))
+                .is_ok(),
+                "{preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn asr_command_reads_every_key_and_defaults_the_rest() {
+        let with_vad_model =
+            at("[asr]\ncommand = \"my-whisper --json\"\nvad_model = \"/models/silero.bin\"\n")
+                .unwrap()
+                .asr
+                .unwrap();
+        assert_eq!(
+            with_vad_model,
+            AsrSettings {
+                enabled: true,
+                backend: AsrBackend::Command(CommandAsrEntry {
+                    command: "my-whisper --json".into(),
+                    vad_model: Some(PathBuf::from("/models/silero.bin")),
+                    vad_command: None,
+                }),
+                lead_ms: None,
+                min_match_percent: None,
+                ffmpeg: None,
+            }
+        );
+        assert_eq!(
+            with_vad_model.backend_label(),
+            "cmd:my-whisper --json+silero"
+        );
+
+        let with_vad_cmd = at(
+            "[asr]\nenabled = false\ncommand = \"my-whisper\"\nvad_command = \"my-vad\"\n\
+             lead_ms = 0\nmin_match_percent = 100\n",
+        )
+        .unwrap()
+        .asr
+        .unwrap();
+        assert_eq!(
+            with_vad_cmd,
+            AsrSettings {
+                enabled: false,
+                backend: AsrBackend::Command(CommandAsrEntry {
+                    command: "my-whisper".into(),
+                    vad_model: None,
+                    vad_command: Some("my-vad".into()),
+                }),
+                lead_ms: Some(0),
+                min_match_percent: Some(100),
+                ffmpeg: None,
+            }
+        );
+        assert_eq!(with_vad_cmd.backend_label(), "cmd:my-whisper+vad:my-vad");
+
+        let bare = at("[asr]\ncommand = \"my-whisper\"\n")
+            .unwrap()
+            .asr
+            .unwrap();
+        assert_eq!(bare.backend_label(), "cmd:my-whisper");
+    }
+
+    #[test]
+    fn asr_server_reads_every_key_and_defaults_the_rest() {
+        let full = at("[asr]\nurl = \"http://127.0.0.1:8000/v1/\"\n\
+             model = \"Systran/faster-whisper-small.en\"\n\
+             api_key_cmd = \"pass show asr\"\nvad_command = \"my-vad\"\n\
+             timeout_minutes = 15\n")
+        .unwrap()
+        .asr
+        .unwrap();
+        assert_eq!(
+            full,
+            AsrSettings {
+                enabled: true,
+                backend: AsrBackend::Server(ServerAsrEntry {
+                    url: "http://127.0.0.1:8000/v1".into(),
+                    model: "Systran/faster-whisper-small.en".into(),
+                    key: KeySource::Command("pass show asr".into()),
+                    vad_model: None,
+                    vad_command: Some("my-vad".into()),
+                    timeout: Some(Duration::from_mins(15)),
+                }),
+                lead_ms: None,
+                min_match_percent: None,
+                ffmpeg: None,
+            }
+        );
+        assert_eq!(
+            full.backend_label(),
+            "server:Systran/faster-whisper-small.en@http://127.0.0.1:8000/v1+vad:my-vad"
+        );
+
+        let with_env = at(
+            "[asr]\nurl = \"https://api.example.com/v1\"\nmodel = \"whisper-1\"\n\
+             api_key_env = \"ASR_KEY\"\nvad_model = \"/m/silero.bin\"\n",
+        )
+        .unwrap()
+        .asr
+        .unwrap();
+        assert_eq!(
+            with_env.backend,
+            AsrBackend::Server(ServerAsrEntry {
+                url: "https://api.example.com/v1".into(),
+                model: "whisper-1".into(),
+                key: KeySource::Env("ASR_KEY".into()),
+                vad_model: Some(PathBuf::from("/m/silero.bin")),
+                vad_command: None,
+                timeout: None,
+            })
+        );
+        assert_eq!(
+            with_env.backend_label(),
+            "server:whisper-1@https://api.example.com/v1+silero"
+        );
+
+        let bare = at("[asr]\nurl = \"http://127.0.0.1:8000/v1\"\nmodel = \"m\"\n")
+            .unwrap()
+            .asr
+            .unwrap();
+        assert_eq!(
+            bare.backend,
+            AsrBackend::Server(ServerAsrEntry {
+                url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                key: KeySource::None,
+                vad_model: None,
+                vad_command: None,
+                timeout: None,
+            })
+        );
+        assert_eq!(bare.backend_label(), "server:m@http://127.0.0.1:8000/v1");
+    }
+
+    #[test]
+    fn asr_refuses_invalid_combinations_keys_and_values() {
+        let p = "/c/config.toml: [asr]: ";
+        let refuse = |body: &str| {
+            let e = at(body).unwrap_err();
+            assert!(e.starts_with(p) && !e.contains('\n'), "{body:?} gave {e:?}");
+            e
+        };
+
+        // [asr] not a table
+        for text in ["asr = \"x\"\n", "[[asr]]\nmodel = \"/m.bin\"\n"] {
+            refuse(text);
+        }
+
+        // Unknown key
+        let e = refuse("[asr]\nmodel = \"/m.bin\"\nmode = \"fast\"\n");
+        assert!(e.contains("mode"), "{e}");
+
+        // Plaintext api_key must never echo the secret
+        for body in [
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\napi_key = \"sk-secret\"\n",
+            "[asr]\nmodel = \"/m.bin\"\napi_key = \"sk-secret\"\n",
+            "[asr]\ncommand = \"x\"\napi_key = \"sk-secret\"\n",
+        ] {
+            let e = refuse(body);
+            assert_eq!(
+                e,
+                format!(
+                    "{p}api_key does not go in this file: name a variable with api_key_env, \
+                     or a command that prints the key with api_key_cmd"
+                )
+            );
+            assert!(!e.contains("sk-secret"), "{e}");
+        }
+
+        // Invalid api_key_env must never echo the value
+        for bad in ["sk-123", "1KEY"] {
+            let e = refuse(&format!(
+                "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\napi_key_env = \"{bad}\"\n"
+            ));
+            assert!(!e.contains(bad), "{e}");
+        }
+
+        // Invalid backend combinations & required/forbidden keys
+        for body in [
+            "[asr]\n",
+            "[asr]\nenabled = true\n",
+            "[asr]\nurl = \"http://h/v1\"\ncommand = \"x\"\n",
+            "[asr]\ncommand = \"x\"\nmodel = \"/m.bin\"\n",
+            "[asr]\nurl = \"http://h/v1\"\n",
+            "[asr]\nurl = \"ftp://h/v1\"\nmodel = \"m\"\n",
+            "[asr]\nmodel = \"/m.bin\"\nvad_model = \"/v.bin\"\nvad_command = \"v\"\n",
+            "[asr]\nmodel = \"/m.bin\"\nvad_command = \"v\"\n",
+            "[asr]\ncommand = \"x\"\nvad_model = \"/v.bin\"\nvad_command = \"v\"\n",
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\napi_key_env = \"K\"\napi_key_cmd = \"x\"\n",
+            // Server-only keys on whisper/command
+            "[asr]\nmodel = \"/m.bin\"\napi_key_env = \"K\"\n",
+            "[asr]\nmodel = \"/m.bin\"\napi_key_cmd = \"x\"\n",
+            "[asr]\nmodel = \"/m.bin\"\ntimeout_minutes = 5\n",
+            "[asr]\ncommand = \"x\"\napi_key_env = \"K\"\n",
+            "[asr]\ncommand = \"x\"\napi_key_cmd = \"x\"\n",
+            "[asr]\ncommand = \"x\"\ntimeout_minutes = 5\n",
+            // Whisper-only keys on server/command
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\ndtw_preset = \"small.en\"\n",
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\nthreads = 4\n",
+            "[asr]\ncommand = \"x\"\ndtw_preset = \"small.en\"\n",
+            "[asr]\ncommand = \"x\"\nthreads = 4\n",
+            // Out-of-range / invalid values
+            "[asr]\nmodel = \"/m.bin\"\nthreads = 0\n",
+            "[asr]\nmodel = \"/m.bin\"\ndtw_preset = \"bogus\"\n",
+            "[asr]\nmodel = \"/m.bin\"\nlead_ms = -1\n",
+            "[asr]\nmodel = \"/m.bin\"\nlead_ms = 501\n",
+            "[asr]\nmodel = \"/m.bin\"\nmin_match_percent = 0\n",
+            "[asr]\nmodel = \"/m.bin\"\nmin_match_percent = 101\n",
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\ntimeout_minutes = 0\n",
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\ntimeout_minutes = 1441\n",
+            // Empty strings
+            "[asr]\nmodel = \"\"\n",
+            "[asr]\nmodel = \"   \"\n",
+            "[asr]\nmodel = \"/m.bin\"\nvad_model = \"\"\n",
+            "[asr]\ncommand = \"\"\n",
+            "[asr]\ncommand = \"x\"\nvad_command = \" \"\n",
+            "[asr]\nmodel = \"/m.bin\"\nffmpeg = \"\"\n",
+        ] {
+            refuse(body);
         }
     }
 }

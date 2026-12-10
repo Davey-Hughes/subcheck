@@ -59,6 +59,11 @@ jobs:
     runs-on: docker
     container:
       image: rust:1.99.1-bookworm
+    # Bookworm's GCC 12 segfaults (ICE in RTL cprop) compiling whisper.cpp's ggml-cpu/repack.cpp
+    # with -march=native; clang compiles it cleanly using libstdc++ headers from g++.
+    env:
+      CC: clang
+      CXX: clang++
     steps:
       - name: Checkout
         env:
@@ -117,15 +122,17 @@ jobs:
           echo "deb [signed-by=$key] https://mkvtoolnix.download/$ID/ $VERSION_CODENAME main" >/etc/apt/sources.list.d/mkvtoolnix.list
           apt-get update && apt-get install -y --no-install-recommends 'mkvtoolnix=103.0-*'
 
-      # bookworm's own (5.1): the newer ffmpeg checked gives `audio` the same
-      # output on the fixtures.
-      - name: Install ffmpeg
-        run: apt-get install -y --no-install-recommends ffmpeg
+      # bookworm's own ffmpeg (5.1): the newer ffmpeg checked gives `audio` the
+      # same output on the fixtures. cmake, clang, libclang-dev and g++ (for
+      # libstdc++ headers) build vendored whisper.cpp and its bindings for whisper-rs.
+      - name: Install ffmpeg and whisper-rs build deps
+        run: apt-get install -y --no-install-recommends ffmpeg cmake clang libclang-dev g++
 
       # So the log says which Rust this was (see the header).
       - run: rustc --version
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo check -p subcheck -p subcheck-ffi --no-default-features
 
       # The test step: `cargo llvm-cov` runs `cargo test` with the build
       # instrumented, and fails the job when the share of lines the tests reach

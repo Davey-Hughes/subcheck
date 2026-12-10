@@ -37,6 +37,10 @@ Proofread the text subtitles embedded in MKV files with an LLM, then review the 
 - `subcheck audio` reports whether audio tracks holding the same sound in different formats (a
   TrueHD and its AC-3, a FLAC and an AAC of it) line up, with the `mkvmerge --sync` that fixes a
   steady lag. Needs ffmpeg; nothing recorded.
+- `subcheck retime` previews ASR per-line retiming on dub-transcript SRT tracks against
+  matching-language audio using Whisper DTW word timestamps and Silero VAD
+  ([ASR retiming](#asr-retiming)). Needs `[asr]` in the [settings file](#llm-settings) and ffmpeg;
+  nothing recorded.
 
 ## Install
 
@@ -50,14 +54,22 @@ The link follows the build, so a later `cargo build --release` updates the comma
 To install a copy instead, `cargo install --locked --path cli` builds it into cargo's bin directory
 (`~/.cargo/bin` by default); run it again after each update.
 
-Building needs a C compiler (SQLite is compiled in). At run time:
+Building needs a C compiler (SQLite is compiled in). Default builds also compile vendored
+`whisper.cpp`, which needs a C++ compiler, `cmake`, and `libclang` / `clang`. To build pure Rust
+without built-in Whisper (where external `command` and HTTP `url` ASR providers still work):
+
+```sh
+cargo build --release --no-default-features
+```
+
+At run time:
 
 | Needs | For |
 |---|---|
 | `claude` or `codex`, Ollama's server with the model pulled (for `ollama:<model>`), or a server or command of your own (`--llm-cmd`, or an entry in the [settings file](#llm-settings)) | `scan` |
 | `mpv` | `o` in review |
 | mkvtoolnix | `apply` |
-| ffmpeg | `audio` |
+| ffmpeg | `audio`, `retime` (ASR) |
 
 On an Apple Silicon Mac, [the macOS app](#the-macos-app) is the window with the CLI inside it,
 ready to download.
@@ -456,7 +468,7 @@ what passing them on asks for:
 
 The app does not carry the programs subcheck runs, which it finds on `PATH` ([Install](#install)):
 mkvtoolnix for `apply` and the terminal's `A`, the `mpv` program for the terminal's `o` (the window
-plays video with the libmpv inside the app), ffmpeg for `audio`, and the LLM's command or server for
+plays video with the libmpv inside the app), ffmpeg for `audio` and `retime`, and the LLM's command or server for
 `scan` and the terminal's `c`.
 
 An app the Finder, the Dock or `open` starts gets the environment macOS gives apps, which has none
@@ -1189,6 +1201,110 @@ they are the same, so they need the same 0.5.
 
 `-v` prints every pair's lag and score in every window. The exit status is 1 only when a file or
 a window cannot be read; `--ffmpeg` names the program.
+
+## ASR retiming
+
+`subcheck retime <files or directories>` previews per-line ASR retiming on dub-transcript SRT
+(`S_TEXT/UTF8`) tracks without changing files or writing to the database. It decodes the matching
+language audio track to 16 kHz mono via ffmpeg, aligns subtitle words to ASR word timestamps, snaps
+dialogue starts to VAD speech onsets, and prints per-track placement statistics. Non-SRT tracks
+(ASS, SSA, image tracks) are skipped with a note; `--lang` narrows which subtitle languages are
+inspected, `--ffmpeg` overrides `[asr].ffmpeg`, and `-v` lists each flagged cue with old and new
+times and its reason.
+
+- **Qualification:** Tracks need at least 80% word match (configurable via `min_match_percent`) and
+  at least 20 matched words against same-language audio (skipping commentary and audio-description
+  tracks, preferring default), so translations against foreign-language audio are skipped cleanly.
+- **Track pairing:** Same-language SRT tracks sharing at least 90% of cues at matching times (an
+  SDH superset and its plain subset, say) are grouped together; placement runs once on the superset
+  and derives subset times from it, while each distinct audio stream is decoded and transcribed at
+  most once per file.
+- **Off by default:** Zero Python, no downloads at run time, and completely inactive when `[asr]`
+  is absent from `config.toml` (`subcheck` behaves identically to before; `subcheck retime` errors
+  naming `config.toml`).
+
+### Models
+
+For local `whisper-rs` and Silero VAD, download the GGML models into `~/.local/share/subcheck/models/`
+(or any local path):
+
+```sh
+mkdir -p ~/.local/share/subcheck/models
+curl -fsSL -o ~/.local/share/subcheck/models/ggml-small.en-q5_1.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin
+curl -fsSL -o ~/.local/share/subcheck/models/ggml-silero-v6.2.0.bin \
+  https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin
+```
+
+### `[asr]` configuration
+
+Configure one of three backends under `[asr]` in `config.toml` ([LLM settings](#llm-settings)):
+
+1. **Local `whisper-rs`:**
+
+   ```toml
+   [asr]
+   enabled = true
+   model = "/home/<you>/.local/share/subcheck/models/ggml-small.en-q5_1.bin"
+   vad_model = "/home/<you>/.local/share/subcheck/models/ggml-silero-v6.2.0.bin"
+   threads = 8              # optional; default min(8, cores)
+   dtw_preset = "small.en"  # optional; inferred from model filename when omitted
+   ```
+
+   Known `dtw_preset` values are `tiny.en`, `tiny`, `base.en`, `base`, `small.en`, `small`,
+   `medium.en`, `medium`, `large-v1`, `large-v2`, `large-v3`, `large-v3-turbo`, and `top-most`.
+
+2. **External `command`:**
+
+   ```toml
+   [asr]
+   command = "my-asr-wrapper"
+   # vad_command = "my-vad-wrapper"                  # optional if command omits "speech"
+   # vad_model = "/path/to/ggml-silero-v6.2.0.bin"   # optional when built with `asr`
+   ```
+
+   `subcheck` writes a temporary 16 kHz mono PCM WAV file and executes
+   `sh -c <command> subcheck-asr <wav_path> <lang>` with `SUBCHECK_ASR_AUDIO` and `SUBCHECK_ASR_LANG`
+   set in the environment. Shell snippets can use `$1` / `$2` or `$SUBCHECK_ASR_AUDIO` /
+   `$SUBCHECK_ASR_LANG`, while a bare wrapper binary name reads `$SUBCHECK_ASR_AUDIO` /
+   `$SUBCHECK_ASR_LANG` (or forward `"$1" "$2"` in `command`). Print one JSON object to stdout:
+
+   ```json
+   {"words": [[start_ms, end_ms, word, prob?], ...], "speech": [[start_ms, end_ms], ...]}
+   ```
+
+   `prob` defaults to `1.0` when omitted; `"speech"` is optional (falling back to `vad_command`,
+   `vad_model`, or word-only placement). When configured, `vad_command` runs as
+   `sh -c <vad_command> subcheck-asr-vad <wav_path>` (with `SUBCHECK_ASR_AUDIO` set) and prints
+   `[[start_ms, end_ms], ...]` or `{"speech": [[start_ms, end_ms], ...]}`.
+
+3. **OpenAI-compatible HTTP `url`:**
+
+   ```toml
+   [asr]
+   url = "http://127.0.0.1:8000/v1"
+   model = "Systran/faster-whisper-small.en"
+   api_key_env = "ASR_API_KEY"   # or api_key_cmd; plaintext api_key is refused
+   # vad_model = "/home/<you>/.local/share/subcheck/models/ggml-silero-v6.2.0.bin"
+   # vad_command = "my-vad-wrapper"
+   # timeout_minutes = 10
+   ```
+
+   Uploads the 16 kHz WAV via `POST <url>/audio/transcriptions` (`multipart/form-data`,
+   `response_format=verbose_json`, `timestamp_granularities[]=word`), reading `words` or
+   `segments[].words` and combining with optional `vad_model` or `vad_command`.
+
+Optional tuning keys under `[asr]`:
+
+```toml
+lead_ms = 150           # 0..=500 ms lead before speech onset
+min_match_percent = 80  # 1..=100% word-match threshold
+ffmpeg = "ffmpeg"       # overridden by --ffmpeg
+```
+
+Building with `cargo build --release --no-default-features` omits `whisper-rs` (so local `model` and
+`vad_model` report a clear error pointing to `--features asr`), while `command` and `url` backends
+(with or without `vad_command`) work normally.
 
 ## Apply
 

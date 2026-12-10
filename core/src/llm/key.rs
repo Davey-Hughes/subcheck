@@ -54,7 +54,7 @@ impl Kept {
 
 /// An API key. Its `Debug` hides it, so a derived `Debug` on anything holding one cannot leak it.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Key(String);
+pub(crate) struct Key(String);
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,12 +64,12 @@ impl fmt::Debug for Key {
 
 impl Key {
     /// The `Authorization` header's value.
-    pub(super) fn bearer(&self) -> String {
+    pub(crate) fn bearer(&self) -> String {
         format!("Bearer {}", self.0)
     }
 
     /// `text` with the key replaced, for text a server sent back that may echo it.
-    pub(super) fn hide(&self, text: &str) -> String {
+    pub(crate) fn hide(&self, text: &str) -> String {
         text.replace(&self.0, "<key>")
     }
 }
@@ -84,7 +84,7 @@ impl Key {
 /// whether it printed a key or failed; neither is called when no command runs. It is called with
 /// the kept keys' lock held, so it must not call back into this module: it would wait on that lock
 /// forever.
-pub(super) fn fetch(source: &KeySource, running: &dyn Fn(bool)) -> Result<Option<Key>, String> {
+pub(crate) fn fetch(source: &KeySource, running: &dyn Fn(bool)) -> Result<Option<Key>, String> {
     match source {
         KeySource::None => Ok(None),
         KeySource::Env(var) => from_env(var, std::env::var_os(var)).map(Some),
@@ -105,7 +105,7 @@ pub(super) fn fetch(source: &KeySource, running: &dyn Fn(bool)) -> Result<Option
 
 /// Marks a command's kept key as one that has worked, while it is still `sent`, the one a server
 /// answered a chat for; a key fetched since has yet to be tried.
-pub(super) fn worked(source: &KeySource, sent: &Key) {
+pub(crate) fn worked(source: &KeySource, sent: &Key) {
     if let KeySource::Command(cmd) = source {
         let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = kept.get_mut(cmd).filter(|k| k.key == *sent) {
@@ -122,7 +122,7 @@ pub(super) fn worked(source: &KeySource, sent: &Key) {
 ///
 /// `running` is called as for [`fetch`], and only when the command runs, with the kept keys' lock
 /// held: it must not call back into this module, or it would wait on that lock forever.
-pub(super) fn refetch(
+pub(crate) fn refetch(
     source: &KeySource,
     refused: &Key,
     running: &dyn Fn(bool),
@@ -157,7 +157,7 @@ pub(super) fn refetch(
 /// The key stays kept, marked for that run: a 403 can be about one request, and dropping the key
 /// would lose whether it has worked, which an answer after the 403 can yet show ([`worked`]) and
 /// which [`refetch`] needs to run the command when a 401 refuses the key later in the same scan.
-pub(super) fn forbidden(source: &KeySource, sent: &Key) {
+pub(crate) fn forbidden(source: &KeySource, sent: &Key) {
     if let KeySource::Command(cmd) = source {
         let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = kept.get_mut(cmd).filter(|k| k.key == *sent) {

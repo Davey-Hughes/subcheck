@@ -59,6 +59,7 @@ export SUBCHECK_NEED_MKVMERGE=1 SUBCHECK_NEED_FFMPEG=1
 run rustc --version
 run cargo fmt --all --check
 run cargo clippy --all-targets -- -D warnings
+run cargo check -p subcheck -p subcheck-ffi --no-default-features
 # The tests, under coverage, against the floor. nextest when present, cargo test (CI's runner)
 # otherwise: either runs the same instrumented test binaries, so the floor means the same under
 # both. Doctests are run apart, uninstrumented: neither cargo llvm-cov nor nextest runs them.

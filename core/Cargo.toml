@@ -11,6 +11,10 @@ license.workspace = true
 # what the library exports: its integration tests, and the other members'. Dev-dependencies turn
 # it on (theirs, and for this package's own tests the one on itself below); no normal one does.
 test-support = []
+# Local whisper.cpp transcription and Silero VAD (`asr::whisper`), built from vendored C/C++ via
+# cmake and bindgen; `cli` and `ffi` enable it by default and build cleanly without it via
+# `--no-default-features`.
+asr = ["dep:whisper-rs"]
 
 [dependencies]
 libc.workspace = true
@@ -27,6 +31,7 @@ rustix.workspace = true
 rusqlite.workspace = true
 ureq.workspace = true
 tempfile.workspace = true
+whisper-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 subcheck-core = { path = ".", features = ["test-support"] }
