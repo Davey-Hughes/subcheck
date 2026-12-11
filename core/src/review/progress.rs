@@ -1064,6 +1064,17 @@ impl Progress {
         self.apply_preparing.is_some() || self.apply.as_ref().is_some_and(|a| a.ended.is_none())
     }
 
+    /// Whether a mutating apply (`ApplyKind::Apply`) is preparing or running.
+    pub fn mutating_apply(&self) -> bool {
+        self.apply_preparing
+            .as_ref()
+            .is_some_and(|p| p.kind == ApplyKind::Apply)
+            || self
+                .apply
+                .as_ref()
+                .is_some_and(|a| a.ended.is_none() && a.kind == ApplyKind::Apply)
+    }
+
     /// Whether a job runs, a scan or apply: the loop ticks, `Quit` asks, and quitting stops it.
     pub fn busy(&self) -> bool {
         self.running() || self.applying()

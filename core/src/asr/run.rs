@@ -716,8 +716,8 @@ fn render_track(
                     };
                     let _ = writeln!(
                         out,
-                        "{indent}cue {}  {}–{} → {}–{} ({:+} ms) [{reason}]: {}",
-                        cue.index,
+                        "{indent}cue #{}  {}–{} → {}–{} ({:+} ms) [{reason}]: {}",
+                        cue.index + 1,
                         text::timestamp_ms(cue.old_start_ms),
                         text::timestamp_ms(cue.old_end_ms),
                         text::timestamp_ms(cue.new_start_ms),
@@ -1499,7 +1499,9 @@ mod tests {
         assert!(!concise.contains("Wait for me!"), "{concise}");
 
         let verbose = render("episode.mkv", &report, true);
-        assert!(verbose.contains("cue 5"), "{verbose}");
+        assert!(verbose.contains("cue #6"), "{verbose}");
+        assert!(verbose.contains("cue #7"), "{verbose}");
+        assert!(!verbose.contains("cue 5"), "{verbose}");
         assert!(
             verbose.contains("0:00:12.000–0:00:13.500 → 0:00:12.400–0:00:13.900"),
             "{verbose}"

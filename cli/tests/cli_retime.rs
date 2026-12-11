@@ -31,10 +31,26 @@ fn retime_errors_clearly_when_asr_not_configured() {
     assert!(stderr.contains("[asr]"), "{stderr}");
 }
 
-fn build_retime_fixture(dir: &Path, cues: &[(i64, i64, &str)]) -> (PathBuf, String) {
-    let mut srt_body = String::new();
+fn asr_json_for_cues(cues: &[(i64, i64, &str)]) -> String {
     let mut words_json = Vec::new();
     let mut speech_json = Vec::new();
+    for &(s, _, text) in cues {
+        let onset = s + 400 + 150;
+        speech_json.push(format!("[{onset}, {}]", onset + 1_000));
+        for (wi, w) in text.split_whitespace().enumerate() {
+            let ws = onset + i64::try_from(wi).unwrap() * 220;
+            words_json.push(format!("[{ws}, {}, \"{w}\", 0.95]", ws + 190));
+        }
+    }
+    format!(
+        "{{\"words\": [{}], \"speech\": [{}]}}",
+        words_json.join(", "),
+        speech_json.join(", ")
+    )
+}
+
+fn build_retime_fixture(dir: &Path, cues: &[(i64, i64, &str)]) -> (PathBuf, String) {
+    let mut srt_body = String::new();
 
     let fmt_srt = |ms: i64| -> String {
         format!(
@@ -55,12 +71,6 @@ fn build_retime_fixture(dir: &Path, cues: &[(i64, i64, &str)]) -> (PathBuf, Stri
             fmt_srt(e),
             text
         );
-        let onset = s + 400 + 150;
-        speech_json.push(format!("[{onset}, {}]", onset + 1_000));
-        for (wi, w) in text.split_whitespace().enumerate() {
-            let ws = onset + i64::try_from(wi).unwrap() * 220;
-            words_json.push(format!("[{ws}, {}, \"{w}\", 0.95]", ws + 190));
-        }
     }
 
     let srt_path = dir.join("subs.srt");
@@ -106,12 +116,7 @@ fn build_retime_fixture(dir: &Path, cues: &[(i64, i64, &str)]) -> (PathBuf, Stri
         .unwrap();
     assert!(mkvmerge_status.success(), "muxing test MKV failed");
 
-    let json_payload = format!(
-        "{{\"words\": [{}], \"speech\": [{}]}}",
-        words_json.join(", "),
-        speech_json.join(", ")
-    );
-    (mkv_path, json_payload)
+    (mkv_path, asr_json_for_cues(cues))
 }
 
 #[test]
@@ -216,6 +221,56 @@ printf '%s\n' '{json_payload}'
         "{}",
         String::from_utf8_lossy(&mixed.stdout)
     );
+}
+
+#[test]
+fn retime_verbose_numbers_flagged_cues_one_based() {
+    if !have_mkvmerge() || !have_ffmpeg() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let matched_cues = [
+        (1_000_i64, 2_500_i64, "alpha bravo charlie delta"),
+        (4_000, 5_500, "echo foxtrot golf hotel"),
+        (7_000, 8_500, "india juliet kilo lima"),
+        (10_000, 11_500, "mike november oscar papa"),
+        (13_000, 14_500, "quebec romeo sierra tango"),
+        (16_000, 17_500, "uniform victor whiskey xray"),
+    ];
+    let json_payload = asr_json_for_cues(&matched_cues);
+
+    let mut flagged_cues = matched_cues.to_vec();
+    flagged_cues.insert(0, (200, 900, "phantom"));
+    let (flagged_mkv, _) = build_retime_fixture(dir.path(), &flagged_cues);
+
+    let asr_script = script(
+        dir.path(),
+        "fake-asr-flagged.sh",
+        &format!("printf '%s\\n' '{json_payload}'\n"),
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[asr]\ncommand = \"'{}' \\\"$@\\\"\"\n",
+            asr_script.display()
+        ),
+    )
+    .unwrap();
+
+    let out = subcheck(&cfg, &["retime", "-v", flagged_mkv.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("cue #1  "),
+        "expected 1-based cue #1 in verbose output:\n{stdout}"
+    );
+    assert!(!stdout.contains("cue 0 "), "{stdout}");
 }
 
 #[test]

@@ -900,8 +900,8 @@ Control {
                                         onClicked: panel.bridge.playRetimeCue(cueRow.cueIndex)
                                     }
 
-                                    // Wrap the checkbox so HoverHandler still shows the conflict or
-                                    // locked explanation while the checkbox itself is disabled.
+                                    // Wrap the checkbox so HoverHandler still shows the conflict,
+                                    // mutating-apply, or locked explanation while disabled.
                                     Item {
                                         implicitWidth: skipCheck.implicitWidth
                                         implicitHeight: skipCheck.implicitHeight
@@ -914,6 +914,7 @@ Control {
                                             focusPolicy: Qt.NoFocus
                                             checked: cueRow.cueSkipped
                                             enabled: !panel.detail.retimeLocked
+                                                     && !panel.bridge.jobMutatingApply
                                                      && cueRow.cueSkipConflict === ""
                                             // Re-bind after Qt's built-in toggle so local checked
                                             // state stays synchronized with core's authoritative
@@ -936,7 +937,9 @@ Control {
                                             text: panel.detail.retimeLocked
                                                   ? qsTr("Already applied; restore .orig or "
                                                          + "recheck to change skips")
-                                                  : cueRow.cueSkipConflict
+                                                  : panel.bridge.jobMutatingApply
+                                                    ? qsTr("Fixes are still being applied")
+                                                    : cueRow.cueSkipConflict
                                             visible: skipHover.hovered && text !== ""
                                             delay: 400
 

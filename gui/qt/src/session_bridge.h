@@ -144,6 +144,7 @@ class SessionBridge : public QObject {
     Q_PROPERTY(bool canStartScan READ canStartScan NOTIFY summaryChanged)
     Q_PROPERTY(bool jobRunning READ jobRunning NOTIFY summaryChanged)
     Q_PROPERTY(bool jobApplying READ jobApplying NOTIFY summaryChanged)
+    Q_PROPERTY(bool jobMutatingApply READ jobMutatingApply NOTIFY summaryChanged)
     Q_PROPERTY(bool jobPreparing READ jobPreparing NOTIFY summaryChanged)
     Q_PROPERTY(bool jobCancelling READ jobCancelling NOTIFY summaryChanged)
     Q_PROPERTY(bool jobProgressIndeterminate READ jobProgressIndeterminate NOTIFY summaryChanged)
@@ -237,6 +238,7 @@ public:
     bool hasReview() const;
     bool canStartScan() const;
     bool jobApplying() const;
+    bool jobMutatingApply() const;
     bool jobPreparing() const;
     bool jobCancelling() const;
     bool jobProgressIndeterminate() const;

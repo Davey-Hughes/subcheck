@@ -3789,11 +3789,17 @@ private slots:
         QVERIFY(s.bridge.toolbarSubtitle().startsWith("Check cancelled"));
 
         // Single-episode apply (queued: 1, done: 0) -> indeterminate.
+        QVERIFY(!s.bridge.jobMutatingApply());
         next.busy = true;
+        next.job = Job(Job::kPreparingApply{ApplyKind::kApply, false});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobApplying());
+        QVERIFY(s.bridge.jobMutatingApply());
         next.job = Job(Job::kApplying{ApplyKind::kApply, 0, 1,
                                       ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
                                       ApplySummary{}, false});
         QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobMutatingApply());
         QVERIFY(s.bridge.jobProgressIndeterminate());
         QCOMPARE(s.bridge.jobProgressValue(), 0.0);
         QVERIFY(!s.bridge.jobCancelling());
@@ -3812,6 +3818,7 @@ private slots:
                                       ApplyAt(ApplyAt::kOn{"E03", ApplyStage::kPlan}),
                                       ApplySummary{}, true});
         QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobMutatingApply());
         QVERIFY(s.bridge.jobCancelling());
         QVERIFY(!s.bridge.canRecheck());
         QVERIFY(!s.bridge.rowMenuCanRecheck());
@@ -4149,6 +4156,7 @@ private slots:
         QVERIFY(s.bridge.jobRunning());
         QVERIFY(s.bridge.jobPreparing());
         QVERIFY(s.bridge.jobApplying());
+        QVERIFY(!s.bridge.jobMutatingApply());
         QVERIFY(!s.bridge.jobCancelling());
         QVERIFY(s.bridge.jobProgressIndeterminate());
         QCOMPARE(s.bridge.jobProgressValue(), 0.0);
@@ -4202,6 +4210,7 @@ private slots:
         next.job = Job(Job::kApplying{ApplyKind::kCheck, 0, 1, ApplyAt(ApplyAt::kStarting{}),
                                       ApplySummary{}, false});
         QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobMutatingApply());
         QCOMPARE(s.bridge.applyCommands(), QStringList{});
         QCOMPARE(s.bridge.applyCheckHint(), "");
 

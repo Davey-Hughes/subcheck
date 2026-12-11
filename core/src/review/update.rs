@@ -1317,15 +1317,16 @@ fn undo(m: &mut Review, now: Timestamp) -> Vec<Effect> {
         m.status = Some(Status::Refused(Refusal::NothingToUndo));
         return Vec::new();
     };
-    let changes_applied_retime_skip = step.before.iter().any(|(id, before)| {
-        if !m.run.applied.contains(id)
-            || !m
-                .run
-                .findings
-                .iter()
-                .any(|f| f.id == *id && f.retime.is_some())
+    let mut changes_applied_retime_skip = false;
+    let mut changes_retime_skip = false;
+    for (id, before) in &step.before {
+        if !m
+            .run
+            .findings
+            .iter()
+            .any(|f| f.id == *id && f.retime.is_some())
         {
-            return false;
+            continue;
         }
         let current = m
             .run
@@ -1335,10 +1336,19 @@ fn undo(m: &mut Review, now: Timestamp) -> Vec<Effect> {
         let restored = before
             .as_ref()
             .map_or(&[][..], |d| d.retime_skipped.as_slice());
-        current != restored
-    });
+        if current != restored {
+            changes_retime_skip = true;
+            if m.run.applied.contains(id) {
+                changes_applied_retime_skip = true;
+            }
+        }
+    }
     if changes_applied_retime_skip {
         m.status = Some(Status::Refused(Refusal::RetimeApplied));
+        return Vec::new();
+    }
+    if changes_retime_skip && m.progress.mutating_apply() {
+        m.status = Some(Status::Refused(Refusal::ApplyRunning));
         return Vec::new();
     }
     let decisions = step
@@ -1955,7 +1965,7 @@ fn open_moment(m: &mut Review, moment: Moment, at_ms: i64, existing_only: bool) 
 }
 
 /// `ToggleRetimeSkip`: toggle `cue_index` in the focused ASR retime finding's `retime_skipped`,
-/// refusing locked (applied), out-of-range, or order-conflicting toggles.
+/// refusing locked (applied), mutating-apply, out-of-range, or order-conflicting toggles.
 fn toggle_retime_skip(m: &mut Review, cue_index: usize, now: Timestamp) -> Vec<Effect> {
     let Some(i) = m.focus() else {
         return Vec::new();
@@ -1967,6 +1977,10 @@ fn toggle_retime_skip(m: &mut Review, cue_index: usize, now: Timestamp) -> Vec<E
     };
     if m.run.applied.contains(&f.id) {
         m.status = Some(Status::Refused(Refusal::RetimeApplied));
+        return Vec::new();
+    }
+    if m.progress.mutating_apply() {
+        m.status = Some(Status::Refused(Refusal::ApplyRunning));
         return Vec::new();
     }
     if cue_index >= retime.cues.len() {
@@ -11091,6 +11105,115 @@ mod tests {
         let undo_typo = act(&mut m, Action::Undo);
         written(&mut m, undo_typo);
         assert_eq!(m.run.decisions[&2].state, State::Pending);
+    }
+
+    #[test]
+    fn toggle_retime_skip_refuses_during_mutating_apply_but_allows_non_mutating_and_ended() {
+        // Preparing a mutating apply refuses ToggleRetimeSkip with ApplyRunning.
+        let mut m = retime_review_fixture();
+        m.progress.start_preparing_apply(apply::ApplyKind::Apply);
+        assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 }), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ApplyRunning)));
+
+        // Actively running a mutating apply refuses ToggleRetimeSkip with ApplyRunning.
+        m.progress
+            .start_apply(apply::ApplyKind::Apply, "subcheck apply r".into(), None);
+        assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 }), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ApplyRunning)));
+
+        // Already-applied findings keep the permanent RetimeApplied refusal even while apply runs.
+        m.run.applied.insert(1);
+        assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 }), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::RetimeApplied)));
+        m.run.applied.remove(&1);
+
+        // Once the mutating apply ends without marking the finding applied, toggling works again.
+        m.progress
+            .apply_ended(JobEnd::Cancelled(apply::Summary::default()));
+        let effects = act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 });
+        assert_eq!(effects.len(), 1);
+        assert!(matches!(
+            effects[0],
+            Effect::Task(Task::Write {
+                purpose: WriteFor::RetimeSkip {
+                    cue_index: 1,
+                    skipped: true,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        // Non-mutating apply modes (DryRun, TracksOnly, Check) still allow ToggleRetimeSkip.
+        for kind in [
+            apply::ApplyKind::DryRun,
+            apply::ApplyKind::TracksOnly,
+            apply::ApplyKind::Check,
+        ] {
+            let mut other = retime_review_fixture();
+            other.progress.start_preparing_apply(kind);
+            let prep_effects = act(&mut other, Action::ToggleRetimeSkip { cue_index: 1 });
+            assert_eq!(prep_effects.len(), 1, "preparing {kind:?} should allow");
+            other
+                .progress
+                .start_apply(kind, "subcheck apply r".into(), None);
+            let run_effects = act(&mut other, Action::ToggleRetimeSkip { cue_index: 1 });
+            assert_eq!(run_effects.len(), 1, "running {kind:?} should allow");
+        }
+    }
+
+    #[test]
+    fn undo_refuses_retime_skip_change_during_mutating_apply_but_allows_non_skip_or_dry_run() {
+        let mut m = retime_review_fixture();
+
+        // Toggle skip on cue 1, then accept finding 1.
+        let skip_effects = act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 });
+        written(&mut m, skip_effects);
+        let accept_effects = act(&mut m, Action::Accept);
+        written(&mut m, accept_effects);
+        assert_eq!(m.run.decisions[&1].state, State::Accepted);
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Start a mutating apply.
+        m.progress
+            .start_apply(apply::ApplyKind::Apply, "subcheck apply r".into(), None);
+
+        // Undoing Accept does not mutate retime_skipped, so it is allowed.
+        let undo_accept = act(&mut m, Action::Undo);
+        written(&mut m, undo_accept);
+        assert_eq!(m.run.decisions[&1].state, State::Pending);
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Undoing the RetimeSkip step while mutating apply runs is refused with ApplyRunning.
+        assert_eq!(act(&mut m, Action::Undo), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ApplyRunning)));
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Already-applied findings keep RetimeApplied precedence over ApplyRunning on undo too.
+        m.run.applied.insert(1);
+        assert_eq!(act(&mut m, Action::Undo), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::RetimeApplied)));
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+        m.run.applied.remove(&1);
+
+        // Preparing a mutating apply also refuses the retime-skip undo.
+        m.progress
+            .apply_ended(JobEnd::Cancelled(apply::Summary::default()));
+        m.progress.start_preparing_apply(apply::ApplyKind::Apply);
+        assert_eq!(act(&mut m, Action::Undo), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ApplyRunning)));
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Under DryRun, undoing the RetimeSkip step succeeds.
+        m.progress.finish_preparing_apply();
+        m.progress.start_apply(
+            apply::ApplyKind::DryRun,
+            "subcheck apply r --dry-run".into(),
+            None,
+        );
+        let undo_skip = act(&mut m, Action::Undo);
+        written(&mut m, undo_skip);
+        assert_eq!(m.run.decisions[&1].retime_skipped, Vec::<usize>::new());
     }
 
     #[test]

@@ -18503,15 +18503,18 @@ Window {
 
     // Retime detail panel renders summary and flagged cues, dispatches PlayRetimeCue and
     // ToggleRetimeSkip while keeping Skip bound to core's authoritative skipped state, disables
-    // conflicting cues, and disables all skip checkboxes once applied (locked).
+    // conflicting cues, disables skip checkboxes during a mutating apply (but not DryRun), and
+    // disables all skip checkboxes once applied (locked).
     void retimeDetailsPanelPlaysAndSkipsFlaggedCuesAndDisablesConflictsOrApplied() {
         Shown w({media()});
+        StandIn standIn(w);
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
         w.window->resize(1400, 1000);
         QTRY_VERIFY(w.window->height() >= 950);
 
-        w.bridge.holding = true;
+        standIn.holdQuiet();
+        const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
         QQuickItem *panel = w.item("details");
         QVERIFY(panel);
         DetailView *detail = w.bridge.detail();
@@ -18625,7 +18628,49 @@ Window {
         detail->show(finding);
         QTRY_VERIFY(Shown::item(panel, "retimeSkipCheck0")->property("checked").toBool());
 
-        // Locked (already applied) disables all skip checkboxes.
+        // Preparing a mutating Apply disables skip checkboxes and explains why in the tooltip.
+        subcheck_ffi::Summary busy = standIn.last->summary;
+        busy.busy = true;
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kPreparingApply{subcheck_ffi::ApplyKind::kApply, false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(w.bridge.jobPreparing());
+        QTRY_VERIFY(!Shown::item(panel, "retimeSkipCheck0")->isEnabled());
+        QObject *skipTip0 = Shown::item(panel, "retimeSkipCheck0")
+                                ->parentItem()
+                                ->findChild<QObject *>("retimeSkipToolTip0");
+        QVERIFY(skipTip0);
+        QCOMPARE(skipTip0->property("text").toString(),
+                 QStringLiteral("Fixes are still being applied"));
+
+        // Non-mutating DryRun re-enables skip checkboxes.
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kDryRun, 0, 1,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E03", subcheck_ffi::ApplyStage::kPlan}),
+                                         subcheck_ffi::ApplySummary{}, false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!w.bridge.jobPreparing());
+        QTRY_VERIFY(Shown::item(panel, "retimeSkipCheck0")->isEnabled());
+        QCOMPARE(skipTip0->property("text").toString(), QString());
+
+        // Active mutating Apply disables skip checkboxes again from an enabled state.
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kApply, 0, 1,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E03", subcheck_ffi::ApplyStage::kRemux}),
+                                         subcheck_ffi::ApplySummary{}, false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!Shown::item(panel, "retimeSkipCheck0")->isEnabled());
+        QCOMPARE(skipTip0->property("text").toString(),
+                 QStringLiteral("Fixes are still being applied"));
+
+        // Idle again re-enables skip checkboxes, then locked (already applied) disables all.
+        busy.busy = false;
+        busy.job.reset();
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!w.bridge.jobRunning());
+        QTRY_VERIFY(Shown::item(panel, "retimeSkipCheck0")->isEnabled());
         rd.locked = true;
         rd.flagged[1].skip_conflict = std::nullopt;
         finding.kind = subcheck_ffi::Kind(subcheck_ffi::Kind::kRetime{rd});

@@ -515,6 +515,18 @@ bool SessionBridge::jobApplying() const {
             std::holds_alternative<Job::kApplying>(summary.job->get_variant()));
 }
 
+bool SessionBridge::jobMutatingApply() const {
+    if (!summary.job) {
+        return false;
+    }
+    return std::visit(Overloaded{
+                          [](const Job::kPreparingApply &p) { return p.kind == ApplyKind::kApply; },
+                          [](const Job::kApplying &a) { return a.kind == ApplyKind::kApply; },
+                          [](const auto &) { return false; },
+                      },
+                      summary.job->get_variant());
+}
+
 bool SessionBridge::jobPreparing() const {
     return summary.job &&
            (std::holds_alternative<Job::kPreparingScan>(summary.job->get_variant()) ||
