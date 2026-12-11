@@ -1,13 +1,17 @@
 //! What a UI shows of the selected finding beside the list ([`Review::detail`]), as data: each UI
 //! words it, the terminal in its detail pane, so that no UI shows a thing of it the others cannot.
 
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use super::model::{Entry, FileNote, Fix, Marked, Review, changed};
 use super::progress::Checking;
+use crate::asr::place::{self, PlacementClass};
+use crate::asr::run::{format_cue_flags, placement_class_label};
 use crate::list::{self, TimingMoment};
 use crate::mkv::{self, Truncated};
-use crate::store::{State, TrackRecord};
+use crate::store::{Finding, RetimeFix, Run, State, TrackRecord};
 
 /// The finding a UI shows beside the list: the one the list has selected, or the first its
 /// selected row shows.
@@ -101,6 +105,102 @@ pub enum Kind {
         unshifted: Vec<Times>,
         opens: Option<TimingMoment>,
     },
+    /// An ASR per-line retime plan: summary stats, confidence counts, flagged cues, and default
+    /// jump moment.
+    Retime(Box<RetimeDetail>),
+}
+
+/// Summary and flagged-cue inspection state for an ASR per-line retime finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetimeDetail {
+    pub track_name: String,
+    pub paired_tracks: Vec<String>,
+    pub audio_track: usize,
+    pub audio_name: String,
+    pub audio_language: String,
+    pub total_cues: usize,
+    pub word_match_pct: u8,
+    pub has_vad: bool,
+    pub median_move_ms: i64,
+    pub p90_move_ms: i64,
+    pub max_move_ms: i64,
+    pub vad_confirmed: usize,
+    pub word_only: usize,
+    pub gap_filled: usize,
+    pub shifted: usize,
+    pub sound: usize,
+    pub skipped_count: usize,
+    pub locked: bool,
+    pub flagged: Vec<FlaggedCue>,
+    pub opens: Option<RetimeMoment>,
+}
+
+/// Default or explicit cue playback point on an ASR retime finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetimeMoment {
+    pub cue_index: usize,
+    pub at_ms: i64,
+    pub sid: Option<usize>,
+}
+
+/// One flagged cue surfaced for manual spot-checking and optional skip toggling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlaggedCue {
+    pub cue_index: usize,
+    pub old_start_ms: i64,
+    pub new_start_ms: i64,
+    pub move_ms: i64,
+    pub duration_ms: i64,
+    pub class: PlacementClass,
+    pub reason: String,
+    pub text: String,
+    pub skipped: bool,
+    pub skip_conflict: Option<String>,
+}
+
+/// Default mpv jump moment for an ASR retime finding: first unskipped flagged cue, else the
+/// unskipped cue with the largest absolute move (falling back to any cue if all are skipped).
+pub(super) fn retime_default_moment(run: &Run, f: &Finding) -> Option<RetimeMoment> {
+    let r = f.retime.as_deref()?;
+    if r.cues.is_empty() {
+        return None;
+    }
+    let sid = list::track_of(run, f, r.track).map(|t| t.sid);
+    let skipped = run
+        .decisions
+        .get(&f.id)
+        .map_or(&[][..], |d| d.retime_skipped.as_slice());
+    let cue_index = r
+        .flagged_order
+        .iter()
+        .copied()
+        .find(|&ci| ci < r.cues.len() && !skipped.contains(&ci))
+        .or_else(|| {
+            r.cues
+                .iter()
+                .enumerate()
+                .filter(|(ci, _)| !skipped.contains(ci))
+                .min_by_key(|(ci, c)| (Reverse(c.move_ms.abs()), *ci))
+                .map(|(ci, _)| ci)
+        })
+        .or_else(|| {
+            r.cues
+                .iter()
+                .enumerate()
+                .min_by_key(|(ci, c)| (Reverse(c.move_ms.abs()), *ci))
+                .map(|(ci, _)| ci)
+        })?;
+    let cue = &r.cues[cue_index];
+    let at_ms = if skipped.contains(&cue_index) {
+        cue.old_start_ms
+    } else {
+        cue.new_start_ms
+    };
+    Some(RetimeMoment {
+        cue_index,
+        at_ms,
+        sid,
+    })
 }
 
 /// Part of a track at one offset: how many frames late (early when negative; 0 in sync), from its
@@ -134,8 +234,8 @@ impl Review {
         };
         let wording = self.wording(i);
         let (original_changed, wording_changed) = self.changes(i);
-        let kind = match &f.timing {
-            Some(t) => Kind::Timing {
+        let kind = match (&f.timing, &f.retime) {
+            (Some(t), _) => Kind::Timing {
                 stretches: t
                     .stretches
                     .iter()
@@ -155,7 +255,8 @@ impl Review {
                     .collect(),
                 opens: list::timing_moment(&self.run, f),
             },
-            None => Kind::Line {
+            (None, Some(r)) => Kind::Retime(Box::new(self.retime_detail(f, r, track))),
+            (None, None) => Kind::Line {
                 before: f.before.clone(),
                 after: f.after.clone(),
             },
@@ -195,6 +296,111 @@ impl Review {
             reason: f.reason.clone(),
             kind,
         })
+    }
+
+    /// Build track-level inspection detail and flagged-cue skip conflicts for an ASR retime finding.
+    fn retime_detail(
+        &self,
+        f: &Finding,
+        r: &RetimeFix,
+        track: Option<&TrackRecord>,
+    ) -> RetimeDetail {
+        let track_name =
+            track.map_or_else(|| format!("track {}", r.track), TrackRecord::shown_name);
+        let paired_tracks = r
+            .paired
+            .iter()
+            .map(|p| {
+                if p.name.is_empty() {
+                    list::track_of(&self.run, f, p.track)
+                        .map_or_else(|| format!("track {}", p.track), TrackRecord::shown_name)
+                } else {
+                    p.name.clone()
+                }
+            })
+            .collect();
+        let skipped = self
+            .run
+            .decisions
+            .get(&f.id)
+            .map_or(&[][..], |d| d.retime_skipped.as_slice());
+        let skip_set: BTreeSet<usize> = skipped
+            .iter()
+            .copied()
+            .filter(|&ci| ci < r.cues.len())
+            .collect();
+        let locked = self.run.applied.contains(&f.id);
+        let placed = r.placed_cues();
+        let resolved = place::resolve_with_skips(&placed, skipped).ok();
+        let flagged = r
+            .flagged_order
+            .iter()
+            .copied()
+            .filter_map(|ci| {
+                let cue = r.cues.get(ci)?;
+                let is_skipped = skip_set.contains(&ci);
+                let duration_ms = resolved.as_ref().and_then(|t| t.get(ci)).map_or_else(
+                    || {
+                        if is_skipped {
+                            (cue.old_end_ms - cue.old_start_ms).max(0)
+                        } else {
+                            (cue.new_end_ms - cue.new_start_ms).max(0)
+                        }
+                    },
+                    |&(start, end)| (end - start).max(0),
+                );
+                let reason = if cue.flags.is_empty() {
+                    placement_class_label(cue.class).to_owned()
+                } else {
+                    format_cue_flags(&cue.flags, duration_ms)
+                };
+                let text = if cue.text_preview.is_empty() {
+                    cue.raw.clone()
+                } else {
+                    cue.text_preview.clone()
+                };
+                let skip_conflict = if locked {
+                    None
+                } else {
+                    place::skip_conflict(&placed, skipped, ci).map(|c| c.reason)
+                };
+                Some(FlaggedCue {
+                    cue_index: ci,
+                    old_start_ms: cue.old_start_ms,
+                    new_start_ms: cue.new_start_ms,
+                    move_ms: cue.move_ms,
+                    duration_ms,
+                    class: cue.class,
+                    reason,
+                    text,
+                    skipped: is_skipped,
+                    skip_conflict,
+                })
+            })
+            .collect();
+        let s = &r.summary;
+        RetimeDetail {
+            track_name,
+            paired_tracks,
+            audio_track: r.audio_track,
+            audio_name: r.audio_name.clone(),
+            audio_language: r.audio_language.clone(),
+            total_cues: s.total_cues,
+            word_match_pct: s.word_match_pct,
+            has_vad: s.has_vad,
+            median_move_ms: s.median_move_ms,
+            p90_move_ms: s.p90_move_ms,
+            max_move_ms: s.max_move_ms,
+            vad_confirmed: s.vad_confirmed,
+            word_only: s.word_only,
+            gap_filled: s.gap_filled,
+            shifted: s.shifted,
+            sound: s.sound,
+            skipped_count: skip_set.len(),
+            locked,
+            flagged,
+            opens: retime_default_moment(&self.run, f),
+        }
     }
 
     /// `entry`'s members when it is a row of several.
@@ -472,5 +678,217 @@ mod tests {
         let d = m.detail().unwrap();
         // `trés` and `très`, after six characters, of which `Ç` is two bytes.
         assert_eq!((d.original_changed, d.wording_changed), (6..10, 6..10));
+    }
+
+    fn make_retime_cue(
+        block: usize,
+        old: (i64, i64),
+        new: (i64, i64),
+        class: PlacementClass,
+        flags: Vec<crate::asr::place::CueFlag>,
+        text: &str,
+    ) -> crate::store::RetimeCue {
+        crate::store::RetimeCue {
+            block,
+            raw: text.into(),
+            before_ns: (old.0 * 1_000_000, old.1 * 1_000_000),
+            after_ns: (new.0 * 1_000_000, new.1 * 1_000_000),
+            old_start_ms: old.0,
+            old_end_ms: old.1,
+            new_start_ms: new.0,
+            new_end_ms: new.1,
+            class,
+            move_ms: new.0 - old.0,
+            text_preview: if flags.is_empty() {
+                String::new()
+            } else {
+                text.into()
+            },
+            flags,
+        }
+    }
+
+    fn sample_retime_review() -> Review {
+        use std::collections::HashMap;
+
+        use crate::asr::place::{CueFlag, PlaceSummary};
+        use crate::store::{Finding, PairedCue, PairedRetimeTrack, RetimeFix, Run};
+
+        let fix = RetimeFix {
+            track: 5,
+            audio_track: 1,
+            audio_name: "English Dub".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: 3,
+                total_words: 10,
+                matched_words: 9,
+                word_match_pct: 90,
+                has_vad: true,
+                median_move_ms: 1_500,
+                p90_move_ms: 1_800,
+                max_move_ms: 1_800,
+                vad_confirmed: 1,
+                word_only: 1,
+                gap_filled: 0,
+                shifted: 1,
+                sound: 0,
+                flagged: 2,
+            },
+            cues: vec![
+                make_retime_cue(
+                    0,
+                    (1_000, 2_000),
+                    (1_400, 2_400),
+                    PlacementClass::VadConfirmed,
+                    vec![],
+                    "First line.",
+                ),
+                make_retime_cue(
+                    1,
+                    (3_000, 4_000),
+                    (4_500, 5_500),
+                    PlacementClass::WordOnly,
+                    vec![CueFlag::LowConfWordOnly],
+                    "Quiet whisper.",
+                ),
+                make_retime_cue(
+                    2,
+                    (4_200, 5_000),
+                    (6_000, 6_380),
+                    PlacementClass::Shifted,
+                    vec![CueFlag::ShortDuration],
+                    "Wait!",
+                ),
+            ],
+            flagged_order: vec![1, 2],
+            paired: vec![PairedRetimeTrack {
+                track: 6,
+                name: "English Plain".into(),
+                cues: vec![PairedCue {
+                    block: 0,
+                    raw: "First line.".into(),
+                    before_ns: (1_000_000_000, 2_000_000_000),
+                    old_start_ms: 1_000,
+                    old_end_ms: 2_000,
+                    superset_index: 0,
+                    exact_time: true,
+                }],
+            }],
+        };
+        let finding = Finding {
+            id: 1,
+            file: path(1),
+            style: String::new(),
+            original: "ASR retime: median 1500 ms".into(),
+            suggestion: "retime 3 cues (+ 1 paired track)".into(),
+            reason: "90% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(fix)),
+        };
+        let run = Run {
+            files: vec![file(1)],
+            findings: vec![finding],
+            ..Run::default()
+        };
+        Review::new(run, HashMap::new())
+    }
+
+    #[test]
+    fn a_retime_findings_detail_reports_summary_flagged_cues_conflicts_and_lock_state() {
+        use crate::store::Decision;
+
+        let mut m = sample_retime_review();
+        let d = m.detail().unwrap();
+        let Kind::Retime(r) = d.kind else {
+            panic!("expected Kind::Retime, got {:?}", d.kind);
+        };
+        assert_eq!(r.track_name, "English Full");
+        assert_eq!(r.paired_tracks, vec!["English Plain"]);
+        assert_eq!(
+            (
+                r.audio_track,
+                r.audio_name.as_str(),
+                r.audio_language.as_str()
+            ),
+            (1, "English Dub", "eng")
+        );
+        assert_eq!((r.total_cues, r.word_match_pct, r.has_vad), (3, 90, true));
+        assert_eq!(
+            (r.median_move_ms, r.p90_move_ms, r.max_move_ms),
+            (1_500, 1_800, 1_800)
+        );
+        assert_eq!(
+            (
+                r.vad_confirmed,
+                r.word_only,
+                r.gap_filled,
+                r.shifted,
+                r.sound
+            ),
+            (1, 1, 0, 1, 0)
+        );
+        assert_eq!((r.skipped_count, r.locked), (0, false));
+        assert_eq!(
+            r.opens,
+            Some(RetimeMoment {
+                cue_index: 1,
+                at_ms: 4_500,
+                sid: Some(1),
+            })
+        );
+        assert_eq!(r.flagged.len(), 2);
+        assert_eq!(
+            (r.flagged[0].cue_index, r.flagged[0].duration_ms),
+            (1, 1_000)
+        );
+        assert!(!r.flagged[0].skipped);
+        assert_eq!(r.flagged[0].skip_conflict, None);
+        assert_eq!((r.flagged[1].cue_index, r.flagged[1].duration_ms), (2, 380));
+        assert_eq!(r.flagged[1].reason, "short (380 ms)");
+        assert!(!r.flagged[1].skipped);
+        assert!(r.flagged[1].skip_conflict.is_some());
+
+        // Applied retime finding locks skips and suppresses skip_conflict hints.
+        m.run.applied.insert(1);
+        let Kind::Retime(locked) = m.detail().unwrap().kind else {
+            panic!("expected Kind::Retime");
+        };
+        assert!(locked.locked);
+        assert_eq!(locked.flagged[0].skip_conflict, None);
+        assert_eq!(locked.flagged[1].skip_conflict, None);
+
+        // Skipping cue 1 updates skipped_count, marks flagged[0], and advances `opens` to cue 2.
+        m.run.applied.remove(&1);
+        m.run.decisions.insert(
+            1,
+            Decision {
+                finding: 1,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                retime_skipped: vec![1],
+                at: jiff::Timestamp::UNIX_EPOCH,
+            },
+        );
+        let Kind::Retime(after_skip) = m.detail().unwrap().kind else {
+            panic!("expected Kind::Retime");
+        };
+        assert_eq!(after_skip.skipped_count, 1);
+        assert!(after_skip.flagged[0].skipped);
+        assert!(!after_skip.flagged[1].skipped);
+        assert_eq!(
+            after_skip.opens,
+            Some(RetimeMoment {
+                cue_index: 2,
+                at_ms: 6_000,
+                sid: Some(1),
+            })
+        );
     }
 }

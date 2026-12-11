@@ -629,7 +629,7 @@ const fn cue_flag_label(flag: CueFlag) -> &'static str {
     }
 }
 
-const fn placement_class_label(class: PlacementClass) -> &'static str {
+pub(crate) const fn placement_class_label(class: PlacementClass) -> &'static str {
     match class {
         PlacementClass::VadConfirmed => "VAD-confirmed",
         PlacementClass::WordOnly => "word-only",
@@ -637,6 +637,24 @@ const fn placement_class_label(class: PlacementClass) -> &'static str {
         PlacementClass::Shifted => "shifted",
         PlacementClass::Sound => "sound",
     }
+}
+
+/// Format a flagged cue's risk flags as a concise reviewer-facing explanation.
+pub(crate) fn format_cue_flags(flags: &[CueFlag], duration_ms: i64) -> String {
+    flags
+        .iter()
+        .map(|&flag| match flag {
+            CueFlag::LowConfWordOnly => "word-only, low confidence".to_owned(),
+            CueFlag::StretchedWordOnly => "word-only, stretched".to_owned(),
+            CueFlag::UnanchoredDialogue => "shifted (unanchored)".to_owned(),
+            CueFlag::OutlierDemoted => "shifted (outlier)".to_owned(),
+            CueFlag::WeakDemoted => "shifted (weak anchor)".to_owned(),
+            CueFlag::GapFilled => "gap-filled".to_owned(),
+            CueFlag::LargeMove => "large move".to_owned(),
+            CueFlag::ShortDuration => format!("short ({duration_ms} ms)"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn render_paired(out: &mut String, indent: &str, paired_tracks: &[(usize, String)]) {

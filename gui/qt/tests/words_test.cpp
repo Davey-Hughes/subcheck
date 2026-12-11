@@ -102,6 +102,7 @@ private slots:
                 QCOMPARE(stateLook(std::nullopt, false).tone, t.mixed);
                 QCOMPARE(kindTone(Check::kLlm), t.typoBadge);
                 QCOMPARE(kindTone(Check::kTiming), t.timingBadge);
+                QCOMPARE(kindTone(Check::kAsr), t.timingBadge);
                 QCOMPARE(marked("ab", Span{1, 2}, true, Marking::InRow),
                          QStringLiteral("a<s><font color=\"%1\">b</font></s>").arg(t.old.name()));
                 QCOMPARE(marked("ab", Span{1, 2}, false, Marking::InRow),
@@ -141,6 +142,7 @@ private slots:
         QCOMPARE(stateLook(std::nullopt, false).tone.name(), "#e3b341");
         QCOMPARE(kindTone(Check::kLlm).name(), "#1e3557");
         QCOMPARE(kindTone(Check::kTiming).name(), "#4a3b12");
+        QCOMPARE(kindTone(Check::kAsr).name(), "#4a3b12");
         QCOMPARE(marked("x<y", Span{1, 2}, true, Marking::InPanel),
                  "x<span style=\"background-color:#943841\"><s>&lt;</s></span>y");
         QCOMPARE(marked("x<y", Span{1, 2}, false, Marking::InPanel),
@@ -152,8 +154,10 @@ private slots:
         QVERIFY(!dark());
         QCOMPARE(kindWord(Check::kLlm), "Typo");
         QCOMPARE(kindWord(Check::kTiming), "Timing");
+        QCOMPARE(kindWord(Check::kAsr), "Retime");
         QCOMPARE(kindTone(Check::kLlm).name(), "#dbe7fb");
         QCOMPARE(kindTone(Check::kTiming).name(), "#f1e5c6");
+        QCOMPARE(kindTone(Check::kAsr).name(), "#f1e5c6");
     }
 
     void aTimeIsMinutesAndSecondsAndHoursWhenThereAreAny() {

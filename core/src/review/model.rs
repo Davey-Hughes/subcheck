@@ -345,7 +345,7 @@ pub struct Edit {
 pub(super) struct OpenCheck {
     pub(super) existing_only: bool,
     /// The target before any of the pending checks, for a follow deferred by a modal.
-    pub(super) previous: (Option<Moment>, Option<EntryKey>),
+    pub(super) previous: (Option<Moment>, Option<EntryKey>, Option<u64>),
 }
 
 /// Outcome of the latest non-empty [`Action::Find`], carrying a monotonic sequence number so
@@ -546,6 +546,11 @@ pub struct Review {
     ///
     /// [`video_row`]: crate::review::update::video_row
     pub opened_entry: Option<EntryKey>,
+    /// The focused finding ID as the newest open started, set with [`Review::opened_for`]: gates
+    /// ASR retime's per-cue match so an open for another finding on the same file and track does
+    /// not count as already showing the retime finding. Never cleared: it is read only while a
+    /// video is open, as `opened_for` is.
+    pub opened_for_finding: Option<u64>,
     /// When the follow of the selection comes due, while the video follows it and a video is open:
     /// a settle ([`FOLLOW_SETTLE`]) after the newest change of the selection's moment, so that
     /// arrowing through rows opens the row the selection rests on, not a file per row passed. A
@@ -663,6 +668,7 @@ impl Review {
             following: None,
             opened_for: None,
             opened_entry: None,
+            opened_for_finding: None,
             follow_due: None,
             view_number: 0,
             switching: None,
@@ -745,6 +751,17 @@ impl Review {
             if let Some(&first) = to.first() {
                 self.replaced_by.insert(id, first);
             }
+        }
+        let remap_id = |slot: &mut Option<u64>| {
+            if let Some(id) = *slot
+                && let Some(to) = moved.get(&id)
+            {
+                *slot = to.first().copied();
+            }
+        };
+        remap_id(&mut self.opened_for_finding);
+        if let Some(check) = &mut self.open_check {
+            remap_id(&mut check.previous.2);
         }
 
         self.run.findings.retain(|f| f.file != path);

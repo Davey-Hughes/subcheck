@@ -5072,6 +5072,8 @@ mod tests {
             llm: Some("fake".into()),
             langs: vec!["eng".into()],
             force: false,
+            asr_enabled: false,
+            asr_only: false,
         }));
 
         let mut saw_preparing = false;
@@ -5156,6 +5158,8 @@ mod tests {
             llm: Some("claude".into()),
             langs: vec!["eng".into()],
             force: false,
+            asr_enabled: false,
+            asr_only: false,
         }));
         let preset_summary = loop {
             let (_, summary) = next_change(&s);
@@ -5179,6 +5183,8 @@ mod tests {
                 llm,
                 langs: vec!["eng".into()],
                 force: false,
+                asr_enabled: false,
+                asr_only: false,
             }));
             let failed_summary = loop {
                 let (_, summary) = next_change(&s);
@@ -5241,6 +5247,8 @@ mod tests {
             llm: Some(llm.into()),
             langs: vec!["eng".into()],
             force: false,
+            asr_enabled: false,
+            asr_only: false,
         })
     }
 

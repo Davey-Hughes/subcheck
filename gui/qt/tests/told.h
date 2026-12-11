@@ -150,10 +150,22 @@ inline QString told(const subcheck_ffi::Action &action) {
                 if (a.request.force) {
                     words += QStringLiteral(" force");
                 }
+                if (a.request.asr_enabled) {
+                    words += QStringLiteral(" asr");
+                }
+                if (a.request.asr_only) {
+                    words += QStringLiteral(" asr_only");
+                }
                 return words;
             },
             [](const Action::kCancelJob &) { return QStringLiteral("CancelJob"); },
             [](const Action::kPlay &) { return QStringLiteral("Play"); },
+            [](const Action::kPlayRetimeCue &a) {
+                return QStringLiteral("PlayRetimeCue %1").arg(a.cue_index);
+            },
+            [](const Action::kToggleRetimeSkip &a) {
+                return QStringLiteral("ToggleRetimeSkip %1").arg(a.cue_index);
+            },
             [](const Action::kSetFollowing &a) {
                 return a.on ? QStringLiteral("SetFollowing on")
                             : QStringLiteral("SetFollowing off");

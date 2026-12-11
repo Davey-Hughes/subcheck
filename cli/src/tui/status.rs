@@ -30,6 +30,10 @@ pub fn words(status: &Status) -> String {
             )
         }
         Status::Cleared { findings } => format!("cleared {}", findings_text(*findings)),
+        Status::RetimeSkip { cue_index, skipped } => {
+            let verb = if *skipped { "skipped" } else { "included" };
+            format!("{verb} cue #{} (u undoes)", cue_index + 1)
+        }
         Status::Undone { findings, labels } => {
             format!(
                 "undone: {} · {}",
@@ -126,6 +130,10 @@ fn refused(why: &Refusal) -> String {
         Refusal::SelectionStays => "that finding changed; the selection stays".into(),
         Refusal::NotInView { label } => format!("{label} is not in this view"),
         Refusal::TimingFix => "a timing fix is accepted or rejected, not reworded".into(),
+        Refusal::RetimeApplied => {
+            "this retime is already applied; restore .orig or recheck to change skips".into()
+        }
+        Refusal::RetimeSkipConflict { reason } => format!("cannot change cue skip: {reason}"),
         Refusal::EmptyWording => "the wording cannot be empty (Esc cancels)".into(),
         Refusal::EditOutOfDate => "the edit is out of date; nothing was decided".into(),
         Refusal::Already { state } => format!("already {}", label(*state)),
@@ -211,6 +219,20 @@ mod tests {
             (Status::Cleared { findings: 3 }, "cleared 3 findings"),
             (Status::Cleared { findings: 1 }, "cleared 1 finding"),
             (
+                Status::RetimeSkip {
+                    cue_index: 2,
+                    skipped: true,
+                },
+                "skipped cue #3 (u undoes)",
+            ),
+            (
+                Status::RetimeSkip {
+                    cue_index: 2,
+                    skipped: false,
+                },
+                "included cue #3 (u undoes)",
+            ),
+            (
                 Status::Undone {
                     findings: 1,
                     labels: vec![label("E04")],
@@ -273,6 +295,16 @@ mod tests {
             (
                 refused(Refusal::TimingFix),
                 "a timing fix is accepted or rejected, not reworded",
+            ),
+            (
+                refused(Refusal::RetimeApplied),
+                "this retime is already applied; restore .orig or recheck to change skips",
+            ),
+            (
+                refused(Refusal::RetimeSkipConflict {
+                    reason: "order conflict with cue #3".into(),
+                }),
+                "cannot change cue skip: order conflict with cue #3",
             ),
             (
                 refused(Refusal::EmptyWording),

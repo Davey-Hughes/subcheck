@@ -352,13 +352,18 @@ QuestionWords questionWords(const Question &q) {
                 };
             },
             [](const Question::kRecheck &r) {
+                const QString body =
+                    r.backend == "asr"
+                        ? QStringLiteral("This runs ASR retiming again. "
+                                         "You can keep reviewing while it runs.")
+                        : QStringLiteral("This calls the language model, which can cost money. "
+                                         "You can keep reviewing while it runs.");
                 return QuestionWords{
                     .kind = QStringLiteral("recheck"),
                     .title = QStringLiteral("Check Episode Again"),
                     .heading = QStringLiteral("Check %1 again with %2?")
                                    .arg(text(r.label), text(r.backend)),
-                    .body = QStringLiteral("This calls the language model, which can cost money. "
-                                           "You can keep reviewing while it runs."),
+                    .body = body,
                     .acceptLabel = QStringLiteral("Check Again"),
                     .cancelLabel = QStringLiteral("Cancel"),
                     .canPreview = false,

@@ -291,11 +291,13 @@ public:
                               const QString &tracksDir, bool karaoke);
     Q_INVOKABLE void previewFixes(bool karaoke = false);
     Q_INVOKABLE void copyText(const QString &text);
-    // Reads `config.toml` via core: `entries`, `defaultLlm`, `presets`, and `configError`.
+    // Reads `config.toml` via core: `entries`, `defaultLlm`, `presets`, `configError`,
+    // `asrConfigured`, and `asrEnabled`.
     Q_INVOKABLE QVariantMap loadScanConfig() const;
     // Splits `langsText` on commas/whitespace and dispatches `Action::StartScan` to core.
     Q_INVOKABLE void startScan(const QStringList &paths, const QString &llm,
-                               const QString &langsText, bool force);
+                               const QString &langsText, bool force, bool asrEnabled = false,
+                               bool asrOnly = false);
     Q_INVOKABLE QString urlToLocalPath(const QUrl &url) const;
     Q_INVOKABLE QStringList urlsToLocalPaths(const QList<QUrl> &urls) const;
     Q_INVOKABLE void cancelJob();
@@ -312,11 +314,11 @@ public:
     Q_INVOKABLE void rowMenuCopy();
     Q_INVOKABLE void rowMenuShowInFolder();
     Q_INVOKABLE void rowMenuRecheck();
-    // Whether the entry at `row` has a subtitle line to copy: one in the list, but a timing fix's,
-    // whose words are what the timing check found of its track, not a line. That line to the
-    // clipboard, as its file has it; and the entry's file shown in the file manager. Each takes the
-    // row it is given, which from the right-click menu is the row clicked, whose Select review may
-    // not have answered yet; neither asks review anything.
+    // Whether the entry at `row` has a subtitle line to copy: only an LLM typo finding does;
+    // timing and ASR retime findings describe a whole track rather than a single line. That line
+    // to the clipboard, as its file has it; and the entry's file shown in the file manager. Each
+    // takes the row it is given, which from the right-click menu is the row clicked, whose Select
+    // review may not have answered yet; neither asks review anything.
     Q_INVOKABLE bool canCopyAt(int row) const;
     Q_INVOKABLE void copyLine(int row);
     Q_INVOKABLE void showInFolder(int row);
@@ -330,6 +332,8 @@ public:
     // There, the video open, the view ends should review's answer select the video's row, as
     // showingEpisode says.
     Q_INVOKABLE void play();
+    Q_INVOKABLE void playRetimeCue(int cueIndex);
+    Q_INVOKABLE void toggleRetimeSkip(int cueIndex);
     Q_INVOKABLE void closePlayer();
     Q_INVOKABLE void pause();
     Q_INVOKABLE void seek(int seconds);

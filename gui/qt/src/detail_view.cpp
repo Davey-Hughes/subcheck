@@ -4,6 +4,7 @@
 #include "words.h"
 
 #include <QLocale>
+#include <QVariantMap>
 
 #include <algorithm>
 #include <variant>
@@ -20,8 +21,13 @@ QStringList lines(const std::vector<std::string> &all) {
     return out;
 }
 
-bool isTiming(const Detail &d) {
-    return std::holds_alternative<Kind::kTiming>(d.kind.get_variant());
+Check checkOf(const Detail &d) {
+    return std::visit(Overloaded{
+                          [](const Kind::kLine &) { return Check::kLlm; },
+                          [](const Kind::kTiming &) { return Check::kTiming; },
+                          [](const Kind::kRetime &) { return Check::kAsr; },
+                      },
+                      d.kind.get_variant());
 }
 
 QString stretch(const Stretch &s) {
@@ -95,13 +101,9 @@ bool DetailView::isOf(const std::string &label) const {
 
 bool DetailView::shown() const { return detail.has_value(); }
 
-QString DetailView::kind() const {
-    return detail ? kindWord(isTiming(*detail) ? Check::kTiming : Check::kLlm) : QString();
-}
+QString DetailView::kind() const { return detail ? kindWord(checkOf(*detail)) : QString(); }
 
-QColor DetailView::kindTone() const {
-    return detail ? ::kindTone(isTiming(*detail) ? Check::kTiming : Check::kLlm) : QColor();
-}
+QColor DetailView::kindTone() const { return detail ? ::kindTone(checkOf(*detail)) : QColor(); }
 
 QString DetailView::place() const {
     if (!detail) {
@@ -212,6 +214,83 @@ QStringList DetailView::timing() const {
     return out;
 }
 
+bool DetailView::isRetime() const {
+    return detail && std::holds_alternative<Kind::kRetime>(detail->kind.get_variant());
+}
+
+QStringList DetailView::retimeSummary() const {
+    const auto *r = detail ? std::get_if<Kind::kRetime>(&detail->kind.get_variant()) : nullptr;
+    if (!r) {
+        return {};
+    }
+    const RetimeDetail &rd = r->detail;
+    QStringList out;
+    if (!rd.paired_tracks.empty()) {
+        out << QStringLiteral("Paired tracks: %1")
+                   .arg(lines(rd.paired_tracks).join(QStringLiteral(", ")));
+    }
+    out << QStringLiteral("%1% word match · %2 · %3")
+               .arg(rd.word_match_pct)
+               .arg(rd.has_vad ? QStringLiteral("VAD") : QStringLiteral("no VAD"),
+                    counted(rd.total_cues, QStringLiteral("cue"), QStringLiteral("cues")));
+    out << QStringLiteral("Moves: median %1 ms · p90 %2 ms · max %3 ms")
+               .arg(rd.median_move_ms)
+               .arg(rd.p90_move_ms)
+               .arg(rd.max_move_ms);
+    QString breakdown =
+        QStringLiteral("Cues: %1 VAD-confirmed, %2 word-only, %3 gap-filled, %4 shifted, %5 sound")
+            .arg(rd.vad_confirmed)
+            .arg(rd.word_only)
+            .arg(rd.gap_filled)
+            .arg(rd.shifted)
+            .arg(rd.sound);
+    if (rd.skipped_count > 0) {
+        breakdown += QStringLiteral(" · %1 skipped").arg(rd.skipped_count);
+    }
+    out << breakdown;
+    if (rd.locked) {
+        out << QStringLiteral("Already applied; restore .orig or recheck to change skips");
+    }
+    if (rd.flagged.empty() && rd.opens) {
+        out << QStringLiteral("Show in Video opens it at %1, on cue #%2")
+                   .arg(exactClock(rd.opens->at_ms))
+                   .arg(rd.opens->cue_index + 1);
+    }
+    return out;
+}
+
+bool DetailView::retimeLocked() const {
+    const auto *r = detail ? std::get_if<Kind::kRetime>(&detail->kind.get_variant()) : nullptr;
+    return r && r->detail.locked;
+}
+
+QVariantList DetailView::retimeFlagged() const {
+    const auto *r = detail ? std::get_if<Kind::kRetime>(&detail->kind.get_variant()) : nullptr;
+    if (!r) {
+        return {};
+    }
+    QVariantList out;
+    out.reserve(static_cast<qsizetype>(r->detail.flagged.size()));
+    for (const FlaggedCue &cue : r->detail.flagged) {
+        const QString sign = cue.move_ms >= 0 ? QStringLiteral("+") : QString();
+        const QString time =
+            QStringLiteral("%1 → %2 (%3%4 ms)")
+                .arg(exactClock(cue.old_start_ms), exactClock(cue.new_start_ms), sign)
+                .arg(cue.move_ms);
+        out << QVariantMap{
+            {QStringLiteral("cueIndex"), static_cast<int>(cue.cue_index)},
+            {QStringLiteral("cueNumber"), static_cast<int>(cue.cue_index + 1)},
+            {QStringLiteral("time"), time},
+            {QStringLiteral("reason"), text(cue.reason)},
+            {QStringLiteral("text"), text(cue.text)},
+            {QStringLiteral("skipped"), cue.skipped},
+            {QStringLiteral("skipConflict"),
+             cue.skip_conflict ? text(*cue.skip_conflict) : QString()},
+        };
+    }
+    return out;
+}
+
 QStringList DetailView::banners() const {
     if (!detail) {
         return {};
@@ -256,6 +335,21 @@ QStringList DetailView::technical() const {
             said += QStringLiteral(" (%1)").arg(text(t->language));
         }
         out << said;
+    }
+    if (const auto *r = std::get_if<Kind::kRetime>(&detail->kind.get_variant())) {
+        const RetimeDetail &rd = r->detail;
+        QString audio = QStringLiteral("Audio track %1").arg(rd.audio_track);
+        if (!rd.audio_name.empty()) {
+            audio += QStringLiteral(": %1").arg(text(rd.audio_name));
+        }
+        if (!rd.audio_language.empty()) {
+            audio += QStringLiteral(" (%1)").arg(text(rd.audio_language));
+        }
+        out << audio;
+        if (!rd.paired_tracks.empty()) {
+            out << QStringLiteral("Paired tracks: %1")
+                       .arg(lines(rd.paired_tracks).join(QStringLiteral(", ")));
+        }
     }
     if (detail->at_ms) {
         out << QStringLiteral("Starts at %1").arg(exactClock(*detail->at_ms));

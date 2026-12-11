@@ -608,7 +608,7 @@ bool SessionBridge::rowMenuExpanded() const {
 
 bool SessionBridge::rowMenuCanCopy() const {
     const EntryView *entry = menuEntry();
-    return entry != nullptr && entry->check != Check::kTiming;
+    return entry != nullptr && entry->check == Check::kLlm;
 }
 
 bool SessionBridge::rowMenuCanRecheck() const {
@@ -774,6 +774,8 @@ QVariantMap SessionBridge::loadScanConfig() const {
             {QStringLiteral("defaultLlm"), text(cfg.default_llm)},
             {QStringLiteral("presets"), presets},
             {QStringLiteral("configError"), cfg.config_error ? text(*cfg.config_error) : QString()},
+            {QStringLiteral("asrConfigured"), cfg.asr_configured},
+            {QStringLiteral("asrEnabled"), cfg.asr_enabled},
         };
     } catch (const std::exception &e) {
         return {
@@ -781,12 +783,14 @@ QVariantMap SessionBridge::loadScanConfig() const {
             {QStringLiteral("defaultLlm"), QString()},
             {QStringLiteral("presets"), QStringList{}},
             {QStringLiteral("configError"), QString::fromUtf8(e.what())},
+            {QStringLiteral("asrConfigured"), false},
+            {QStringLiteral("asrEnabled"), false},
         };
     }
 }
 
 void SessionBridge::startScan(const QStringList &paths, const QString &llm,
-                              const QString &langsText, bool force) {
+                              const QString &langsText, bool force, bool asrEnabled, bool asrOnly) {
     std::vector<std::string> reqPaths;
     reqPaths.reserve(static_cast<size_t>(paths.size()));
     for (const QString &path : paths) {
@@ -810,8 +814,8 @@ void SessionBridge::startScan(const QStringList &paths, const QString &llm,
         reqLangs.push_back(lang.toStdString());
     }
     pendingMenu.reset();
-    send(Action(Action::kStartScan{
-        ScanRequest{std::move(reqPaths), std::move(reqLlm), std::move(reqLangs), force}}));
+    send(Action(Action::kStartScan{ScanRequest{std::move(reqPaths), std::move(reqLlm),
+                                               std::move(reqLangs), force, asrEnabled, asrOnly}}));
 }
 
 QString SessionBridge::urlToLocalPath(const QUrl &url) const {
@@ -918,7 +922,7 @@ void SessionBridge::rowMenuToggle() {
 
 void SessionBridge::rowMenuCopy() {
     const EntryView *entry = menuEntry();
-    if (entry && entry->check != Check::kTiming) {
+    if (entry && entry->check == Check::kLlm) {
         copyText(text(entry->original));
     }
 }
@@ -937,7 +941,7 @@ void SessionBridge::rowMenuRecheck() {
 
 bool SessionBridge::canCopyAt(int row) const {
     const EntryView *entry = list.at(row);
-    return entry && entry->check != Check::kTiming;
+    return entry && entry->check == Check::kLlm;
 }
 
 void SessionBridge::copyLine(int row) {
@@ -964,6 +968,22 @@ void SessionBridge::findNext(const QString &words, bool back) {
 void SessionBridge::play() {
     pendingMenu.reset();
     send(Action(Action::kPlay{}));
+}
+
+void SessionBridge::playRetimeCue(int cueIndex) {
+    if (cueIndex < 0) {
+        return;
+    }
+    pendingMenu.reset();
+    send(Action(Action::kPlayRetimeCue{static_cast<uint64_t>(cueIndex)}));
+}
+
+void SessionBridge::toggleRetimeSkip(int cueIndex) {
+    if (cueIndex < 0) {
+        return;
+    }
+    pendingMenu.reset();
+    send(Action(Action::kToggleRetimeSkip{static_cast<uint64_t>(cueIndex)}));
 }
 
 void SessionBridge::closePlayer() {

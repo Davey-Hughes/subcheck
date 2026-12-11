@@ -164,11 +164,26 @@ StateLook stateLook(std::optional<State> state, bool mixed) {
 }
 
 QString kindWord(Check check) {
-    return check == Check::kTiming ? QStringLiteral("Timing") : QStringLiteral("Typo");
+    switch (check) {
+    case Check::kLlm:
+        return QStringLiteral("Typo");
+    case Check::kTiming:
+        return QStringLiteral("Timing");
+    case Check::kAsr:
+        return QStringLiteral("Retime");
+    }
+    return QStringLiteral("Typo");
 }
 
 QColor kindTone(Check check) {
-    return check == Check::kTiming ? now().timingBadge : now().typoBadge;
+    switch (check) {
+    case Check::kLlm:
+        return now().typoBadge;
+    case Check::kTiming:
+    case Check::kAsr:
+        return now().timingBadge;
+    }
+    return now().typoBadge;
 }
 
 QString clock(int64_t ms) {

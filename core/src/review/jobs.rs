@@ -181,6 +181,30 @@ pub fn start_scan_until<T: From<Input> + Send + 'static>(
     Ok(())
 }
 
+fn read_settings(settings_path: Option<&Path>) -> Result<Settings, String> {
+    match settings_path {
+        Some(path) => Settings::read(path),
+        None => Settings::load(),
+    }
+}
+
+fn resolve_llm_with_settings(llm: Option<&str>, settings: &Settings) -> Result<Backend, String> {
+    let explicit = llm.map(str::trim).filter(|s| !s.is_empty());
+    match explicit {
+        Some(name) => Backend::named(name, settings),
+        None => match settings.default.as_deref() {
+            Some(name) => Backend::named(name, settings).map_err(|_| {
+                format!(
+                    "{}: default {name:?} names no LLM: use claude, gpt, ollama:<model>, \
+                     or an entry in the file",
+                    settings.path.display()
+                )
+            }),
+            None => Backend::preset("claude"),
+        },
+    }
+}
+
 fn resolve_scan_backend(
     llm: Option<&str>,
     settings_path: Option<&Path>,
@@ -193,23 +217,37 @@ fn resolve_scan_backend(
     {
         return Ok(preset);
     }
-    let settings = match settings_path {
-        Some(path) => Settings::read(path)?,
-        None => Settings::load()?,
-    };
-    match explicit {
-        Some(name) => Backend::named(name, &settings),
-        None => match settings.default.as_deref() {
-            Some(name) => Backend::named(name, &settings).map_err(|_| {
-                format!(
-                    "{}: default {name:?} names no LLM: use claude, gpt, ollama:<model>, \
-                     or an entry in the file",
-                    settings.path.display()
-                )
-            }),
-            None => Backend::preset("claude"),
-        },
+    let settings = read_settings(settings_path)?;
+    resolve_llm_with_settings(explicit, &settings)
+}
+
+fn resolve_scan_backends(
+    request: &ScanRequest,
+    settings_path: Option<&Path>,
+) -> Result<(Backend, Option<scan::AsrOptions>), String> {
+    if !request.asr_only && !request.asr_enabled {
+        return Ok((
+            resolve_scan_backend(request.llm.as_deref(), settings_path)?,
+            None,
+        ));
     }
+    let settings = read_settings(settings_path)?;
+    let asr_settings = settings.asr.as_ref().ok_or_else(|| {
+        format!(
+            "{}: ASR requested, but [asr] is not configured",
+            settings.path.display()
+        )
+    })?;
+    let (backend, mode) = if request.asr_only {
+        (Backend::asr_only(), crate::asr::AsrMode::AsrOnly)
+    } else {
+        (
+            resolve_llm_with_settings(request.llm.as_deref(), &settings)?,
+            crate::asr::AsrMode::WithLlm,
+        )
+    };
+    let asr = scan::AsrOptions::from_settings(asr_settings, mode, None)?;
+    Ok((backend, Some(asr)))
 }
 
 struct PreparedScan {
@@ -218,52 +256,31 @@ struct PreparedScan {
     warnings: Vec<String>,
 }
 
-fn prepare_scan<T: From<Input> + Send + 'static>(
-    request: &ScanRequest,
-    settings_path: Option<&Path>,
-    store: &mut Store,
+fn preflight_scan_backends<T: From<Input> + Send + 'static>(
+    paths: &[PathBuf],
+    mut opts: Options,
+    store: &Store,
     tx: &Sender<T>,
     cancel: &AtomicBool,
-) -> Option<PreparedScan> {
+) -> Option<(Options, Vec<String>)> {
     let send = |input: Input| {
         let _ = tx.send(input.into());
     };
-    let backend = match resolve_scan_backend(request.llm.as_deref(), settings_path) {
-        Ok(backend) => backend,
-        Err(error) => {
+    let send_err = |error: String| {
+        if cancel.load(Ordering::Acquire) {
+            send(Input::ScanPrepared(ScanPrepared::Cancelled));
+        } else {
             send(Input::ScanPrepared(ScanPrepared::Failed(error)));
-            return None;
         }
     };
-    let langs = scan::normalize_langs(&request.langs);
-    if cancel.load(Ordering::Acquire) {
-        send(Input::ScanPrepared(ScanPrepared::Cancelled));
-        return None;
-    }
-    let mut opts = Options {
-        chunk_lines: None,
-        jobs: backend.jobs,
-        backend,
-        langs,
-        force: request.force,
-        verbose: false,
-        into: None,
-        asr: None,
-    };
-    let needs_llm = match scan::needs_llm_for_paths(&request.paths, &opts, store, cancel) {
+    let needs_llm = match scan::needs_llm_for_paths(paths, &opts, store, cancel) {
         Ok(Some(needs)) => needs,
         Ok(None) => {
             send(Input::ScanPrepared(ScanPrepared::Cancelled));
             return None;
         }
         Err(error) => {
-            if cancel.load(Ordering::Acquire) {
-                send(Input::ScanPrepared(ScanPrepared::Cancelled));
-            } else {
-                send(Input::ScanPrepared(ScanPrepared::Failed(format!(
-                    "{error:#}"
-                ))));
-            }
+            send_err(format!("{error:#}"));
             return None;
         }
     };
@@ -277,17 +294,70 @@ fn prepare_scan<T: From<Input> + Send + 'static>(
         let (backend, ready_warnings) = match opts.backend.ready(&waits) {
             Ok(res) => res,
             Err(error) => {
-                if cancel.load(Ordering::Acquire) {
-                    send(Input::ScanPrepared(ScanPrepared::Cancelled));
-                } else {
-                    send(Input::ScanPrepared(ScanPrepared::Failed(error)));
-                }
+                send_err(error);
                 return None;
             }
         };
         opts.backend = backend;
         warnings.extend(ready_warnings.into_iter().map(|w| format!("warning: {w}")));
     }
+    if opts.asr.is_some() {
+        let needs_asr = match scan::needs_asr_for_paths(paths, &opts, store, cancel) {
+            Ok(Some(needs)) => needs,
+            Ok(None) => {
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
+                return None;
+            }
+            Err(error) => {
+                send_err(format!("{error:#}"));
+                return None;
+            }
+        };
+        if needs_asr
+            && let Some(asr) = &opts.asr
+            && let Err(error) = crate::audio::decode::check(asr.ffmpeg.as_os_str())
+                .and_then(|()| asr.provider.ready())
+        {
+            send_err(error);
+            return None;
+        }
+    }
+    Some((opts, warnings))
+}
+
+fn prepare_scan<T: From<Input> + Send + 'static>(
+    request: &ScanRequest,
+    settings_path: Option<&Path>,
+    store: &mut Store,
+    tx: &Sender<T>,
+    cancel: &AtomicBool,
+) -> Option<PreparedScan> {
+    let send = |input: Input| {
+        let _ = tx.send(input.into());
+    };
+    let (backend, asr) = match resolve_scan_backends(request, settings_path) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            send(Input::ScanPrepared(ScanPrepared::Failed(error)));
+            return None;
+        }
+    };
+    let langs = scan::normalize_langs(&request.langs);
+    if cancel.load(Ordering::Acquire) {
+        send(Input::ScanPrepared(ScanPrepared::Cancelled));
+        return None;
+    }
+    let opts = Options {
+        chunk_lines: None,
+        jobs: backend.jobs,
+        backend,
+        langs,
+        force: request.force,
+        verbose: false,
+        into: None,
+        asr,
+    };
+    let (opts, mut warnings) = preflight_scan_backends(&request.paths, opts, store, tx, cancel)?;
     if cancel.load(Ordering::Acquire) {
         send(Input::ScanPrepared(ScanPrepared::Cancelled));
         return None;
@@ -853,6 +923,8 @@ mod tests {
             llm: Some("srv".into()),
             langs: vec!["eng".into()],
             force: false,
+            asr_enabled: false,
+            asr_only: false,
         };
         start_scan_until(req, Some(settings_path), store, tx, cancel).unwrap();
         let prepared = loop {
@@ -1037,5 +1109,160 @@ mod tests {
             Input::ApplyPrepared(ApplyPrepared::Failed(_))
         ));
         assert!(rx3.recv().is_err());
+    }
+
+    fn run_prepared(db_path: &Path, cfg: PathBuf, request: ScanRequest) -> ScanPrepared {
+        let store = Store::open_at(db_path).unwrap();
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        start_scan_until(request, Some(cfg), store, tx, cancel).unwrap();
+        loop {
+            match rx.recv().unwrap() {
+                Input::ScanPreparing(_) => {}
+                Input::ScanPrepared(p) => return p,
+                other => panic!("unexpected input: {other:?}"),
+            }
+        }
+    }
+
+    fn run_scan_to_end(
+        db_path: &Path,
+        cfg: PathBuf,
+        request: ScanRequest,
+    ) -> JobEnd<scan::Summary> {
+        let store = Store::open_at(db_path).unwrap();
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        start_scan_until(request, Some(cfg), store, tx, cancel).unwrap();
+        let mut saw_scan = false;
+        let ended = loop {
+            match rx.recv().unwrap() {
+                Input::ScanPreparing(_) | Input::Scan(_) => {}
+                Input::ScanPrepared(ScanPrepared::Scan { .. }) => saw_scan = true,
+                Input::ScanPrepared(other) => panic!("expected ScanPrepared::Scan, got {other:?}"),
+                Input::ScanEnded(end) => break end,
+                other => panic!("unexpected input: {other:?}"),
+            }
+        };
+        assert!(saw_scan);
+        ended
+    }
+
+    fn write_asr_config(dir: &Path, name: &str, closed: &str, asr_body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("default = \"srv\"\n\n[llm.srv]\nurl = \"{closed}\"\nmodel = \"m\"\n\n[asr]\n{asr_body}\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn prepare_scan_supports_asr_only_without_llm_and_cleans_up_on_preflight_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("E01.mkv");
+        std::fs::copy(crate::test_support::fixture("typos.mkv"), &media).unwrap();
+        let closed = crate::test_support::closed_port_url();
+        let fake_ffmpeg = crate::test_support::script(dir.path(), "fake-ffmpeg", "exit 0\n");
+        let fake_asr = crate::test_support::script(
+            dir.path(),
+            "fake-asr",
+            "printf '{\"words\":[],\"speech\":[]}\\n'\n",
+        );
+        let missing_ffmpeg = dir.path().join("no-such-ffmpeg");
+        let db_path = dir.path().join("subcheck.db");
+        let asr_only_req = || ScanRequest {
+            paths: vec![media.clone()],
+            llm: None,
+            langs: vec!["eng".into()],
+            force: false,
+            asr_enabled: true,
+            asr_only: true,
+        };
+
+        // Subcase 1a: missing ffmpeg fails audio::decode::check before plan_until (0 scans).
+        let bad_ffmpeg_cfg = write_asr_config(
+            dir.path(),
+            "bad-ffmpeg.toml",
+            &closed,
+            &format!(
+                "command = \"{}\"\nffmpeg = \"{}\"",
+                fake_asr.display(),
+                missing_ffmpeg.display(),
+            ),
+        );
+        let prepared = run_prepared(&db_path, bad_ffmpeg_cfg, asr_only_req());
+        assert!(matches!(prepared, ScanPrepared::Failed(_)), "{prepared:?}");
+        let observe = Store::open_at(&db_path).unwrap();
+        assert_eq!(observe.newest_scan().unwrap(), None);
+
+        // Subcase 1b: valid ffmpeg + failing provider.ready() fails preflight with 0 scans.
+        let bad_provider_cfg = write_asr_config(
+            dir.path(),
+            "bad-provider.toml",
+            &closed,
+            &format!(
+                "url = \"{closed}\"\nmodel = \"m\"\napi_key_cmd = \"exit 1\"\nffmpeg = \"{}\"",
+                fake_ffmpeg.display(),
+            ),
+        );
+        let prepared = run_prepared(&db_path, bad_provider_cfg, asr_only_req());
+        assert!(
+            matches!(prepared, ScanPrepared::Failed(ref msg) if !msg.contains("ffmpeg")),
+            "{prepared:?}"
+        );
+        assert_eq!(observe.newest_scan().unwrap(), None);
+
+        // Subcase 2: valid stub [asr] runs ASR-only without contacting offline default LLM.
+        let good_cfg = write_asr_config(
+            dir.path(),
+            "good-asr.toml",
+            &closed,
+            &format!(
+                "command = \"{}\"\nffmpeg = \"{}\"",
+                fake_asr.display(),
+                fake_ffmpeg.display(),
+            ),
+        );
+        let ended = run_scan_to_end(&db_path, good_cfg, asr_only_req());
+        assert!(
+            matches!(ended, JobEnd::Done(ref s) if s.checked == 1 && s.failed == 0),
+            "{ended:?}"
+        );
+        let row = observe.newest_scan().unwrap().expect("scan row");
+        assert_eq!(row.header.backend, "asr");
+        assert!(row.header.asr_backend.is_some());
+        let view = observe.run_view(&row).unwrap();
+        assert!(view.files[0].checks.contains(&crate::store::Check::Asr));
+
+        // Subcase 3: syntax-broken config.toml + explicit "claude" preset with ASR off still works.
+        let broken_cfg = dir.path().join("broken.toml");
+        std::fs::write(&broken_cfg, "not = [valid toml").unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let prepared = run_prepared(
+            &db_path,
+            broken_cfg,
+            ScanRequest {
+                paths: vec![empty],
+                llm: Some("claude".into()),
+                langs: vec!["eng".into()],
+                force: false,
+                asr_enabled: false,
+                asr_only: false,
+            },
+        );
+        assert!(
+            matches!(
+                prepared,
+                ScanPrepared::Nothing {
+                    files: 0,
+                    cached: 0,
+                    ..
+                }
+            ),
+            "{prepared:?}"
+        );
     }
 }

@@ -59,6 +59,15 @@ private slots:
         QCOMPARE(q.cancelLabel, "Cancel");
         QCOMPARE(q.canPreview, false);
 
+        const QuestionWords asr = questionWords(Question(Question::kRecheck{"E03", "asr"}));
+        QCOMPARE(asr.kind, "recheck");
+        QCOMPARE(asr.title, "Check Episode Again");
+        QCOMPARE(asr.heading, "Check E03 again with asr?");
+        QCOMPARE(asr.body, "This runs ASR retiming again. You can keep reviewing while it runs.");
+        QCOMPARE(asr.acceptLabel, "Check Again");
+        QCOMPARE(asr.cancelLabel, "Cancel");
+        QCOMPARE(asr.canPreview, false);
+
         // `%1` / `%2` in untrusted label/backend stays literal.
         const QuestionWords pct = questionWords(Question(Question::kRecheck{"E%2", "llm%1"}));
         QCOMPARE(pct.heading, "Check E%2 again with llm%1?");

@@ -25,6 +25,8 @@ pub enum Status {
     },
     /// `Clear` put `findings` findings back to pending.
     Cleared { findings: usize },
+    /// `ToggleRetimeSkip` skipped or kept cue `cue_index` on the focused ASR retime finding.
+    RetimeSkip { cue_index: usize, skipped: bool },
     /// `Undo` put `findings` findings back as they were, in the files `labels` names, each once,
     /// in the order of the findings.
     Undone {
@@ -123,6 +125,10 @@ pub enum Refusal {
     NotInView { label: String },
     /// `Edit` on a timing fix, which is accepted or rejected, never reworded.
     TimingFix,
+    /// `ToggleRetimeSkip` on an ASR retime finding that has already been applied.
+    RetimeApplied,
+    /// `ToggleRetimeSkip` on a cue whose original time conflicts with a neighbour's ordering.
+    RetimeSkipConflict { reason: String },
     /// `Reword` with no text: the edit goes on (`CancelEdit` ends it).
     EmptyWording,
     /// `Reword` on an edit none of whose findings is left.

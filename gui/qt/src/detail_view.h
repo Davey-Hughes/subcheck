@@ -8,6 +8,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
 #include <QtQml/qqmlregistration.h>
 
 #include <optional>
@@ -47,6 +48,11 @@ class DetailView : public QObject {
     Q_PROPERTY(QString episodes READ episodes NOTIFY changed)
     // A timing finding's stretches, the lines its fix leaves, and where Show in Video opens it.
     Q_PROPERTY(QStringList timing READ timing NOTIFY changed)
+    // An ASR retime finding's summary, applied lock state, and flagged cues for spot-checking.
+    Q_PROPERTY(bool isRetime READ isRetime NOTIFY changed)
+    Q_PROPERTY(QStringList retimeSummary READ retimeSummary NOTIFY changed)
+    Q_PROPERTY(bool retimeLocked READ retimeLocked NOTIFY changed)
+    Q_PROPERTY(QVariantList retimeFlagged READ retimeFlagged NOTIFY changed)
     // What sets its file apart now: changed or missing since the check, being checked again, or
     // checked from a copy cut short.
     Q_PROPERTY(QStringList banners READ banners NOTIFY changed)
@@ -83,6 +89,10 @@ public:
     QStringList after() const;
     QString episodes() const;
     QStringList timing() const;
+    bool isRetime() const;
+    QStringList retimeSummary() const;
+    bool retimeLocked() const;
+    QVariantList retimeFlagged() const;
     QStringList banners() const;
     QString mark() const;
     QStringList technical() const;

@@ -51,13 +51,15 @@ pub fn normalize_langs(langs: &[String]) -> Vec<String> {
     }
 }
 
-/// Available LLM backends and any configuration problem read from `config.toml`.
+/// Available LLM backends, ASR toggle state, and any configuration problem read from `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanConfig {
     pub entries: Vec<String>,
     pub default_llm: String,
     pub presets: Vec<String>,
     pub config_error: Option<String>,
+    pub asr_configured: bool,
+    pub asr_enabled: bool,
 }
 
 /// Read [`ScanConfig`] from `settings_path`, or from the process's default config path when `None`.
@@ -76,10 +78,14 @@ pub fn load_config(settings_path: Option<&Path>) -> ScanConfig {
                 default_llm: "claude".to_string(),
                 presets,
                 config_error: Some(err),
+                asr_configured: false,
+                asr_enabled: false,
             };
         }
     };
     let entries = settings.entries.keys().cloned().collect();
+    let asr_configured = settings.asr.is_some();
+    let asr_enabled = settings.asr.as_ref().is_some_and(|a| a.enabled);
     let (default_llm, config_error) = match settings.default.as_deref() {
         Some(name) => match Backend::named(name, &settings) {
             Ok(_) => (name.to_string(), None),
@@ -99,6 +105,8 @@ pub fn load_config(settings_path: Option<&Path>) -> ScanConfig {
         default_llm,
         presets,
         config_error,
+        asr_configured,
+        asr_enabled,
     }
 }
 
@@ -3462,6 +3470,8 @@ mod tests {
                 default_llm: "claude".into(),
                 presets: presets.clone(),
                 config_error: None,
+                asr_configured: false,
+                asr_enabled: false,
             }
         );
 
@@ -3479,6 +3489,8 @@ mod tests {
                 default_llm: "local".into(),
                 presets: presets.clone(),
                 config_error: None,
+                asr_configured: false,
+                asr_enabled: false,
             }
         );
 
@@ -3504,6 +3516,47 @@ mod tests {
         assert_eq!(invalid.default_llm, "claude");
         assert_eq!(invalid.presets, presets);
         assert!(invalid.config_error.is_some());
+    }
+
+    #[test]
+    fn load_config_reports_asr_configured_and_enabled_flags() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = load_config(Some(&dir.path().join("missing.toml")));
+        assert!(!missing.asr_configured);
+        assert!(!missing.asr_enabled);
+
+        let no_asr_path = dir.path().join("no-asr.toml");
+        std::fs::write(&no_asr_path, "[llm.local]\ncommand = \"echo local\"\n").unwrap();
+        let no_asr = load_config(Some(&no_asr_path));
+        assert!(!no_asr.asr_configured);
+        assert!(!no_asr.asr_enabled);
+        assert_eq!(no_asr.config_error, None);
+
+        let invalid_path = dir.path().join("invalid.toml");
+        std::fs::write(&invalid_path, "not = [valid toml").unwrap();
+        let invalid = load_config(Some(&invalid_path));
+        assert!(!invalid.asr_configured);
+        assert!(!invalid.asr_enabled);
+        assert!(invalid.config_error.is_some());
+
+        let disabled_path = dir.path().join("disabled.toml");
+        std::fs::write(
+            &disabled_path,
+            "[asr]\nenabled = false\ncommand = \"stub-asr\"\n",
+        )
+        .unwrap();
+        let disabled = load_config(Some(&disabled_path));
+        assert!(disabled.asr_configured);
+        assert!(!disabled.asr_enabled);
+        assert_eq!(disabled.config_error, None);
+
+        let enabled_path = dir.path().join("enabled.toml");
+        std::fs::write(&enabled_path, "[asr]\ncommand = \"stub-asr\"\n").unwrap();
+        let enabled = load_config(Some(&enabled_path));
+        assert!(enabled.asr_configured);
+        assert!(enabled.asr_enabled);
+        assert_eq!(enabled.config_error, None);
     }
 
     #[test]

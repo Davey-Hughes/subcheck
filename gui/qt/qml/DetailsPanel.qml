@@ -830,6 +830,157 @@ Control {
                         Layout.fillWidth: true
                     }
 
+                    ColumnLayout {
+                        id: retimeSection
+
+                        objectName: "retimeSection"
+                        visible: panel.detail.isRetime
+                        spacing: 4
+                        Layout.topMargin: 6
+                        Layout.fillWidth: true
+
+                        Lines {
+                            objectName: "retimeSummary"
+                            each: panel.detail.retimeSummary
+                            Layout.fillWidth: true
+                        }
+
+                        Heading {
+                            objectName: "retimeFlaggedHeading"
+                            visible: panel.detail.retimeFlagged.length > 0
+                            text: panel.detail.retimeLocked
+                                  ? qsTr("Flagged cues (locked — already applied)")
+                                  : qsTr("Flagged cues")
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        Repeater {
+                            model: panel.detail.retimeFlagged
+
+                            ColumnLayout {
+                                id: cueRow
+
+                                required property int index
+                                required property var modelData
+
+                                readonly property int cueIndex: Number(modelData.cueIndex)
+                                readonly property int cueNumber: Number(modelData.cueNumber)
+                                readonly property string cueTime: String(modelData.time)
+                                readonly property string cueReason: String(modelData.reason)
+                                readonly property string cueText: String(modelData.text)
+                                readonly property bool cueSkipped: Boolean(modelData.skipped)
+                                readonly property string cueSkipConflict:
+                                    String(modelData.skipConflict)
+
+                                objectName: "retimeCueRow" + cueRow.index
+                                spacing: 2
+                                Layout.topMargin: 4
+                                Layout.fillWidth: true
+
+                                RowLayout {
+                                    spacing: 6
+                                    Layout.fillWidth: true
+
+                                    Label {
+                                        text: qsTr("#%1 · %2").arg(cueRow.cueNumber)
+                                                              .arg(cueRow.cueTime)
+                                        textFormat: Text.PlainText
+                                        font.bold: true
+                                        opacity: cueRow.cueSkipped ? 0.65 : 1.0
+                                        wrapMode: Text.Wrap
+                                        Layout.fillWidth: true
+                                    }
+
+                                    Button {
+                                        objectName: "retimePlayButton" + cueRow.index
+                                        text: qsTr("Play")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: panel.bridge.playRetimeCue(cueRow.cueIndex)
+                                    }
+
+                                    // Wrap the checkbox so HoverHandler still shows the conflict or
+                                    // locked explanation while the checkbox itself is disabled.
+                                    Item {
+                                        implicitWidth: skipCheck.implicitWidth
+                                        implicitHeight: skipCheck.implicitHeight
+
+                                        CheckBox {
+                                            id: skipCheck
+
+                                            objectName: "retimeSkipCheck" + cueRow.index
+                                            text: qsTr("Skip")
+                                            focusPolicy: Qt.NoFocus
+                                            checked: cueRow.cueSkipped
+                                            enabled: !panel.detail.retimeLocked
+                                                     && cueRow.cueSkipConflict === ""
+                                            // Re-bind after Qt's built-in toggle so local checked
+                                            // state stays synchronized with core's authoritative
+                                            // modelData.skipped even when a toggle is refused.
+                                            onClicked: {
+                                                skipCheck.checked =
+                                                    Qt.binding(() => cueRow.cueSkipped);
+                                                panel.bridge.toggleRetimeSkip(cueRow.cueIndex);
+                                            }
+                                        }
+
+                                        HoverHandler {
+                                            id: skipHover
+                                        }
+
+                                        ToolTip {
+                                            id: skipTip
+
+                                            objectName: "retimeSkipToolTip" + cueRow.index
+                                            text: panel.detail.retimeLocked
+                                                  ? qsTr("Already applied; restore .orig or "
+                                                         + "recheck to change skips")
+                                                  : cueRow.cueSkipConflict
+                                            visible: skipHover.hovered && text !== ""
+                                            delay: 400
+
+                                            contentItem: Text {
+                                                text: skipTip.text
+                                                textFormat: Text.PlainText
+                                                font: skipTip.font
+                                                color: skipTip.palette.toolTipText
+                                                wrapMode: Text.Wrap
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    text: cueRow.cueReason
+                                    textFormat: Text.PlainText
+                                    visible: text !== ""
+                                    opacity: 0.75
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Label {
+                                    text: cueRow.cueText
+                                    textFormat: Text.PlainText
+                                    visible: text !== ""
+                                    opacity: cueRow.cueSkipped ? 0.65 : 1.0
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Label {
+                                    text: cueRow.cueSkipConflict
+                                    textFormat: Text.PlainText
+                                    visible: !panel.detail.retimeLocked && text !== ""
+                                    opacity: 0.75
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+
                     ToolButton {
                         id: technical
 

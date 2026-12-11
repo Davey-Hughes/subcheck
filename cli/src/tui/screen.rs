@@ -91,6 +91,9 @@ pub struct Screen {
     pub file_scroll: usize,
     /// How far the wheel has scrolled the detail pane, in lines; back to 0 on a new selection.
     pub detail_scroll: u16,
+    /// Focused index into the current ASR retime finding's flagged cues; back to 0 on selection,
+    /// pane, or view changes.
+    pub retime_cue: usize,
     /// The last click on the list, while it could still be the first of a double-click.
     pub last_click: Option<(EntryKey, Timestamp)>,
     /// Whether the box of keys `?` opens is showing.
@@ -116,6 +119,7 @@ impl Default for Screen {
             scroll: 0,
             file_scroll: 0,
             detail_scroll: 0,
+            retime_cue: 0,
             last_click: None,
             help: false,
             line_break: None,
@@ -305,6 +309,7 @@ fn cost_status(spent: &Spent, status: Rect) -> Option<String> {
 /// Take one message, and give the effects to run for it.
 pub fn update(m: &mut Review, s: &mut Screen, msg: Msg, now: Timestamp) -> Vec<Effect> {
     let before = (m.selected_entry(), m.pane, m.file_selected);
+    let before_focus = m.focus().map(|i| m.finding(i).id);
     let by_user = matches!(
         msg,
         Msg::Key(_) | Msg::KillLine | Msg::Interrupt | Msg::Mouse(..)
@@ -366,7 +371,12 @@ pub fn update(m: &mut Review, s: &mut Screen, msg: Msg, now: Timestamp) -> Vec<E
     }
     if (m.selected_entry(), m.pane, m.file_selected) != before {
         s.detail_scroll = 0;
+        s.retime_cue = 0;
+    } else if m.focus().map(|i| m.finding(i).id) != before_focus {
+        s.retime_cue = 0;
     }
+    let max_retime_cue = keymap::focused_retime_flagged(m).len().saturating_sub(1);
+    s.retime_cue = s.retime_cue.min(max_retime_cue);
     // No further than the detail's last line, however that moved: the wheel, a wider screen, a
     // decision or a filter that shortened the text.
     s.detail_scroll = s.detail_scroll.min(detail_last(m, s));
@@ -392,6 +402,7 @@ fn follow(m: &mut Review, s: &mut Screen, input: Input, now: Timestamp) -> Vec<E
         s.scroll = 0;
         s.file_scroll = 0;
         s.detail_scroll = 0;
+        s.retime_cue = 0;
         s.last_click = None;
         s.ticks = 0;
         return effects;
@@ -443,6 +454,20 @@ fn key_press(m: &mut Review, s: &mut Screen, key: KeyCode, now: Timestamp) -> Ve
             edit_text(s, key);
             Vec::new()
         }
+        Press::RetimeCue(delta) => {
+            let max = keymap::focused_retime_flagged(m).len().saturating_sub(1);
+            let step = usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX);
+            let prev = s.retime_cue;
+            s.retime_cue = if delta < 0 {
+                s.retime_cue.saturating_sub(step)
+            } else {
+                s.retime_cue.saturating_add(step).min(max)
+            };
+            if s.retime_cue != prev {
+                scroll_retime_cue_into_view(m, s);
+            }
+            act(m, Action::Dismiss, now)
+        }
     }
 }
 
@@ -492,8 +517,32 @@ fn edit_text(s: &mut Screen, key: KeyCode) {
 fn detail_last(m: &Review, s: &Screen) -> u16 {
     // Inside the border, where the lines wrap.
     let width = layout::panes(s.area).detail.width.saturating_sub(2);
-    let lines = view::detail_height(m, s.spinner(), width);
+    let lines = view::detail_height_at(m, s.spinner(), s.retime_cue, width);
     u16::try_from(lines.saturating_sub(1)).unwrap_or(u16::MAX)
+}
+
+/// Adjust `s.detail_scroll` so the focused flagged Retime cue (and its conflict line, if any)
+/// stays within the detail pane's inner viewport.
+fn scroll_retime_cue_into_view(m: &Review, s: &mut Screen) {
+    let detail = layout::panes(s.area).detail;
+    let width = detail.width.saturating_sub(2);
+    let view_height = usize::from(detail.height.saturating_sub(2));
+    if width == 0 || view_height == 0 {
+        return;
+    }
+    let Some((start_row, end_row)) = view::retime_cue_rows(m, s.spinner(), s.retime_cue, width)
+    else {
+        return;
+    };
+    let scroll = usize::from(s.detail_scroll);
+    let next = if start_row < scroll {
+        start_row
+    } else if end_row > scroll.saturating_add(view_height) {
+        end_row.saturating_sub(view_height).min(start_row)
+    } else {
+        scroll
+    };
+    s.detail_scroll = u16::try_from(next).unwrap_or(u16::MAX);
 }
 
 /// A click does what its key does; the wheel moves the selection over the list and scrolls the
@@ -1660,5 +1709,179 @@ pub(crate) mod tests {
         let mut s = Screen::default();
         assert_eq!(press(&mut m, &mut s, 'c'), []);
         assert_eq!(m.confirm, None);
+    }
+
+    fn retime_finding_with_flagged(
+        cue_count: usize,
+        flagged_order: Vec<usize>,
+    ) -> subcheck_core::store::Finding {
+        use subcheck_core::asr::place::{CueFlag, PlaceSummary, PlacementClass};
+        use subcheck_core::store::{Finding, RetimeCue, RetimeFix};
+
+        let cues: Vec<RetimeCue> = (0..cue_count)
+            .map(|i| {
+                let start = i64::try_from(i).unwrap() * 2_000 + 1_000;
+                RetimeCue {
+                    block: i,
+                    raw: format!("Dialogue line {i}"),
+                    before_ns: (start * 1_000_000, (start + 1_000) * 1_000_000),
+                    after_ns: ((start + 500) * 1_000_000, (start + 1_500) * 1_000_000),
+                    old_start_ms: start,
+                    old_end_ms: start + 1_000,
+                    new_start_ms: start + 500,
+                    new_end_ms: start + 1_500,
+                    class: PlacementClass::WordOnly,
+                    move_ms: 500,
+                    text_preview: format!("Dialogue line {i}"),
+                    flags: vec![CueFlag::LowConfWordOnly],
+                }
+            })
+            .collect();
+        Finding {
+            id: 1,
+            file: path(1),
+            style: String::new(),
+            original: "ASR retime: median 500 ms".into(),
+            suggestion: format!("retime {cue_count} cues"),
+            reason: "90% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(RetimeFix {
+                track: 5,
+                audio_track: 1,
+                audio_name: "English Dub".into(),
+                audio_language: "eng".into(),
+                lead_ms: 150,
+                summary: PlaceSummary {
+                    total_cues: cue_count,
+                    total_words: 50,
+                    matched_words: 45,
+                    word_match_pct: 90,
+                    has_vad: true,
+                    median_move_ms: 500,
+                    p90_move_ms: 500,
+                    max_move_ms: 500,
+                    vad_confirmed: 0,
+                    word_only: cue_count,
+                    gap_filled: 0,
+                    shifted: 0,
+                    sound: 0,
+                    flagged: flagged_order.len(),
+                },
+                cues,
+                flagged_order,
+                paired: vec![],
+            })),
+        }
+    }
+
+    #[test]
+    fn stepping_retime_cues_clamps_and_resets_on_selection_change() {
+        use std::collections::HashMap;
+
+        let retime = retime_finding_with_flagged(4, vec![1, 2, 3]);
+        let other = finding(2, 2, TYPO, FIXED, 10_000);
+        let mut m = Review::new(
+            Run {
+                files: vec![tests_support::file(1), tests_support::file(2)],
+                findings: vec![retime, other],
+                ..Run::default()
+            },
+            HashMap::new(),
+        );
+        let mut s = Screen::default();
+        send(&mut m, &mut s, Msg::Resize(110, 20), now());
+
+        m.status = Some(Status::Closed);
+        assert_eq!(s.retime_cue, 0);
+        press(&mut m, &mut s, '}');
+        assert_eq!(s.retime_cue, 1);
+        assert_eq!(m.status, None);
+        press(&mut m, &mut s, '}');
+        assert_eq!(s.retime_cue, 2);
+        press(&mut m, &mut s, '}');
+        assert_eq!(s.retime_cue, 2, "clamped at flagged.len() - 1");
+
+        press(&mut m, &mut s, '{');
+        assert_eq!(s.retime_cue, 1);
+        press(&mut m, &mut s, '{');
+        assert_eq!(s.retime_cue, 0);
+        press(&mut m, &mut s, '{');
+        assert_eq!(s.retime_cue, 0, "clamped at 0");
+
+        press(&mut m, &mut s, '}');
+        assert_eq!(s.retime_cue, 1);
+        key(&mut m, &mut s, KeyCode::Tab);
+        assert_eq!(m.pane, Pane::Files);
+        assert_eq!(s.retime_cue, 0, "resets when switching panes");
+
+        key(&mut m, &mut s, KeyCode::Tab);
+        assert_eq!(m.pane, Pane::Findings);
+        press(&mut m, &mut s, '}');
+        assert_eq!(s.retime_cue, 1);
+        press(&mut m, &mut s, 'j');
+        assert_eq!(m.selected, 1);
+        assert_eq!(s.retime_cue, 0, "resets when moving to another finding");
+    }
+
+    #[test]
+    fn stepping_retime_cues_scrolls_detail_pane_to_keep_focused_cue_visible() {
+        use std::collections::HashMap;
+
+        let cue_count = 14;
+        let retime = retime_finding_with_flagged(cue_count, (0..cue_count).collect());
+        let mut m = Review::new(
+            Run {
+                files: vec![tests_support::file(1)],
+                findings: vec![retime],
+                ..Run::default()
+            },
+            HashMap::new(),
+        );
+        let mut s = Screen::default();
+        send(&mut m, &mut s, Msg::Resize(110, 16), now());
+
+        let detail = layout::panes(s.area).detail;
+        let width = detail.width.saturating_sub(2);
+        let view_height = usize::from(detail.height.saturating_sub(2));
+        assert!(view_height > 0);
+        assert_eq!(s.detail_scroll, 0);
+
+        let assert_visible = |m: &Review, s: &Screen| {
+            let (start_row, end_row) =
+                view::retime_cue_rows(m, s.spinner(), s.retime_cue, width).unwrap();
+            let top = usize::from(s.detail_scroll);
+            assert!(
+                start_row >= top && end_row <= top + view_height,
+                "cue {} ({start_row}..{end_row}) outside viewport {top}..{}",
+                s.retime_cue,
+                top + view_height
+            );
+        };
+
+        // Step down past the fold to the last flagged cue.
+        for _ in 1..cue_count {
+            press(&mut m, &mut s, '}');
+            assert_visible(&m, &s);
+        }
+        let scrolled_down = s.detail_scroll;
+        assert!(
+            scrolled_down > 0,
+            "expected detail_scroll to move down past the fold"
+        );
+
+        // Step back up to the first flagged cue.
+        for _ in 1..cue_count {
+            press(&mut m, &mut s, '{');
+            assert_visible(&m, &s);
+        }
+        assert!(
+            s.detail_scroll < scrolled_down,
+            "expected detail_scroll ({}) to move back up from {scrolled_down}",
+            s.detail_scroll
+        );
     }
 }

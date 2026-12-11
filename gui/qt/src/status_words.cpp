@@ -35,6 +35,13 @@ QString refused(const Refusal &why) {
             [](const Refusal::kTimingFix &) {
                 return QStringLiteral("A timing fix is accepted or rejected, not reworded");
             },
+            [](const Refusal::kRetimeApplied &) {
+                return QStringLiteral(
+                    "This retime is already applied; restore .orig or recheck to change skips");
+            },
+            [](const Refusal::kRetimeSkipConflict &r) {
+                return QStringLiteral("Cannot change cue skip: %1").arg(text(r.reason));
+            },
             [](const Refusal::kEmptyWording &) {
                 return QStringLiteral("The wording cannot be empty");
             },
@@ -124,6 +131,11 @@ QString statusWords(const Status &status) {
             },
             [](const Status::kCleared &c) {
                 return QStringLiteral("%1 back to undecided").arg(findings(c.findings));
+            },
+            [](const Status::kRetimeSkip &r) {
+                return QStringLiteral("%1 cue #%2")
+                    .arg(r.skipped ? QStringLiteral("Skipped") : QStringLiteral("Included"))
+                    .arg(r.cue_index + 1);
             },
             [](const Status::kUndone &u) {
                 QStringList labels;

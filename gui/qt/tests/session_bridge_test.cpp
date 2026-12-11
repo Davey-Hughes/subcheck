@@ -3913,6 +3913,32 @@ private slots:
         QCOMPARE(valid.value("defaultLlm").toString(), "local");
         QCOMPARE(valid.value("presets").toStringList(), (QStringList{"claude", "gpt"}));
         QCOMPARE(valid.value("configError").toString(), "");
+        QCOMPARE(valid.value("asrConfigured").toBool(), false);
+        QCOMPARE(valid.value("asrEnabled").toBool(), false);
+
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("default = \"local\"\n\n"
+                    "[llm.local]\ncommand = \"echo\"\n\n"
+                    "[asr]\ncommand = \"echo\"\n");
+        }
+        const QVariantMap withAsr = o.bridge.loadScanConfig();
+        QCOMPARE(withAsr.value("configError").toString(), "");
+        QCOMPARE(withAsr.value("asrConfigured").toBool(), true);
+        QCOMPARE(withAsr.value("asrEnabled").toBool(), true);
+
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("default = \"local\"\n\n"
+                    "[llm.local]\ncommand = \"echo\"\n\n"
+                    "[asr]\nenabled = false\ncommand = \"echo\"\n");
+        }
+        const QVariantMap asrDisabled = o.bridge.loadScanConfig();
+        QCOMPARE(asrDisabled.value("configError").toString(), "");
+        QCOMPARE(asrDisabled.value("asrConfigured").toBool(), true);
+        QCOMPARE(asrDisabled.value("asrEnabled").toBool(), false);
 
         {
             QFile f(cfgPath);
@@ -3923,6 +3949,8 @@ private slots:
         QVERIFY(!invalid.value("configError").toString().isEmpty());
         QCOMPARE(invalid.value("defaultLlm").toString(), "claude");
         QCOMPARE(invalid.value("presets").toStringList(), (QStringList{"claude", "gpt"}));
+        QCOMPARE(invalid.value("asrConfigured").toBool(), false);
+        QCOMPARE(invalid.value("asrEnabled").toBool(), false);
 
         QCOMPARE(o.bridge.urlToLocalPath(QUrl::fromLocalFile("/tmp/show folder/ep 01.mkv")),
                  "/tmp/show folder/ep 01.mkv");
@@ -4012,7 +4040,49 @@ private slots:
         QCOMPARE(o.bridge.sent, QStringList{});
 
         o.bridge.startScan({"/tmp/show"}, "  ", "", false);
-        QCOMPARE(o.bridge.sent, QStringList{"StartScan paths=[/tmp/show] llm=<default> langs=[]"});
+        o.bridge.startScan({"/tmp/show"}, "claude", "eng", false, true, false);
+        o.bridge.startScan({"/tmp/show"}, "", "eng", true, true, true);
+        QCOMPARE(o.bridge.sent,
+                 (QStringList{
+                     "StartScan paths=[/tmp/show] llm=<default> langs=[]",
+                     "StartScan paths=[/tmp/show] llm=claude langs=[eng] asr",
+                     "StartScan paths=[/tmp/show] llm=<default> langs=[eng] force asr asr_only",
+                 }));
+    }
+
+    void playRetimeCueAndToggleRetimeSkipSendActions() {
+        Opened o({media()});
+        o.bridge.start();
+        QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+        const qsizetype before = o.bridge.sent.size();
+
+        o.bridge.playRetimeCue(-1);
+        o.bridge.toggleRetimeSkip(-2);
+        QCOMPARE(o.bridge.sent.mid(before), QStringList{});
+
+        o.bridge.playRetimeCue(3);
+        o.bridge.toggleRetimeSkip(3);
+        QCOMPARE(o.bridge.sent.mid(before), (QStringList{"PlayRetimeCue 3", "ToggleRetimeSkip 3"}));
+
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->setText("keep-me");
+        const int at = o.bridge.selected();
+        QVERIFY(o.bridge.canCopyAt(at));
+
+        EntryView asr = *o.bridge.findings()->at(at);
+        asr.check = Check::kAsr;
+        asr.original = "asr retime summary text";
+        QVERIFY(o.bridge.findings()->apply(Splice{static_cast<uint64_t>(at), 1, {asr}}));
+        QVERIFY(!o.bridge.canCopy());
+        QVERIFY(!o.bridge.canCopyAt(at));
+        o.bridge.copyLine(at);
+        QCOMPARE(clipboard->text(), "keep-me");
+
+        o.bridge.openRowMenu(at);
+        QVERIFY(o.bridge.rowMenuValid());
+        QVERIFY(!o.bridge.rowMenuCanCopy());
+        o.bridge.rowMenuCopy();
+        QCOMPARE(clipboard->text(), "keep-me");
     }
 
     void runApplyPreparingCountsCommandsAndCopyText() {

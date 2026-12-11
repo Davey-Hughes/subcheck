@@ -59,6 +59,10 @@ private slots:
         QCOMPARE(view.technical(), QStringList());
         QCOMPARE(view.before(), QStringList());
         QVERIFY(!view.edited());
+        QVERIFY(!view.isRetime());
+        QVERIFY(!view.retimeLocked());
+        QCOMPARE(view.retimeSummary(), QStringList());
+        QCOMPARE(view.retimeFlagged(), QVariantList());
     }
 
     void aLineFindingIsItsKindPlaceStateChangeReasonAndNeighbours() {
@@ -226,6 +230,128 @@ private slots:
         d.edited = true;
         view.show(d);
         QVERIFY(view.edited());
+    }
+
+    void retimeDetailExposesSummaryBreakdownFlaggedCuesAndLock() {
+        Detail d = line();
+        d.at_ms = std::nullopt;
+        d.track = Track{2, 1, "English Full", "en"};
+        d.more = 0;
+        d.state = State::kPending;
+        RetimeDetail rd{
+            .track_name = "English Full",
+            .paired_tracks = {"English Plain"},
+            .audio_track = 1,
+            .audio_name = "English Dub",
+            .audio_language = "eng",
+            .total_cues = 12,
+            .word_match_pct = 92,
+            .has_vad = true,
+            .median_move_ms = 140,
+            .p90_move_ms = 620,
+            .max_move_ms = 1850,
+            .vad_confirmed = 7,
+            .word_only = 2,
+            .gap_filled = 1,
+            .shifted = 1,
+            .sound = 1,
+            .skipped_count = 1,
+            .locked = false,
+            .flagged =
+                {
+                    FlaggedCue{
+                        .cue_index = 1,
+                        .old_start_ms = 4'000,
+                        .new_start_ms = 5'250,
+                        .move_ms = 1'250,
+                        .duration_ms = 1'500,
+                        .class_ = PlacementClass::kWordOnly,
+                        .reason = "large move (+1250 ms)",
+                        .text = "Wait for me!",
+                        .skipped = true,
+                        .skip_conflict = std::nullopt,
+                    },
+                    FlaggedCue{
+                        .cue_index = 4,
+                        .old_start_ms = 12'000,
+                        .new_start_ms = 11'300,
+                        .move_ms = -700,
+                        .duration_ms = 380,
+                        .class_ = PlacementClass::kGapFilled,
+                        .reason = "gap-filled, short (380 ms)",
+                        .text = "Go!",
+                        .skipped = false,
+                        .skip_conflict = "cue #5 start (12000 ms) crosses cue #4 start (12100 ms)",
+                    },
+                },
+            .opens = RetimeMoment{1, 4'000, 1},
+        };
+        d.kind = Kind(Kind::kRetime{rd});
+
+        DetailView view;
+        view.show(d);
+        QCOMPARE(view.kind(), "Retime");
+        QCOMPARE(view.kindTone(), kindTone(Check::kAsr));
+        QVERIFY(view.isRetime());
+        QVERIFY(!view.retimeLocked());
+        QCOMPARE(view.timing(), QStringList());
+        QCOMPARE(view.before(), QStringList());
+        QCOMPARE(view.after(), QStringList());
+        QCOMPARE(
+            view.retimeSummary(),
+            (QStringList{
+                "Paired tracks: English Plain",
+                "92% word match · VAD · 12 cues",
+                "Moves: median 140 ms · p90 620 ms · max 1850 ms",
+                "Cues: 7 VAD-confirmed, 2 word-only, 1 gap-filled, 1 shifted, 1 sound · 1 skipped",
+            }));
+        const QVariantList flagged = view.retimeFlagged();
+        QCOMPARE(flagged.size(), 2);
+        const QVariantMap first = flagged[0].toMap();
+        QCOMPARE(first.value("cueIndex").toInt(), 1);
+        QCOMPARE(first.value("cueNumber").toInt(), 2);
+        QCOMPARE(first.value("time").toString(), "0:00:04.000 → 0:00:05.250 (+1250 ms)");
+        QCOMPARE(first.value("reason").toString(), "large move (+1250 ms)");
+        QCOMPARE(first.value("text").toString(), "Wait for me!");
+        QCOMPARE(first.value("skipped").toBool(), true);
+        QCOMPARE(first.value("skipConflict").toString(), "");
+        const QVariantMap second = flagged[1].toMap();
+        QCOMPARE(second.value("cueIndex").toInt(), 4);
+        QCOMPARE(second.value("cueNumber").toInt(), 5);
+        QCOMPARE(second.value("time").toString(), "0:00:12.000 → 0:00:11.300 (-700 ms)");
+        QCOMPARE(second.value("reason").toString(), "gap-filled, short (380 ms)");
+        QCOMPARE(second.value("text").toString(), "Go!");
+        QCOMPARE(second.value("skipped").toBool(), false);
+        QCOMPARE(second.value("skipConflict").toString(),
+                 "cue #5 start (12000 ms) crosses cue #4 start (12100 ms)");
+        QCOMPARE(view.technical(),
+                 (QStringList{"File: /m/S1/E03.mkv", "Track 2, sid 1: English Full (en)",
+                              "Audio track 1: English Dub (eng)", "Paired tracks: English Plain"}));
+
+        // Locked state and no-flagged-cues fallback with opens + no VAD.
+        rd.locked = true;
+        rd.has_vad = false;
+        rd.skipped_count = 0;
+        rd.paired_tracks.clear();
+        rd.flagged.clear();
+        rd.audio_name.clear();
+        rd.audio_language.clear();
+        d.kind = Kind(Kind::kRetime{rd});
+        view.show(d);
+        QVERIFY(view.isRetime());
+        QVERIFY(view.retimeLocked());
+        QCOMPARE(view.retimeFlagged(), QVariantList());
+        QCOMPARE(view.retimeSummary(),
+                 (QStringList{
+                     "92% word match · no VAD · 12 cues",
+                     "Moves: median 140 ms · p90 620 ms · max 1850 ms",
+                     "Cues: 7 VAD-confirmed, 2 word-only, 1 gap-filled, 1 shifted, 1 sound",
+                     "Already applied; restore .orig or recheck to change skips",
+                     "Show in Video opens it at 0:00:04.000, on cue #2",
+                 }));
+        QCOMPARE(view.technical(),
+                 (QStringList{"File: /m/S1/E03.mkv", "Track 2, sid 1: English Full (en)",
+                              "Audio track 1"}));
     }
 
     // The tones the panel's blocks are drawn in are the palette's for taken out and put in, the

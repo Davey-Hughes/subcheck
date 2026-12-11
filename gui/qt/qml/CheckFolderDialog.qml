@@ -22,6 +22,8 @@ Dialog {
     property list<string> llmValues: []
     property list<string> llmLabels: []
     property string configError: ""
+    property bool asrConfigured: false
+    property bool userAsrChecked: false
     property bool restoreActivation: false
 
     readonly property string currentLlmValue: llmCombo.currentIndex >= 0
@@ -101,10 +103,13 @@ Dialog {
         dialog.llmValues = values;
         dialog.llmLabels = labels;
         dialog.configError = err;
+        dialog.asrConfigured = Boolean(cfg["asrConfigured"]);
         dialog.paths = [];
         ollamaModelField.text = "";
         langsField.text = "eng";
         forceCheck.checked = false;
+        dialog.userAsrChecked = Boolean(cfg["asrEnabled"]);
+        asrOnlyCheck.checked = false;
 
         if (defaultLlm.startsWith("ollama:")) {
             llmCombo.currentIndex = values.indexOf("__ollama__");
@@ -124,9 +129,13 @@ Dialog {
         if (!startButton.enabled) {
             return;
         }
-        const llm = dialog.isOllama ? ("ollama:" + ollamaModelField.text.trim())
-                                    : dialog.currentLlmValue;
-        dialog.bridge.startScan(dialog.paths, llm, langsField.text, forceCheck.checked);
+        const asrOnly = dialog.asrConfigured && asrOnlyCheck.checked;
+        const asrEnabled = dialog.asrConfigured && (asrOnly || asrCheck.checked);
+        const llm = asrOnly ? ""
+                            : (dialog.isOllama ? ("ollama:" + ollamaModelField.text.trim())
+                                               : dialog.currentLlmValue);
+        dialog.bridge.startScan(dialog.paths, llm, langsField.text, forceCheck.checked,
+                                asrEnabled, asrOnly);
         dialog.close();
     }
 
@@ -321,6 +330,7 @@ Dialog {
 
                 objectName: "llmCombo"
                 model: dialog.llmLabels
+                enabled: !(dialog.asrConfigured && asrOnlyCheck.checked)
                 Layout.fillWidth: true
             }
 
@@ -329,6 +339,7 @@ Dialog {
 
                 objectName: "ollamaModelField"
                 visible: dialog.isOllama
+                enabled: !(dialog.asrConfigured && asrOnlyCheck.checked)
                 placeholderText: qsTr("e.g. qwen2.5:14b")
                 Accessible.name: qsTr("Ollama model")
                 Layout.fillWidth: true
@@ -382,6 +393,33 @@ Dialog {
                 Layout.topMargin: 4
                 Layout.fillWidth: true
             }
+
+            CheckBox {
+                id: asrCheck
+
+                objectName: "asrCheck"
+                visible: dialog.asrConfigured
+                enabled: !asrOnlyCheck.checked
+                checked: asrOnlyCheck.checked || dialog.userAsrChecked
+                text: qsTr("Run ASR subtitle retiming")
+                Layout.fillWidth: true
+                // Re-bind after Qt's built-in toggle so checking ASR-only still shows this box
+                // checked while disabled and unchecking ASR-only restores the user's choice.
+                onToggled: {
+                    dialog.userAsrChecked = asrCheck.checked;
+                    asrCheck.checked =
+                        Qt.binding(() => asrOnlyCheck.checked || dialog.userAsrChecked);
+                }
+            }
+
+            CheckBox {
+                id: asrOnlyCheck
+
+                objectName: "asrOnlyCheck"
+                visible: dialog.asrConfigured
+                text: qsTr("ASR + timing only (skip LLM)")
+                Layout.fillWidth: true
+            }
         }
     }
 
@@ -411,7 +449,8 @@ Dialog {
             text: qsTr("Start Check")
             highlighted: true
             enabled: dialog.paths.length > 0
-                     && (!dialog.isOllama || ollamaModelField.text.trim().length > 0)
+                     && ((dialog.asrConfigured && asrOnlyCheck.checked)
+                         || !dialog.isOllama || ollamaModelField.text.trim().length > 0)
             Layout.rightMargin: 8
             Layout.bottomMargin: 8
             onClicked: dialog.startCheck()

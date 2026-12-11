@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use subcheck_core::review::{detail, jobs::JobEnd, model, progress, session, status, update};
-use subcheck_core::{apply, group, list, llm, login_env, mkv, player, scan, store};
+use subcheck_core::{apply, asr, group, list, llm, login_env, mkv, player, scan, store};
 
 uniffi::setup_scaffolding!();
 
@@ -89,7 +89,7 @@ pub fn import_login_environment() -> Option<String> {
     unsafe { login_env::import_login_environment() }
 }
 
-/// Available LLM backends and any configuration problem read from `config.toml`
+/// Available LLM backends, ASR toggle state, and any configuration problem read from `config.toml`
 /// ([`scan::ScanConfig`]).
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct ScanConfig {
@@ -97,6 +97,8 @@ pub struct ScanConfig {
     pub default_llm: String,
     pub presets: Vec<String>,
     pub config_error: Option<String>,
+    pub asr_configured: bool,
+    pub asr_enabled: bool,
 }
 
 /// Read [`ScanConfig`] from the process's default config path ([`scan::config`]).
@@ -152,6 +154,8 @@ pub struct ScanRequest {
     /// Empty defaults to `["eng"]`.
     pub langs: Vec<String>,
     pub force: bool,
+    pub asr_enabled: bool,
+    pub asr_only: bool,
 }
 
 /// What a call waits on before the LLM can answer ([`llm::Wait`]).
@@ -498,6 +502,8 @@ pub enum Status {
     },
     /// `Clear` put `findings` findings back to pending.
     Cleared { findings: u64 },
+    /// `ToggleRetimeSkip` skipped or kept cue `cue_index` on the focused ASR retime finding.
+    RetimeSkip { cue_index: u64, skipped: bool },
     /// `Undo` put `findings` findings back, in the files `labels` names, each once.
     Undone { findings: u64, labels: Vec<String> },
     /// `findings` new findings of file `label` took their rows' decision, `state` the first's.
@@ -591,6 +597,10 @@ pub enum Refusal {
     NotInView { label: String },
     /// `Edit` on a timing fix, which is accepted or rejected, never reworded.
     TimingFix,
+    /// `ToggleRetimeSkip` on an ASR retime finding that has already been applied.
+    RetimeApplied,
+    /// `ToggleRetimeSkip` on a cue whose original time conflicts with a neighbour's ordering.
+    RetimeSkipConflict { reason: String },
     /// `Reword` with no text: the edit goes on.
     EmptyWording,
     /// `Reword` on an edit none of whose findings is left.
@@ -1006,6 +1016,7 @@ pub enum Mark {
 
 /// What differs by kind of finding ([`detail::Kind`]).
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // UniFFI enum variants cannot be boxed
 pub enum Kind {
     /// A line: the lines around it, in time order.
     Line {
@@ -1019,6 +1030,69 @@ pub enum Kind {
         unshifted: Vec<Times>,
         opens: Option<TimingMoment>,
     },
+    /// An ASR per-line retime plan: summary stats, confidence counts, flagged cues, and default
+    /// jump moment.
+    Retime { detail: RetimeDetail },
+}
+
+/// Placement method used for an individual subtitle cue ([`asr::place::PlacementClass`]).
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementClass {
+    VadConfirmed,
+    WordOnly,
+    GapFilled,
+    Shifted,
+    Sound,
+}
+
+/// Summary and flagged-cue inspection state for an ASR per-line retime finding
+/// ([`detail::RetimeDetail`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct RetimeDetail {
+    pub track_name: String,
+    pub paired_tracks: Vec<String>,
+    pub audio_track: u64,
+    pub audio_name: String,
+    pub audio_language: String,
+    pub total_cues: u64,
+    pub word_match_pct: u8,
+    pub has_vad: bool,
+    pub median_move_ms: i64,
+    pub p90_move_ms: i64,
+    pub max_move_ms: i64,
+    pub vad_confirmed: u64,
+    pub word_only: u64,
+    pub gap_filled: u64,
+    pub shifted: u64,
+    pub sound: u64,
+    pub skipped_count: u64,
+    pub locked: bool,
+    pub flagged: Vec<FlaggedCue>,
+    pub opens: Option<RetimeMoment>,
+}
+
+/// Default or explicit cue playback point on an ASR retime finding ([`detail::RetimeMoment`]).
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetimeMoment {
+    pub cue_index: u64,
+    pub at_ms: i64,
+    pub sid: Option<u64>,
+}
+
+/// One flagged cue surfaced for manual spot-checking and optional skip toggling
+/// ([`detail::FlaggedCue`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct FlaggedCue {
+    pub cue_index: u64,
+    pub old_start_ms: i64,
+    pub new_start_ms: i64,
+    pub move_ms: i64,
+    pub duration_ms: i64,
+    pub class: PlacementClass,
+    pub reason: String,
+    pub text: String,
+    pub skipped: bool,
+    pub skip_conflict: Option<String>,
 }
 
 /// Part of a track at one offset ([`detail::Stretch`]): how many frames late (early when negative;
@@ -1247,6 +1321,14 @@ pub enum Action {
     CancelJob,
     /// Open the selected entry's moment in the player.
     Play,
+    /// Open or seek mpv to a specific cue of the focused ASR retime finding.
+    PlayRetimeCue {
+        cue_index: u64,
+    },
+    /// Toggle skip on a specific cue of the focused ASR retime finding.
+    ToggleRetimeSkip {
+        cue_index: u64,
+    },
     /// The UI's setting of whether its video follows the selection, sent as review starts and at
     /// each change. On, each change that selects another row while a video is open switches the
     /// video to that row's moment once the selection has rested, and turning it on with the video
@@ -1359,6 +1441,12 @@ fn wide(n: usize) -> u64 {
     n as u64
 }
 
+/// Inverse of [`wide`] for cue indices crossing into core: saturates on 32-bit targets so an
+/// out-of-range index stays out of bounds rather than wrapping to a valid cue.
+fn narrow(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
 /// `chars`, a range of `s`'s characters as core counts them (Rust's `char`s), in UTF-16 code
 /// units, as the UIs count: a character past U+FFFF takes two.
 fn utf16(s: &str, chars: &Range<usize>) -> Span {
@@ -1468,12 +1556,16 @@ impl From<scan::ScanConfig> for ScanConfig {
             default_llm,
             presets,
             config_error,
+            asr_configured,
+            asr_enabled,
         } = config;
         ScanConfig {
             entries,
             default_llm,
             presets,
             config_error,
+            asr_configured,
+            asr_enabled,
         }
     }
 }
@@ -1485,12 +1577,16 @@ impl From<ScanRequest> for update::ScanRequest {
             llm,
             langs,
             force,
+            asr_enabled,
+            asr_only,
         } = request;
         update::ScanRequest {
             paths: paths.into_iter().map(PathBuf::from).collect(),
             llm,
             langs,
             force,
+            asr_enabled,
+            asr_only,
         }
     }
 }
@@ -1502,6 +1598,8 @@ impl From<update::ScanRequest> for ScanRequest {
             llm,
             langs,
             force,
+            asr_enabled,
+            asr_only,
         } = request;
         ScanRequest {
             paths: paths
@@ -1511,6 +1609,8 @@ impl From<update::ScanRequest> for ScanRequest {
             llm,
             langs,
             force,
+            asr_enabled,
+            asr_only,
         }
     }
 }
@@ -1945,6 +2045,10 @@ impl From<status::Status> for Status {
             status::Status::Cleared { findings } => Status::Cleared {
                 findings: wide(findings),
             },
+            status::Status::RetimeSkip { cue_index, skipped } => Status::RetimeSkip {
+                cue_index: wide(cue_index),
+                skipped,
+            },
             status::Status::Undone { findings, labels } => Status::Undone {
                 findings: wide(findings),
                 labels,
@@ -2019,6 +2123,10 @@ impl From<status::Refusal> for Refusal {
             status::Refusal::SelectionStays => Refusal::SelectionStays,
             status::Refusal::NotInView { label } => Refusal::NotInView { label },
             status::Refusal::TimingFix => Refusal::TimingFix,
+            status::Refusal::RetimeApplied => Refusal::RetimeApplied,
+            status::Refusal::RetimeSkipConflict { reason } => {
+                Refusal::RetimeSkipConflict { reason }
+            }
             status::Refusal::EmptyWording => Refusal::EmptyWording,
             status::Refusal::EditOutOfDate => Refusal::EditOutOfDate,
             status::Refusal::Already { state } => Refusal::Already {
@@ -2499,6 +2607,114 @@ impl From<detail::Kind> for Kind {
                 unshifted: unshifted.into_iter().map(Times::from).collect(),
                 opens: opens.map(TimingMoment::from),
             },
+            detail::Kind::Retime(detail) => Kind::Retime {
+                detail: (*detail).into(),
+            },
+        }
+    }
+}
+
+impl From<asr::place::PlacementClass> for PlacementClass {
+    fn from(class: asr::place::PlacementClass) -> PlacementClass {
+        match class {
+            asr::place::PlacementClass::VadConfirmed => PlacementClass::VadConfirmed,
+            asr::place::PlacementClass::WordOnly => PlacementClass::WordOnly,
+            asr::place::PlacementClass::GapFilled => PlacementClass::GapFilled,
+            asr::place::PlacementClass::Shifted => PlacementClass::Shifted,
+            asr::place::PlacementClass::Sound => PlacementClass::Sound,
+        }
+    }
+}
+
+impl From<detail::RetimeDetail> for RetimeDetail {
+    fn from(detail: detail::RetimeDetail) -> RetimeDetail {
+        let detail::RetimeDetail {
+            track_name,
+            paired_tracks,
+            audio_track,
+            audio_name,
+            audio_language,
+            total_cues,
+            word_match_pct,
+            has_vad,
+            median_move_ms,
+            p90_move_ms,
+            max_move_ms,
+            vad_confirmed,
+            word_only,
+            gap_filled,
+            shifted,
+            sound,
+            skipped_count,
+            locked,
+            flagged,
+            opens,
+        } = detail;
+        RetimeDetail {
+            track_name,
+            paired_tracks,
+            audio_track: wide(audio_track),
+            audio_name,
+            audio_language,
+            total_cues: wide(total_cues),
+            word_match_pct,
+            has_vad,
+            median_move_ms,
+            p90_move_ms,
+            max_move_ms,
+            vad_confirmed: wide(vad_confirmed),
+            word_only: wide(word_only),
+            gap_filled: wide(gap_filled),
+            shifted: wide(shifted),
+            sound: wide(sound),
+            skipped_count: wide(skipped_count),
+            locked,
+            flagged: flagged.into_iter().map(FlaggedCue::from).collect(),
+            opens: opens.map(RetimeMoment::from),
+        }
+    }
+}
+
+impl From<detail::RetimeMoment> for RetimeMoment {
+    fn from(moment: detail::RetimeMoment) -> RetimeMoment {
+        let detail::RetimeMoment {
+            cue_index,
+            at_ms,
+            sid,
+        } = moment;
+        RetimeMoment {
+            cue_index: wide(cue_index),
+            at_ms,
+            sid: sid.map(wide),
+        }
+    }
+}
+
+impl From<detail::FlaggedCue> for FlaggedCue {
+    fn from(cue: detail::FlaggedCue) -> FlaggedCue {
+        let detail::FlaggedCue {
+            cue_index,
+            old_start_ms,
+            new_start_ms,
+            move_ms,
+            duration_ms,
+            class,
+            reason,
+            text,
+            skipped,
+            skip_conflict,
+        } = cue;
+        FlaggedCue {
+            cue_index: wide(cue_index),
+            old_start_ms,
+            new_start_ms,
+            move_ms,
+            duration_ms,
+            class: class.into(),
+            reason,
+            text,
+            skipped,
+            skip_conflict,
         }
     }
 }
@@ -2692,6 +2908,12 @@ impl From<Action> for update::Action {
             Action::StartScan { request } => update::Action::StartScan(request.into()),
             Action::CancelJob => update::Action::CancelJob,
             Action::Play => update::Action::Play,
+            Action::PlayRetimeCue { cue_index } => update::Action::PlayRetimeCue {
+                cue_index: narrow(cue_index),
+            },
+            Action::ToggleRetimeSkip { cue_index } => update::Action::ToggleRetimeSkip {
+                cue_index: narrow(cue_index),
+            },
             Action::SetFollowing { on } => update::Action::SetFollowing(on),
             Action::ToggleFollowing => update::Action::ToggleFollowing,
             Action::Wake => update::Action::Wake,
@@ -2754,6 +2976,12 @@ impl From<update::Action> for Action {
             },
             update::Action::CancelJob => Action::CancelJob,
             update::Action::Play => Action::Play,
+            update::Action::PlayRetimeCue { cue_index } => Action::PlayRetimeCue {
+                cue_index: wide(cue_index),
+            },
+            update::Action::ToggleRetimeSkip { cue_index } => Action::ToggleRetimeSkip {
+                cue_index: wide(cue_index),
+            },
             update::Action::SetFollowing(on) => Action::SetFollowing { on },
             update::Action::ToggleFollowing => Action::ToggleFollowing,
             update::Action::Wake => Action::Wake,
@@ -4563,6 +4791,8 @@ mod tests {
                         llm: Some("local".into()),
                         langs: vec!["eng".into(), "jpn".into()],
                         force: true,
+                        asr_enabled: true,
+                        asr_only: false,
                     },
                 },
                 update::Action::StartScan(update::ScanRequest {
@@ -4570,10 +4800,20 @@ mod tests {
                     llm: Some("local".into()),
                     langs: vec!["eng".into(), "jpn".into()],
                     force: true,
+                    asr_enabled: true,
+                    asr_only: false,
                 }),
             ),
             (Action::CancelJob, update::Action::CancelJob),
             (Action::Play, update::Action::Play),
+            (
+                Action::PlayRetimeCue { cue_index: 4 },
+                update::Action::PlayRetimeCue { cue_index: 4 },
+            ),
+            (
+                Action::ToggleRetimeSkip { cue_index: 9 },
+                update::Action::ToggleRetimeSkip { cue_index: 9 },
+            ),
             (
                 Action::SetFollowing { on: true },
                 update::Action::SetFollowing(true),
@@ -4635,7 +4875,7 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 38, "core's actions");
+        assert_eq!(cases.len(), 40, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);
@@ -4669,6 +4909,8 @@ mod tests {
                         llm: None,
                         langs: vec![],
                         force: false,
+                        asr_enabled: false,
+                        asr_only: true,
                     },
                 },
                 update::Action::StartScan(update::ScanRequest {
@@ -4676,6 +4918,8 @@ mod tests {
                     llm: None,
                     langs: vec![],
                     force: false,
+                    asr_enabled: false,
+                    asr_only: true,
                 }),
             ),
             (Action::Answer { yes: false }, update::Action::Answer(false)),
@@ -4828,6 +5072,26 @@ mod tests {
             (
                 status::Status::Cleared { findings: 7 },
                 Status::Cleared { findings: 7 },
+            ),
+            (
+                status::Status::RetimeSkip {
+                    cue_index: 3,
+                    skipped: true,
+                },
+                Status::RetimeSkip {
+                    cue_index: 3,
+                    skipped: true,
+                },
+            ),
+            (
+                status::Status::RetimeSkip {
+                    cue_index: 3,
+                    skipped: false,
+                },
+                Status::RetimeSkip {
+                    cue_index: 3,
+                    skipped: false,
+                },
             ),
             (
                 status::Status::Undone {
@@ -5044,6 +5308,15 @@ mod tests {
                 },
             ),
             (status::Refusal::TimingFix, Refusal::TimingFix),
+            (status::Refusal::RetimeApplied, Refusal::RetimeApplied),
+            (
+                status::Refusal::RetimeSkipConflict {
+                    reason: label("cue 2 overlaps cue 3"),
+                },
+                Refusal::RetimeSkipConflict {
+                    reason: label("cue 2 overlaps cue 3"),
+                },
+            ),
             (status::Refusal::EmptyWording, Refusal::EmptyWording),
             (status::Refusal::EditOutOfDate, Refusal::EditOutOfDate),
             (
@@ -5657,6 +5930,8 @@ mod tests {
             default_llm: "local".into(),
             presets: vec!["claude".into(), "gpt".into()],
             config_error: None,
+            asr_configured: true,
+            asr_enabled: true,
         };
         assert_eq!(
             ScanConfig::from(ok),
@@ -5665,6 +5940,8 @@ mod tests {
                 default_llm: "local".into(),
                 presets: vec!["claude".into(), "gpt".into()],
                 config_error: None,
+                asr_configured: true,
+                asr_enabled: true,
             }
         );
 
@@ -5673,6 +5950,8 @@ mod tests {
             default_llm: "claude".into(),
             presets: vec!["claude".into(), "gpt".into()],
             config_error: Some("bad toml".into()),
+            asr_configured: false,
+            asr_enabled: false,
         };
         assert_eq!(
             ScanConfig::from(err),
@@ -5681,12 +5960,287 @@ mod tests {
                 default_llm: "claude".into(),
                 presets: vec!["claude".into(), "gpt".into()],
                 config_error: Some("bad toml".into()),
+                asr_configured: false,
+                asr_enabled: false,
             }
         );
 
         let live = scan_config();
         assert_eq!(live.presets, vec!["claude", "gpt"]);
         assert_ne!(live.default_llm, "");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // every retime type, variant, and field in turn
+    fn retime_detail_actions_and_statuses_convert_across_ffi() {
+        for (ffi, core) in [
+            (
+                Action::PlayRetimeCue { cue_index: 17 },
+                update::Action::PlayRetimeCue { cue_index: 17 },
+            ),
+            (
+                Action::ToggleRetimeSkip { cue_index: 42 },
+                update::Action::ToggleRetimeSkip { cue_index: 42 },
+            ),
+            (
+                Action::StartScan {
+                    request: ScanRequest {
+                        paths: vec!["/m/Show".into()],
+                        llm: Some("local".into()),
+                        langs: vec!["eng".into()],
+                        force: true,
+                        asr_enabled: true,
+                        asr_only: false,
+                    },
+                },
+                update::Action::StartScan(update::ScanRequest {
+                    paths: vec![PathBuf::from("/m/Show")],
+                    llm: Some("local".into()),
+                    langs: vec!["eng".into()],
+                    force: true,
+                    asr_enabled: true,
+                    asr_only: false,
+                }),
+            ),
+            (
+                Action::StartScan {
+                    request: ScanRequest {
+                        paths: vec!["/m/Show/E01.mkv".into()],
+                        llm: None,
+                        langs: vec![],
+                        force: false,
+                        asr_enabled: false,
+                        asr_only: true,
+                    },
+                },
+                update::Action::StartScan(update::ScanRequest {
+                    paths: vec![PathBuf::from("/m/Show/E01.mkv")],
+                    llm: None,
+                    langs: vec![],
+                    force: false,
+                    asr_enabled: false,
+                    asr_only: true,
+                }),
+            ),
+        ] {
+            assert_eq!(update::Action::from(ffi.clone()), core);
+            assert_eq!(Action::from(core), ffi);
+        }
+
+        assert_eq!(
+            ScanConfig::from(scan::ScanConfig {
+                entries: vec!["local".into()],
+                default_llm: "local".into(),
+                presets: vec!["claude".into(), "gpt".into()],
+                config_error: None,
+                asr_configured: true,
+                asr_enabled: true,
+            }),
+            ScanConfig {
+                entries: vec!["local".into()],
+                default_llm: "local".into(),
+                presets: vec!["claude".into(), "gpt".into()],
+                config_error: None,
+                asr_configured: true,
+                asr_enabled: true,
+            }
+        );
+        assert_eq!(
+            ScanConfig::from(scan::ScanConfig {
+                entries: vec![],
+                default_llm: "claude".into(),
+                presets: vec!["claude".into(), "gpt".into()],
+                config_error: Some("bad config".into()),
+                asr_configured: true,
+                asr_enabled: false,
+            }),
+            ScanConfig {
+                entries: vec![],
+                default_llm: "claude".into(),
+                presets: vec!["claude".into(), "gpt".into()],
+                config_error: Some("bad config".into()),
+                asr_configured: true,
+                asr_enabled: false,
+            }
+        );
+
+        for (core, ffi) in [
+            (
+                asr::place::PlacementClass::VadConfirmed,
+                PlacementClass::VadConfirmed,
+            ),
+            (
+                asr::place::PlacementClass::WordOnly,
+                PlacementClass::WordOnly,
+            ),
+            (
+                asr::place::PlacementClass::GapFilled,
+                PlacementClass::GapFilled,
+            ),
+            (asr::place::PlacementClass::Shifted, PlacementClass::Shifted),
+            (asr::place::PlacementClass::Sound, PlacementClass::Sound),
+        ] {
+            assert_eq!(PlacementClass::from(core), ffi);
+        }
+
+        let core_kind = detail::Kind::Retime(Box::new(detail::RetimeDetail {
+            track_name: "English Dialogue".into(),
+            paired_tracks: vec!["English Signs".into(), "English SDH".into()],
+            audio_track: 1,
+            audio_name: "English 5.1".into(),
+            audio_language: "eng".into(),
+            total_cues: 312,
+            word_match_pct: 94,
+            has_vad: false,
+            median_move_ms: -420,
+            p90_move_ms: 890,
+            max_move_ms: 2150,
+            vad_confirmed: 240,
+            word_only: 35,
+            gap_filled: 18,
+            shifted: 12,
+            sound: 7,
+            skipped_count: 2,
+            locked: true,
+            flagged: vec![
+                detail::FlaggedCue {
+                    cue_index: 14,
+                    old_start_ms: 61_000,
+                    new_start_ms: 63_150,
+                    move_ms: 2_150,
+                    duration_ms: 1_850,
+                    class: asr::place::PlacementClass::GapFilled,
+                    reason: "gap-filled, large move".into(),
+                    text: "Wait for me!".into(),
+                    skipped: false,
+                    skip_conflict: Some("overlaps cue 16".into()),
+                },
+                detail::FlaggedCue {
+                    cue_index: 98,
+                    old_start_ms: 412_500,
+                    new_start_ms: 411_900,
+                    move_ms: -600,
+                    duration_ms: 900,
+                    class: asr::place::PlacementClass::WordOnly,
+                    reason: "low-confidence word match".into(),
+                    text: "Hold on.".into(),
+                    skipped: true,
+                    skip_conflict: None,
+                },
+            ],
+            opens: Some(detail::RetimeMoment {
+                cue_index: 14,
+                at_ms: 63_150,
+                sid: Some(2),
+            }),
+        }));
+        assert_eq!(
+            Kind::from(core_kind),
+            Kind::Retime {
+                detail: RetimeDetail {
+                    track_name: "English Dialogue".into(),
+                    paired_tracks: vec!["English Signs".into(), "English SDH".into()],
+                    audio_track: 1,
+                    audio_name: "English 5.1".into(),
+                    audio_language: "eng".into(),
+                    total_cues: 312,
+                    word_match_pct: 94,
+                    has_vad: false,
+                    median_move_ms: -420,
+                    p90_move_ms: 890,
+                    max_move_ms: 2150,
+                    vad_confirmed: 240,
+                    word_only: 35,
+                    gap_filled: 18,
+                    shifted: 12,
+                    sound: 7,
+                    skipped_count: 2,
+                    locked: true,
+                    flagged: vec![
+                        FlaggedCue {
+                            cue_index: 14,
+                            old_start_ms: 61_000,
+                            new_start_ms: 63_150,
+                            move_ms: 2_150,
+                            duration_ms: 1_850,
+                            class: PlacementClass::GapFilled,
+                            reason: "gap-filled, large move".into(),
+                            text: "Wait for me!".into(),
+                            skipped: false,
+                            skip_conflict: Some("overlaps cue 16".into()),
+                        },
+                        FlaggedCue {
+                            cue_index: 98,
+                            old_start_ms: 412_500,
+                            new_start_ms: 411_900,
+                            move_ms: -600,
+                            duration_ms: 900,
+                            class: PlacementClass::WordOnly,
+                            reason: "low-confidence word match".into(),
+                            text: "Hold on.".into(),
+                            skipped: true,
+                            skip_conflict: None,
+                        },
+                    ],
+                    opens: Some(RetimeMoment {
+                        cue_index: 14,
+                        at_ms: 63_150,
+                        sid: Some(2),
+                    }),
+                },
+            }
+        );
+        assert_eq!(
+            RetimeMoment::from(detail::RetimeMoment {
+                cue_index: 0,
+                at_ms: 1_500,
+                sid: None,
+            }),
+            RetimeMoment {
+                cue_index: 0,
+                at_ms: 1_500,
+                sid: None,
+            }
+        );
+
+        assert_eq!(
+            Status::from(status::Status::RetimeSkip {
+                cue_index: 14,
+                skipped: true,
+            }),
+            Status::RetimeSkip {
+                cue_index: 14,
+                skipped: true,
+            }
+        );
+        assert_eq!(
+            Status::from(status::Status::RetimeSkip {
+                cue_index: 14,
+                skipped: false,
+            }),
+            Status::RetimeSkip {
+                cue_index: 14,
+                skipped: false,
+            }
+        );
+        assert_eq!(
+            Status::from(status::Status::Refused(status::Refusal::RetimeApplied)),
+            Status::Refused {
+                why: Refusal::RetimeApplied,
+            }
+        );
+        assert_eq!(
+            Status::from(status::Status::Refused(
+                status::Refusal::RetimeSkipConflict {
+                    reason: "cue 15 would overlap cue 16".into(),
+                }
+            )),
+            Status::Refused {
+                why: Refusal::RetimeSkipConflict {
+                    reason: "cue 15 would overlap cue 16".into(),
+                },
+            }
+        );
     }
 
     const EMPTY_CHILD: &str = "tests::child_that_opens_an_empty_session";

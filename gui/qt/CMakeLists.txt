@@ -376,7 +376,8 @@ foreach(function IN ITEMS quittingDuringADryRunAsksFirstAndCanKeepWorkingOrStop
                           startScanFromEmptySessionTransitionsToReview
                           startScanSplitsLangsAndDefaultsBlankToEng
                           standaloneTracksOnlyFromEmptyStorePopulatesReviewEmitsCommandsAndCopies
-                          tracksOnlyWithZeroExportedFixesHasEmptyCommandsAndPreviewRespectsKaraoke)
+                          tracksOnlyWithZeroExportedFixesHasEmptyCommandsAndPreviewRespectsKaraoke
+                          startScanAsrOnlySkipsOfflineLlmAndRunsAsrCheck)
     set(dir "${CMAKE_BINARY_DIR}/seeded-${function}")
     add_test(NAME session_bridge_job_test.${function}
         COMMAND "${CMAKE_COMMAND}" -D "SUBCHECK=$<TARGET_FILE:subcheck>" -D "REPO_ROOT=${REPO_ROOT}"

@@ -156,6 +156,13 @@ pub enum WriteFor {
     Inherit {
         path: String,
     },
+    /// `ToggleRetimeSkip`: toggle one cue's skip bit without changing selection.
+    RetimeSkip {
+        before: UndoStep,
+        cue_index: usize,
+        skipped: bool,
+        edit_gen: u64,
+    },
 }
 
 impl WriteFor {
@@ -165,7 +172,7 @@ impl WriteFor {
     fn moves_selection(&self) -> bool {
         match self {
             WriteFor::Decide { .. } | WriteFor::Undo { .. } | WriteFor::UndoLayout { .. } => true,
-            WriteFor::Inherit { .. } => false,
+            WriteFor::Inherit { .. } | WriteFor::RetimeSkip { .. } => false,
         }
     }
 
@@ -182,6 +189,7 @@ impl WriteFor {
             && matches!(
                 self,
                 WriteFor::Decide { edit_gen, .. }
+                    | WriteFor::RetimeSkip { edit_gen, .. }
                     | WriteFor::Undo { edit_gen }
                     | WriteFor::UndoLayout { edit_gen, .. }
                     if m.edit_gen > *edit_gen
@@ -271,6 +279,14 @@ pub enum Action {
     CancelJob,
     /// Open the focused finding in mpv.
     Play,
+    /// Open or seek mpv to a specific cue of the focused ASR retime finding.
+    PlayRetimeCue {
+        cue_index: usize,
+    },
+    /// Toggle skip on a specific cue of the focused ASR retime finding.
+    ToggleRetimeSkip {
+        cue_index: usize,
+    },
     /// The UI's setting of whether its video follows the selection ([`Review::following`]), sent
     /// as review starts and at each change. Turned on while the video shows another moment than
     /// the selection's, the video comes to the selection at once; turned off, a follow due is
@@ -339,6 +355,8 @@ pub struct ScanRequest {
     /// Empty defaults to `["eng"]`.
     pub langs: Vec<String>,
     pub force: bool,
+    pub asr_enabled: bool,
+    pub asr_only: bool,
 }
 
 /// Outcome of preparing a [`Task::StartScan`] on the worker thread before execution starts.
@@ -789,6 +807,7 @@ fn answers_later(action: &Action) -> bool {
         | Action::Reject
         | Action::Clear
         | Action::Undo
+        | Action::ToggleRetimeSkip { .. }
         | Action::ClosePlayer
         | Action::Recheck
         | Action::RecheckFile(_) => true,
@@ -817,6 +836,7 @@ fn answers_later(action: &Action) -> bool {
         | Action::StartScan(_)
         | Action::CancelJob
         | Action::Play
+        | Action::PlayRetimeCue { .. }
         | Action::SetFollowing(_)
         | Action::ToggleFollowing
         | Action::Wake
@@ -884,6 +904,8 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::StartScan(req) => return start_scan(m, req),
         Action::CancelJob => return cancel_job(m),
         Action::Play => return open(m, false),
+        Action::PlayRetimeCue { cue_index } => return play_retime_cue(m, cue_index),
+        Action::ToggleRetimeSkip { cue_index } => return toggle_retime_skip(m, cue_index, now),
         Action::ToggleFollowing => {
             let on = !m.following.unwrap_or(true);
             set_following(m, on, now);
@@ -1295,6 +1317,30 @@ fn undo(m: &mut Review, now: Timestamp) -> Vec<Effect> {
         m.status = Some(Status::Refused(Refusal::NothingToUndo));
         return Vec::new();
     };
+    let changes_applied_retime_skip = step.before.iter().any(|(id, before)| {
+        if !m.run.applied.contains(id)
+            || !m
+                .run
+                .findings
+                .iter()
+                .any(|f| f.id == *id && f.retime.is_some())
+        {
+            return false;
+        }
+        let current = m
+            .run
+            .decisions
+            .get(id)
+            .map_or(&[][..], |d| d.retime_skipped.as_slice());
+        let restored = before
+            .as_ref()
+            .map_or(&[][..], |d| d.retime_skipped.as_slice());
+        current != restored
+    });
+    if changes_applied_retime_skip {
+        m.status = Some(Status::Refused(Refusal::RetimeApplied));
+        return Vec::new();
+    }
     let decisions = step
         .before
         .iter()
@@ -1457,6 +1503,15 @@ fn written(
             }
         }
         WriteFor::Inherit { .. } => unreachable!(),
+        WriteFor::RetimeSkip {
+            before,
+            cue_index,
+            skipped,
+            ..
+        } => {
+            m.status = Some(Status::RetimeSkip { cue_index, skipped });
+            m.undo.push(before.into());
+        }
         WriteFor::Undo { .. } | WriteFor::UndoLayout { .. } => {
             if let Some(step) = m.undo.pop() {
                 retime_undo_guards(&mut m.undo, &step.before, decisions, &outcomes);
@@ -1798,23 +1853,73 @@ fn previous_file(m: &mut Review) {
 /// `Opening` over a message it keeps (`follow_keeps`). A follow comes only for a moment to open
 /// ([`wake`]), so a finding with nothing to open is the person's press, which says why.
 fn open(m: &mut Review, existing_only: bool) -> Vec<Effect> {
-    // The newest press wins even when it opens nothing: the user has moved past the older one. A
-    // Space held for the older one's video is for this one's, when it waits; with nothing to wait
-    // for, it would act after its wait had ended ([`Review::held`]).
-    let waited = m.stamping.take().is_some();
-    let previous_check = m.open_check.take();
-    let held = std::mem::take(&mut m.held);
     let Some(i) = m.focus() else {
-        return opens_nothing(m, waited);
+        return cancel_pending_open(m);
     };
     // Whether mpv plays once there is the player's to keep, from mpv's own state, a pause made in
     // mpv's window among it, so the moment carries none; only the user's own Space during this
     // open (`held`) has the Open say play.
     let Some((moment, at_ms)) = moment_of(m, i) else {
         m.status = Some(Status::Refused(Refusal::NothingToOpen));
-        return opens_nothing(m, waited);
+        return cancel_pending_open(m);
     };
-    m.held = held;
+    open_moment(m, moment, at_ms, existing_only)
+}
+
+/// `PlayRetimeCue`: open or seek mpv to a specific cue of the focused ASR retime finding, using
+/// `old_start_ms` when skipped or `new_start_ms` when active.
+fn play_retime_cue(m: &mut Review, cue_index: usize) -> Vec<Effect> {
+    let Some(i) = m.focus() else {
+        return cancel_pending_open(m);
+    };
+    let f = m.finding(i);
+    let Some(r) = f.retime.as_deref() else {
+        m.status = Some(Status::Refused(Refusal::SelectionStays));
+        return cancel_pending_open(m);
+    };
+    let Some(cue) = r.cues.get(cue_index) else {
+        m.status = Some(Status::Refused(Refusal::SelectionStays));
+        return cancel_pending_open(m);
+    };
+    let skipped = m
+        .run
+        .decisions
+        .get(&f.id)
+        .is_some_and(|d| d.retime_skipped.contains(&cue_index));
+    let at_ms = if skipped {
+        cue.old_start_ms
+    } else {
+        cue.new_start_ms
+    };
+    let sid = list::track_of(&m.run, f, r.track).map(|t| t.sid);
+    let moment = Moment {
+        file: f.file.clone(),
+        start_us: player::line_start_us(at_ms).max(0),
+        sid,
+    };
+    open_moment(m, moment, at_ms, false)
+}
+
+/// Drop any pending file-check wait and held Space when a newer open press opens nothing.
+fn cancel_pending_open(m: &mut Review) -> Vec<Effect> {
+    // The newest press wins even when it opens nothing: the user has moved past the older one. A
+    // Space held for the older one's video is for this one's, when it waits; with nothing to wait
+    // for, it would act after its wait had ended ([`Review::held`]).
+    let waited = m.stamping.take().is_some();
+    m.open_check = None;
+    m.held = false;
+    opens_nothing(m, waited)
+}
+
+/// Shared open transition used by [`open`] (`Action::Play`) and [`play_retime_cue`]
+/// (`Action::PlayRetimeCue`).
+fn open_moment(m: &mut Review, moment: Moment, at_ms: i64, existing_only: bool) -> Vec<Effect> {
+    let _ = m.stamping.take();
+    let previous_check = m.open_check.take();
+    if !existing_only {
+        // Explicit playback supersedes any pending follow timer so it cannot snap back.
+        m.follow_due = None;
+    }
     // A video opened anew has shown nothing yet ([`Review::shown`]).
     if !m.video_open {
         m.shown = false;
@@ -1832,14 +1937,81 @@ fn open(m: &mut Review, existing_only: bool) -> Vec<Effect> {
         existing_only,
         // A superseded check never reached the player, even if it was explicit.
         previous: previous_check.map_or_else(
-            || (m.opened_for.clone(), m.opened_entry.clone()),
+            || {
+                (
+                    m.opened_for.clone(),
+                    m.opened_entry.clone(),
+                    m.opened_for_finding,
+                )
+            },
             |check| check.previous,
         ),
     });
     m.opened_for = Some(moment.clone());
     m.opened_entry = m.selected_key();
+    m.opened_for_finding = m.focus().map(|j| m.finding(j).id);
     m.stamping = Some(moment.clone());
     vec![Effect::Task(Task::Stamp(moment))]
+}
+
+/// `ToggleRetimeSkip`: toggle `cue_index` in the focused ASR retime finding's `retime_skipped`,
+/// refusing locked (applied), out-of-range, or order-conflicting toggles.
+fn toggle_retime_skip(m: &mut Review, cue_index: usize, now: Timestamp) -> Vec<Effect> {
+    let Some(i) = m.focus() else {
+        return Vec::new();
+    };
+    let f = m.finding(i);
+    let Some(retime) = f.retime.as_deref() else {
+        m.status = Some(Status::Refused(Refusal::SelectionStays));
+        return Vec::new();
+    };
+    if m.run.applied.contains(&f.id) {
+        m.status = Some(Status::Refused(Refusal::RetimeApplied));
+        return Vec::new();
+    }
+    if cue_index >= retime.cues.len() {
+        m.status = Some(Status::Refused(Refusal::SelectionStays));
+        return Vec::new();
+    }
+    let id = f.id;
+    let current = m.run.decisions.get(&id);
+    let mut next_skipped = current
+        .map(|d| d.retime_skipped.clone())
+        .unwrap_or_default();
+    let skipped = if next_skipped.contains(&cue_index) {
+        next_skipped.retain(|&idx| idx != cue_index);
+        false
+    } else {
+        next_skipped.push(cue_index);
+        true
+    };
+    next_skipped.sort_unstable();
+    next_skipped.dedup();
+    let placed = retime.placed_cues();
+    if let Err(conflict) = crate::asr::place::resolve_with_skips(&placed, &next_skipped) {
+        m.status = Some(Status::Refused(Refusal::RetimeSkipConflict {
+            reason: conflict.reason,
+        }));
+        return Vec::new();
+    }
+    let decision = Decision {
+        finding: id,
+        state: current.map_or(State::Pending, |d| d.state),
+        edited: current.and_then(|d| d.edited.clone()),
+        layout: current.and_then(|d| d.layout.clone()),
+        retime_skipped: next_skipped,
+        at: now,
+    };
+    vec![Effect::Task(Task::Write {
+        purpose: WriteFor::RetimeSkip {
+            before: vec![(id, current.cloned())],
+            cue_index,
+            skipped,
+            edit_gen: m.edit_gen,
+        },
+        decisions: vec![decision],
+        expected: None,
+    })]
 }
 
 /// The moment `Play` opens for finding `i`, as Show in Video opens it, and the time the line's
@@ -1862,6 +2034,10 @@ fn moment_of(m: &Review, i: usize) -> Option<(Moment, i64)> {
         (at.at_ms, start_us, at.sid)
     } else if f.timing.is_some() {
         return None;
+    } else if let Some(at) = super::detail::retime_default_moment(&m.run, f) {
+        (at.at_ms, player::line_start_us(at.at_ms), at.sid)
+    } else if f.retime.is_some() {
+        return None;
     } else {
         let (at, sid) = list::line_moment(&m.run, f);
         (at, player::line_start_us(at), sid)
@@ -1882,6 +2058,43 @@ fn selection_moment(m: &Review) -> Option<Moment> {
         .map(|(moment, _)| moment)
 }
 
+/// Whether `moment` belongs to finding `i`: its default [`moment_of`], or for an ASR retime
+/// finding opened directly (`opened_for_finding == Some(f.id)`) any cue start (`old_start_ms` or
+/// `new_start_ms`) on its file and track `sid`.
+fn moment_belongs_to_finding(m: &Review, i: usize, moment: &Moment) -> bool {
+    if moment_of(m, i).is_some_and(|(default, _)| default == *moment) {
+        return true;
+    }
+    let f = m.finding(i);
+    if m.opened_for_finding != Some(f.id) {
+        return false;
+    }
+    let Some(r) = f.retime.as_deref() else {
+        return false;
+    };
+    if moment.file != f.file {
+        return false;
+    }
+    let sid = list::track_of(&m.run, f, r.track).map(|t| t.sid);
+    if moment.sid != sid {
+        return false;
+    }
+    r.cues.iter().any(|c| {
+        player::line_start_us(c.new_start_ms).max(0) == moment.start_us
+            || player::line_start_us(c.old_start_ms).max(0) == moment.start_us
+    })
+}
+
+/// Whether the video is already opened for the currently focused finding.
+fn opened_for_selection(m: &Review) -> bool {
+    let Some(i) = m.focus() else {
+        return false;
+    };
+    m.opened_for
+        .as_ref()
+        .is_some_and(|opened| moment_belongs_to_finding(m, i, opened))
+}
+
 /// Where the list shows the row the video was opened for ([`Review::opened_entry`]), while a
 /// video is open: its index among the entries, or for a member of a collapsed row, its row's, as
 /// `select` finds a key. Only an entry whose focused finding opens the moment the video was opened
@@ -1894,8 +2107,9 @@ pub fn video_row(m: &Review) -> Option<usize> {
     }
     let (at, entry) = shown_at(m, m.opened_entry.as_ref()?)?;
     let focus = m.targets(entry).first().copied()?;
-    moment_of(m, focus)
-        .is_some_and(|(moment, _)| m.opened_for.as_ref() == Some(&moment))
+    m.opened_for
+        .as_ref()
+        .is_some_and(|opened| moment_belongs_to_finding(m, focus, opened))
         .then_some(at)
 }
 
@@ -2035,10 +2249,7 @@ fn set_following(m: &mut Review, on: bool, now: Timestamp) {
     m.following = Some(on);
     if !on {
         m.follow_due = None;
-    } else if m.video_open
-        && let Some(moment) = selection_moment(m)
-        && m.opened_for.as_ref() != Some(&moment)
-    {
+    } else if m.video_open && selection_moment(m).is_some() && !opened_for_selection(m) {
         m.follow_due = Some(now);
     }
 }
@@ -2057,7 +2268,7 @@ fn wake(m: &mut Review, now: Timestamp) -> Vec<Effect> {
     }
     m.follow_due = None;
     match selection_moment(m) {
-        Some(moment) if m.opened_for.as_ref() != Some(&moment) => follow(m),
+        Some(_) if !opened_for_selection(m) => follow(m),
         _ => Vec::new(),
     }
 }
@@ -2133,6 +2344,8 @@ fn of_the_video(status: &Status) -> bool {
             Refusal::SelectionStays
             | Refusal::NotInView { .. }
             | Refusal::TimingFix
+            | Refusal::RetimeApplied
+            | Refusal::RetimeSkipConflict { .. }
             | Refusal::EmptyWording
             | Refusal::EditOutOfDate
             | Refusal::Already { .. }
@@ -2150,6 +2363,7 @@ fn of_the_video(status: &Status) -> bool {
         Status::LineBreak { .. }
         | Status::Decided { .. }
         | Status::Cleared { .. }
+        | Status::RetimeSkip { .. }
         | Status::Undone { .. }
         | Status::Inherited { .. }
         | Status::Replaced { .. }
@@ -2203,7 +2417,8 @@ fn play_pause(m: &mut Review, shows_play: Option<bool>, may_open: bool) -> Vec<E
         && may_open
         && !m.question_or_edit_open()
         && shows_play.unwrap_or(m.heard_paused)
-        && selection_moment(m).is_some_and(|moment| m.opened_for.as_ref() != Some(&moment))
+        && selection_moment(m).is_some()
+        && !opened_for_selection(m)
     {
         m.held = true;
         return open(m, false);
@@ -2282,7 +2497,7 @@ fn stamped(
     {
         // The modal may have arrived during the check. Let its dismissal settle the selection
         // again, without treating the unsent open as a move of the video.
-        (m.opened_for, m.opened_entry) = previous;
+        (m.opened_for, m.opened_entry, m.opened_for_finding) = previous;
         m.follow_due.get_or_insert(now);
         let kept = m.follow_keeps.take();
         if matches!(
@@ -9822,6 +10037,8 @@ mod tests {
             llm: Some("claude".into()),
             langs: vec!["eng".into()],
             force: false,
+            asr_enabled: false,
+            asr_only: false,
         }
     }
 
@@ -10559,5 +10776,432 @@ mod tests {
             now(),
         );
         assert!(m.line_break_preview().is_none());
+    }
+
+    fn retime_review_fixture() -> Review {
+        use crate::asr::place::{CueFlag, PlaceSummary, PlacementClass};
+        use crate::store::{RetimeCue, RetimeFix};
+
+        let retime_finding = crate::store::Finding {
+            id: 1,
+            file: path(1),
+            style: String::new(),
+            original: "ASR retime: median 1500 ms".into(),
+            suggestion: "retime 3 cues".into(),
+            reason: "90% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(RetimeFix {
+                track: 5,
+                audio_track: 1,
+                audio_name: "English".into(),
+                audio_language: "eng".into(),
+                lead_ms: 150,
+                summary: PlaceSummary {
+                    total_cues: 3,
+                    total_words: 10,
+                    matched_words: 9,
+                    word_match_pct: 90,
+                    has_vad: true,
+                    median_move_ms: 1_500,
+                    p90_move_ms: 1_800,
+                    max_move_ms: 1_800,
+                    vad_confirmed: 1,
+                    word_only: 1,
+                    gap_filled: 0,
+                    shifted: 1,
+                    sound: 0,
+                    flagged: 2,
+                },
+                cues: vec![
+                    RetimeCue {
+                        block: 0,
+                        raw: "First.".into(),
+                        before_ns: (1_000_000_000, 2_000_000_000),
+                        after_ns: (1_400_000_000, 2_400_000_000),
+                        old_start_ms: 1_000,
+                        old_end_ms: 2_000,
+                        new_start_ms: 1_400,
+                        new_end_ms: 2_400,
+                        class: PlacementClass::VadConfirmed,
+                        flags: vec![],
+                        move_ms: 400,
+                        text_preview: String::new(),
+                    },
+                    RetimeCue {
+                        block: 1,
+                        raw: "Second.".into(),
+                        before_ns: (3_000_000_000, 4_000_000_000),
+                        after_ns: (4_500_000_000, 5_500_000_000),
+                        old_start_ms: 3_000,
+                        old_end_ms: 4_000,
+                        new_start_ms: 4_500,
+                        new_end_ms: 5_500,
+                        class: PlacementClass::WordOnly,
+                        flags: vec![CueFlag::LowConfWordOnly],
+                        move_ms: 1_500,
+                        text_preview: "Second.".into(),
+                    },
+                    RetimeCue {
+                        block: 2,
+                        raw: "Third.".into(),
+                        before_ns: (4_200_000_000, 5_000_000_000),
+                        after_ns: (6_000_000_000, 6_800_000_000),
+                        old_start_ms: 4_200,
+                        old_end_ms: 5_000,
+                        new_start_ms: 6_000,
+                        new_end_ms: 6_800,
+                        class: PlacementClass::Shifted,
+                        flags: vec![CueFlag::UnanchoredDialogue],
+                        move_ms: 1_800,
+                        text_preview: "Third.".into(),
+                    },
+                ],
+                flagged_order: vec![1, 2],
+                paired: vec![],
+            })),
+        };
+        let typo_finding = tests_support::finding(2, 1, TYPO, FIXED, 10_000);
+        let run = crate::store::Run {
+            files: vec![tests_support::file(1)],
+            findings: vec![retime_finding, typo_finding],
+            ..crate::store::Run::default()
+        };
+        Review::new(run, HashMap::new())
+    }
+
+    #[test]
+    fn toggle_retime_skip_writes_without_advancing_and_supports_undo() {
+        let mut m = retime_review_fixture();
+        m.status = Some(Status::Opened { paused: true });
+        m.marks.insert(1, Mark::WouldApply);
+
+        let effects = act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 });
+        // `answers_later` preserves existing status until Input::Written arrives.
+        assert_eq!(m.status, Some(Status::Opened { paused: true }));
+        assert_eq!(effects.len(), 1);
+        let Effect::Task(Task::Write {
+            purpose,
+            decisions,
+            expected,
+        }) = effects.into_iter().next().unwrap()
+        else {
+            panic!("expected Task::Write");
+        };
+        assert_eq!(expected, None);
+        assert!(matches!(
+            purpose,
+            WriteFor::RetimeSkip {
+                cue_index: 1,
+                skipped: true,
+                ..
+            }
+        ));
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].finding, 1);
+        assert_eq!(decisions[0].state, State::Pending);
+        assert_eq!(decisions[0].retime_skipped, vec![1]);
+
+        let follow_up = update(
+            &mut m,
+            Input::Written {
+                purpose,
+                decisions,
+                result: Ok(vec![Decided::Written]),
+            },
+            now(),
+        );
+        assert_eq!(follow_up, []);
+        assert_eq!(m.selected, 0);
+        assert_eq!(
+            m.status,
+            Some(Status::RetimeSkip {
+                cue_index: 1,
+                skipped: true,
+            })
+        );
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+        assert!(!m.marks.contains_key(&1));
+
+        let undo_effects = act(&mut m, Action::Undo);
+        written(&mut m, undo_effects);
+        assert_eq!(m.run.decisions[&1].retime_skipped, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn toggle_retime_skip_refuses_applied_conflict_and_out_of_range() {
+        let mut m = retime_review_fixture();
+
+        // Applied retime finding is locked.
+        m.run.applied.insert(1);
+        assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 }), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::RetimeApplied)));
+
+        // Unapplied retime finding refuses order-inverting skip (cue 2 old_start 4200 <= cue 1 new_start 4500).
+        m.run.applied.remove(&1);
+        assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 2 }), []);
+        assert!(matches!(
+            m.status,
+            Some(Status::Refused(Refusal::RetimeSkipConflict { .. }))
+        ));
+
+        // Out-of-range cue index refuses with SelectionStays.
+        assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 99 }), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::SelectionStays)));
+    }
+
+    #[test]
+    fn play_retime_cue_seeks_new_or_old_start_and_does_not_snap_back_under_following() {
+        let mut m = retime_review_fixture();
+        act(&mut m, Action::SetFollowing(true));
+
+        // Action::Play opens default jump cue (cue 1) at new_start_ms with sid 1.
+        let play_moment = asked(act_at(&mut m, Action::Play, 100));
+        assert_eq!(play_moment.start_us, player::line_start_us(4_500));
+        assert_eq!(play_moment.sid, Some(1));
+        update(
+            &mut m,
+            Input::Stamped {
+                moment: play_moment,
+                stamp: Some((1000, now())),
+            },
+            at(110),
+        );
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), at(120));
+
+        // Action::PlayRetimeCue on cue 2 (unskipped) seeks to cue 2's new_start_ms without follow snap-back.
+        let cue2_moment = asked(act_at(&mut m, Action::PlayRetimeCue { cue_index: 2 }, 200));
+        assert_eq!(cue2_moment.start_us, player::line_start_us(6_000));
+        assert_eq!(cue2_moment.sid, Some(1));
+        assert_eq!(m.follow_due, None);
+        assert_eq!(act_at(&mut m, Action::Wake, 1_000), []);
+
+        // When cue 2 is skipped, Action::PlayRetimeCue seeks to cue 2's old_start_ms.
+        m.run.decisions.insert(
+            1,
+            Decision {
+                finding: 1,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                retime_skipped: vec![1, 2],
+                at: now(),
+            },
+        );
+        let skipped_moment = asked(act_at(
+            &mut m,
+            Action::PlayRetimeCue { cue_index: 2 },
+            1_100,
+        ));
+        assert_eq!(skipped_moment.start_us, player::line_start_us(4_200));
+        assert_eq!(skipped_moment.sid, Some(1));
+        assert_eq!(m.follow_due, None);
+    }
+
+    #[test]
+    fn play_retime_cue_keeps_video_row_and_unpauses_without_snapping_back_when_following_off() {
+        let mut m = retime_review_fixture();
+        act(&mut m, Action::SetFollowing(false));
+
+        let cue2 = asked(act_at(&mut m, Action::PlayRetimeCue { cue_index: 2 }, 100));
+        assert_eq!(cue2.start_us, player::line_start_us(6_000));
+        update(
+            &mut m,
+            Input::Stamped {
+                moment: cue2,
+                stamp: Some((1000, now())),
+            },
+            at(110),
+        );
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), at(120));
+
+        // Non-default cue still belongs to row 0 while playing.
+        assert_eq!(video_row(&m), Some(0));
+
+        // Pressing Play/Pause (or Space) unpauses cue 2 instead of snapping back to cue 1.
+        assert_eq!(
+            act(
+                &mut m,
+                Action::PlayPause {
+                    shows_play: Some(true),
+                    may_open: true,
+                }
+            ),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+        assert_eq!(
+            act(&mut m, Action::Playback(Playback::Pause)),
+            [Effect::Player(PlayerCommand::Playback(Playback::Pause))]
+        );
+
+        // Turning following on while already viewing cue 2 does not schedule a snap-back to cue 1.
+        act_at(&mut m, Action::SetFollowing(true), 200);
+        assert_eq!(m.follow_due, None);
+
+        // Moving to another row with following off still switches on Space.
+        act_at(&mut m, Action::SetFollowing(false), 210);
+        act_at(&mut m, Action::Move(1), 220);
+        assert_eq!(m.selected, 1);
+        assert_eq!(video_row(&m), Some(0));
+        let typo_moment = asked(act_at(
+            &mut m,
+            Action::PlayPause {
+                shows_play: Some(true),
+                may_open: true,
+            },
+            230,
+        ));
+        assert_eq!(typo_moment.start_us, player::line_start_us(10_000));
+    }
+
+    #[test]
+    fn undo_refuses_applied_retime_skip_change_but_allows_non_skip_undo() {
+        let mut m = retime_review_fixture();
+
+        // Toggle skip on cue 1, then accept the retime finding.
+        let skip_effects = act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 });
+        written(&mut m, skip_effects);
+        let accept_effects = act(&mut m, Action::Accept);
+        written(&mut m, accept_effects);
+        assert_eq!(m.run.decisions[&1].state, State::Accepted);
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Mark finding 1 applied.
+        m.run.applied.insert(1);
+
+        // Undoing Accept does not change retime_skipped, so it is allowed.
+        let undo_accept = act(&mut m, Action::Undo);
+        written(&mut m, undo_accept);
+        assert_eq!(m.run.decisions[&1].state, State::Pending);
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Undoing the RetimeSkip step would change retime_skipped on an applied finding -> refused.
+        assert_eq!(act(&mut m, Action::Undo), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::RetimeApplied)));
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Undoing a newer non-retime step still succeeds.
+        act(&mut m, Action::Move(1));
+        let typo_accept = act(&mut m, Action::Accept);
+        written(&mut m, typo_accept);
+        assert_eq!(m.run.decisions[&2].state, State::Accepted);
+        let undo_typo = act(&mut m, Action::Undo);
+        written(&mut m, undo_typo);
+        assert_eq!(m.run.decisions[&2].state, State::Pending);
+    }
+
+    #[test]
+    fn typo_matching_retime_cue_old_start_does_not_suppress_retime_default_jump() {
+        let mut m = retime_review_fixture();
+        // Put the LLM typo finding on the same file and track (sid 1) at cue 2's old_start_ms (4200 ms),
+        // which differs from the retime finding's default cue moment (cue 1 new_start_ms = 4500 ms).
+        m.run.findings[1].occurrences[0].start_ms = 4_200;
+        m.run.findings[1].occurrences[0].end_ms = 5_000;
+
+        // Open the typo finding first while following is off.
+        act_at(&mut m, Action::SetFollowing(false), 100);
+        act_at(&mut m, Action::Move(1), 110);
+        assert_eq!(m.selected, 1);
+        let typo_moment = asked(act_at(&mut m, Action::Play, 120));
+        assert_eq!(typo_moment.start_us, player::line_start_us(4_200));
+        assert_eq!(typo_moment.sid, Some(1));
+        assert_eq!(m.opened_for_finding, Some(2));
+        update(
+            &mut m,
+            Input::Stamped {
+                moment: typo_moment,
+                stamp: Some((1000, now())),
+            },
+            at(130),
+        );
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), at(140));
+
+        // Navigate back to the Retime finding: `opened_for` matches cue 2's old_start_ms on the
+        // same track, but it was opened for finding 2, not finding 1.
+        act_at(&mut m, Action::Move(-1), 200);
+        assert_eq!(m.selected, 0);
+
+        // Turning following on schedules an immediate follow to the Retime finding's default cue (4500 ms).
+        assert_eq!(act_at(&mut m, Action::SetFollowing(true), 210), []);
+        assert_eq!(m.follow_due, Some(at(210)));
+        let follow_moment = asked(wake_at(&mut m, 210));
+        assert_eq!(follow_moment.start_us, player::line_start_us(4_500));
+        assert_eq!(m.opened_for_finding, Some(1));
+        update(
+            &mut m,
+            Input::Stamped {
+                moment: follow_moment,
+                stamp: Some((1000, now())),
+            },
+            at(220),
+        );
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), at(230));
+
+        // With following on, move to the typo (let follow settle via Wake), then move back to
+        // Retime and verify Wake jumps to Retime's default cue (4500 ms).
+        act_at(&mut m, Action::Move(1), 240);
+        let follow_typo = asked(wake_at(&mut m, 500));
+        assert_eq!(follow_typo.start_us, player::line_start_us(4_200));
+        assert_eq!(m.opened_for_finding, Some(2));
+        update(
+            &mut m,
+            Input::Stamped {
+                moment: follow_typo,
+                stamp: Some((1000, now())),
+            },
+            at(510),
+        );
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), at(520));
+
+        act_at(&mut m, Action::Move(-1), 600);
+        assert_eq!(m.selected, 0);
+        let wake_retime = asked(wake_at(&mut m, 900));
+        assert_eq!(wake_retime.start_us, player::line_start_us(4_500));
+        assert_eq!(m.opened_for_finding, Some(1));
+        update(
+            &mut m,
+            Input::Stamped {
+                moment: wake_retime,
+                stamp: Some((1000, now())),
+            },
+            at(910),
+        );
+        update(&mut m, Input::Opened(Ok(Opened { paused: true })), at(920));
+
+        // Re-open the typo finding, move back to Retime with following off, and verify Space
+        // (`PlayPause` with `following == Some(false)`) still jumps to Retime's default cue.
+        act_at(&mut m, Action::SetFollowing(false), 1_000);
+        act_at(&mut m, Action::Move(1), 1_010);
+        let typo_again = asked(act_at(&mut m, Action::Play, 1_020));
+        assert_eq!(typo_again.start_us, player::line_start_us(4_200));
+        update(
+            &mut m,
+            Input::Stamped {
+                moment: typo_again,
+                stamp: Some((1000, now())),
+            },
+            at(1_030),
+        );
+        update(
+            &mut m,
+            Input::Opened(Ok(Opened { paused: true })),
+            at(1_040),
+        );
+
+        act_at(&mut m, Action::Move(-1), 1_100);
+        assert_eq!(m.selected, 0);
+        let space_moment = asked(act_at(
+            &mut m,
+            Action::PlayPause {
+                shows_play: Some(true),
+                may_open: true,
+            },
+            1_110,
+        ));
+        assert_eq!(space_moment.start_us, player::line_start_us(4_500));
+        assert_eq!(m.opened_for_finding, Some(1));
     }
 }

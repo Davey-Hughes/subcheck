@@ -1222,9 +1222,17 @@ times and its reason.
 - **Scan and apply:** `subcheck scan` runs ASR retiming alongside LLM proofreading when `[asr]` has
   `enabled = true` (default when `[asr]` is configured). Use `--asr` to enable it when
   `enabled = false`, `--no-asr` to skip it, `--asr-only` to run ASR and timing without an LLM, and
-  `--ffmpeg` to override `[asr].ffmpeg`. Accepted ASR findings are applied by `subcheck apply`
-  atomically across primary and paired subset tracks, compose with accepted wording fixes in any
-  order, and refuse to apply alongside an accepted frame-shift timing fix on the same track.
+  `--ffmpeg` to override `[asr].ffmpeg`. In the Qt window's Check a Folder… dialog, the same
+  options appear as **Run ASR subtitle retiming** and **ASR + timing only (skip LLM)** whenever
+  `[asr]` is configured. Accepted ASR findings are applied by `subcheck apply` atomically across
+  primary and paired subset tracks, compose with accepted wording fixes in any order, and refuse to
+  apply alongside an accepted frame-shift timing fix on the same track.
+- **Review:** Retime findings show word-match rate, move statistics, confidence breakdown, and
+  flagged cues for spot-checking. In the terminal TUI, `{` and `}` step through flagged cues, `o`
+  opens the focused flagged cue in mpv, and `s` toggles skipping that cue; in the Qt window, each
+  flagged cue has a **Play** button and a **Skip** checkbox. Skips that would break cue ordering
+  are refused, and skips lock once the retime has been applied (restore `.orig` or recheck to
+  change them).
 - **Off by default:** Zero Python, no downloads at run time, and completely inactive when `[asr]`
   is absent from `config.toml` (`subcheck` behaves identically to before; `subcheck retime`,
   `--asr`, and `--asr-only` error naming `config.toml`).

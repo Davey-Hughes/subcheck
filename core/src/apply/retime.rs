@@ -278,8 +278,10 @@ pub fn plan(entry: &RetimeEntry<'_>, views: &[Track<'_>], text_fixes: &[Fix<'_>]
         Ok(resolved) => resolved,
         Err(conflict) => {
             return Plan::by_hand(format!(
-                "skipped cue conflict on cue {} and {}: {}",
-                conflict.cue_index, conflict.neighbour_index, conflict.reason
+                "skipped cue conflict on cue #{} and #{}: {}",
+                conflict.cue_index + 1,
+                conflict.neighbour_index + 1,
+                conflict.reason
             ));
         }
     };
@@ -732,7 +734,10 @@ mod tests {
         };
         let conflict = plan(&entry, &views, &[]);
         assert!(
-            matches!(&conflict.outcome, Outcome::ByHand(msg) if msg.contains("skipped cue conflict")),
+            matches!(
+                &conflict.outcome,
+                Outcome::ByHand(msg) if msg.contains("skipped cue conflict on cue #2 and #1: cue #2 start")
+            ),
             "{:?}",
             conflict.outcome
         );

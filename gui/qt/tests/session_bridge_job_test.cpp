@@ -569,6 +569,87 @@ private slots:
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(finished[0][0].toInt(), 0);
     }
+
+    // ASR-only scan skips an offline default LLM server, runs the stub ASR check, and records
+    // scans.backend == "asr".
+    void startScanAsrOnlySkipsOfflineLlmAndRunsAsrCheck() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString showDir = dir.filePath("AsrShow");
+        QVERIFY(QDir().mkpath(showDir));
+        QVERIFY(QFile::copy(QStringLiteral(SUBCHECK_REPO_ROOT "/core/tests/fixtures/typos.mkv"),
+                            showDir + "/AsrShow - E01.mkv"));
+
+        const QString fakeFfmpeg = dir.filePath("fake-ffmpeg.sh");
+        {
+            QFile f(fakeFfmpeg);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("#!/bin/sh\nexit 0\n");
+            QVERIFY(f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                     QFileDevice::ExeOwner));
+        }
+        const QString fakeAsr = dir.filePath("fake-asr.sh");
+        {
+            QFile f(fakeAsr);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("#!/bin/sh\nprintf '{\"words\":[],\"speech\":[]}\\n'\n");
+            QVERIFY(f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                     QFileDevice::ExeOwner));
+        }
+
+        const QString cfgPath = dir.filePath("config.toml");
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray toml =
+                QByteArrayLiteral(
+                    "default = \"srv\"\n\n[llm.srv]\nurl = \"http://127.0.0.1:1/v1\"\n"
+                    "model = \"m\"\n\n[asr]\ncommand = \"'") +
+                fakeAsr.toUtf8() + QByteArrayLiteral("'\"\nffmpeg = \"") + fakeFfmpeg.toUtf8() +
+                QByteArrayLiteral("\"\n");
+            QCOMPARE(f.write(toml), toml.size());
+        }
+        const ScopedEnv dbEnv("SUBCHECK_DB", dir.filePath("subcheck.db").toUtf8());
+        const ScopedEnv stateEnv("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        std::ostringstream out;
+        std::ostringstream err;
+        PlayerPort player{std::chrono::milliseconds(100)};
+        Telling bridge({}, player, out, err, std::chrono::seconds(1));
+
+        bool sawJobRunning = false;
+        QObject::connect(&bridge, &SessionBridge::summaryChanged, &bridge, [&] {
+            if (bridge.jobRunning()) {
+                sawJobRunning = true;
+            }
+        });
+
+        bridge.start();
+        QTRY_VERIFY(bridge.canStartScan());
+
+        bridge.startScan({showDir}, "", "eng", false, true, true);
+        QCOMPARE(bridge.sent.last(),
+                 QStringLiteral("StartScan paths=[%1] llm=<default> langs=[eng] asr asr_only")
+                     .arg(showDir));
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.hasReview() && !bridge.jobRunning(), 15000);
+        QVERIFY(sawJobRunning);
+        QCOMPARE(bridge.fatal(), "");
+        QVERIFY2(bridge.toolbarSubtitle().contains("Checked 1 episode"),
+                 qPrintable(bridge.toolbarSubtitle()));
+
+        // Verify the recorded scan backend in SQLite is "asr" via recheckEpisode's lookup.
+        bridge.recheckEpisode(0);
+        QTRY_COMPARE(bridge.questionKind(), "recheck");
+        QCOMPARE(bridge.questionHeading(), "Check E01 again with asr?");
+        bridge.answerQuestion(false);
+        QTRY_COMPARE(bridge.questionKind(), "");
+
+        QSignalSpy finished(&bridge, &SessionBridge::finished);
+        bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(SessionBridgeJobTest)

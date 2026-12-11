@@ -26,6 +26,8 @@ pub enum Press {
     CloseHelp(Option<Action>),
     /// A key for the editor's text, which the screen applies to it (`screen`'s `edit_text`).
     Type(KeyCode),
+    /// `{` or `}`: step the focused flagged cue on an ASR retime finding.
+    RetimeCue(i32),
 }
 
 /// What `key` does as `m` and its screen `s` stand: an open question takes it first, then the
@@ -55,11 +57,25 @@ pub fn press(m: &Review, s: &Screen, key: KeyCode) -> Press {
     if key == KeyCode::Char('F') {
         return Press::Act(Action::ToggleFollowing);
     }
-    let action = match m.pane {
-        Pane::Findings => findings_key(m, key),
-        Pane::Files => files_key(m, key),
+    match m.pane {
+        Pane::Findings => findings_key(m, s, key),
+        Pane::Files => Press::Act(files_key(m, key).unwrap_or(Action::Dismiss)),
+    }
+}
+
+/// Valid flagged cue indices on the focused ASR retime finding, in inspection order.
+pub(super) fn focused_retime_flagged(m: &Review) -> Vec<usize> {
+    let Some(i) = m.focus() else {
+        return Vec::new();
     };
-    Press::Act(action.unwrap_or(Action::Dismiss))
+    let Some(r) = m.finding(i).retime.as_deref() else {
+        return Vec::new();
+    };
+    r.flagged_order
+        .iter()
+        .copied()
+        .filter(|&ci| ci < r.cues.len())
+        .collect()
 }
 
 /// The filter `f` moves on to from `filter`: all, then pending, accepted and rejected in turn.
@@ -75,7 +91,18 @@ fn next_filter(filter: Filter) -> Filter {
 /// A key in the findings. How far a page goes is the screen's to say; where a move from the
 /// selection lands is review's (`Action::Move`), which works it out from its own selection. The
 /// first and last entries are worked out here.
-fn findings_key(m: &Review, key: KeyCode) -> Option<Action> {
+fn findings_key(m: &Review, s: &Screen, key: KeyCode) -> Press {
+    let flagged = focused_retime_flagged(m);
+    if !flagged.is_empty() {
+        let cue_index = flagged[s.retime_cue.min(flagged.len() - 1)];
+        match key {
+            KeyCode::Char('{') => return Press::RetimeCue(-1),
+            KeyCode::Char('}') => return Press::RetimeCue(1),
+            KeyCode::Char('s') => return Press::Act(Action::ToggleRetimeSkip { cue_index }),
+            KeyCode::Char('o') => return Press::Act(Action::PlayRetimeCue { cue_index }),
+            _ => {}
+        }
+    }
     let entries = m.entries();
     let last = entries.len().saturating_sub(1);
     // The entry a key lands on, by its key. An empty list has none to land on: the key only lets
@@ -85,7 +112,7 @@ fn findings_key(m: &Review, key: KeyCode) -> Option<Action> {
             .get(i)
             .map_or(Action::Dismiss, |&e| Action::Select(m.entry_key(e)))
     };
-    Some(match key {
+    let action = match key {
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Tab => Action::ShowPane(Pane::Files),
         KeyCode::Char('v') => Action::SwitchView,
@@ -116,8 +143,9 @@ fn findings_key(m: &Review, key: KeyCode) -> Option<Action> {
         KeyCode::Char('.') => Action::Playback(Playback::Seek(1)),
         KeyCode::Char('[') => Action::Playback(Playback::PreviousFrame),
         KeyCode::Char(']') => Action::Playback(Playback::NextFrame),
-        _ => return None,
-    })
+        _ => Action::Dismiss,
+    };
+    Press::Act(action)
 }
 
 /// A key in the files view: moving over the files, `⏎` to a file's findings, `Tab` back. The
@@ -495,5 +523,137 @@ mod tests {
                 Filter::All
             ]
         );
+    }
+
+    fn retime_review(flagged_order: Vec<usize>) -> Review {
+        use std::collections::HashMap;
+        use subcheck_core::asr::place::{CueFlag, PlaceSummary, PlacementClass};
+        use subcheck_core::review::model::tests_support::{file, path};
+        use subcheck_core::store::{Finding, RetimeCue, RetimeFix, Run};
+
+        let cues: Vec<RetimeCue> = (0..8)
+            .map(|i| {
+                let start = i64::try_from(i).unwrap() * 2_000 + 1_000;
+                RetimeCue {
+                    block: i,
+                    raw: format!("Line {i}"),
+                    before_ns: (start * 1_000_000, (start + 1_000) * 1_000_000),
+                    after_ns: ((start + 500) * 1_000_000, (start + 1_500) * 1_000_000),
+                    old_start_ms: start,
+                    old_end_ms: start + 1_000,
+                    new_start_ms: start + 500,
+                    new_end_ms: start + 1_500,
+                    class: PlacementClass::WordOnly,
+                    move_ms: 500,
+                    text_preview: format!("Line {i}"),
+                    flags: if flagged_order.contains(&i) {
+                        vec![CueFlag::LowConfWordOnly]
+                    } else {
+                        vec![]
+                    },
+                }
+            })
+            .collect();
+        let fix = RetimeFix {
+            track: 5,
+            audio_track: 1,
+            audio_name: "English Dub".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: cues.len(),
+                total_words: 16,
+                matched_words: 15,
+                word_match_pct: 94,
+                has_vad: true,
+                median_move_ms: 500,
+                p90_move_ms: 500,
+                max_move_ms: 500,
+                vad_confirmed: 0,
+                word_only: cues.len(),
+                gap_filled: 0,
+                shifted: 0,
+                sound: 0,
+                flagged: flagged_order.len(),
+            },
+            cues,
+            flagged_order,
+            paired: vec![],
+        };
+        let finding = Finding {
+            id: 1,
+            file: path(1),
+            style: String::new(),
+            original: "ASR retime: median 500 ms".into(),
+            suggestion: "retime 8 cues".into(),
+            reason: "94% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(fix)),
+        };
+        Review::new(
+            Run {
+                files: vec![file(1)],
+                findings: vec![finding],
+                ..Run::default()
+            },
+            HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn retime_finding_keys_step_play_and_toggle_flagged_cues_without_clobbering_mpv_keys() {
+        let m = retime_review(vec![3, 7]);
+        let mut s = Screen::default();
+        assert_eq!(press(&m, &s, KeyCode::Char('{')), Press::RetimeCue(-1));
+        assert_eq!(press(&m, &s, KeyCode::Char('}')), Press::RetimeCue(1));
+        assert_eq!(
+            press(&m, &s, KeyCode::Char('o')),
+            Press::Act(Action::PlayRetimeCue { cue_index: 3 })
+        );
+        assert_eq!(
+            press(&m, &s, KeyCode::Char('s')),
+            Press::Act(Action::ToggleRetimeSkip { cue_index: 3 })
+        );
+        s.retime_cue = 1;
+        assert_eq!(
+            press(&m, &s, KeyCode::Char('o')),
+            Press::Act(Action::PlayRetimeCue { cue_index: 7 })
+        );
+        assert_eq!(
+            press(&m, &s, KeyCode::Char('s')),
+            Press::Act(Action::ToggleRetimeSkip { cue_index: 7 })
+        );
+        // Existing mpv frame keys and review decision keys stay intact.
+        for (key, action) in [
+            (
+                KeyCode::Char('['),
+                Action::Playback(Playback::PreviousFrame),
+            ),
+            (KeyCode::Char(']'), Action::Playback(Playback::NextFrame)),
+            (KeyCode::Char('a'), Action::Accept),
+            (KeyCode::Char('r'), Action::Reject),
+            (KeyCode::Char('x'), Action::Clear),
+            (KeyCode::Char('u'), Action::Undo),
+        ] {
+            assert_eq!(press(&m, &s, key), Press::Act(action), "{key:?}");
+        }
+        // A Retime finding with 0 flagged cues keeps plain Play on `o` and dismisses `{`/`}`/`s`.
+        let empty = retime_review(vec![]);
+        let s = Screen::default();
+        assert_eq!(
+            press(&empty, &s, KeyCode::Char('o')),
+            Press::Act(Action::Play)
+        );
+        for key in [KeyCode::Char('{'), KeyCode::Char('}'), KeyCode::Char('s')] {
+            assert_eq!(
+                press(&empty, &s, key),
+                Press::Act(Action::Dismiss),
+                "{key:?}"
+            );
+        }
     }
 }

@@ -18500,6 +18500,234 @@ Window {
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(finished[0][0].toInt(), 0);
     }
+
+    // Retime detail panel renders summary and flagged cues, dispatches PlayRetimeCue and
+    // ToggleRetimeSkip while keeping Skip bound to core's authoritative skipped state, disables
+    // conflicting cues, and disables all skip checkboxes once applied (locked).
+    void retimeDetailsPanelPlaysAndSkipsFlaggedCuesAndDisablesConflictsOrApplied() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        w.window->resize(1400, 1000);
+        QTRY_VERIFY(w.window->height() >= 950);
+
+        w.bridge.holding = true;
+        QQuickItem *panel = w.item("details");
+        QVERIFY(panel);
+        DetailView *detail = w.bridge.detail();
+        QVERIFY(detail);
+
+        subcheck_ffi::Detail finding{
+            .file = "/m/S1/E03.mkv",
+            .label = "E03",
+            .group = std::nullopt,
+            .at_ms = std::nullopt,
+            .track = subcheck_ffi::Track{2, 1, "English Full", "en"},
+            .more = 0,
+            .note = std::nullopt,
+            .checking = std::nullopt,
+            .truncated = std::nullopt,
+            .state = subcheck_ffi::State::kPending,
+            .edited = false,
+            .mark = std::nullopt,
+            .original = "English Full (10 cues)",
+            .wording = "Retime 10 cues (median +120 ms)",
+            .original_changed = subcheck_ffi::Span{0, 0},
+            .wording_changed = subcheck_ffi::Span{0, 0},
+            .reason = "ASR retime",
+            .kind = subcheck_ffi::Kind(subcheck_ffi::Kind::kLine{{}, {}}),
+        };
+        subcheck_ffi::RetimeDetail rd{
+            .track_name = "English Full",
+            .paired_tracks = {"English Plain"},
+            .audio_track = 1,
+            .audio_name = "English Dub",
+            .audio_language = "eng",
+            .total_cues = 10,
+            .word_match_pct = 91,
+            .has_vad = true,
+            .median_move_ms = 120,
+            .p90_move_ms = 540,
+            .max_move_ms = 1400,
+            .vad_confirmed = 6,
+            .word_only = 2,
+            .gap_filled = 1,
+            .shifted = 1,
+            .sound = 0,
+            .skipped_count = 0,
+            .locked = false,
+            .flagged =
+                {
+                    subcheck_ffi::FlaggedCue{
+                        .cue_index = 2,
+                        .old_start_ms = 3'000,
+                        .new_start_ms = 4'200,
+                        .move_ms = 1'200,
+                        .duration_ms = 1'500,
+                        .class_ = subcheck_ffi::PlacementClass::kWordOnly,
+                        .reason = "large move (+1200 ms)",
+                        .text = "Hold on!",
+                        .skipped = false,
+                        .skip_conflict = std::nullopt,
+                    },
+                    subcheck_ffi::FlaggedCue{
+                        .cue_index = 5,
+                        .old_start_ms = 9'000,
+                        .new_start_ms = 8'100,
+                        .move_ms = -900,
+                        .duration_ms = 350,
+                        .class_ = subcheck_ffi::PlacementClass::kGapFilled,
+                        .reason = "gap-filled, short (350 ms)",
+                        .text = "Run!",
+                        .skipped = false,
+                        .skip_conflict = "cue #6 start (9000 ms) crosses cue #5 start (9100 ms)",
+                    },
+                },
+            .opens = subcheck_ffi::RetimeMoment{2, 4'200, 1},
+        };
+        finding.kind = subcheck_ffi::Kind(subcheck_ffi::Kind::kRetime{rd});
+        detail->show(finding);
+
+        QQuickItem *retimeSection = Shown::item(panel, "retimeSection");
+        QVERIFY(retimeSection);
+        QTRY_VERIFY(retimeSection->isVisible());
+
+        QQuickItem *play0 = Shown::item(panel, "retimePlayButton0");
+        QQuickItem *play1 = Shown::item(panel, "retimePlayButton1");
+        QQuickItem *skip0 = Shown::item(panel, "retimeSkipCheck0");
+        QQuickItem *skip1 = Shown::item(panel, "retimeSkipCheck1");
+        QVERIFY(play0 && play1 && skip0 && skip1);
+        QVERIFY(Shown::runUntil([&] {
+            return play0->width() > 0 && play1->width() > 0 &&
+                   play1->mapToScene({}).y() > play0->mapToScene({}).y() + 1.0 &&
+                   skip0->mapToScene({}).x() > play0->mapToScene({}).x() + 1.0;
+        }));
+        QVERIFY(play0->isEnabled());
+        QVERIFY(skip0->isEnabled());
+        QVERIFY(!skip0->property("checked").toBool());
+        QVERIFY(!skip1->isEnabled());
+        QObject *skipTip1 = skip1->parentItem()->findChild<QObject *>("retimeSkipToolTip1");
+        QVERIFY(skipTip1);
+        QCOMPARE(skipTip1->property("text").toString(),
+                 QStringLiteral("cue #6 start (9000 ms) crosses cue #5 start (9100 ms)"));
+
+        const qsizetype before = w.bridge.sent.size();
+        w.click(play0);
+        w.click(skip0);
+        QCOMPARE(w.bridge.sent.mid(before), (QStringList{"PlayRetimeCue 2", "ToggleRetimeSkip 2"}));
+        // Skip stays authoritatively bound to core's modelData.skipped while action is held.
+        QVERIFY(!skip0->property("checked").toBool());
+
+        // Core answers with skipped == true on cue 2.
+        rd.skipped_count = 1;
+        rd.flagged[0].skipped = true;
+        finding.kind = subcheck_ffi::Kind(subcheck_ffi::Kind::kRetime{rd});
+        detail->show(finding);
+        QTRY_VERIFY(Shown::item(panel, "retimeSkipCheck0")->property("checked").toBool());
+
+        // Locked (already applied) disables all skip checkboxes.
+        rd.locked = true;
+        rd.flagged[1].skip_conflict = std::nullopt;
+        finding.kind = subcheck_ffi::Kind(subcheck_ffi::Kind::kRetime{rd});
+        detail->show(finding);
+        QTRY_VERIFY(!Shown::item(panel, "retimeSkipCheck0")->isEnabled());
+        QVERIFY(!Shown::item(panel, "retimeSkipCheck1")->isEnabled());
+    }
+
+    // CheckFolderDialog hides ASR checkboxes when [asr] is absent, initializes them from
+    // loadScanConfig when configured, disables LLM controls under ASR-only (allowing start even
+    // with an Ollama default), and forwards asrEnabled and asrOnly to startScan.
+    void checkFolderDialogShowsAsrControlsOnlyWhenConfiguredAndSupportsAsrOnly() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        const QString showDir = store.root.filePath("AsrDialogShow");
+        QVERIFY(QDir().mkpath(showDir));
+        {
+            QFile cfg(store.configPath());
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            cfg.write("default = \"claude\"\n");
+        }
+        const auto env = store.isolateEnv();
+
+        Shown w({});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.canStartScan());
+        w.bridge.holding = true;
+
+        QObject *dialog = w.find("checkFolderDialog");
+        QVERIFY(dialog);
+
+        // 1. Without [asr], asrCheck and asrOnlyCheck stay hidden.
+        QTest::keyClick(w.window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QQuickItem *asrCheck = popupDialogItem(w, "checkFolderDialog", "asrCheck");
+        QQuickItem *asrOnlyCheck = popupDialogItem(w, "checkFolderDialog", "asrOnlyCheck");
+        QQuickItem *llmCombo = popupDialogItem(w, "checkFolderDialog", "llmCombo");
+        QQuickItem *ollamaField = popupDialogItem(w, "checkFolderDialog", "ollamaModelField");
+        QQuickItem *startBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderStart");
+        QQuickItem *cancelBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderCancel");
+        QVERIFY(asrCheck && asrOnlyCheck && llmCombo && ollamaField && startBtn && cancelBtn);
+        QVERIFY(!asrCheck->isVisible());
+        QVERIFY(!asrOnlyCheck->isVisible());
+        w.click(cancelBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        w.window->requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+        // 2. With [asr] configured and enabled (and an Ollama default):
+        {
+            QFile cfg(store.configPath());
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            cfg.write("default = \"ollama:qwen2.5:14b\"\n\n[asr]\ncommand = \"echo\"\n");
+        }
+        QTest::keyClick(w.window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(asrCheck->isVisible());
+        QVERIFY(asrOnlyCheck->isVisible());
+        QVERIFY(asrCheck->property("checked").toBool());
+        QVERIFY(!asrOnlyCheck->property("checked").toBool());
+        QVERIFY(llmCombo->isEnabled());
+        QVERIFY(ollamaField->isVisible());
+        QVERIFY(ollamaField->isEnabled());
+        QCOMPARE(ollamaField->property("text").toString(), QStringLiteral("qwen2.5:14b"));
+
+        const QStringList paths{showDir};
+        QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, paths)));
+        // Clearing the Ollama model blocks Start until ASR-only is checked.
+        ollamaField->setProperty("text", QString());
+        QVERIFY(!startBtn->isEnabled());
+
+        // Unchecking ASR and then toggling ASR-only shows ASR checked while disabled and restores
+        // the unchecked preference when ASR-only is unchecked again.
+        w.click(asrCheck);
+        QTRY_VERIFY(!asrCheck->property("checked").toBool());
+
+        w.click(asrOnlyCheck);
+        QTRY_VERIFY(asrOnlyCheck->property("checked").toBool());
+        QVERIFY(!llmCombo->isEnabled());
+        QVERIFY(!ollamaField->isEnabled());
+        QVERIFY(!asrCheck->isEnabled());
+        QVERIFY(asrCheck->property("checked").toBool());
+        QVERIFY(startBtn->isEnabled());
+
+        w.click(asrOnlyCheck);
+        QTRY_VERIFY(!asrOnlyCheck->property("checked").toBool());
+        QVERIFY(asrCheck->isEnabled());
+        QVERIFY(!asrCheck->property("checked").toBool());
+
+        w.click(asrOnlyCheck);
+        QTRY_VERIFY(asrOnlyCheck->property("checked").toBool());
+        QVERIFY(!asrCheck->isEnabled());
+        QVERIFY(asrCheck->property("checked").toBool());
+
+        const qsizetype before = w.bridge.sent.size();
+        w.click(startBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.bridge.sent.mid(before),
+                 QStringList{QStringLiteral("StartScan paths=[%1] llm=<default> langs=[eng] asr "
+                                            "asr_only")
+                                 .arg(showDir)});
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(WindowTest)

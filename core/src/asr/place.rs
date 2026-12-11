@@ -924,8 +924,11 @@ fn resolve_with_skip_set(
                 cue_index,
                 neighbour_index,
                 reason: format!(
-                    "cue {cue_index} start ({} ms) crosses cue {neighbour_index} start ({} ms)",
-                    times[cue_index].0, times[neighbour_index].0
+                    "cue #{} start ({} ms) crosses cue #{} start ({} ms)",
+                    cue_index + 1,
+                    times[cue_index].0,
+                    neighbour_index + 1,
+                    times[neighbour_index].0
                 ),
             });
         }
@@ -940,8 +943,10 @@ fn resolve_with_skip_set(
                     cue_index,
                     neighbour_index,
                     reason: format!(
-                        "cue {cue_index} leaves less than 1 ms between cue {i} and cue {}",
-                        i + 1
+                        "cue #{} leaves less than 1 ms between cue #{} and cue #{}",
+                        cue_index + 1,
+                        i + 1,
+                        i + 2
                     ),
                 });
             }
@@ -1689,6 +1694,10 @@ mod tests {
         let err = resolve_with_skips(&prev_collision, &[1]).unwrap_err();
         assert_eq!(err.cue_index, 1);
         assert_eq!(err.neighbour_index, 0);
+        assert_eq!(
+            err.reason,
+            "cue #2 start (2500 ms) crosses cue #1 start (3000 ms)"
+        );
 
         let both_prev =
             resolve_with_skips(&prev_collision, &[0, 1]).expect("skipping both should resolve");
@@ -1720,6 +1729,10 @@ mod tests {
         let err = resolve_with_skips(&min_dur_collision, &[1]).unwrap_err();
         assert_eq!(err.cue_index, 1);
         assert_eq!(err.neighbour_index, 0);
+        assert_eq!(
+            err.reason,
+            "cue #2 leaves less than 1 ms between cue #1 and cue #2"
+        );
     }
 
     #[test]

@@ -18,12 +18,12 @@ use super::screen::Screen;
 use subcheck_core::list::{Filter, TimingMoment, label};
 use subcheck_core::llm::Spent;
 use subcheck_core::mkv::shown_name;
-use subcheck_core::review::detail::{Group, Kind, Stretch, Times};
+use subcheck_core::review::detail::{Group, Kind, RetimeDetail, Stretch, Times};
 use subcheck_core::review::model::{
     Entry, FileNote, Fix, LineBreakPreview, Marked, Pane, Review, changed, fix_label,
 };
 use subcheck_core::review::progress::Checking;
-use subcheck_core::store::State;
+use subcheck_core::store::{RetimeFix, State};
 use subcheck_core::text::{timestamp, timestamp_ms};
 use subcheck_core::timing::shift_label;
 
@@ -90,10 +90,12 @@ const KEY_GROUPS: [(&str, &[(&str, &str)]); 4] = [
         ],
     ),
     (
-        "apply",
+        "apply, retime",
         &[
             ("A", "apply the accepted fixes"),
-            ("D", "dry run: what apply would do"),
+            ("D", "dry run: what would apply"),
+            ("{ }", "prev, next flagged cue"),
+            ("s", "skip/include flagged cue"),
         ],
     ),
 ];
@@ -494,6 +496,14 @@ fn entry_text(m: &Review, e: Entry, spinner: char, checked: &HashSet<&str>) -> L
                     m.fix_summary(&shown)
                 ));
             }
+            if f.retime.is_some() {
+                return Line::from(format!(
+                    "{} {who} {}  {}{outcome}",
+                    mark(m.shown_state(r)),
+                    m.track_name(first),
+                    retime_row_summary(m, &shown),
+                ));
+            }
             let wording = m.wording(first);
             let (ra, rb) = changed(&f.original, wording);
             // A track with no styles (an OCR'd one) would print [] on every row.
@@ -511,9 +521,11 @@ fn entry_text(m: &Review, e: Entry, spinner: char, checked: &HashSet<&str>) -> L
             ))
         }
         Entry::Member(_, i) => {
-            // A timing finding's members differ in their fix, not in a time.
+            // A timing or ASR retime finding's members differ in their fix, not in a time.
             let what = if m.finding(i).timing.is_some() {
                 fix_label(m.finding(i))
+            } else if let Some(r) = m.finding(i).retime.as_deref() {
+                retime_member_summary(r)
             } else {
                 timestamp(m.start_ms(i))
             };
@@ -524,6 +536,33 @@ fn entry_text(m: &Review, e: Entry, spinner: char, checked: &HashSet<&str>) -> L
                 m.label(&m.finding(i).file),
             ))
         }
+    }
+}
+
+fn retime_member_summary(r: &RetimeFix) -> String {
+    let s = &r.summary;
+    if s.flagged > 0 {
+        format!("median {} ms · {} flagged", s.median_move_ms, s.flagged)
+    } else {
+        format!("median {} ms", s.median_move_ms)
+    }
+}
+
+fn retime_row_summary(m: &Review, shown: &[usize]) -> String {
+    if let [only] = shown
+        && let Some(r) = m.finding(*only).retime.as_deref()
+    {
+        return format!("ASR retime · {}", retime_member_summary(r));
+    }
+    let flagged: usize = shown
+        .iter()
+        .filter_map(|&i| m.finding(i).retime.as_deref())
+        .map(|r| r.summary.flagged)
+        .sum();
+    if flagged > 0 {
+        format!("ASR retime · {flagged} flagged")
+    } else {
+        "ASR retime".into()
     }
 }
 
@@ -545,7 +584,7 @@ fn detail_pane(m: &Review, s: &Screen, f: &mut Frame, area: Rect) {
         .borders(Borders::ALL)
         .title(format!(" {name} "));
     f.render_widget(
-        Paragraph::new(detail_lines(m, s.spinner()))
+        Paragraph::new(detail_lines_at(m, s.spinner(), s.retime_cue))
             .block(block)
             .wrap(Wrap { trim: false })
             .scroll((s.detail_scroll, 0)),
@@ -556,19 +595,63 @@ fn detail_pane(m: &Review, s: &Screen, f: &mut Frame, area: Rect) {
 /// The detail pane's lines on screen at `width` columns, wrapped as drawn: `screen::update` stops
 /// the wheel at the last of them.
 pub fn detail_height(m: &Review, spinner: char, width: u16) -> usize {
-    Paragraph::new(detail_lines(m, spinner))
+    detail_height_at(m, spinner, 0, width)
+}
+
+/// Like [`detail_height`], focusing flagged cue `retime_cue` when the selection is an ASR retime.
+pub fn detail_height_at(m: &Review, spinner: char, retime_cue: usize, width: u16) -> usize {
+    Paragraph::new(detail_lines_at(m, spinner, retime_cue))
         .wrap(Wrap { trim: false })
         .line_count(width)
+}
+
+/// Wrapped vertical line range `(start_row, end_row)` (exclusive) of the focused flagged cue
+/// (including its conflict line immediately below it, if present) in the detail pane at `width`
+/// columns.
+pub fn retime_cue_rows(
+    m: &Review,
+    spinner: char,
+    retime_cue: usize,
+    width: u16,
+) -> Option<(usize, usize)> {
+    if width == 0 {
+        return None;
+    }
+    let (lines, range) = detail_lines_with_focus(m, spinner, retime_cue);
+    let range = range?;
+    let wrapped = |slice: &[Line<'static>]| {
+        if slice.is_empty() {
+            0
+        } else {
+            Paragraph::new(slice.to_vec())
+                .wrap(Wrap { trim: false })
+                .line_count(width)
+        }
+    };
+    Some((wrapped(&lines[..range.start]), wrapped(&lines[..range.end])))
 }
 
 /// What the detail pane says about the selection, nothing when there is none; in the files view,
 /// `spinner` turns beside the file's stage under way.
 pub fn detail_lines(m: &Review, spinner: char) -> Vec<Line<'static>> {
+    detail_lines_at(m, spinner, 0)
+}
+
+/// Like [`detail_lines`], marking `retime_cue` as the focused flagged cue on an ASR retime finding.
+pub fn detail_lines_at(m: &Review, spinner: char, retime_cue: usize) -> Vec<Line<'static>> {
+    detail_lines_with_focus(m, spinner, retime_cue).0
+}
+
+fn detail_lines_with_focus(
+    m: &Review,
+    spinner: char,
+    retime_cue: usize,
+) -> (Vec<Line<'static>>, Option<Range<usize>>) {
     if m.pane == Pane::Files {
-        return files::detail_lines(m, spinner);
+        return (files::detail_lines(m, spinner), None);
     }
     let Some(d) = m.detail() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let dim = Style::default().fg(Color::DarkGray);
     let mut lines: Vec<Line> = Vec::new();
@@ -618,6 +701,7 @@ pub fn detail_lines(m: &Review, spinner: char) -> Vec<Line<'static>> {
         lines.push(Line::from(format!("why: {}", d.reason)));
     }
     lines.push(Line::default());
+    let mut focused_range = None;
     match d.kind {
         Kind::Timing {
             stretches,
@@ -626,6 +710,12 @@ pub fn detail_lines(m: &Review, spinner: char) -> Vec<Line<'static>> {
         } => {
             lines.extend(stretch_lines(&stretches, &unshifted));
             lines.extend(opens_line(opens));
+        }
+        Kind::Retime(r) => {
+            let offset = lines.len();
+            let (retime, range) = retime_lines(&r, retime_cue);
+            lines.extend(retime);
+            focused_range = range.map(|r| (offset + r.start)..(offset + r.end));
         }
         Kind::Line { before, after } => {
             lines.extend(before.into_iter().map(|l| Line::styled(l, dim)));
@@ -636,7 +726,7 @@ pub fn detail_lines(m: &Review, spinner: char) -> Vec<Line<'static>> {
             lines.extend(after.into_iter().map(|l| Line::styled(l, dim)));
         }
     }
-    lines
+    (lines, focused_range)
 }
 
 /// Where the scan checking a file again is with it, in the files view's words.
@@ -672,6 +762,127 @@ fn group_line(g: &Group) -> Line<'static> {
         format!("{} files: {}", g.members.len(), episodes.join(" "))
     };
     Line::from(format!("{files}{hidden}"))
+}
+
+/// ASR retime track summary and confidence breakdown lines for the detail pane.
+fn retime_summary_lines(r: &RetimeDetail) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if r.paired_tracks.is_empty() {
+        lines.push(Line::from(format!("track: {}", r.track_name)));
+    } else {
+        lines.push(Line::from(format!(
+            "track: {} (+ paired: {})",
+            r.track_name,
+            r.paired_tracks.join(", ")
+        )));
+    }
+    let audio = match (r.audio_name.is_empty(), r.audio_language.is_empty()) {
+        (false, false) => format!(
+            "track {} {} ({})",
+            r.audio_track, r.audio_name, r.audio_language
+        ),
+        (false, true) => format!("track {} {}", r.audio_track, r.audio_name),
+        (true, false) => format!("track {} ({})", r.audio_track, r.audio_language),
+        (true, true) => format!("track {}", r.audio_track),
+    };
+    let vad = if r.has_vad { "VAD" } else { "no VAD" };
+    lines.push(Line::from(format!(
+        "audio: {audio} · {}% word match · {vad}",
+        r.word_match_pct
+    )));
+    lines.push(Line::from(format!(
+        "moves: median {} ms / p90 {} ms / max {} ms ({} cues)",
+        r.median_move_ms, r.p90_move_ms, r.max_move_ms, r.total_cues
+    )));
+    let skipped = if r.skipped_count > 0 {
+        format!(" · {} skipped", r.skipped_count)
+    } else {
+        String::new()
+    };
+    lines.push(Line::from(format!(
+        "cues: {} VAD-confirmed, {} word-only, {} gap-filled, {} shifted, {} sound{skipped}",
+        r.vad_confirmed, r.word_only, r.gap_filled, r.shifted, r.sound
+    )));
+    if r.locked {
+        lines.push(warn(
+            "already applied; restore .orig or recheck to change skips",
+        ));
+    }
+    lines
+}
+
+/// ASR retime track summary, confidence breakdown, and flagged cues for the detail pane, plus
+/// the logical line index range of the focused flagged cue (and its conflict line if present).
+fn retime_lines(r: &RetimeDetail, retime_cue: usize) -> (Vec<Line<'static>>, Option<Range<usize>>) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let mut lines = retime_summary_lines(r);
+    if r.flagged.is_empty() {
+        if let Some(at) = r.opens {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                format!(
+                    "o opens {} on cue #{}",
+                    timestamp_ms(at.at_ms),
+                    at.cue_index + 1
+                ),
+                dim,
+            ));
+        }
+        return (lines, None);
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        format!("flagged cues ({}):", r.flagged.len()),
+        bold,
+    ));
+    let focused = retime_cue.min(r.flagged.len() - 1);
+    let mut focused_range = None;
+    for (idx, cue) in r.flagged.iter().enumerate() {
+        let start = lines.len();
+        let marker = if idx == focused { "▶ " } else { "  " };
+        let skipped_tag = if cue.skipped { " [skipped]" } else { "" };
+        let preview = if cue.text.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", cue.text)
+        };
+        let mut style = Style::default();
+        if cue.skipped {
+            style = style.fg(Color::Yellow);
+        }
+        if idx == focused {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        lines.push(Line::styled(
+            format!(
+                "{marker}cue #{}  {} → {} ({:+} ms) [{}]{skipped_tag}{preview}",
+                cue.cue_index + 1,
+                timestamp_ms(cue.old_start_ms),
+                timestamp_ms(cue.new_start_ms),
+                cue.move_ms,
+                cue.reason
+            ),
+            style,
+        ));
+        if let Some(conflict) = &cue.skip_conflict {
+            lines.push(Line::styled(
+                format!("    (conflict: {conflict})"),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        if idx == focused {
+            focused_range = Some(start..lines.len());
+        }
+    }
+    lines.push(Line::default());
+    let controls = if r.locked {
+        "{ } select · o play"
+    } else {
+        "{ } select · o play · s skip"
+    };
+    lines.push(Line::styled(controls, dim));
+    (lines, focused_range)
 }
 
 /// Where `o` opens a timing finding.
@@ -1024,11 +1235,13 @@ mod tests {
             ..Screen::default()
         };
         let screen = render_on(&m, &s, 140, 30);
-        assert!(screen.contains("A  apply the accepted fixes"), "{screen}");
+        assert!(screen.contains("A    apply the accepted fixes"), "{screen}");
         assert!(
-            screen.contains("D  dry run: what apply would do"),
+            screen.contains("D    dry run: what would apply"),
             "{screen}"
         );
+        assert!(screen.contains("{ }  prev, next flagged cue"), "{screen}");
+        assert!(screen.contains("s    skip/include flagged cue"), "{screen}");
     }
 
     /// `Tab` to the files view.
@@ -2081,7 +2294,7 @@ mod tests {
             "{row:?}\n{screen}"
         );
         // A row short of the whole box, the blank row is what goes: the cost still shows.
-        let screen = render_on(&m, &s, 120, 18);
+        let screen = render_on(&m, &s, 120, 20);
         assert!(
             above_the_way_out(&screen).contains("$3.21 at API prices"),
             "{screen}"
@@ -2240,7 +2453,7 @@ mod tests {
         // Under the last row of keys: a blank line, a heading, then the costs.
         let last_key = lines
             .iter()
-            .position(|l| l.contains("D  dry run: what apply would do"));
+            .position(|l| l.contains("s    skip/include flagged cue"));
         assert_eq!(last_key, Some(at - 3), "{screen}");
         assert!(lines[at - 1].contains("│ LLM "), "{screen}");
         // Too narrow for one line, it wraps between the parts.
@@ -2714,5 +2927,245 @@ mod tests {
             chunks: 3,
         };
         assert_eq!(stages, [Checking::Queued, Checking::Reading, asking]);
+    }
+
+    fn make_retime_cue(
+        block: usize,
+        old: (i64, i64),
+        new: (i64, i64),
+        class: subcheck_core::asr::place::PlacementClass,
+        flags: Vec<subcheck_core::asr::place::CueFlag>,
+        text: &str,
+    ) -> subcheck_core::store::RetimeCue {
+        subcheck_core::store::RetimeCue {
+            block,
+            raw: text.into(),
+            before_ns: (old.0 * 1_000_000, old.1 * 1_000_000),
+            after_ns: (new.0 * 1_000_000, new.1 * 1_000_000),
+            old_start_ms: old.0,
+            old_end_ms: old.1,
+            new_start_ms: new.0,
+            new_end_ms: new.1,
+            class,
+            move_ms: new.0 - old.0,
+            text_preview: text.into(),
+            flags,
+        }
+    }
+
+    fn sample_retime_review() -> Review {
+        use std::collections::HashMap;
+        use subcheck_core::asr::place::{CueFlag, PlaceSummary, PlacementClass};
+        use subcheck_core::review::model::tests_support::{file, path};
+        use subcheck_core::store::{Finding, PairedCue, PairedRetimeTrack, RetimeFix, Run};
+
+        let fix_ep = |median: i64, flagged_order: Vec<usize>| RetimeFix {
+            track: 5,
+            audio_track: 1,
+            audio_name: "English Dub".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: 3,
+                total_words: 10,
+                matched_words: 9,
+                word_match_pct: 90,
+                has_vad: true,
+                median_move_ms: median,
+                p90_move_ms: 1_800,
+                max_move_ms: 1_800,
+                vad_confirmed: 1,
+                word_only: 1,
+                gap_filled: 0,
+                shifted: 1,
+                sound: 0,
+                flagged: flagged_order.len(),
+            },
+            cues: vec![
+                make_retime_cue(
+                    0,
+                    (1_000, 2_000),
+                    (1_400, 2_400),
+                    PlacementClass::VadConfirmed,
+                    vec![],
+                    "First line.",
+                ),
+                make_retime_cue(
+                    1,
+                    (3_000, 4_000),
+                    (4_500, 5_500),
+                    PlacementClass::WordOnly,
+                    vec![CueFlag::LowConfWordOnly],
+                    "Quiet whisper.",
+                ),
+                make_retime_cue(
+                    2,
+                    (4_200, 5_000),
+                    (6_000, 6_380),
+                    PlacementClass::Shifted,
+                    vec![CueFlag::ShortDuration],
+                    "Wait!",
+                ),
+            ],
+            flagged_order,
+            paired: vec![PairedRetimeTrack {
+                track: 6,
+                name: "English Plain".into(),
+                cues: vec![PairedCue {
+                    block: 0,
+                    raw: "First line.".into(),
+                    before_ns: (1_000_000_000, 2_000_000_000),
+                    old_start_ms: 1_000,
+                    old_end_ms: 2_000,
+                    superset_index: 0,
+                    exact_time: true,
+                }],
+            }],
+        };
+        let ep = |id: u64, ep_num: u32, median: i64, flagged: Vec<usize>| Finding {
+            id,
+            file: path(ep_num),
+            style: String::new(),
+            original: format!(
+                "ASR retime: median {median} ms / p90 1800 ms / max 1800 ms (3 cues)"
+            ),
+            suggestion: "retime 3 cues (+ 1 paired track)".into(),
+            reason: "90% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(fix_ep(median, flagged))),
+        };
+        Review::new(
+            Run {
+                files: vec![file(1), file(2)],
+                findings: vec![ep(1, 1, 1_500, vec![1, 2]), ep(2, 2, 900, vec![1])],
+                ..Run::default()
+            },
+            HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn a_retime_findings_list_row_and_detail_pane_show_summary_breakdown_and_flagged_cues() {
+        use subcheck_core::store::Decision;
+
+        let mut m = sample_retime_review();
+        let checked = HashSet::new();
+        let row_line = entry_text(&m, Entry::Row(0), '⠋', &checked).to_string();
+        assert!(row_line.contains("English Full"), "{row_line}");
+        assert!(row_line.contains("ASR retime"), "{row_line}");
+        assert!(row_line.contains("3 flagged"), "{row_line}");
+
+        m.expanded.insert(0);
+        let member_line = entry_text(&m, Entry::Member(0, 0), '⠋', &checked).to_string();
+        assert!(member_line.contains("E01"), "{member_line}");
+        assert!(member_line.contains("median 1500 ms"), "{member_line}");
+        assert!(member_line.contains("2 flagged"), "{member_line}");
+
+        let text: Vec<String> = detail_lines_at(&m, '⠋', 1)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let joined = text.join("\n");
+        for expected in [
+            "English Plain",
+            "track 1 English Dub (eng)",
+            "90% word match",
+            "VAD",
+            "median 1500 ms / p90 1800 ms / max 1800 ms",
+            "1 VAD-confirmed",
+            "1 word-only",
+            "0 gap-filled",
+            "1 shifted",
+            "0 sound",
+            "▶ cue #3",
+            "(conflict: cue #3 start (4200 ms) crosses cue #2 start (4500 ms))",
+            "{ } select · o play · s skip",
+        ] {
+            assert!(joined.contains(expected), "{expected}\n{joined}");
+        }
+        assert!(
+            text.iter().any(|l| l.starts_with("  cue #2")),
+            "index 0 should not carry focus marker:\n{joined}"
+        );
+
+        // Skipping cue 1 shows `[skipped]`, and marking applied shows the locked warning.
+        m.run.decisions.insert(
+            1,
+            Decision {
+                finding: 1,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                at: jiff::Timestamp::UNIX_EPOCH,
+                retime_skipped: vec![1],
+            },
+        );
+        let skipped_text = detail_lines_at(&m, '⠋', 0)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(skipped_text.contains("[skipped]"), "{skipped_text}");
+        assert!(skipped_text.contains("1 skipped"), "{skipped_text}");
+
+        m.run.applied.insert(1);
+        let locked_text = detail_lines_at(&m, '⠋', 0)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            locked_text.contains("already applied; restore .orig or recheck to change skips"),
+            "{locked_text}"
+        );
+        assert!(
+            locked_text.contains("{ } select · o play")
+                && !locked_text.contains("{ } select · o play · s skip"),
+            "locked retime footer should omit s skip:\n{locked_text}"
+        );
+    }
+
+    #[test]
+    fn retime_with_no_flagged_cues_shows_one_based_opens_fallback() {
+        use std::collections::HashMap;
+        use subcheck_core::review::model::tests_support::file;
+        use subcheck_core::store::Run;
+
+        let m = sample_retime_review();
+        let checked = HashSet::new();
+        let mut no_flagged = m.run.findings[0].clone();
+        no_flagged.id = 3;
+        let fix = no_flagged.retime.as_mut().unwrap();
+        fix.flagged_order.clear();
+        fix.summary.flagged = 0;
+        fix.summary.has_vad = false;
+        let m_empty = Review::new(
+            Run {
+                files: vec![file(1)],
+                findings: vec![no_flagged],
+                ..Run::default()
+            },
+            HashMap::new(),
+        );
+        let single_row = entry_text(&m_empty, Entry::Row(0), '⠋', &checked).to_string();
+        assert!(
+            single_row.contains("ASR retime · median 1500 ms"),
+            "{single_row}"
+        );
+        let empty_detail = detail_lines(&m_empty, '⠋')
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(empty_detail.contains("no VAD"), "{empty_detail}");
+        assert!(
+            empty_detail.contains("o opens 0:00:06.000 on cue #3"),
+            "{empty_detail}"
+        );
+        assert!(!empty_detail.contains("{ } select"), "{empty_detail}");
     }
 }

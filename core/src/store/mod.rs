@@ -447,10 +447,9 @@ pub struct ResolvedRetime {
 }
 
 impl RetimeFix {
-    /// Resolve primary and paired cue times with `skipped` cue indices reverted and safely clamped.
-    pub fn resolve(&self, skipped: &[usize]) -> Result<ResolvedRetime, SkipConflict> {
-        let placed: Vec<PlacedCue> = self
-            .cues
+    /// Convert stored cues to placement-engine cues for skip resolution and conflict checks.
+    pub(crate) fn placed_cues(&self) -> Vec<PlacedCue> {
+        self.cues
             .iter()
             .enumerate()
             .map(|(index, c)| PlacedCue {
@@ -464,7 +463,12 @@ impl RetimeFix {
                 move_ms: c.move_ms,
                 text_preview: c.text_preview.clone(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Resolve primary and paired cue times with `skipped` cue indices reverted and safely clamped.
+    pub fn resolve(&self, skipped: &[usize]) -> Result<ResolvedRetime, SkipConflict> {
+        let placed = self.placed_cues();
         let primary = place::resolve_with_skips(&placed, skipped)?;
         let superset_orig: Vec<CueInput> = self
             .cues
