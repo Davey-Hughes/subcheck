@@ -153,6 +153,12 @@ class SessionBridge : public QObject {
     Q_PROPERTY(QString toolbarSubtitle READ toolbarSubtitle NOTIFY summaryChanged)
     Q_PROPERTY(bool canRecheck READ canRecheck NOTIFY summaryChanged)
     Q_PROPERTY(bool canApply READ canApply NOTIFY summaryChanged)
+    Q_PROPERTY(bool canOpenApply READ canOpenApply NOTIFY summaryChanged)
+    Q_PROPERTY(int applyFixesCount READ applyFixesCount NOTIFY summaryChanged)
+    Q_PROPERTY(int applyFilesCount READ applyFilesCount NOTIFY summaryChanged)
+    Q_PROPERTY(int applyAlreadyCount READ applyAlreadyCount NOTIFY summaryChanged)
+    Q_PROPERTY(QStringList applyCommands READ applyCommands NOTIFY summaryChanged)
+    Q_PROPERTY(QString applyCheckHint READ applyCheckHint NOTIFY summaryChanged)
     // Keyed row context menu state, evaluated against the clicked entry across async splices.
     Q_PROPERTY(bool rowMenuValid READ rowMenuValid NOTIFY rowMenuChanged)
     Q_PROPERTY(bool rowMenuCanDecide READ rowMenuCanDecide NOTIFY rowMenuChanged)
@@ -240,6 +246,12 @@ public:
     QString toolbarSubtitle() const;
     bool canRecheck() const;
     bool canApply() const;
+    bool canOpenApply() const;
+    int applyFixesCount() const;
+    int applyFilesCount() const;
+    int applyAlreadyCount() const;
+    QStringList applyCommands() const;
+    QString applyCheckHint() const;
     bool rowMenuValid() const;
     bool rowMenuCanDecide() const;
     bool rowMenuCanEdit() const;
@@ -274,7 +286,11 @@ public:
     Q_INVOKABLE void recheckEpisode(int row);
     Q_INVOKABLE void recheckPath(const QString &path);
     Q_INVOKABLE void applyFixes();
-    Q_INVOKABLE void previewFixes();
+    Q_INVOKABLE void runApply(const QString &targetKind, const QString &targetPath,
+                              const QString &mode, bool keepBackup, bool fullCheck,
+                              const QString &tracksDir, bool karaoke);
+    Q_INVOKABLE void previewFixes(bool karaoke = false);
+    Q_INVOKABLE void copyText(const QString &text);
     // Reads `config.toml` via core: `entries`, `defaultLlm`, `presets`, and `configError`.
     Q_INVOKABLE QVariantMap loadScanConfig() const;
     // Splits `langsText` on commas/whitespace and dispatches `Action::StartScan` to core.

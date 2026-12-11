@@ -126,6 +126,8 @@ pub enum Input {
     Apply(apply::Event),
     /// A [`Task::StartApply`] finished: apply's thread started, or why it could not.
     ApplyStarted(Result<(), String>),
+    /// A [`Task::StartApplyTarget`] finished loading its target and either started applying or settled without running.
+    ApplyPrepared(ApplyPrepared),
     /// Apply ended: finished, cancelled, or why it failed as a whole.
     ApplyEnded(JobEnd<apply::Summary>),
 }
@@ -261,6 +263,8 @@ pub enum Action {
     Apply {
         dry_run: bool,
     },
+    /// Apply accepted fixes in `mode` for the current view, a show folder, or explicit paths.
+    RunApply(ApplyRequest),
     /// Start a new scan on a background worker thread and switch into its folder view once planned.
     StartScan(ScanRequest),
     /// Cooperatively cancel the active scan/recheck or apply/dry-run job between steps.
@@ -362,6 +366,36 @@ pub enum ScanPrepared {
     Failed(String),
 }
 
+/// What [`Action::RunApply`] targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyTarget {
+    Current,
+    Folder(String),
+    Paths(Vec<PathBuf>),
+}
+
+/// What [`Action::RunApply`] asks to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRequest {
+    pub target: ApplyTarget,
+    pub mode: apply::Mode,
+    pub karaoke: bool,
+}
+
+/// Outcome of loading and checking a [`Task::StartApplyTarget`] on the worker thread before apply runs.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // sent once when prepared; boxing adds indirection noise
+pub enum ApplyPrepared {
+    Run {
+        run: Run,
+        mode: apply::Mode,
+        karaoke: bool,
+    },
+    NoAcceptedFixes(Run),
+    Cancelled,
+    Failed(String),
+}
+
 /// The view `SwitchView`, `OpenView` or `OpenFolder` opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Switch {
@@ -431,12 +465,19 @@ pub enum Task {
     /// `update`: review takes the actions after it while it waits, its answer comes later as an
     /// input, and closing never waits for it.
     Stamp(Moment),
-    /// Apply `run`'s accepted fixes on a thread of their own (with `dry_run`, say what would change
-    /// and write nothing); `karaoke` as `apply --karaoke` ([`Input::ApplyStarted`], then
-    /// [`Input::Apply`] for each step and [`Input::ApplyEnded`]).
+    /// Apply `run`'s accepted fixes on a thread of their own as `mode` says; `karaoke` as
+    /// `apply --karaoke` ([`Input::ApplyStarted`], then [`Input::Apply`] for each step and
+    /// [`Input::ApplyEnded`]).
     StartApply {
         run: Run,
-        dry_run: bool,
+        mode: apply::Mode,
+        karaoke: bool,
+    },
+    /// Load `target` on a worker thread, verify accepted fixes exist, switch into it, and run
+    /// apply as `mode` says ([`Input::ApplyPrepared`], then [`Input::Apply`] and [`Input::ApplyEnded`]).
+    StartApplyTarget {
+        target: ApplyTarget,
+        mode: apply::Mode,
         karaoke: bool,
     },
     /// Resolve settings/LLM, walk folders, size, and execute a fresh scan on a worker thread.
@@ -611,6 +652,7 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
             settle_quit(m, &[]);
             Vec::new()
         }
+        Input::ApplyPrepared(prepared) => apply_prepared(m, prepared),
         Input::ApplyEnded(end) => {
             m.progress.apply_ended(end);
             settle_quit(m, &[]);
@@ -771,6 +813,7 @@ fn answers_later(action: &Action) -> bool {
         | Action::OpenView(_)
         | Action::OpenFolder(_)
         | Action::Apply { .. }
+        | Action::RunApply(_)
         | Action::StartScan(_)
         | Action::CancelJob
         | Action::Play
@@ -837,6 +880,7 @@ fn dispatch(m: &mut Review, action: Action, now: Timestamp) -> Vec<Effect> {
         Action::OpenView(words) => return open_view(m, words),
         Action::OpenFolder(folder) => return open_folder(m, folder),
         Action::Apply { dry_run } => return apply_key(m, dry_run),
+        Action::RunApply(req) => return run_apply(m, req),
         Action::StartScan(req) => return start_scan(m, req),
         Action::CancelJob => return cancel_job(m),
         Action::Play => return open(m, false),
@@ -958,7 +1002,14 @@ fn answer(m: &mut Review, yes: bool) -> Vec<Effect> {
             }
             again(m, path, run)
         }
-        Confirm::Apply => start_apply(m, false),
+        Confirm::Apply => start_apply_with(
+            m,
+            apply::Mode::Apply {
+                backup: true,
+                full: false,
+            },
+            m.karaoke,
+        ),
     }
 }
 
@@ -2074,7 +2125,8 @@ fn of_the_video(status: &Status) -> bool {
             | Failure::Switch
             | Failure::ReadBack { .. }
             | Failure::Recheck
-            | Failure::Scan => false,
+            | Failure::Scan
+            | Failure::Apply => false,
         },
         Status::Refused(refusal) => match refusal {
             Refusal::FileMissing { .. } | Refusal::NothingToOpen => true,
@@ -2108,6 +2160,7 @@ fn of_the_video(status: &Status) -> bool {
         | Status::OpeningView
         | Status::ScanNothing { .. }
         | Status::ScanCancelled
+        | Status::ApplyCancelled
         | Status::Following { .. }
         | Status::Warned { .. } => false,
     }
@@ -2337,13 +2390,20 @@ fn quit_or_ask(m: &mut Review) {
 /// scan runs (apply would contend with its reader for the disks, and findings are still coming) or
 /// apply does, nor with nothing accepted. `Apply` asks first; a dry run writes nothing, so it
 /// starts at once.
+fn apply_busy(m: &mut Review) -> bool {
+    let running = if m.progress.running() {
+        Refusal::ScanRunning
+    } else if m.progress.applying() {
+        Refusal::AlreadyApplying
+    } else {
+        return false;
+    };
+    m.status = Some(Status::Refused(running));
+    true
+}
+
 fn apply_key(m: &mut Review, dry_run: bool) -> Vec<Effect> {
-    if m.progress.running() {
-        m.status = Some(Status::Refused(Refusal::ScanRunning));
-        return Vec::new();
-    }
-    if m.progress.applying() {
-        m.status = Some(Status::Refused(Refusal::AlreadyApplying));
+    if apply_busy(m) {
         return Vec::new();
     }
     if m.apply_counts().0 == 0 {
@@ -2351,12 +2411,126 @@ fn apply_key(m: &mut Review, dry_run: bool) -> Vec<Effect> {
         return Vec::new();
     }
     if dry_run {
-        return start_apply(m, true);
+        return start_apply_with(m, apply::Mode::DryRun, m.karaoke);
     }
     // Its counts are the view's shown, and a yes applies that view.
     drop_switch(m);
     m.confirm = Some(Confirm::Apply);
     Vec::new()
+}
+
+/// Start apply in `req.mode` for the current view or a background-loaded target.
+fn run_apply(m: &mut Review, req: ApplyRequest) -> Vec<Effect> {
+    if apply_busy(m) {
+        return Vec::new();
+    }
+    if m.editing.is_some() {
+        return Vec::new();
+    }
+    if matches!(
+        &req.mode,
+        apply::Mode::TracksOnly(dir) if dir.to_string_lossy().trim().is_empty()
+    ) {
+        m.status = Some(Status::Failed {
+            what: Failure::Apply,
+            error: "no output folder selected".into(),
+        });
+        return Vec::new();
+    }
+    match req.target {
+        ApplyTarget::Current => {
+            if !m.has_review {
+                m.status = Some(Status::Failed {
+                    what: Failure::Apply,
+                    error: "no review or folder selected".into(),
+                });
+                return Vec::new();
+            }
+            if m.apply_counts().0 == 0 {
+                m.status = Some(Status::Refused(Refusal::NoAcceptedFixes));
+                return Vec::new();
+            }
+            start_apply_with(m, req.mode, req.karaoke)
+        }
+        ApplyTarget::Folder(folder) => {
+            if folder.trim().is_empty() {
+                m.status = Some(Status::Failed {
+                    what: Failure::Apply,
+                    error: "no folder selected".into(),
+                });
+                return Vec::new();
+            }
+            prepare_apply_target(m, ApplyTarget::Folder(folder), req.mode, req.karaoke)
+        }
+        ApplyTarget::Paths(paths) => {
+            if paths.is_empty() {
+                m.status = Some(Status::Failed {
+                    what: Failure::Apply,
+                    error: "no files or folders selected".into(),
+                });
+                return Vec::new();
+            }
+            prepare_apply_target(m, ApplyTarget::Paths(paths), req.mode, req.karaoke)
+        }
+    }
+}
+
+fn prepare_apply_target(
+    m: &mut Review,
+    target: ApplyTarget,
+    mode: apply::Mode,
+    karaoke: bool,
+) -> Vec<Effect> {
+    m.invalidate_line_break();
+    drop_switch(m);
+    m.progress.start_preparing_apply(mode.kind());
+    vec![Effect::Task(Task::StartApplyTarget {
+        target,
+        mode,
+        karaoke,
+    })]
+}
+
+/// Apply the worker thread's target-loading outcome in FIFO order with any user cancel request.
+fn apply_prepared(m: &mut Review, prepared: ApplyPrepared) -> Vec<Effect> {
+    match prepared {
+        ApplyPrepared::Run { run, mode, karaoke } => {
+            let was_cancelling = m
+                .progress
+                .apply_preparing
+                .as_ref()
+                .is_some_and(|p| p.cancelling);
+            m.progress.finish_preparing_apply();
+            m.switch(run);
+            begin_apply_progress(m, &mode, karaoke);
+            if was_cancelling && let Some(a) = &mut m.progress.apply {
+                a.cancelling = true;
+            }
+            first_effects(m)
+        }
+        ApplyPrepared::NoAcceptedFixes(run) => {
+            m.progress.finish_preparing_apply();
+            m.switch(run);
+            m.status = Some(Status::Refused(Refusal::NoAcceptedFixes));
+            settle_quit(m, &[]);
+            first_effects(m)
+        }
+        ApplyPrepared::Cancelled => {
+            m.progress.finish_preparing_apply();
+            m.status = Some(Status::ApplyCancelled);
+            settle_quit(m, &[]);
+            Vec::new()
+        }
+        ApplyPrepared::Failed(error) => {
+            m.progress.finish_preparing_apply();
+            m.status = Some(Status::Failed {
+                what: Failure::Apply,
+                error,
+            });
+            settle_quit(m, &[]);
+            Vec::new()
+        }
+    }
 }
 
 /// Start a fresh scan in the background if no job or edit is active and paths were chosen.
@@ -2452,23 +2626,53 @@ fn cancel_job(m: &mut Review) -> Vec<Effect> {
     }
 }
 
-/// Start apply (or a dry run) on the view as it stands: decisions made meanwhile count from the
-/// next. Running from here, so a `Quit` before its first step still asks.
-fn start_apply(m: &mut Review, dry_run: bool) -> Vec<Effect> {
+/// The CLI command that finishes or repeats an apply run stopped partway.
+fn apply_resume_command(run_name: &str, mode: &apply::Mode, karaoke: bool) -> String {
     // A view's name is its run's, or its paths quoted: `subcheck apply` takes either back.
-    let mut resume = format!("subcheck apply {}", m.run.name);
-    if dry_run {
-        resume.push_str(" --dry-run");
+    let mut resume = format!("subcheck apply {run_name}");
+    match mode {
+        apply::Mode::Apply { backup, full } => {
+            if !backup {
+                resume.push_str(" --no-backup");
+            } else if *full {
+                resume.push_str(" --full");
+            }
+        }
+        apply::Mode::DryRun => resume.push_str(" --dry-run"),
+        apply::Mode::TracksOnly(dir) => {
+            resume.push_str(" --tracks-only ");
+            resume.push_str(&crate::list::shell_quote(&dir.to_string_lossy()));
+        }
+        apply::Mode::Check { full } => {
+            resume.push_str(" --check");
+            if *full {
+                resume.push_str(" --full");
+            }
+        }
     }
-    if m.karaoke {
+    if karaoke {
         resume.push_str(" --karaoke");
     }
-    m.progress.start_apply(dry_run, resume);
+    resume
+}
+
+fn begin_apply_progress(m: &mut Review, mode: &apply::Mode, karaoke: bool) {
+    let kind = mode.kind();
+    let resume = apply_resume_command(&m.run.name, mode, karaoke);
+    let check_hint =
+        (kind == apply::ApplyKind::TracksOnly).then(|| apply::check_hint(&m.run.name, karaoke));
+    m.progress.start_apply(kind, resume, check_hint);
+}
+
+/// Start apply on the view as it stands: decisions made meanwhile count from the next.
+/// Running from here, so a `Quit` before its first step still asks.
+fn start_apply_with(m: &mut Review, mode: apply::Mode, karaoke: bool) -> Vec<Effect> {
+    begin_apply_progress(m, &mode, karaoke);
     drop_switch(m);
     vec![Effect::Task(Task::StartApply {
         run: m.run.clone(),
-        dry_run,
-        karaoke: m.karaoke,
+        mode,
+        karaoke,
     })]
 }
 
@@ -2479,7 +2683,12 @@ fn start_apply(m: &mut Review, dry_run: bool) -> Vec<Effect> {
 /// but for those the store has as applied: their fix is in the file.
 fn applied(m: &mut Review, event: apply::Event) -> Vec<Effect> {
     m.progress.apply_event(&event);
-    let dry_run = m.progress.apply.as_ref().is_some_and(|a| a.dry_run);
+    let kind = m
+        .progress
+        .apply
+        .as_ref()
+        .map_or(apply::ApplyKind::Apply, |a| a.kind);
+    let dry_run = kind == apply::ApplyKind::DryRun;
     match event {
         apply::Event::Done {
             path,
@@ -2488,11 +2697,11 @@ fn applied(m: &mut Review, event: apply::Event) -> Vec<Effect> {
             restamped,
             ..
         } => {
-            if !dry_run {
+            if kind == apply::ApplyKind::Apply {
                 m.invalidate_line_break_for(&path);
             }
             for (id, outcome) in &outcomes {
-                match Mark::of(outcome, dry_run) {
+                match Mark::of(outcome, kind) {
                     Some(mark) => {
                         m.marks.insert(*id, mark);
                     }
@@ -2521,7 +2730,7 @@ fn applied(m: &mut Review, event: apply::Event) -> Vec<Effect> {
             findings,
             ..
         } => {
-            if !dry_run {
+            if kind == apply::ApplyKind::Apply {
                 m.invalidate_line_break_for(&path);
             }
             for id in findings {
@@ -3510,7 +3719,11 @@ mod tests {
     /// Apply a quit would stop (with `dry_run`, a dry run): on E01, its one file, at `stage`.
     fn applying_on(dry_run: bool, stage: apply::Stage) -> Stopping {
         Stopping::Apply {
-            dry_run,
+            kind: if dry_run {
+                apply::ApplyKind::DryRun
+            } else {
+                apply::ApplyKind::Apply
+            },
             done: 0,
             queued: 1,
             at: ApplyAt::On {
@@ -8906,6 +9119,7 @@ mod tests {
             marked,
             restamped,
             text: String::new(),
+            command: None,
         })
     }
 
@@ -8931,7 +9145,10 @@ mod tests {
             effects,
             [Effect::Task(Task::StartApply {
                 run: m.run.clone(),
-                dry_run: false,
+                mode: apply::Mode::Apply {
+                    backup: true,
+                    full: false,
+                },
                 karaoke: false,
             })]
         );
@@ -8951,7 +9168,7 @@ mod tests {
             effects,
             [Effect::Task(Task::StartApply {
                 run: m.run.clone(),
-                dry_run: true,
+                mode: apply::Mode::DryRun,
                 karaoke: true,
             })]
         );
@@ -9564,8 +9781,10 @@ mod tests {
         assert_eq!(
             m.progress.job(&|p| m.label(p)),
             Some(crate::review::progress::Job::Applied {
-                dry_run: true,
+                kind: apply::ApplyKind::DryRun,
                 ended: super::super::jobs::JobEnd::Done(summary),
+                commands: Vec::new(),
+                check_hint: None,
             })
         );
     }
@@ -9934,5 +10153,411 @@ mod tests {
             assert_eq!(decisions[0].retime_skipped, vec![1, 3]);
             m.run.decisions.insert(1, decisions[0].clone());
         }
+    }
+
+    fn apply_request(target: ApplyTarget, mode: apply::Mode, karaoke: bool) -> Action {
+        Action::RunApply(ApplyRequest {
+            target,
+            mode,
+            karaoke,
+        })
+    }
+
+    #[test]
+    fn run_apply_current_validates_guards_and_starts_each_mode() {
+        let dry_req = apply_request(ApplyTarget::Current, apply::Mode::DryRun, false);
+
+        // ScanRunning guard.
+        let mut scan_busy = scanning();
+        assert_eq!(act(&mut scan_busy, dry_req.clone()), []);
+        assert_eq!(
+            scan_busy.status,
+            Some(Status::Refused(Refusal::ScanRunning))
+        );
+
+        // AlreadyApplying guard.
+        let mut apply_busy = accepted();
+        act(&mut apply_busy, Action::Apply { dry_run: true });
+        assert_eq!(act(&mut apply_busy, dry_req.clone()), []);
+        assert_eq!(
+            apply_busy.status,
+            Some(Status::Refused(Refusal::AlreadyApplying))
+        );
+
+        // Open editor guard.
+        let mut editing = accepted();
+        act(&mut editing, Action::Edit);
+        assert!(editing.editing.is_some());
+        assert_eq!(act(&mut editing, dry_req.clone()), []);
+        assert!(editing.editing.is_some());
+        assert!(!editing.progress.busy());
+
+        // Empty review (!has_review) guard.
+        let mut empty = Review::empty();
+        assert_eq!(act(&mut empty, dry_req.clone()), []);
+        assert!(!empty.progress.busy());
+        assert!(matches!(
+            empty.status,
+            Some(Status::Failed { what: Failure::Apply, ref error })
+                if error == "no review or folder selected"
+        ));
+
+        // NoAcceptedFixes guard.
+        let mut none_accepted = sample();
+        assert_eq!(act(&mut none_accepted, dry_req), []);
+        assert_eq!(
+            none_accepted.status,
+            Some(Status::Refused(Refusal::NoAcceptedFixes))
+        );
+
+        // Empty TracksOnly("") directory -> Failure::Apply.
+        let mut empty_out = accepted();
+        let empty_dir_req = apply_request(
+            ApplyTarget::Current,
+            apply::Mode::TracksOnly(PathBuf::from("")),
+            false,
+        );
+        assert_eq!(act(&mut empty_out, empty_dir_req), []);
+        assert!(!empty_out.progress.busy());
+        assert!(matches!(
+            empty_out.status,
+            Some(Status::Failed {
+                what: Failure::Apply,
+                ..
+            })
+        ));
+
+        // Valid Current requests for each mode.
+        let cases = [
+            (
+                apply::Mode::Apply {
+                    backup: false,
+                    full: false,
+                },
+                false,
+                apply::ApplyKind::Apply,
+                "subcheck apply 2026-10-17T04-39-18 --no-backup",
+                None,
+            ),
+            (
+                apply::Mode::DryRun,
+                true,
+                apply::ApplyKind::DryRun,
+                "subcheck apply 2026-10-17T04-39-18 --dry-run --karaoke",
+                None,
+            ),
+            (
+                apply::Mode::TracksOnly(PathBuf::from("/tmp/out")),
+                false,
+                apply::ApplyKind::TracksOnly,
+                "subcheck apply 2026-10-17T04-39-18 --tracks-only '/tmp/out'",
+                Some("subcheck apply 2026-10-17T04-39-18 --check"),
+            ),
+            (
+                apply::Mode::Check { full: true },
+                true,
+                apply::ApplyKind::Check,
+                "subcheck apply 2026-10-17T04-39-18 --check --full --karaoke",
+                None,
+            ),
+        ];
+        for (mode, karaoke, kind, expected_resume, expected_hint) in cases {
+            let mut m = accepted();
+            let req = apply_request(ApplyTarget::Current, mode.clone(), karaoke);
+            assert_eq!(
+                act(&mut m, req),
+                [Effect::Task(Task::StartApply {
+                    run: m.run.clone(),
+                    mode,
+                    karaoke,
+                })]
+            );
+            let applying = m.progress.apply.as_ref().unwrap();
+            assert_eq!(applying.kind, kind);
+            assert_eq!(applying.resume, expected_resume);
+            assert_eq!(applying.check_hint.as_deref(), expected_hint);
+        }
+    }
+
+    #[test]
+    fn apply_resume_command_omits_full_when_no_backup() {
+        assert_eq!(
+            apply_resume_command(
+                "Show",
+                &apply::Mode::Apply {
+                    backup: false,
+                    full: true,
+                },
+                false,
+            ),
+            "subcheck apply Show --no-backup"
+        );
+        assert_eq!(
+            apply_resume_command(
+                "Show",
+                &apply::Mode::Apply {
+                    backup: true,
+                    full: true,
+                },
+                false,
+            ),
+            "subcheck apply Show --full"
+        );
+    }
+
+    #[test]
+    fn run_apply_target_prepares_switches_and_preserves_cancel_handoff() {
+        let mut m = Review::empty();
+        assert!(!m.has_review);
+        let mode = apply::Mode::TracksOnly(PathBuf::from("/tmp/out"));
+        let effects = act(
+            &mut m,
+            apply_request(ApplyTarget::Folder("/m/Show".into()), mode.clone(), true),
+        );
+        assert_eq!(
+            effects,
+            [Effect::Task(Task::StartApplyTarget {
+                target: ApplyTarget::Folder("/m/Show".into()),
+                mode: mode.clone(),
+                karaoke: true,
+            })]
+        );
+        assert!(m.progress.applying());
+        assert!(m.progress.preparing());
+        assert_eq!(
+            m.progress.job(&|p| m.label(p)),
+            Some(crate::review::progress::Job::PreparingApply {
+                kind: apply::ApplyKind::TracksOnly,
+                cancelling: false,
+            })
+        );
+
+        assert_eq!(
+            act(&mut m, Action::CancelJob),
+            [Effect::Task(Task::CancelJob)]
+        );
+        assert_eq!(
+            m.progress.job(&|p| m.label(p)),
+            Some(crate::review::progress::Job::PreparingApply {
+                kind: apply::ApplyKind::TracksOnly,
+                cancelling: true,
+            })
+        );
+
+        let mut run = tests_support::run();
+        run.name = "'/m/Show'".into();
+        run.of_paths = true;
+        run.paths = vec![PathBuf::from("/m/Show")];
+        let effects = update(
+            &mut m,
+            Input::ApplyPrepared(ApplyPrepared::Run {
+                run,
+                mode,
+                karaoke: true,
+            }),
+            now(),
+        );
+        assert!(m.has_review);
+        assert!(m.progress.apply_preparing.is_none());
+        assert_ne!(effects, []);
+        assert!(matches!(
+            m.progress.job(&|p| m.label(p)),
+            Some(crate::review::progress::Job::Applying {
+                kind: apply::ApplyKind::TracksOnly,
+                cancelling: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            m.progress.apply.as_ref().unwrap().resume,
+            "subcheck apply '/m/Show' --tracks-only '/tmp/out' --karaoke"
+        );
+        assert_eq!(
+            m.progress.apply.as_ref().unwrap().check_hint.as_deref(),
+            Some("subcheck apply '/m/Show' --check --karaoke")
+        );
+
+        let ended = update(
+            &mut m,
+            Input::ApplyEnded(super::super::jobs::JobEnd::Cancelled(
+                apply::Summary::default(),
+            )),
+            now(),
+        );
+        assert_eq!(ended, []);
+        assert!(!m.progress.busy());
+        assert!(!m.progress.apply.as_ref().unwrap().cancelling);
+
+        // Target preparation invalidates any active line-break preview before switching.
+        let mut with_preview = accepted();
+        with_preview.run.applied.remove(&3);
+        with_preview.selected = 1;
+        offer_line_break(&mut with_preview);
+        assert!(with_preview.line_break_preview().is_some());
+        let prep_effects = act(
+            &mut with_preview,
+            apply_request(
+                ApplyTarget::Folder("/m/Other".into()),
+                apply::Mode::DryRun,
+                false,
+            ),
+        );
+        assert!(with_preview.line_break_preview().is_none());
+        assert!(matches!(
+            prep_effects.as_slice(),
+            [Effect::Task(Task::StartApplyTarget { .. })]
+        ));
+    }
+
+    #[test]
+    fn apply_prepared_handles_no_accepted_fixes_cancelled_and_failed() {
+        // NoAcceptedFixes switches m (has_review == true), sets Refusal::NoAcceptedFixes, emits first_effects.
+        let mut m = Review::empty();
+        let mode = apply::Mode::DryRun;
+        act(
+            &mut m,
+            apply_request(ApplyTarget::Folder("/m/Show".into()), mode.clone(), false),
+        );
+        let mut run = tests_support::run();
+        run.of_paths = true;
+        run.paths = vec![PathBuf::from("/m/Show")];
+        let effects = update(
+            &mut m,
+            Input::ApplyPrepared(ApplyPrepared::NoAcceptedFixes(run)),
+            now(),
+        );
+        assert!(m.has_review);
+        assert!(!m.progress.busy());
+        assert_ne!(effects, []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::NoAcceptedFixes)));
+
+        // Cancelled keeps current view intact and sets Status::ApplyCancelled.
+        let before = m.run.clone();
+        act(
+            &mut m,
+            apply_request(ApplyTarget::Folder("/m/Other".into()), mode.clone(), false),
+        );
+        act(&mut m, Action::Quit);
+        assert_eq!(m.confirm, Some(Confirm::Quit));
+        let effects = update(
+            &mut m,
+            Input::ApplyPrepared(ApplyPrepared::Cancelled),
+            now(),
+        );
+        assert_eq!(effects, []);
+        assert_eq!(m.run, before);
+        assert!(!m.progress.busy());
+        assert_eq!(m.confirm, None);
+        assert_eq!(m.status, Some(Status::ApplyCancelled));
+
+        // Failed keeps current view intact and sets Status::Failed { what: Failure::Apply, error }.
+        act(
+            &mut m,
+            apply_request(ApplyTarget::Folder("/m/Other".into()), mode, false),
+        );
+        let effects = update(
+            &mut m,
+            Input::ApplyPrepared(ApplyPrepared::Failed("err".into())),
+            now(),
+        );
+        assert_eq!(effects, []);
+        assert_eq!(m.run, before);
+        assert!(!m.progress.busy());
+        assert_eq!(
+            m.status,
+            Some(Status::Failed {
+                what: Failure::Apply,
+                error: "err".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn applied_event_invalidates_line_break_only_for_mutating_apply_and_marks_by_kind() {
+        // TracksOnly and Check keep line_break on Event::Done and Event::Failed, and mark Failed (not WouldFail).
+        for mode in [
+            apply::Mode::TracksOnly(PathBuf::from("/tmp/out")),
+            apply::Mode::Check { full: false },
+        ] {
+            let mut m = accepted();
+            m.run.applied.remove(&3);
+            m.selected = 1;
+            let (preview_id, _) = offer_line_break(&mut m);
+            act(&mut m, apply_request(ApplyTarget::Current, mode, false));
+            update(
+                &mut m,
+                Input::Apply(apply::Event::Queued(vec![path(2)])),
+                now(),
+            );
+            update(
+                &mut m,
+                file_done(path(2), vec![(3, Outcome::Patched)], vec![], None),
+                now(),
+            );
+            assert_eq!(m.line_break_preview().unwrap().id, preview_id);
+            assert_eq!(m.marks.get(&3), None);
+
+            update(
+                &mut m,
+                file_done(path(2), vec![(3, Outcome::AlreadyApplied)], vec![], None),
+                now(),
+            );
+            assert_eq!(m.marks.get(&3), Some(&Mark::AlreadyApplied));
+
+            update(&mut m, file_failed(path(2), vec![3]), now());
+            assert_eq!(m.line_break_preview().unwrap().id, preview_id);
+            assert!(matches!(m.marks.get(&3), Some(Mark::Failed(_))));
+        }
+
+        // DryRun keeps line_break and marks Event::Failed as WouldFail.
+        let mut m = accepted();
+        m.run.applied.remove(&3);
+        m.selected = 1;
+        let (preview_id, _) = offer_line_break(&mut m);
+        act(
+            &mut m,
+            apply_request(ApplyTarget::Current, apply::Mode::DryRun, false),
+        );
+        update(
+            &mut m,
+            Input::Apply(apply::Event::Queued(vec![path(2)])),
+            now(),
+        );
+        update(&mut m, file_failed(path(2), vec![3]), now());
+        assert_eq!(m.line_break_preview().unwrap().id, preview_id);
+        assert!(matches!(m.marks.get(&3), Some(Mark::WouldFail(_))));
+
+        // Mutating Apply invalidates line_break on Event::Failed and Event::Done.
+        let mut m = accepted();
+        m.run.applied.remove(&3);
+        act(
+            &mut m,
+            apply_request(
+                ApplyTarget::Current,
+                apply::Mode::Apply {
+                    backup: true,
+                    full: false,
+                },
+                false,
+            ),
+        );
+        update(
+            &mut m,
+            Input::Apply(apply::Event::Queued(vec![path(1)])),
+            now(),
+        );
+        m.selected = 1;
+        offer_line_break(&mut m);
+        update(&mut m, file_failed(path(2), vec![3]), now());
+        assert!(m.line_break_preview().is_none());
+        assert!(matches!(m.marks.get(&3), Some(Mark::Failed(_))));
+
+        offer_line_break(&mut m);
+        update(
+            &mut m,
+            file_done(path(2), vec![(3, Outcome::Patched)], vec![3], None),
+            now(),
+        );
+        assert!(m.line_break_preview().is_none());
     }
 }

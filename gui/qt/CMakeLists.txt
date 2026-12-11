@@ -113,6 +113,7 @@ qt_add_qml_module(subcheck_window
             qml/FindBox.qml qml/WholeMenu.qml qml/VideoPane.qml qml/ControlBar.qml
             qml/PlayGlyph.qml qml/QuestionDialog.qml qml/OpenReviewDialog.qml
             qml/CheckFolderDialog.qml qml/ShortcutsDialog.qml qml/LlmCostsDialog.qml
+            qml/ApplyDialog.qml qml/ApplyCommandsDialog.qml
     SOURCES src/findings_model.h src/findings_model.cpp src/session_bridge.h
             src/session_bridge.cpp src/status_words.h src/status_words.cpp src/job_words.h
             src/job_words.cpp src/player_port.h
@@ -373,7 +374,9 @@ foreach(function IN ITEMS quittingDuringADryRunAsksFirstAndCanKeepWorkingOrStop
                           aBridgeLetGoOfDuringADryRunStillSaysHowToFinishIt
                           cancellingADryRunSetsCancellingAndDisablesRecheck
                           startScanFromEmptySessionTransitionsToReview
-                          startScanSplitsLangsAndDefaultsBlankToEng)
+                          startScanSplitsLangsAndDefaultsBlankToEng
+                          standaloneTracksOnlyFromEmptyStorePopulatesReviewEmitsCommandsAndCopies
+                          tracksOnlyWithZeroExportedFixesHasEmptyCommandsAndPreviewRespectsKaraoke)
     set(dir "${CMAKE_BINARY_DIR}/seeded-${function}")
     add_test(NAME session_bridge_job_test.${function}
         COMMAND "${CMAKE_COMMAND}" -D "SUBCHECK=$<TARGET_FILE:subcheck>" -D "REPO_ROOT=${REPO_ROOT}"

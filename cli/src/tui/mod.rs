@@ -1120,7 +1120,8 @@ mod tests {
     fn an_apply_that_failed_a_file_is_in_the_outro_and_exits_1() {
         let mut m = model::tests_support::sample();
         let e01 = model::tests_support::path(1);
-        m.progress.start_apply(false, "subcheck apply r".into());
+        m.progress
+            .start_apply(apply::ApplyKind::Apply, "subcheck apply r".into(), None);
         m.progress
             .apply_event(&apply::Event::Queued(vec![e01.clone()]));
         m.progress.apply_event(&apply::Event::Failed {
@@ -1148,8 +1149,11 @@ mod tests {
     fn quitting_during_apply_gives_the_command_that_finishes_it() {
         let mut m = model::tests_support::sample();
         let (e01, e02) = (model::tests_support::path(1), model::tests_support::path(2));
-        m.progress
-            .start_apply(false, "subcheck apply 2026-10-17T04-39-18".into());
+        m.progress.start_apply(
+            apply::ApplyKind::Apply,
+            "subcheck apply 2026-10-17T04-39-18".into(),
+            None,
+        );
         m.progress
             .apply_event(&apply::Event::Queued(vec![e01.clone(), e02]));
         m.progress

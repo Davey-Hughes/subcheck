@@ -45,11 +45,11 @@ fn line(m: &Review, file: &FileProgress, spinner: char) -> Line<'static> {
     // Apply's stage when `applying` is set, else the scan's.
     let style = match (&file.applying, &file.stage) {
         (Some(ApplyStage::Done { .. }), _) | (None, Stage::Done { .. }) => fg(Color::Green),
-        (Some(ApplyStage::Failed(_)), _) | (None, Stage::Failed(_)) => fg(Color::Red),
-        (Some(ApplyStage::Queued), _) | (None, Stage::Queued | Stage::QueuedAgain) => {
+        (Some(ApplyStage::Failed { .. }), _) | (None, Stage::Failed(_)) => fg(Color::Red),
+        (Some(ApplyStage::Queued(_)), _) | (None, Stage::Queued | Stage::QueuedAgain) => {
             fg(Color::DarkGray)
         }
-        (Some(ApplyStage::At(_)), _) | (None, Stage::Reading | Stage::Asking { .. }) => {
+        (Some(ApplyStage::At { .. }), _) | (None, Stage::Reading | Stage::Asking { .. }) => {
             Style::default()
         }
     };

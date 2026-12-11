@@ -8,6 +8,7 @@ use jiff::Timestamp;
 
 use super::progress::{Progress, Stopping};
 use super::status::Status;
+use crate::apply::ApplyKind;
 use crate::apply::patch::Outcome;
 use crate::list::{self, Filter};
 use crate::mkv;
@@ -132,17 +133,33 @@ pub enum Mark {
 }
 
 impl Mark {
-    /// The mark for what apply (with `dry_run`, a dry run) said of a fix; outside a dry run, `None`
-    /// for a fix it made or found made.
-    pub fn of(outcome: &Outcome, dry_run: bool) -> Option<Mark> {
-        Some(match (dry_run, outcome) {
-            (false, Outcome::ByHand(why)) => Mark::ByHand(why.clone()),
-            (false, Outcome::NotFound) => Mark::NotFound,
-            (false, _) => return None,
-            (true, Outcome::AlreadyApplied) => Mark::AlreadyApplied,
-            (true, Outcome::ByHand(why)) => Mark::WouldBeByHand(why.clone()),
-            (true, Outcome::NotFound) => Mark::WouldNotBeFound,
-            (true, _) => Mark::WouldApply,
+    /// The mark for what apply (in `kind`) said of a fix; `None` for fixes made by `Apply`, found
+    /// already applied by `Apply`, or ready/checked in `TracksOnly`/`Check`.
+    pub fn of(outcome: &Outcome, kind: ApplyKind) -> Option<Mark> {
+        Some(match (kind, outcome) {
+            (ApplyKind::DryRun, Outcome::AlreadyApplied) => Mark::AlreadyApplied,
+            (ApplyKind::DryRun, Outcome::ByHand(why)) => Mark::WouldBeByHand(why.clone()),
+            (ApplyKind::DryRun, Outcome::NotFound) => Mark::WouldNotBeFound,
+            (
+                ApplyKind::DryRun,
+                Outcome::Patched
+                | Outcome::Respaced { .. }
+                | Outcome::Shifted { .. }
+                | Outcome::Retimed { .. },
+            ) => Mark::WouldApply,
+            (ApplyKind::TracksOnly | ApplyKind::Check, Outcome::AlreadyApplied) => {
+                Mark::AlreadyApplied
+            }
+            (_, Outcome::ByHand(why)) => Mark::ByHand(why.clone()),
+            (_, Outcome::NotFound) => Mark::NotFound,
+            (
+                ApplyKind::Apply | ApplyKind::TracksOnly | ApplyKind::Check,
+                Outcome::AlreadyApplied
+                | Outcome::Patched
+                | Outcome::Respaced { .. }
+                | Outcome::Shifted { .. }
+                | Outcome::Retimed { .. },
+            ) => return None,
         })
     }
 
@@ -1290,7 +1307,7 @@ impl Review {
             || self.progress.checking(&finding.file).is_some()
             || self.progress.apply.as_ref().is_some_and(|apply| {
                 apply.ended.is_none()
-                    && !apply.dry_run
+                    && apply.kind == ApplyKind::Apply
                     && apply
                         .order
                         .as_ref()
@@ -2012,7 +2029,7 @@ mod tests {
         assert_eq!(m.ending(false), end(true, false));
         m.fatal = None;
         m.progress
-            .start_apply(true, "subcheck apply r --dry-run".into());
+            .start_apply(ApplyKind::DryRun, "subcheck apply r --dry-run".into(), None);
         assert_eq!(m.ending(false), end(true, true));
         assert_eq!(m.ending(true), end(true, true));
     }
@@ -2565,5 +2582,62 @@ mod tests {
         let other = without_e02(&m);
         m.switch(other);
         assert_eq!(m.selected, 0);
+    }
+
+    #[test]
+    fn mark_of_matches_each_apply_kind() {
+        let by_hand = Outcome::ByHand("k".into());
+        let retimed = Outcome::Retimed {
+            events: 3,
+            skipped: 1,
+            paired_events: 2,
+        };
+        let mutating = [
+            Outcome::Patched,
+            Outcome::Respaced { rows: Vec::new() },
+            Outcome::Shifted {
+                events: 2,
+                cut: Vec::new(),
+            },
+            retimed,
+        ];
+        for outcome in &mutating {
+            assert_eq!(Mark::of(outcome, ApplyKind::Apply), None);
+            assert_eq!(Mark::of(outcome, ApplyKind::DryRun), Some(Mark::WouldApply));
+            for kind in [ApplyKind::TracksOnly, ApplyKind::Check] {
+                assert_eq!(Mark::of(outcome, kind), None);
+            }
+        }
+        assert_eq!(Mark::of(&Outcome::AlreadyApplied, ApplyKind::Apply), None);
+        assert_eq!(
+            Mark::of(&by_hand, ApplyKind::Apply),
+            Some(Mark::ByHand("k".into()))
+        );
+        assert_eq!(
+            Mark::of(&Outcome::NotFound, ApplyKind::Apply),
+            Some(Mark::NotFound)
+        );
+
+        assert_eq!(
+            Mark::of(&Outcome::AlreadyApplied, ApplyKind::DryRun),
+            Some(Mark::AlreadyApplied)
+        );
+        assert_eq!(
+            Mark::of(&by_hand, ApplyKind::DryRun),
+            Some(Mark::WouldBeByHand("k".into()))
+        );
+        assert_eq!(
+            Mark::of(&Outcome::NotFound, ApplyKind::DryRun),
+            Some(Mark::WouldNotBeFound)
+        );
+
+        for kind in [ApplyKind::TracksOnly, ApplyKind::Check] {
+            assert_eq!(
+                Mark::of(&Outcome::AlreadyApplied, kind),
+                Some(Mark::AlreadyApplied)
+            );
+            assert_eq!(Mark::of(&by_hand, kind), Some(Mark::ByHand("k".into())));
+            assert_eq!(Mark::of(&Outcome::NotFound, kind), Some(Mark::NotFound));
+        }
     }
 }

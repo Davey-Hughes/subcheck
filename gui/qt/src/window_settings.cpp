@@ -41,6 +41,10 @@ const QString videoSizeKey = QStringLiteral("video/size");
 const QString videoPlaceKey = QStringLiteral("video/place");
 const QString videoFollowsKey = QStringLiteral("video/follows");
 const QString lastScanDirKey = QStringLiteral("scan/lastDir");
+const QString applyKeepBackupKey = QStringLiteral("apply/keepBackup");
+const QString applyFullCheckKey = QStringLiteral("apply/fullCheck");
+const QString applyKaraokeKey = QStringLiteral("apply/karaoke");
+const QString lastTracksDirKey = QStringLiteral("apply/lastTracksDir");
 const QString rowStyleKey = QStringLiteral("rows/style");
 const QString defaultRowStyle = QStringLiteral("twoLines");
 const QSize defaultSize(1280, 800);
@@ -85,6 +89,13 @@ QString layoutNamed(const QString &name) {
 // The platform's size of text, as the application's font resolves it: in points, though the
 // platform may have set it in pixels.
 qreal platformSize() { return halfPoint(QFontInfo(QGuiApplication::font()).pointSizeF()); }
+
+std::optional<QUrl> existingDirUrl(const QString &dir) {
+    if (!dir.isEmpty() && QDir::isAbsolutePath(dir) && QDir(dir).exists()) {
+        return QUrl::fromLocalFile(dir);
+    }
+    return std::nullopt;
+}
 
 // The screen a frame kept at `place` comes back to, for a window of `size`: the one holding that
 // corner, else the one whose free area would show the most of the window, as a window flush with a
@@ -494,9 +505,65 @@ void WindowSettings::setLastScanDir(const QString &dir) {
 }
 
 QUrl WindowSettings::lastScanFolderUrl() const {
-    const QString dir = lastScanDir();
-    if (!dir.isEmpty() && QDir::isAbsolutePath(dir) && QDir(dir).exists()) {
-        return QUrl::fromLocalFile(dir);
+    if (std::optional<QUrl> url = existingDirUrl(lastScanDir())) {
+        return *url;
     }
     return QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+}
+
+bool WindowSettings::applyKeepBackup() const {
+    return store->value(applyKeepBackupKey).toString() != QLatin1String("false");
+}
+
+void WindowSettings::setApplyKeepBackup(bool on) {
+    if (on == applyKeepBackup()) {
+        return;
+    }
+    store->setValue(applyKeepBackupKey, on);
+    emit applyPrefsChanged();
+}
+
+bool WindowSettings::applyFullCheck() const {
+    return store->value(applyFullCheckKey).toString() == QLatin1String("true");
+}
+
+void WindowSettings::setApplyFullCheck(bool on) {
+    if (on == applyFullCheck()) {
+        return;
+    }
+    store->setValue(applyFullCheckKey, on);
+    emit applyPrefsChanged();
+}
+
+bool WindowSettings::applyKaraoke() const {
+    return store->value(applyKaraokeKey).toString() == QLatin1String("true");
+}
+
+void WindowSettings::setApplyKaraoke(bool on) {
+    if (on == applyKaraoke()) {
+        return;
+    }
+    store->setValue(applyKaraokeKey, on);
+    emit applyPrefsChanged();
+}
+
+QString WindowSettings::lastTracksDir() const { return store->value(lastTracksDirKey).toString(); }
+
+void WindowSettings::setLastTracksDir(const QString &dir) {
+    if (dir == lastTracksDir()) {
+        return;
+    }
+    if (dir.isEmpty()) {
+        store->remove(lastTracksDirKey);
+    } else {
+        store->setValue(lastTracksDirKey, dir);
+    }
+    emit lastTracksDirChanged();
+}
+
+QUrl WindowSettings::lastTracksFolderUrl() const {
+    if (std::optional<QUrl> url = existingDirUrl(lastTracksDir())) {
+        return *url;
+    }
+    return lastScanFolderUrl();
 }

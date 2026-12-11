@@ -59,6 +59,8 @@ pub enum Status {
     ScanNothing { files: usize, cached: usize },
     /// `StartScan` was cancelled before a scan started.
     ScanCancelled,
+    /// `Apply` was cancelled before it started.
+    ApplyCancelled,
     /// `Play` asks the player to open file `label` at `at_ms`. With `play`, the video lands
     /// playing, for a Space pressed while the open waited ([`Review::held`]); a later Space goes
     /// to the player, which toggles the video as it lands, and the line stops saying so.
@@ -166,6 +168,8 @@ pub enum Failure {
     Recheck,
     /// Preparing or starting a new scan (`Action::StartScan`).
     Scan,
+    /// Preparing or starting an apply run.
+    Apply,
     /// A request mpv refused.
     Mpv,
     /// Starting mpv, or reaching it.

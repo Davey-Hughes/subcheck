@@ -12,6 +12,7 @@ use ratatui::layout::{Position, Rect};
 use super::keymap::{self, Press};
 use super::layout::{self, EDIT_KEYS, HELP, Item};
 use super::view;
+use subcheck_core::apply::ApplyKind;
 use subcheck_core::llm::Spent;
 use subcheck_core::player::PlayerCommand;
 use subcheck_core::review::model::{EntryKey, LineBreakPreview, Pane, Question, Review};
@@ -233,12 +234,17 @@ pub fn asked(q: &Question) -> String {
             format!("scan is on {done}/{queued}{again} — stop it and quit? y/n")
         }
         Question::Quit(Stopping::Apply {
-            dry_run,
+            kind,
             done,
             queued,
             at,
         }) => {
-            let noun = if *dry_run { "dry run" } else { "apply" };
+            let noun = match kind {
+                ApplyKind::Apply => "apply",
+                ApplyKind::DryRun => "dry run",
+                ApplyKind::TracksOnly => "export",
+                ApplyKind::Check => "check",
+            };
             let at = match at {
                 ApplyAt::On { file, stage } => {
                     format!("on {file} ({}), {done}/{queued}", stage.word())
@@ -1389,9 +1395,9 @@ pub(crate) mod tests {
                 again,
             })
         };
-        let quit = |dry_run, done, queued, at| {
+        let quit = |kind, done, queued, at| {
             Question::Quit(Stopping::Apply {
-                dry_run,
+                kind,
                 done,
                 queued,
                 at,
@@ -1414,23 +1420,31 @@ pub(crate) mod tests {
                 "scan is on 0/2 · 2 queued to check again — stop it and quit? y/n",
             ),
             (
-                quit(false, 1, 2, on("E02", Stage::Remux)),
+                quit(ApplyKind::Apply, 1, 2, on("E02", Stage::Remux)),
                 "apply is on E02 (remux), 1/2 — stop it and quit? y/n",
             ),
             (
-                quit(true, 0, 1, on("E01", Stage::Plan)),
+                quit(ApplyKind::DryRun, 0, 1, on("E01", Stage::Plan)),
                 "dry run is on E01 (plan), 0/1 — stop it and quit? y/n",
             ),
             (
-                quit(false, 0, 0, ApplyAt::Starting),
+                quit(ApplyKind::TracksOnly, 1, 2, on("E02", Stage::Plan)),
+                "export is on E02 (plan), 1/2 — stop it and quit? y/n",
+            ),
+            (
+                quit(ApplyKind::Check, 0, 1, on("E01", Stage::Check)),
+                "check is on E01 (check), 0/1 — stop it and quit? y/n",
+            ),
+            (
+                quit(ApplyKind::Apply, 0, 0, ApplyAt::Starting),
                 "apply is starting — stop it and quit? y/n",
             ),
             (
-                quit(true, 0, 2, before("E01")),
+                quit(ApplyKind::DryRun, 0, 2, before("E01")),
                 "dry run is starting E01, 0/2 — stop it and quit? y/n",
             ),
             (
-                quit(false, 2, 2, ApplyAt::Finishing),
+                quit(ApplyKind::Apply, 2, 2, ApplyAt::Finishing),
                 "apply is finishing, 2/2 — stop it and quit? y/n",
             ),
             (

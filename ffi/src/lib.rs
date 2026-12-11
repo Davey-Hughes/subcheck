@@ -105,6 +105,44 @@ pub fn scan_config() -> ScanConfig {
     ScanConfig::from(scan::config())
 }
 
+/// Which mode an apply run is in ([`apply::ApplyKind`]).
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyKind {
+    Apply,
+    DryRun,
+    TracksOnly,
+    Check,
+}
+
+/// How `Action::RunApply` runs apply ([`apply::Mode`]).
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum ApplyMode {
+    /// Remux, check and swap in place.
+    Apply { backup: bool, full: bool },
+    /// Say what would change, and write nothing.
+    DryRun,
+    /// Write fixed tracks to `dir` and emit `mkvmerge` commands.
+    TracksOnly { dir: String },
+    /// Check remuxes made elsewhere beside their originals.
+    Check { full: bool },
+}
+
+/// Which findings `Action::RunApply` targets ([`update::ApplyTarget`]).
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum ApplyTarget {
+    Current,
+    Folder { path: String },
+    Paths { paths: Vec<String> },
+}
+
+/// What `Action::RunApply` asks to run ([`update::ApplyRequest`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRequest {
+    pub target: ApplyTarget,
+    pub mode: ApplyMode,
+    pub karaoke: bool,
+}
+
 /// What `Action::StartScan` asks to check ([`update::ScanRequest`]).
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct ScanRequest {
@@ -363,6 +401,10 @@ pub struct Summary {
     pub pending: u64,
     pub accepted: u64,
     pub rejected: u64,
+    /// Distinct files holding accepted fixes.
+    pub apply_files: u64,
+    /// Accepted fixes already recorded as applied in their files.
+    pub apply_already: u64,
     /// Whether a job runs.
     pub busy: bool,
     /// `Play` waits for its file's check, before the player is asked anything: a UI shows the
@@ -486,6 +528,8 @@ pub enum Status {
     ScanNothing { files: u64, cached: u64 },
     /// `StartScan` was cancelled before a scan started.
     ScanCancelled,
+    /// `Apply` was cancelled before it started.
+    ApplyCancelled,
     /// `Play` asks the player to open file `label` at `at_ms`. With `play`, the video lands
     /// playing, for a Space pressed while the open waited; a later Space goes to the player, which
     /// toggles the video as it lands, and the line stops saying so.
@@ -592,6 +636,8 @@ pub enum Failure {
     Recheck,
     /// Preparing or starting a new scan (`Action::StartScan`).
     Scan,
+    /// Preparing or starting an apply run.
+    Apply,
     /// A request mpv refused.
     Mpv,
     /// Starting mpv, or reaching it.
@@ -629,9 +675,9 @@ pub enum Stopping {
     /// The scan: the files done of those it checks, and the files `Recheck` queued for after it,
     /// which quitting leaves unchecked.
     Scan { done: u64, queued: u64, again: u64 },
-    /// Apply, or with `dry_run` a dry run: the files done of those with fixes, and where it is.
+    /// Apply, in `kind`: the files done of those with fixes, and where it is.
     Apply {
-        dry_run: bool,
+        kind: ApplyKind,
         done: u64,
         queued: u64,
         at: ApplyAt,
@@ -735,6 +781,8 @@ pub enum Job {
         stage: PrepareStage,
         cancelling: bool,
     },
+    /// An apply run preparing before files are queued.
+    PreparingApply { kind: ApplyKind, cancelling: bool },
     /// A scan running into run `run`; `adding` when it adds to that run, as a re-check does. Of
     /// the files it checks, those done, and of those the ones that failed; the findings it found;
     /// the files it is reading or asking the LLM about; and what its LLM calls have used.
@@ -759,28 +807,32 @@ pub enum Job {
         adding: bool,
         error: String,
     },
-    /// Apply running, or with `dry_run` a dry run: the files done of those with fixes, where it
-    /// is, and what the files done came to.
+    /// Apply running, in `kind`: the files done of those with fixes, where it is, and what the
+    /// files done came to.
     Applying {
-        dry_run: bool,
+        kind: ApplyKind,
         done: u64,
         queued: u64,
         at: ApplyAt,
         so_far: ApplySummary,
         cancelling: bool,
     },
-    /// The last apply or dry run, done.
+    /// The last apply run, done.
     ApplyDone {
-        dry_run: bool,
+        kind: ApplyKind,
         summary: ApplySummary,
+        commands: Vec<String>,
+        check_hint: Option<String>,
     },
-    /// The last apply or dry run, cancelled with partial results.
+    /// The last apply run, cancelled with partial results.
     ApplyCancelled {
-        dry_run: bool,
+        kind: ApplyKind,
         summary: ApplySummary,
+        commands: Vec<String>,
+        check_hint: Option<String>,
     },
-    /// The last apply or dry run, failed as a whole, and why.
-    ApplyFailed { dry_run: bool, error: String },
+    /// The last apply run, failed as a whole, and why.
+    ApplyFailed { kind: ApplyKind, error: String },
 }
 
 /// What a UI hears, in order, from `Session::next_event` ([`session::Event`]).
@@ -1037,22 +1089,26 @@ pub enum ScanStage {
     },
 }
 
-/// Where a file is in the latest apply or dry run ([`progress::ApplyStage`]).
+/// Where a file is in the latest apply run ([`progress::ApplyStage`]).
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum FileApply {
     /// It has fixes, and apply has not reached it.
-    Queued,
+    Queued {
+        kind: ApplyKind,
+    },
     At {
+        kind: ApplyKind,
         stage: ApplyStage,
     },
-    /// Done, by a dry run or not; whether it was remuxed, and what became of its fixes.
+    /// Done, in `kind`; whether it was remuxed, and what became of its fixes.
     Done {
-        dry_run: bool,
+        kind: ApplyKind,
         remuxed: bool,
         counts: ApplyCounts,
     },
     /// Why apply failed on it, in apply's words.
     Failed {
+        kind: ApplyKind,
         error: String,
     },
 }
@@ -1177,6 +1233,10 @@ pub enum Action {
     /// change and writing nothing.
     Apply {
         dry_run: bool,
+    },
+    /// Apply accepted fixes in the requested mode and target.
+    RunApply {
+        request: ApplyRequest,
     },
     /// Start a new scan on a background worker thread and switch into its folder view once
     /// planned.
@@ -1306,6 +1366,98 @@ fn utf16(s: &str, chars: &Range<usize>) -> Span {
     Span {
         start: wide(units(chars.start)),
         end: wide(units(chars.end)),
+    }
+}
+
+impl From<apply::ApplyKind> for ApplyKind {
+    fn from(kind: apply::ApplyKind) -> ApplyKind {
+        match kind {
+            apply::ApplyKind::Apply => ApplyKind::Apply,
+            apply::ApplyKind::DryRun => ApplyKind::DryRun,
+            apply::ApplyKind::TracksOnly => ApplyKind::TracksOnly,
+            apply::ApplyKind::Check => ApplyKind::Check,
+        }
+    }
+}
+
+impl From<ApplyMode> for apply::Mode {
+    fn from(mode: ApplyMode) -> apply::Mode {
+        match mode {
+            ApplyMode::Apply { backup, full } => apply::Mode::Apply { backup, full },
+            ApplyMode::DryRun => apply::Mode::DryRun,
+            ApplyMode::TracksOnly { dir } => apply::Mode::TracksOnly(PathBuf::from(dir)),
+            ApplyMode::Check { full } => apply::Mode::Check { full },
+        }
+    }
+}
+
+impl From<apply::Mode> for ApplyMode {
+    fn from(mode: apply::Mode) -> ApplyMode {
+        match mode {
+            apply::Mode::Apply { backup, full } => ApplyMode::Apply { backup, full },
+            apply::Mode::DryRun => ApplyMode::DryRun,
+            apply::Mode::TracksOnly(dir) => ApplyMode::TracksOnly {
+                dir: dir.to_string_lossy().into_owned(),
+            },
+            apply::Mode::Check { full } => ApplyMode::Check { full },
+        }
+    }
+}
+
+impl From<ApplyTarget> for update::ApplyTarget {
+    fn from(target: ApplyTarget) -> update::ApplyTarget {
+        match target {
+            ApplyTarget::Current => update::ApplyTarget::Current,
+            ApplyTarget::Folder { path } => update::ApplyTarget::Folder(path),
+            ApplyTarget::Paths { paths } => {
+                update::ApplyTarget::Paths(paths.into_iter().map(PathBuf::from).collect())
+            }
+        }
+    }
+}
+
+impl From<update::ApplyTarget> for ApplyTarget {
+    fn from(target: update::ApplyTarget) -> ApplyTarget {
+        match target {
+            update::ApplyTarget::Current => ApplyTarget::Current,
+            update::ApplyTarget::Folder(path) => ApplyTarget::Folder { path },
+            update::ApplyTarget::Paths(paths) => ApplyTarget::Paths {
+                paths: paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            },
+        }
+    }
+}
+
+impl From<ApplyRequest> for update::ApplyRequest {
+    fn from(request: ApplyRequest) -> update::ApplyRequest {
+        let ApplyRequest {
+            target,
+            mode,
+            karaoke,
+        } = request;
+        update::ApplyRequest {
+            target: target.into(),
+            mode: mode.into(),
+            karaoke,
+        }
+    }
+}
+
+impl From<update::ApplyRequest> for ApplyRequest {
+    fn from(request: update::ApplyRequest) -> ApplyRequest {
+        let update::ApplyRequest {
+            target,
+            mode,
+            karaoke,
+        } = request;
+        ApplyRequest {
+            target: target.into(),
+            mode: mode.into(),
+            karaoke,
+        }
     }
 }
 
@@ -1683,6 +1835,8 @@ impl From<session::Summary> for Summary {
             pending,
             accepted,
             rejected,
+            apply_files,
+            apply_already,
             busy,
             stamping,
             open_follows,
@@ -1712,6 +1866,8 @@ impl From<session::Summary> for Summary {
             pending: wide(pending),
             accepted: wide(accepted),
             rejected: wide(rejected),
+            apply_files: wide(apply_files),
+            apply_already: wide(apply_already),
             busy,
             stamping,
             open_follows,
@@ -1814,6 +1970,7 @@ impl From<status::Status> for Status {
                 cached: wide(cached),
             },
             status::Status::ScanCancelled => Status::ScanCancelled,
+            status::Status::ApplyCancelled => Status::ApplyCancelled,
             status::Status::Opening { label, at_ms, play } => {
                 Status::Opening { label, at_ms, play }
             }
@@ -1891,6 +2048,7 @@ impl From<status::Failure> for Failure {
             status::Failure::ReadBack { label } => Failure::ReadBack { label },
             status::Failure::Recheck => Failure::Recheck,
             status::Failure::Scan => Failure::Scan,
+            status::Failure::Apply => Failure::Apply,
             status::Failure::Mpv => Failure::Mpv,
             status::Failure::Player => Failure::Player,
         }
@@ -1940,12 +2098,12 @@ impl From<progress::Stopping> for Stopping {
                 again: wide(again),
             },
             progress::Stopping::Apply {
-                dry_run,
+                kind,
                 done,
                 queued,
                 at,
             } => Stopping::Apply {
-                dry_run,
+                kind: kind.into(),
                 done: wide(done),
                 queued: wide(queued),
                 at: at.into(),
@@ -2082,6 +2240,10 @@ impl From<progress::Job> for Job {
                 stage: stage.into(),
                 cancelling,
             },
+            progress::Job::PreparingApply { kind, cancelling } => Job::PreparingApply {
+                kind: kind.into(),
+                cancelling,
+            },
             progress::Job::Scanning {
                 run,
                 adding,
@@ -2126,14 +2288,14 @@ impl From<progress::Job> for Job {
                 ended: JobEnd::Failed(error),
             } => Job::ScanFailed { run, adding, error },
             progress::Job::Applying {
-                dry_run,
+                kind,
                 done,
                 queued,
                 at,
                 so_far,
                 cancelling,
             } => Job::Applying {
-                dry_run,
+                kind: kind.into(),
                 done: wide(done),
                 queued: wide(queued),
                 at: at.into(),
@@ -2141,23 +2303,36 @@ impl From<progress::Job> for Job {
                 cancelling,
             },
             progress::Job::Applied {
-                dry_run,
+                kind,
                 ended: JobEnd::Done(summary),
+                commands,
+                check_hint,
             } => Job::ApplyDone {
-                dry_run,
+                kind: kind.into(),
                 summary: summary.into(),
+                commands,
+                check_hint,
             },
             progress::Job::Applied {
-                dry_run,
+                kind,
                 ended: JobEnd::Cancelled(summary),
+                commands,
+                check_hint,
             } => Job::ApplyCancelled {
-                dry_run,
+                kind: kind.into(),
                 summary: summary.into(),
+                commands,
+                check_hint,
             },
             progress::Job::Applied {
-                dry_run,
+                kind,
                 ended: JobEnd::Failed(error),
-            } => Job::ApplyFailed { dry_run, error },
+                commands: _,
+                check_hint: _,
+            } => Job::ApplyFailed {
+                kind: kind.into(),
+                error,
+            },
         }
     }
 }
@@ -2407,20 +2582,24 @@ impl From<progress::Stage> for ScanStage {
 impl From<progress::ApplyStage> for FileApply {
     fn from(stage: progress::ApplyStage) -> FileApply {
         match stage {
-            progress::ApplyStage::Queued => FileApply::Queued,
-            progress::ApplyStage::At(stage) => FileApply::At {
+            progress::ApplyStage::Queued(kind) => FileApply::Queued { kind: kind.into() },
+            progress::ApplyStage::At { kind, stage } => FileApply::At {
+                kind: kind.into(),
                 stage: stage.into(),
             },
             progress::ApplyStage::Done {
-                dry_run,
+                kind,
                 remuxed,
                 counts,
             } => FileApply::Done {
-                dry_run,
+                kind: kind.into(),
                 remuxed,
                 counts: counts.into(),
             },
-            progress::ApplyStage::Failed(error) => FileApply::Failed { error },
+            progress::ApplyStage::Failed { kind, error } => FileApply::Failed {
+                kind: kind.into(),
+                error,
+            },
         }
     }
 }
@@ -2509,6 +2688,7 @@ impl From<Action> for update::Action {
             Action::OpenView { selector } => update::Action::OpenView(selector),
             Action::OpenFolder { folder } => update::Action::OpenFolder(folder),
             Action::Apply { dry_run } => update::Action::Apply { dry_run },
+            Action::RunApply { request } => update::Action::RunApply(request.into()),
             Action::StartScan { request } => update::Action::StartScan(request.into()),
             Action::CancelJob => update::Action::CancelJob,
             Action::Play => update::Action::Play,
@@ -2566,6 +2746,9 @@ impl From<update::Action> for Action {
             update::Action::OpenView(selector) => Action::OpenView { selector },
             update::Action::OpenFolder(folder) => Action::OpenFolder { folder },
             update::Action::Apply { dry_run } => Action::Apply { dry_run },
+            update::Action::RunApply(request) => Action::RunApply {
+                request: request.into(),
+            },
             update::Action::StartScan(request) => Action::StartScan {
                 request: request.into(),
             },
@@ -2763,6 +2946,8 @@ mod tests {
             pending: 0,
             accepted: 0,
             rejected: 0,
+            apply_files: 0,
+            apply_already: 0,
             busy: false,
             stamping: false,
             open_follows: false,
@@ -2783,6 +2968,292 @@ mod tests {
             of_paths: false,
             last_find: None,
             answered: 0,
+        }
+    }
+
+    #[test]
+    fn apply_request_types_cross_both_ways() {
+        for (ffi, core) in [
+            (
+                ApplyMode::Apply {
+                    backup: true,
+                    full: false,
+                },
+                apply::Mode::Apply {
+                    backup: true,
+                    full: false,
+                },
+            ),
+            (
+                ApplyMode::Apply {
+                    backup: false,
+                    full: true,
+                },
+                apply::Mode::Apply {
+                    backup: false,
+                    full: true,
+                },
+            ),
+            (ApplyMode::DryRun, apply::Mode::DryRun),
+            (
+                ApplyMode::TracksOnly {
+                    dir: "/tmp/tracks".into(),
+                },
+                apply::Mode::TracksOnly(PathBuf::from("/tmp/tracks")),
+            ),
+            (
+                ApplyMode::Check { full: true },
+                apply::Mode::Check { full: true },
+            ),
+            (
+                ApplyMode::Check { full: false },
+                apply::Mode::Check { full: false },
+            ),
+        ] {
+            assert_eq!(apply::Mode::from(ffi.clone()), core);
+            assert_eq!(ApplyMode::from(core), ffi);
+        }
+
+        for (ffi, core) in [
+            (ApplyTarget::Current, update::ApplyTarget::Current),
+            (
+                ApplyTarget::Folder {
+                    path: "/m/Show".into(),
+                },
+                update::ApplyTarget::Folder("/m/Show".into()),
+            ),
+            (
+                ApplyTarget::Paths {
+                    paths: vec!["/m/E01.mkv".into(), "/m/E02.mkv".into()],
+                },
+                update::ApplyTarget::Paths(vec![
+                    PathBuf::from("/m/E01.mkv"),
+                    PathBuf::from("/m/E02.mkv"),
+                ]),
+            ),
+        ] {
+            assert_eq!(update::ApplyTarget::from(ffi.clone()), core);
+            assert_eq!(ApplyTarget::from(core), ffi);
+        }
+
+        let req_ffi = ApplyRequest {
+            target: ApplyTarget::Folder {
+                path: "/m/Show".into(),
+            },
+            mode: ApplyMode::TracksOnly {
+                dir: "/m/out".into(),
+            },
+            karaoke: true,
+        };
+        let req_core = update::ApplyRequest {
+            target: update::ApplyTarget::Folder("/m/Show".into()),
+            mode: apply::Mode::TracksOnly(PathBuf::from("/m/out")),
+            karaoke: true,
+        };
+        assert_eq!(update::ApplyRequest::from(req_ffi.clone()), req_core);
+        assert_eq!(ApplyRequest::from(req_core.clone()), req_ffi);
+        assert_eq!(
+            update::Action::from(Action::RunApply {
+                request: req_ffi.clone(),
+            }),
+            update::Action::RunApply(req_core.clone())
+        );
+        assert_eq!(
+            Action::from(update::Action::RunApply(req_core)),
+            Action::RunApply { request: req_ffi }
+        );
+    }
+
+    #[test]
+    fn apply_kind_status_and_summary_cross() {
+        for (core, ffi) in [
+            (apply::ApplyKind::Apply, ApplyKind::Apply),
+            (apply::ApplyKind::DryRun, ApplyKind::DryRun),
+            (apply::ApplyKind::TracksOnly, ApplyKind::TracksOnly),
+            (apply::ApplyKind::Check, ApplyKind::Check),
+        ] {
+            assert_eq!(ApplyKind::from(core), ffi);
+            let stopping = progress::Stopping::Apply {
+                kind: core,
+                done: 1,
+                queued: 3,
+                at: progress::ApplyAt::Starting,
+            };
+            assert_eq!(
+                Stopping::from(stopping),
+                Stopping::Apply {
+                    kind: ffi,
+                    done: 1,
+                    queued: 3,
+                    at: ApplyAt::Starting,
+                }
+            );
+        }
+
+        assert_eq!(
+            Status::from(status::Status::ApplyCancelled),
+            Status::ApplyCancelled
+        );
+        assert_eq!(Failure::from(status::Failure::Apply), Failure::Apply);
+
+        let converted = Summary::from(session::Summary {
+            apply_files: 4,
+            apply_already: 2,
+            ..core_summary_with_nothing_set()
+        });
+        assert_eq!(converted.apply_files, 4);
+        assert_eq!(converted.apply_already, 2);
+    }
+
+    #[test]
+    fn apply_jobs_cross() {
+        let summary = apply::Summary {
+            fixed: 1,
+            already: 2,
+            by_hand: 3,
+            not_found: 4,
+            remuxed: 5,
+            failed: 6,
+        };
+        let crossed_summary = ApplySummary {
+            fixed: 1,
+            already: 2,
+            by_hand: 3,
+            not_found: 4,
+            remuxed: 5,
+            failed: 6,
+        };
+        assert_eq!(
+            Job::from(progress::Job::PreparingApply {
+                kind: apply::ApplyKind::Check,
+                cancelling: true,
+            }),
+            Job::PreparingApply {
+                kind: ApplyKind::Check,
+                cancelling: true,
+            }
+        );
+        assert_eq!(
+            Job::from(progress::Job::Applying {
+                kind: apply::ApplyKind::TracksOnly,
+                done: 2,
+                queued: 5,
+                at: progress::ApplyAt::On {
+                    file: "E01".into(),
+                    stage: apply::Stage::Plan,
+                },
+                so_far: summary,
+                cancelling: false,
+            }),
+            Job::Applying {
+                kind: ApplyKind::TracksOnly,
+                done: 2,
+                queued: 5,
+                at: ApplyAt::On {
+                    file: "E01".into(),
+                    stage: ApplyStage::Plan,
+                },
+                so_far: crossed_summary,
+                cancelling: false,
+            }
+        );
+        assert_eq!(
+            Job::from(progress::Job::Applied {
+                kind: apply::ApplyKind::TracksOnly,
+                ended: JobEnd::Done(summary),
+                commands: vec!["mkvmerge -o out.mkv in.mkv".into()],
+                check_hint: Some("subcheck apply r --check".into()),
+            }),
+            Job::ApplyDone {
+                kind: ApplyKind::TracksOnly,
+                summary: crossed_summary,
+                commands: vec!["mkvmerge -o out.mkv in.mkv".into()],
+                check_hint: Some("subcheck apply r --check".into()),
+            }
+        );
+        assert_eq!(
+            Job::from(progress::Job::Applied {
+                kind: apply::ApplyKind::TracksOnly,
+                ended: JobEnd::Cancelled(summary),
+                commands: vec!["mkvmerge -o out1.mkv in1.mkv".into()],
+                check_hint: Some("subcheck apply r --check --karaoke".into()),
+            }),
+            Job::ApplyCancelled {
+                kind: ApplyKind::TracksOnly,
+                summary: crossed_summary,
+                commands: vec!["mkvmerge -o out1.mkv in1.mkv".into()],
+                check_hint: Some("subcheck apply r --check --karaoke".into()),
+            }
+        );
+        assert_eq!(
+            Job::from(progress::Job::Applied {
+                kind: apply::ApplyKind::Check,
+                ended: JobEnd::Failed("check failed".into()),
+                commands: vec![],
+                check_hint: None,
+            }),
+            Job::ApplyFailed {
+                kind: ApplyKind::Check,
+                error: "check failed".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn apply_file_stages_cross() {
+        let counts = progress::Counts {
+            applied: 1,
+            already: 2,
+            by_hand: 3,
+            not_found: 4,
+        };
+        let crossed_counts = ApplyCounts {
+            applied: 1,
+            already: 2,
+            by_hand: 3,
+            not_found: 4,
+        };
+        for (core, ffi) in [
+            (
+                progress::ApplyStage::Queued(apply::ApplyKind::TracksOnly),
+                FileApply::Queued {
+                    kind: ApplyKind::TracksOnly,
+                },
+            ),
+            (
+                progress::ApplyStage::At {
+                    kind: apply::ApplyKind::Check,
+                    stage: apply::Stage::Check,
+                },
+                FileApply::At {
+                    kind: ApplyKind::Check,
+                    stage: ApplyStage::Check,
+                },
+            ),
+            (
+                progress::ApplyStage::Done {
+                    kind: apply::ApplyKind::Apply,
+                    remuxed: true,
+                    counts,
+                },
+                FileApply::Done {
+                    kind: ApplyKind::Apply,
+                    remuxed: true,
+                    counts: crossed_counts,
+                },
+            ),
+            (
+                progress::ApplyStage::Failed {
+                    kind: apply::ApplyKind::DryRun,
+                    error: "dry failed".into(),
+                },
+                FileApply::Failed {
+                    kind: ApplyKind::DryRun,
+                    error: "dry failed".into(),
+                },
+            ),
+        ] {
+            assert_eq!(FileApply::from(core), ffi);
         }
     }
 
@@ -2852,6 +3323,8 @@ mod tests {
                 pending: 1,
                 accepted: 2,
                 rejected: 3,
+                apply_files: 7,
+                apply_already: 4,
                 busy: true,
                 stamping: true,
                 open_follows: true,
@@ -2952,6 +3425,8 @@ mod tests {
                 pending: 1,
                 accepted: 2,
                 rejected: 3,
+                apply_files: 7,
+                apply_already: 4,
                 busy: true,
                 stamping: true,
                 open_follows: true,
@@ -3151,7 +3626,10 @@ mod tests {
                 answered: 2,
                 chunks: 5,
             },
-            applying: Some(progress::ApplyStage::At(apply::Stage::Check)),
+            applying: Some(progress::ApplyStage::At {
+                kind: apply::ApplyKind::Apply,
+                stage: apply::Stage::Check,
+            }),
             lines: Some(412),
             timing_only: true,
         }
@@ -3166,6 +3644,7 @@ mod tests {
                 chunks: 5,
             },
             applying: Some(FileApply::At {
+                kind: ApplyKind::Apply,
                 stage: ApplyStage::Check,
             }),
             lines: Some(412),
@@ -3337,15 +3816,20 @@ mod tests {
             not_found: 4,
         };
         for (core, ffi) in [
-            (progress::ApplyStage::Queued, FileApply::Queued),
+            (
+                progress::ApplyStage::Queued(apply::ApplyKind::Apply),
+                FileApply::Queued {
+                    kind: ApplyKind::Apply,
+                },
+            ),
             (
                 progress::ApplyStage::Done {
-                    dry_run: true,
+                    kind: apply::ApplyKind::DryRun,
                     remuxed: false,
                     counts,
                 },
                 FileApply::Done {
-                    dry_run: true,
+                    kind: ApplyKind::DryRun,
                     remuxed: false,
                     counts: ApplyCounts {
                         applied: 1,
@@ -3357,12 +3841,12 @@ mod tests {
             ),
             (
                 progress::ApplyStage::Done {
-                    dry_run: false,
+                    kind: apply::ApplyKind::Apply,
                     remuxed: true,
                     counts: progress::Counts::default(),
                 },
                 FileApply::Done {
-                    dry_run: false,
+                    kind: ApplyKind::Apply,
                     remuxed: true,
                     counts: ApplyCounts {
                         applied: 0,
@@ -3373,8 +3857,12 @@ mod tests {
                 },
             ),
             (
-                progress::ApplyStage::Failed("mkvmerge failed".into()),
+                progress::ApplyStage::Failed {
+                    kind: apply::ApplyKind::Apply,
+                    error: "mkvmerge failed".into(),
+                },
                 FileApply::Failed {
+                    kind: ApplyKind::Apply,
                     error: "mkvmerge failed".into(),
                 },
             ),
@@ -3395,7 +3883,7 @@ mod tests {
         };
         let stopping = |at| {
             model::Question::Quit(progress::Stopping::Apply {
-                dry_run: true,
+                kind: apply::ApplyKind::DryRun,
                 done: 1,
                 queued: 2,
                 at,
@@ -3403,7 +3891,7 @@ mod tests {
         };
         let stops = |at| Question::Quit {
             stopping: Stopping::Apply {
-                dry_run: true,
+                kind: ApplyKind::DryRun,
                 done: 1,
                 queued: 2,
                 at,
@@ -3640,7 +4128,7 @@ mod tests {
             ),
             (
                 progress::Job::Applying {
-                    dry_run: false,
+                    kind: apply::ApplyKind::Apply,
                     done: 3,
                     queued: 9,
                     at: progress::ApplyAt::Before { file: "E04".into() },
@@ -3648,7 +4136,7 @@ mod tests {
                     cancelling: false,
                 },
                 Job::Applying {
-                    dry_run: false,
+                    kind: ApplyKind::Apply,
                     done: 3,
                     queued: 9,
                     at: ApplyAt::Before { file: "E04".into() },
@@ -3658,7 +4146,7 @@ mod tests {
             ),
             (
                 progress::Job::Applying {
-                    dry_run: true,
+                    kind: apply::ApplyKind::DryRun,
                     done: 1,
                     queued: 4,
                     at: progress::ApplyAt::Finishing,
@@ -3666,7 +4154,7 @@ mod tests {
                     cancelling: true,
                 },
                 Job::Applying {
-                    dry_run: true,
+                    kind: ApplyKind::DryRun,
                     done: 1,
                     queued: 4,
                     at: ApplyAt::Finishing,
@@ -3676,31 +4164,41 @@ mod tests {
             ),
             (
                 progress::Job::Applied {
-                    dry_run: true,
+                    kind: apply::ApplyKind::DryRun,
                     ended: JobEnd::Done(so_far),
+                    commands: Vec::new(),
+                    check_hint: None,
                 },
                 Job::ApplyDone {
-                    dry_run: true,
+                    kind: ApplyKind::DryRun,
                     summary: crossed,
+                    commands: Vec::new(),
+                    check_hint: None,
                 },
             ),
             (
                 progress::Job::Applied {
-                    dry_run: false,
+                    kind: apply::ApplyKind::Apply,
                     ended: JobEnd::Cancelled(so_far),
+                    commands: Vec::new(),
+                    check_hint: None,
                 },
                 Job::ApplyCancelled {
-                    dry_run: false,
+                    kind: ApplyKind::Apply,
                     summary: crossed,
+                    commands: Vec::new(),
+                    check_hint: None,
                 },
             ),
             (
                 progress::Job::Applied {
-                    dry_run: false,
+                    kind: apply::ApplyKind::Apply,
                     ended: JobEnd::Failed("mkvmerge not found".into()),
+                    commands: Vec::new(),
+                    check_hint: None,
                 },
                 Job::ApplyFailed {
-                    dry_run: false,
+                    kind: ApplyKind::Apply,
                     error: "mkvmerge not found".into(),
                 },
             ),
@@ -4039,6 +4537,26 @@ mod tests {
                 update::Action::Apply { dry_run: true },
             ),
             (
+                Action::RunApply {
+                    request: ApplyRequest {
+                        target: ApplyTarget::Current,
+                        mode: ApplyMode::Apply {
+                            backup: true,
+                            full: false,
+                        },
+                        karaoke: false,
+                    },
+                },
+                update::Action::RunApply(update::ApplyRequest {
+                    target: update::ApplyTarget::Current,
+                    mode: apply::Mode::Apply {
+                        backup: true,
+                        full: false,
+                    },
+                    karaoke: false,
+                }),
+            ),
+            (
                 Action::StartScan {
                     request: ScanRequest {
                         paths: vec!["/m/Show".into(), "/m/E01 字幕.mkv".into()],
@@ -4117,7 +4635,7 @@ mod tests {
     #[test]
     fn every_action_crosses_both_ways() {
         let cases = every_action();
-        assert_eq!(cases.len(), 37, "core's actions");
+        assert_eq!(cases.len(), 38, "core's actions");
         for (ffi, core) in cases {
             assert_eq!(update::Action::from(ffi.clone()), core);
             assert_eq!(Action::from(core), ffi);
@@ -4397,6 +4915,7 @@ mod tests {
                 },
             ),
             (status::Status::ScanCancelled, Status::ScanCancelled),
+            (status::Status::ApplyCancelled, Status::ApplyCancelled),
             (
                 status::Status::Opening {
                     label: label("E08"),
@@ -4595,6 +5114,7 @@ mod tests {
             ),
             (status::Failure::Recheck, Failure::Recheck),
             (status::Failure::Scan, Failure::Scan),
+            (status::Failure::Apply, Failure::Apply),
             (status::Failure::Mpv, Failure::Mpv),
             (status::Failure::Player, Failure::Player),
         ] {
@@ -5047,6 +5567,7 @@ mod tests {
         assert_eq!(
             ui.files[3].applying,
             Some(FileApply::At {
+                kind: ApplyKind::DryRun,
                 stage: ApplyStage::Plan,
             })
         );
@@ -5055,7 +5576,10 @@ mod tests {
         assert!(matches!(
             ui.summary().question,
             Some(Question::Quit {
-                stopping: Stopping::Apply { dry_run: true, .. }
+                stopping: Stopping::Apply {
+                    kind: ApplyKind::DryRun,
+                    ..
+                }
             })
         ));
         // Under the question, `Quit` only lets it go; a second `Interrupt` with it open quits.

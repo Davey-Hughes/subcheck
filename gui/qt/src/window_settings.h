@@ -73,6 +73,14 @@ class WindowSettings : public QObject {
     Q_PROPERTY(bool videoFollows READ videoFollows WRITE setVideoFollows NOTIFY videoFollowsChanged)
     // The last folder chosen for Check Folder; used to seed the folder picker when it still exists.
     Q_PROPERTY(QString lastScanDir READ lastScanDir WRITE setLastScanDir NOTIFY lastScanDirChanged)
+    // Remembered Apply Fixes dialog preferences and last track export directory.
+    Q_PROPERTY(
+        bool applyKeepBackup READ applyKeepBackup WRITE setApplyKeepBackup NOTIFY applyPrefsChanged)
+    Q_PROPERTY(
+        bool applyFullCheck READ applyFullCheck WRITE setApplyFullCheck NOTIFY applyPrefsChanged)
+    Q_PROPERTY(bool applyKaraoke READ applyKaraoke WRITE setApplyKaraoke NOTIFY applyPrefsChanged)
+    Q_PROPERTY(
+        QString lastTracksDir READ lastTracksDir WRITE setLastTracksDir NOTIFY lastTracksDirChanged)
 
 public:
     // `store` is where they stick: the app's own settings (appStore), or a test's file. `platform`
@@ -207,6 +215,20 @@ public:
     // `lastScanDir` as a file URL when it is an existing directory, else the home directory URL.
     Q_INVOKABLE QUrl lastScanFolderUrl() const;
 
+    bool applyKeepBackup() const;
+    void setApplyKeepBackup(bool on);
+
+    bool applyFullCheck() const;
+    void setApplyFullCheck(bool on);
+
+    bool applyKaraoke() const;
+    void setApplyKaraoke(bool on);
+
+    QString lastTracksDir() const;
+    void setLastTracksDir(const QString &dir);
+    // `lastTracksDir` as a file URL when absolute and existing, else `lastScanFolderUrl()`.
+    Q_INVOKABLE QUrl lastTracksFolderUrl() const;
+
 signals:
     void columnsChanged();
     void coloursChanged();
@@ -216,6 +238,8 @@ signals:
     void layoutChanged();
     void videoFollowsChanged();
     void lastScanDirChanged();
+    void applyPrefsChanged();
+    void lastTracksDirChanged();
 
 private:
     // The window as it last said it was, read whole at each thing it says: a platform can report a

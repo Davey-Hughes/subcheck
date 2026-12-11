@@ -942,7 +942,11 @@ mod tests {
     fn the_files_view_shows_apply_on_each_file_and_its_block() {
         let mut m = sample();
         let mut s = Screen::default();
-        m.progress.start_apply(false, "subcheck apply r".into());
+        m.progress.start_apply(
+            subcheck_core::apply::ApplyKind::Apply,
+            "subcheck apply r".into(),
+            None,
+        );
         m.progress
             .apply_event(&apply::Event::Queued(vec![path(1), path(2)]));
         m.progress.apply_event(&apply::Event::Done {
@@ -952,6 +956,7 @@ mod tests {
             marked: vec![1],
             restamped: None,
             text: format!("{}\n  remuxed, verified (quick), swapped\n\n", path(1)),
+            command: None,
         });
         m.progress
             .apply_event(&apply::Event::Stage(path(2), apply::Stage::Remux));
@@ -979,7 +984,11 @@ mod tests {
     fn the_files_list_writes_a_failures_paths_short() {
         let mut m = sample();
         let mut s = Screen::default();
-        m.progress.start_apply(false, "subcheck apply r".into());
+        m.progress.start_apply(
+            subcheck_core::apply::ApplyKind::Apply,
+            "subcheck apply r".into(),
+            None,
+        );
         m.progress.apply_event(&apply::Event::Queued(vec![path(1)]));
         let error = format!(
             "{}.orig exists: an earlier backup is never overwritten",

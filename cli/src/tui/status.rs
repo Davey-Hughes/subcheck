@@ -66,6 +66,7 @@ pub fn words(status: &Status) -> String {
         Status::ScanNothing { files: 1, .. } => "all 1 file is already checked".into(),
         Status::ScanNothing { files, .. } => format!("all {files} files are already checked"),
         Status::ScanCancelled => "scan cancelled".into(),
+        Status::ApplyCancelled => "apply cancelled".into(),
         Status::Opening { label, at_ms, play } => {
             let then = if *play { ", will play" } else { "" };
             format!("opening {label} at {}{then}", timestamp_ms(*at_ms))
@@ -114,6 +115,7 @@ fn failed(what: &Failure, error: &str) -> String {
         Failure::ReadBack { label } => format!("could not read {label} back: {error}"),
         Failure::Mpv => format!("mpv: {error}"),
         Failure::Scan => format!("could not start scan: {error}"),
+        Failure::Apply => format!("apply failed: {error}"),
         Failure::Recheck | Failure::Player => error.to_string(),
     }
 }
@@ -363,6 +365,7 @@ mod tests {
                 "all 5 files are already checked",
             ),
             (Status::ScanCancelled, "scan cancelled"),
+            (Status::ApplyCancelled, "apply cancelled"),
             (
                 Status::Opening {
                     label: label("E14"),
@@ -472,6 +475,7 @@ mod tests {
                 failed(Failure::Scan, "broken config"),
                 "could not start scan: broken config",
             ),
+            (failed(Failure::Apply, "x"), "apply failed: x"),
             (
                 failed(Failure::Mpv, "invalid parameter"),
                 "mpv: invalid parameter",

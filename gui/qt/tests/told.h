@@ -93,6 +93,46 @@ inline QString told(const subcheck_ffi::Action &action) {
             [](const Action::kApply &a) {
                 return a.dry_run ? QStringLiteral("Apply dry") : QStringLiteral("Apply");
             },
+            [&](const Action::kRunApply &a) {
+                const QString target = std::visit(
+                    Overloaded{
+                        [](const ApplyTarget::kCurrent &) { return QStringLiteral("current"); },
+                        [&](const ApplyTarget::kFolder &f) {
+                            return QStringLiteral("folder=%1").arg(q(f.path));
+                        },
+                        [&](const ApplyTarget::kPaths &p) {
+                            QStringList paths;
+                            for (const std::string &path : p.paths) {
+                                paths << q(path);
+                            }
+                            return QStringLiteral("paths=[%1]")
+                                .arg(paths.join(QStringLiteral(", ")));
+                        },
+                    },
+                    a.request.target.get_variant());
+                const QString mode = std::visit(
+                    Overloaded{
+                        [](const ApplyMode::kApply &m) {
+                            return QStringLiteral("apply backup=%1 full=%2")
+                                .arg(m.backup ? QStringLiteral("true") : QStringLiteral("false"),
+                                     m.full ? QStringLiteral("true") : QStringLiteral("false"));
+                        },
+                        [](const ApplyMode::kDryRun &) { return QStringLiteral("dryRun"); },
+                        [&](const ApplyMode::kTracksOnly &t) {
+                            return QStringLiteral("tracksOnly dir=%1").arg(q(t.dir));
+                        },
+                        [](const ApplyMode::kCheck &m) {
+                            return QStringLiteral("check full=%1")
+                                .arg(m.full ? QStringLiteral("true") : QStringLiteral("false"));
+                        },
+                    },
+                    a.request.mode.get_variant());
+                QString words = QStringLiteral("RunApply target=%1 mode=%2").arg(target, mode);
+                if (a.request.karaoke) {
+                    words += QStringLiteral(" karaoke");
+                }
+                return words;
+            },
             [&](const Action::kStartScan &a) {
                 QStringList paths;
                 for (const std::string &path : a.request.paths) {

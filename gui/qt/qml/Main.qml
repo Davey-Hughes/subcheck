@@ -47,6 +47,7 @@ ApplicationWindow {
     // shortcuts. A menu bar outside the window could also run its items by key or click.
     readonly property bool localDialogOpen: openReviewDialog.visible || checkFolderDialog.visible
                                             || shortcutsDialog.visible || llmCostsDialog.visible
+                                            || applyDialog.visible || applyCommandsDialog.visible
     readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
                                          && !questionDialog.visible && !window.localDialogOpen
 
@@ -277,17 +278,17 @@ ApplicationWindow {
             }
             Action {
                 objectName: "applyFixes"
-                enabled: window.keysToReview && window.bridge.canApply
+                enabled: window.keysToReview && window.bridge.canOpenApply
                 text: qsTr("A&pply Fixes…")
                 shortcut: "Shift+A"
-                onTriggered: window.bridge.applyFixes()
+                onTriggered: applyDialog.openDialog()
             }
             Action {
                 objectName: "previewFixes"
                 enabled: window.keysToReview && window.bridge.canApply
                 text: qsTr("Pre&view Fixes")
                 shortcut: "Shift+D"
-                onTriggered: window.bridge.previewFixes()
+                onTriggered: window.bridge.previewFixes(window.settings.applyKaraoke)
             }
             Action {
                 objectName: "cancelJob"
@@ -1337,7 +1338,7 @@ ApplicationWindow {
         rightPadding: 0
         topPadding: 0
         bottomPadding: 0
-        implicitHeight: window.bridge.jobRunning
+        implicitHeight: (window.bridge.jobRunning || window.bridge.applyCommands.length > 0)
                         ? Math.max(statusLine.implicitHeight, statusRow.implicitHeight)
                         : statusLine.implicitHeight
 
@@ -1388,6 +1389,21 @@ ApplicationWindow {
                 Layout.alignment: Qt.AlignVCenter
                 Accessible.ignored: !visible
                 onClicked: window.bridge.cancelJob()
+            }
+            Button {
+                id: viewCommandsButton
+
+                objectName: "viewCommandsButton"
+                visible: !window.bridge.jobRunning && window.bridge.applyCommands.length > 0
+                text: qsTr("View Commands…")
+                enabled: window.keysToReview
+                focusPolicy: Qt.NoFocus
+                Layout.rightMargin: 8
+                Layout.topMargin: 2
+                Layout.bottomMargin: 2
+                Layout.alignment: Qt.AlignVCenter
+                Accessible.ignored: !visible
+                onClicked: applyCommandsDialog.openSheet()
             }
         }
     }
@@ -1734,6 +1750,7 @@ ApplicationWindow {
         otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
                           || questionDialog.visible || checkFolderDialog.visible
                           || shortcutsDialog.visible || llmCostsDialog.visible
+                          || applyDialog.visible || applyCommandsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1751,6 +1768,7 @@ ApplicationWindow {
         otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
                           || questionDialog.visible || openReviewDialog.visible
                           || shortcutsDialog.visible || llmCostsDialog.visible
+                          || applyDialog.visible || applyCommandsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1767,6 +1785,7 @@ ApplicationWindow {
         otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || llmCostsDialog.visible
+                          || applyDialog.visible || applyCommandsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1783,6 +1802,42 @@ ApplicationWindow {
         otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
+                          || applyDialog.visible || applyCommandsDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: window.restoreReviewFocus()
+    }
+
+    ApplyDialog {
+        id: applyDialog
+
+        bridge: window.bridge
+        settings: window.settings
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || openReviewDialog.visible
+                          || checkFolderDialog.visible || shortcutsDialog.visible
+                          || llmCostsDialog.visible || applyCommandsDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: window.restoreReviewFocus()
+    }
+
+    ApplyCommandsDialog {
+        id: applyCommandsDialog
+
+        bridge: window.bridge
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || openReviewDialog.visible
+                          || checkFolderDialog.visible || shortcutsDialog.visible
+                          || llmCostsDialog.visible || applyDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1816,6 +1871,8 @@ ApplicationWindow {
             checkFolderDialog.close();
             shortcutsDialog.close();
             llmCostsDialog.close();
+            applyDialog.close();
+            applyCommandsDialog.close();
         }
         onClosed: window.bridge.dismiss()
 

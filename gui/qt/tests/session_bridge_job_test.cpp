@@ -7,8 +7,10 @@
 #include "session_bridge.h"
 #include "told.h"
 
+#include <QClipboard>
 #include <QDir>
 #include <QFile>
+#include <QGuiApplication>
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -373,6 +375,194 @@ private slots:
                  QStringLiteral("StartScan paths=[%1] llm=fake langs=[] force").arg(showDir));
         QTRY_VERIFY_WITH_TIMEOUT(
             sawSecondRun && !bridge.jobRunning() && bridge.findings()->rowCount() == 2, 15000);
+
+        QSignalSpy finished(&bridge, &SessionBridge::finished);
+        bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // Empty store allows opening Apply (`canOpenApply` true while `canApply` false); standalone
+    // `runApply` in `tracksOnly` mode populates `hasReview`, emits `mkvmerge` commands and check
+    // hint, and `copyText` writes to the clipboard.
+    void standaloneTracksOnlyFromEmptyStorePopulatesReviewEmitsCommandsAndCopies() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString showDir = dir.filePath("Show");
+        const QString exportDir = dir.filePath("exported");
+        QVERIFY(QDir().mkpath(showDir));
+        QVERIFY(QFile::copy(QStringLiteral(SUBCHECK_REPO_ROOT "/core/tests/fixtures/typos.mkv"),
+                            showDir + "/Show - E01.mkv"));
+        const QString cfgPath = dir.filePath("config.toml");
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("[llm.fake]\ncommand = \"'" SUBCHECK_REPO_ROOT "/core/tests/fake-llm.sh'\"\n");
+        }
+        const ScopedEnv dbEnv("SUBCHECK_DB", dir.filePath("subcheck.db").toUtf8());
+        const ScopedEnv stateEnv("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        std::ostringstream out;
+        std::ostringstream err;
+        PlayerPort player{std::chrono::milliseconds(100)};
+        SessionBridge bridge({}, player, out, err, std::chrono::seconds(1));
+
+        bridge.start();
+        QTRY_VERIFY(bridge.canStartScan());
+        QVERIFY(!bridge.hasReview());
+        QVERIFY(bridge.canOpenApply());
+        QVERIFY(!bridge.canApply());
+        QCOMPARE(bridge.applyFixesCount(), 0);
+        QCOMPARE(bridge.applyFilesCount(), 0);
+        QCOMPARE(bridge.applyAlreadyCount(), 0);
+
+        // Scan and accept the patchable "befor" finding through a separate idle session.
+        {
+            std::ostringstream seedOut;
+            std::ostringstream seedErr;
+            PlayerPort seedPlayer{std::chrono::milliseconds(100)};
+            SessionBridge seeder({}, seedPlayer, seedOut, seedErr, std::chrono::seconds(1));
+            seeder.start();
+            QTRY_VERIFY(seeder.canStartScan());
+            seeder.startScan({showDir}, "fake", "eng", false);
+            QTRY_VERIFY_WITH_TIMEOUT(seeder.hasReview() && !seeder.jobRunning() &&
+                                         seeder.findings()->rowCount() == 2,
+                                     15000);
+            int targetRow = -1;
+            for (int r = 0; r < seeder.findings()->rowCount(); ++r) {
+                const EntryView *entry = seeder.findings()->at(r);
+                if (entry && entry->original.find("befor") != std::string::npos) {
+                    targetRow = r;
+                    break;
+                }
+            }
+            QVERIFY(targetRow >= 0);
+            seeder.select(targetRow);
+            QTRY_COMPARE(seeder.selected(), targetRow);
+            seeder.accept();
+            QTRY_COMPARE(seeder.applyFixesCount(), 1);
+            QSignalSpy seedFinished(&seeder, &SessionBridge::finished);
+            seeder.quit();
+            QTRY_COMPARE(seedFinished.count(), 1);
+            QCOMPARE(seedFinished[0][0].toInt(), 0);
+        }
+
+        bool sawPreparing = false;
+        bool sawRunning = false;
+        QObject::connect(&bridge, &SessionBridge::summaryChanged, &bridge, [&] {
+            if (bridge.jobPreparing() && bridge.jobApplying()) {
+                sawPreparing = true;
+            }
+            if (bridge.jobRunning()) {
+                sawRunning = true;
+            }
+        });
+
+        bridge.runApply("folder", showDir, "tracksOnly", true, false, exportDir, false);
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.hasReview() && !bridge.jobRunning() &&
+                                     bridge.findings()->rowCount() == 2,
+                                 15000);
+        QVERIFY(sawPreparing);
+        QVERIFY(sawRunning);
+        QCOMPARE(bridge.applyFixesCount(), 1);
+        QCOMPARE(bridge.applyFilesCount(), 1);
+        QCOMPARE(bridge.applyAlreadyCount(), 0);
+        QCOMPARE(bridge.applyCommands().size(), 1);
+        QVERIFY2(bridge.applyCommands()[0].startsWith("mkvmerge "),
+                 qPrintable(bridge.applyCommands()[0]));
+        QVERIFY2(bridge.applyCheckHint().startsWith("subcheck apply ") &&
+                     bridge.applyCheckHint().endsWith(" --check"),
+                 qPrintable(bridge.applyCheckHint()));
+        QVERIFY(bridge.jobText().startsWith("Exported 1 fix"));
+
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->clear();
+        const QString allCmds = bridge.applyCommands().join("\n");
+        bridge.copyText(allCmds);
+        QCOMPARE(clipboard->text(), allCmds);
+
+        QSignalSpy finished(&bridge, &SessionBridge::finished);
+        bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // A TracksOnly run with 0 exported fixes emits empty applyCommands and empty applyCheckHint,
+    // and previewFixes(true) dispatches Action::kRunApply with DryRun and karaoke: true.
+    void tracksOnlyWithZeroExportedFixesHasEmptyCommandsAndPreviewRespectsKaraoke() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString showDir = dir.filePath("Show");
+        const QString exportDir = dir.filePath("exported");
+        QVERIFY(QDir().mkpath(showDir));
+        QVERIFY(QFile::copy(QStringLiteral(SUBCHECK_REPO_ROOT "/core/tests/fixtures/typos.mkv"),
+                            showDir + "/Show - E01.mkv"));
+        const QString cfgPath = dir.filePath("config.toml");
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("[llm.fake]\ncommand = \"'" SUBCHECK_REPO_ROOT "/core/tests/fake-llm.sh'\"\n");
+        }
+        const ScopedEnv dbEnv("SUBCHECK_DB", dir.filePath("subcheck.db").toUtf8());
+        const ScopedEnv stateEnv("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        std::ostringstream out;
+        std::ostringstream err;
+        PlayerPort player{std::chrono::milliseconds(100)};
+        Telling bridge({}, player, out, err, std::chrono::seconds(1));
+
+        bridge.start();
+        QTRY_VERIFY(bridge.canStartScan());
+        QVERIFY(!bridge.hasReview());
+        QVERIFY(bridge.canOpenApply());
+
+        // Accept only the per-letter karaoke "trough" finding, which is ByHand when karaoke=false.
+        {
+            std::ostringstream seedOut;
+            std::ostringstream seedErr;
+            PlayerPort seedPlayer{std::chrono::milliseconds(100)};
+            SessionBridge seeder({}, seedPlayer, seedOut, seedErr, std::chrono::seconds(1));
+            seeder.start();
+            QTRY_VERIFY(seeder.canStartScan());
+            seeder.startScan({showDir}, "fake", "eng", false);
+            QTRY_VERIFY_WITH_TIMEOUT(seeder.hasReview() && !seeder.jobRunning() &&
+                                         seeder.findings()->rowCount() == 2,
+                                     15000);
+            int karaokeRow = -1;
+            for (int r = 0; r < seeder.findings()->rowCount(); ++r) {
+                const EntryView *entry = seeder.findings()->at(r);
+                if (entry && entry->original.find("trough") != std::string::npos) {
+                    karaokeRow = r;
+                    break;
+                }
+            }
+            QVERIFY(karaokeRow >= 0);
+            seeder.select(karaokeRow);
+            QTRY_COMPARE(seeder.selected(), karaokeRow);
+            seeder.accept();
+            QTRY_COMPARE(seeder.applyFixesCount(), 1);
+            QSignalSpy seedFinished(&seeder, &SessionBridge::finished);
+            seeder.quit();
+            QTRY_COMPARE(seedFinished.count(), 1);
+            QCOMPARE(seedFinished[0][0].toInt(), 0);
+        }
+
+        bridge.runApply("folder", showDir, "tracksOnly", true, false, exportDir, false);
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.hasReview() && !bridge.jobRunning() &&
+                                     bridge.jobText().startsWith("No tracks exported"),
+                                 15000);
+        QVERIFY(bridge.jobText().contains("1 by hand"));
+        QCOMPARE(bridge.applyCommands(), QStringList{});
+        QCOMPARE(bridge.applyCheckHint(), QString());
+
+        const qsizetype beforePreview = bridge.sent.size();
+        bridge.previewFixes(true);
+        QCOMPARE(bridge.sent.mid(beforePreview),
+                 QStringList{"RunApply target=current mode=dryRun karaoke"});
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !bridge.jobRunning() && bridge.jobText().startsWith("Preview: 1 would apply"), 15000);
 
         QSignalSpy finished(&bridge, &SessionBridge::finished);
         bridge.quit();

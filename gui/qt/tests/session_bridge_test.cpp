@@ -3279,8 +3279,9 @@ private slots:
                  "Checked 1 episode · 2 findings · " + s.bridge.counts());
 
         s.last->summary.busy = true;
-        s.last->summary.job = Job(Job::kApplying{
-            false, 0, 1, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}), ApplySummary{}, false});
+        s.last->summary.job = Job(Job::kApplying{ApplyKind::kApply, 0, 1,
+                                                 ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
+                                                 ApplySummary{}, false});
         s.answer(count, file, 0);
         QTRY_VERIFY(s.bridge.jobApplying());
         QVERIFY(!s.bridge.canRecheck());
@@ -3289,7 +3290,10 @@ private slots:
         // Preview Fixes invokable.
         const qsizetype previewFrom = s.bridge.sent.size();
         s.bridge.previewFixes();
-        QCOMPARE(s.bridge.sent.mid(previewFrom), QStringList{"Apply dry"});
+        s.bridge.previewFixes(true);
+        QCOMPARE(s.bridge.sent.mid(previewFrom),
+                 (QStringList{"RunApply target=current mode=dryRun",
+                              "RunApply target=current mode=dryRun karaoke"}));
     }
 
     // Keyed rowMenu exposes clicked-row properties immediately before Select answers, resolves
@@ -3786,7 +3790,8 @@ private slots:
 
         // Single-episode apply (queued: 1, done: 0) -> indeterminate.
         next.busy = true;
-        next.job = Job(Job::kApplying{false, 0, 1, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
+        next.job = Job(Job::kApplying{ApplyKind::kApply, 0, 1,
+                                      ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
                                       ApplySummary{}, false});
         QVERIFY(applySummary(next));
         QVERIFY(s.bridge.jobProgressIndeterminate());
@@ -3794,7 +3799,8 @@ private slots:
         QVERIFY(!s.bridge.jobCancelling());
 
         // Multi-episode apply (queued: 3, done: 2) -> determinate 2.0 / 3.0.
-        next.job = Job(Job::kApplying{false, 2, 3, ApplyAt(ApplyAt::kOn{"E03", ApplyStage::kPlan}),
+        next.job = Job(Job::kApplying{ApplyKind::kApply, 2, 3,
+                                      ApplyAt(ApplyAt::kOn{"E03", ApplyStage::kPlan}),
                                       ApplySummary{}, false});
         QVERIFY(applySummary(next));
         QVERIFY(!s.bridge.jobProgressIndeterminate());
@@ -3802,7 +3808,8 @@ private slots:
         QVERIFY(!s.bridge.jobCancelling());
 
         // Cancelling apply sets jobCancelling and keeps progress.
-        next.job = Job(Job::kApplying{true, 2, 3, ApplyAt(ApplyAt::kOn{"E03", ApplyStage::kPlan}),
+        next.job = Job(Job::kApplying{ApplyKind::kDryRun, 2, 3,
+                                      ApplyAt(ApplyAt::kOn{"E03", ApplyStage::kPlan}),
                                       ApplySummary{}, true});
         QVERIFY(applySummary(next));
         QVERIFY(s.bridge.jobCancelling());
@@ -3812,7 +3819,8 @@ private slots:
 
         // ApplyCancelled clears cancelling/progress and re-enables recheck.
         next.busy = false;
-        next.job = Job(Job::kApplyCancelled{true, ApplySummary{1, 0, 0, 0, 0, 0}});
+        next.job = Job(Job::kApplyCancelled{
+            ApplyKind::kDryRun, ApplySummary{1, 0, 0, 0, 0, 0}, {}, std::nullopt});
         QVERIFY(applySummary(next));
         QVERIFY(!s.bridge.jobRunning());
         QVERIFY(!s.bridge.jobApplying());
@@ -3849,6 +3857,7 @@ private slots:
         Opened o({});
         QVERIFY(!o.bridge.hasReview());
         QVERIFY(!o.bridge.canStartScan());
+        QVERIFY(!o.bridge.canOpenApply());
         QVERIFY(!o.bridge.canPlayPause());
         QCOMPARE(o.bridge.title(), "subcheck");
 
@@ -3856,6 +3865,12 @@ private slots:
         o.bridge.start();
         QTRY_VERIFY(o.bridge.canStartScan());
         QVERIFY(!o.bridge.hasReview());
+        QVERIFY(o.bridge.canOpenApply());
+        QCOMPARE(o.bridge.applyFixesCount(), 0);
+        QCOMPARE(o.bridge.applyFilesCount(), 0);
+        QCOMPARE(o.bridge.applyAlreadyCount(), 0);
+        QCOMPARE(o.bridge.applyCommands(), QStringList{});
+        QCOMPARE(o.bridge.applyCheckHint(), "");
         QCOMPARE(o.bridge.title(), "Subcheck");
         QCOMPARE(o.bridge.counts(), "");
         QCOMPARE(o.bridge.heading(), "");
@@ -3998,6 +4013,141 @@ private slots:
 
         o.bridge.startScan({"/tmp/show"}, "  ", "", false);
         QCOMPARE(o.bridge.sent, QStringList{"StartScan paths=[/tmp/show] llm=<default> langs=[]"});
+    }
+
+    void runApplyPreparingCountsCommandsAndCopyText() {
+        StandIn s;
+        s.bridge.start();
+        QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+        s.holdOnceQuiet();
+        QVERIFY(s.last && s.last->summary.file_selected);
+        const uint64_t file = *s.last->summary.file_selected;
+        const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+
+        QVERIFY(s.bridge.canOpenApply());
+        QVERIFY(!s.bridge.canApply());
+
+        // runApply dispatches every targetKind/mode combination and ignores invalid ones.
+        const qsizetype beforeRun = s.bridge.sent.size();
+        s.bridge.runApply("current", "", "apply", false, true, "", true);
+        s.bridge.runApply("folder", "/m/Show", "tracksOnly", true, false, "/tmp/out", false);
+        s.bridge.runApply("path", "/m/Show/E01.mkv", "check", true, true, "", false);
+        s.bridge.runApply("path", "   ", "dryRun", true, false, "", false);
+        s.bridge.runApply("unknown", "/m/Show", "apply", true, false, "", false);
+        s.bridge.runApply("current", "", "unknown", true, false, "", false);
+        QCOMPARE(s.bridge.sent.mid(beforeRun),
+                 (QStringList{
+                     "RunApply target=current mode=apply backup=false full=true karaoke",
+                     "RunApply target=folder=/m/Show mode=tracksOnly dir=/tmp/out",
+                     "RunApply target=paths=[/m/Show/E01.mkv] mode=check full=true",
+                     "RunApply target=paths=[] mode=dryRun",
+                 }));
+
+        QSignalSpy summaryChanged(&s.bridge, &SessionBridge::summaryChanged);
+        const auto applySummary = [&](const Summary &next) {
+            const qsizetype before = summaryChanged.count();
+            s.last->summary = next;
+            s.answer(count, file, 0);
+            return QTest::qWaitFor([&] { return summaryChanged.count() > before; });
+        };
+
+        // Apply counts track Summary.{accepted, apply_files, apply_already}.
+        Summary next = s.last->summary;
+        next.accepted = 5;
+        next.apply_files = 3;
+        next.apply_already = 2;
+        QVERIFY(applySummary(next));
+        QCOMPARE(s.bridge.applyFixesCount(), 5);
+        QCOMPARE(s.bridge.applyFilesCount(), 3);
+        QCOMPARE(s.bridge.applyAlreadyCount(), 2);
+
+        // Editing disables canOpenApply.
+        next.edit = Editing{s.bridge.findings()->at(0)->key, "wording"};
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.canOpenApply());
+        next.edit.reset();
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.canOpenApply());
+
+        // PreparingApply sets jobPreparing, jobApplying, jobProgressIndeterminate, and disables
+        // canOpenApply / canRecheck / rowMenuCanRecheck.
+        s.bridge.openRowMenu(0);
+        QVERIFY(s.bridge.rowMenuCanRecheck());
+        next.busy = true;
+        next.job = Job(Job::kPreparingApply{ApplyKind::kTracksOnly, false});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobRunning());
+        QVERIFY(s.bridge.jobPreparing());
+        QVERIFY(s.bridge.jobApplying());
+        QVERIFY(!s.bridge.jobCancelling());
+        QVERIFY(s.bridge.jobProgressIndeterminate());
+        QCOMPARE(s.bridge.jobProgressValue(), 0.0);
+        QVERIFY(!s.bridge.canOpenApply());
+        QVERIFY(!s.bridge.canRecheck());
+        QVERIFY(!s.bridge.rowMenuCanRecheck());
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Loading folder…");
+
+        next.job = Job(Job::kPreparingApply{ApplyKind::kTracksOnly, true});
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.jobCancelling());
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Cancelling…");
+
+        // ApplyDone with commands populates applyCommands and applyCheckHint.
+        next.busy = false;
+        next.job = Job(Job::kApplyDone{ApplyKind::kTracksOnly,
+                                       ApplySummary{2, 0, 0, 0, 0, 0},
+                                       {"mkvmerge -o a.mkv", "mkvmerge -o b.mkv"},
+                                       "subcheck apply r --check"});
+        QVERIFY(applySummary(next));
+        QVERIFY(!s.bridge.jobPreparing());
+        QVERIFY(!s.bridge.jobApplying());
+        QVERIFY(s.bridge.canOpenApply());
+        QCOMPARE(s.bridge.applyCommands(), (QStringList{"mkvmerge -o a.mkv", "mkvmerge -o b.mkv"}));
+        QCOMPARE(s.bridge.applyCheckHint(), "subcheck apply r --check");
+
+        // ApplyCancelled with commands also exposes them; empty commands clears both even if hint
+        // were set.
+        next.job = Job(Job::kApplyCancelled{ApplyKind::kTracksOnly,
+                                            ApplySummary{1, 0, 0, 0, 0, 0},
+                                            {"mkvmerge -o a.mkv"},
+                                            "subcheck apply r --check --karaoke"});
+        QVERIFY(applySummary(next));
+        QCOMPARE(s.bridge.applyCommands(), QStringList{"mkvmerge -o a.mkv"});
+        QCOMPARE(s.bridge.applyCheckHint(), "subcheck apply r --check --karaoke");
+
+        next.job = Job(Job::kApplyDone{
+            ApplyKind::kTracksOnly, ApplySummary{0, 1, 0, 0, 0, 0}, {}, "should stay hidden"});
+        QVERIFY(applySummary(next));
+        QCOMPARE(s.bridge.applyCommands(), QStringList{});
+        QCOMPARE(s.bridge.applyCheckHint(), "");
+
+        // Starting another job clears commands and hint automatically.
+        next.job = Job(Job::kApplyDone{ApplyKind::kTracksOnly,
+                                       ApplySummary{1, 0, 0, 0, 0, 0},
+                                       {"mkvmerge -o a.mkv"},
+                                       "subcheck apply r --check"});
+        QVERIFY(applySummary(next));
+        QCOMPARE(s.bridge.applyCommands().size(), 1);
+        next.busy = true;
+        next.job = Job(Job::kApplying{ApplyKind::kCheck, 0, 1, ApplyAt(ApplyAt::kStarting{}),
+                                      ApplySummary{}, false});
+        QVERIFY(applySummary(next));
+        QCOMPARE(s.bridge.applyCommands(), QStringList{});
+        QCOMPARE(s.bridge.applyCheckHint(), "");
+
+        // copyText writes plain text to clipboard.
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->clear();
+        s.bridge.copyText("mkvmerge -o a.mkv\nmkvmerge -o b.mkv");
+        QCOMPARE(clipboard->text(), "mkvmerge -o a.mkv\nmkvmerge -o b.mkv");
+
+        // Quitting disables canOpenApply.
+        next.busy = false;
+        next.job.reset();
+        QVERIFY(applySummary(next));
+        QVERIFY(s.bridge.canOpenApply());
+        s.bridge.quit();
+        QVERIFY(!s.bridge.canOpenApply());
     }
 };
 

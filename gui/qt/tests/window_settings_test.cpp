@@ -1106,6 +1106,93 @@ private slots:
         QCOMPARE(again.lastScanDir(), "");
         QCOMPARE(again.lastScanFolderUrl(), homeUrl);
     }
+
+    void applyPrefsAndLastTracksDirPersistWithFallbacks() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QUrl homeUrl =
+            QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+        const QString scanDir = dir.filePath("shows");
+        const QString tracksDir = dir.filePath("exported-tracks");
+        QVERIFY(QDir().mkpath(scanDir));
+        QVERIFY(QDir().mkpath(tracksDir));
+
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QVERIFY(settings.applyKeepBackup());
+            QVERIFY(!settings.applyFullCheck());
+            QVERIFY(!settings.applyKaraoke());
+            QCOMPARE(settings.lastTracksDir(), "");
+            QCOMPARE(settings.lastTracksFolderUrl(), homeUrl);
+
+            settings.setLastScanDir(scanDir);
+            QCOMPARE(settings.lastTracksFolderUrl(), QUrl::fromLocalFile(scanDir));
+
+            QSignalSpy prefsChanged(&settings, &WindowSettings::applyPrefsChanged);
+            settings.setApplyKeepBackup(false);
+            settings.setApplyFullCheck(true);
+            settings.setApplyKaraoke(true);
+            QCOMPARE(prefsChanged.count(), 3);
+            QVERIFY(!settings.applyKeepBackup());
+            QVERIFY(settings.applyFullCheck());
+            QVERIFY(settings.applyKaraoke());
+
+            // Same values again emit nothing.
+            settings.setApplyKeepBackup(false);
+            settings.setApplyFullCheck(true);
+            settings.setApplyKaraoke(true);
+            QCOMPARE(prefsChanged.count(), 3);
+
+            QSignalSpy tracksChanged(&settings, &WindowSettings::lastTracksDirChanged);
+            settings.setLastTracksDir(tracksDir);
+            QCOMPARE(tracksChanged.count(), 1);
+            QCOMPARE(settings.lastTracksDir(), tracksDir);
+            QCOMPARE(settings.lastTracksFolderUrl(), QUrl::fromLocalFile(tracksDir));
+
+            settings.setLastTracksDir(tracksDir);
+            QCOMPARE(tracksChanged.count(), 1);
+        }
+
+        WindowSettings reopened(in(dir), "offscreen");
+        QVERIFY(!reopened.applyKeepBackup());
+        QVERIFY(reopened.applyFullCheck());
+        QVERIFY(reopened.applyKaraoke());
+        QCOMPARE(reopened.lastTracksDir(), tracksDir);
+        QCOMPARE(reopened.lastTracksFolderUrl(), QUrl::fromLocalFile(tracksDir));
+        QCOMPARE(in(dir)->value("apply/keepBackup").toString(), "false");
+        QCOMPARE(in(dir)->value("apply/fullCheck").toString(), "true");
+        QCOMPARE(in(dir)->value("apply/karaoke").toString(), "true");
+        QCOMPARE(in(dir)->value("apply/lastTracksDir").toString(), tracksDir);
+
+        // Hand-edited values follow videoFollows (only "false" turns keepBackup off) and
+        // noFindingsLast (only "true" turns fullCheck / karaoke on).
+        for (const QString &kept :
+             {QStringLiteral("no"), QStringLiteral("0"), QStringLiteral("")}) {
+            in(dir)->setValue("apply/keepBackup", kept);
+            QVERIFY2(WindowSettings(in(dir), "offscreen").applyKeepBackup(), qPrintable(kept));
+        }
+        for (const QString &kept :
+             {QStringLiteral("yes"), QStringLiteral("1"), QStringLiteral("")}) {
+            in(dir)->setValue("apply/fullCheck", kept);
+            in(dir)->setValue("apply/karaoke", kept);
+            WindowSettings hand(in(dir), "offscreen");
+            QVERIFY2(!hand.applyFullCheck(), qPrintable(kept));
+            QVERIFY2(!hand.applyKaraoke(), qPrintable(kept));
+        }
+
+        // Removing or clearing lastTracksDir falls back to lastScanFolderUrl() (then home).
+        QVERIFY(QDir().rmdir(tracksDir));
+        QCOMPARE(reopened.lastTracksFolderUrl(), QUrl::fromLocalFile(scanDir));
+        QVERIFY(QDir().rmdir(scanDir));
+        QCOMPARE(reopened.lastTracksFolderUrl(), homeUrl);
+
+        QSignalSpy tracksCleared(&reopened, &WindowSettings::lastTracksDirChanged);
+        reopened.setLastTracksDir("");
+        QCOMPARE(tracksCleared.count(), 1);
+        QCOMPARE(reopened.lastTracksDir(), "");
+        QVERIFY(!in(dir)->contains("apply/lastTracksDir"));
+        QCOMPARE(reopened.lastTracksFolderUrl(), homeUrl);
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(WindowSettingsTest)

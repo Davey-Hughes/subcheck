@@ -15,12 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use super::progress::{self, PrepareStage};
-use super::update::{Input, Job, ScanPrepared, ScanRequest};
+use super::update::{ApplyPrepared, ApplyTarget, Input, Job, ScanPrepared, ScanRequest};
 use crate::apply::{self, ApplyEnd, Mode};
 use crate::llm::{self, Backend};
 use crate::scan::{self, ExecuteEnd, Options, Plan, PlanEnd, Planned};
 use crate::settings::Settings;
-use crate::store::{Run, Selector, Store};
+use crate::store::{self, Run, Selector, State, Store};
 
 /// How a review job (scan, recheck, or apply) ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,9 +486,17 @@ pub fn apply<T: From<Input> + Send + 'static>(
     state: PathBuf,
     tx: Sender<T>,
 ) -> io::Result<()> {
+    let mode = if dry_run {
+        Mode::DryRun
+    } else {
+        Mode::Apply {
+            backup: true,
+            full: false,
+        }
+    };
     apply_until(
         run,
-        dry_run,
+        mode,
         karaoke,
         store,
         state,
@@ -497,11 +505,11 @@ pub fn apply<T: From<Input> + Send + 'static>(
     )
 }
 
-/// Run apply as [`apply()`] does, stopping cooperatively between episodes when `cancel` becomes
-/// `true`.
+/// Run apply in `mode` as [`apply()`] does, stopping cooperatively between episodes when `cancel`
+/// becomes `true`.
 pub fn apply_until<T: From<Input> + Send + 'static>(
     run: Run,
-    dry_run: bool,
+    mode: apply::Mode,
     karaoke: bool,
     mut store: Store,
     state: PathBuf,
@@ -511,34 +519,11 @@ pub fn apply_until<T: From<Input> + Send + 'static>(
     std::thread::Builder::new()
         .name("apply".into())
         .spawn(move || {
-            let report = |event: apply::Event| {
-                let _ = tx.send(Input::Apply(event).into());
-            };
-            let mode = if dry_run {
-                Mode::DryRun
-            } else {
-                Mode::Apply {
-                    backup: true,
-                    full: false,
-                }
-            };
             let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-                apply::run_until(
-                    &run,
-                    &mut store,
-                    &state,
-                    &mode,
-                    karaoke,
-                    OsStr::new("mkvmerge"),
-                    &mut io::sink(),
-                    &report,
-                    &cancel,
-                )
+                run_apply_until(&run, &mode, karaoke, &mut store, &state, &tx, &cancel)
             }));
             let last = match ran {
-                Ok(Ok(ApplyEnd::Done(s))) => Input::ApplyEnded(JobEnd::Done(s)),
-                Ok(Ok(ApplyEnd::Cancelled(s))) => Input::ApplyEnded(JobEnd::Cancelled(s)),
-                Ok(Err(e)) => Input::ApplyEnded(JobEnd::Failed(format!("{e:#}"))),
+                Ok(ended) => ended,
                 Err(panic) => {
                     Input::Fatal(format!("apply panicked: {}", panic_text(panic.as_ref())))
                 }
@@ -546,6 +531,128 @@ pub fn apply_until<T: From<Input> + Send + 'static>(
             let _ = tx.send(last.into());
         })?;
     Ok(())
+}
+
+/// Load `target`'s view on a worker thread, verify accepted fixes exist, emit
+/// [`Input::ApplyPrepared`], and run [`apply::run_until`] when ready.
+pub fn start_apply_target_until<T: From<Input> + Send + 'static>(
+    target: ApplyTarget,
+    mode: apply::Mode,
+    karaoke: bool,
+    mut store: Store,
+    state: PathBuf,
+    tx: Sender<T>,
+    cancel: Arc<AtomicBool>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("apply".into())
+        .spawn(move || {
+            let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                run_start_apply_target(&target, &mode, karaoke, &mut store, &state, &tx, &cancel);
+            }));
+            if let Err(panic) = ran {
+                let _ = tx.send(
+                    Input::Fatal(format!("apply panicked: {}", panic_text(panic.as_ref()))).into(),
+                );
+            }
+        })?;
+    Ok(())
+}
+
+fn run_apply_until<T: From<Input> + Send + 'static>(
+    run: &Run,
+    mode: &Mode,
+    karaoke: bool,
+    store: &mut Store,
+    state: &Path,
+    tx: &Sender<T>,
+    cancel: &AtomicBool,
+) -> Input {
+    let report = |event: apply::Event| {
+        let _ = tx.send(Input::Apply(event).into());
+    };
+    match apply::run_until(
+        run,
+        store,
+        state,
+        mode,
+        karaoke,
+        OsStr::new("mkvmerge"),
+        &mut io::sink(),
+        &report,
+        cancel,
+    ) {
+        Ok(ApplyEnd::Done(s)) => Input::ApplyEnded(JobEnd::Done(s)),
+        Ok(ApplyEnd::Cancelled(s)) => Input::ApplyEnded(JobEnd::Cancelled(s)),
+        Err(e) => Input::ApplyEnded(JobEnd::Failed(format!("{e:#}"))),
+    }
+}
+
+fn load_apply_target(store: &Store, target: &ApplyTarget) -> Result<Run, String> {
+    match target {
+        ApplyTarget::Current => Err("no target path selected".into()),
+        ApplyTarget::Folder(folder) => store
+            .folder_view(Path::new(folder))
+            .map_err(|e| format!("{e:#}")),
+        ApplyTarget::Paths(paths) => {
+            if paths.is_empty() {
+                return Err("no files or folders selected".into());
+            }
+            let mut abs = Vec::with_capacity(paths.len());
+            for path in paths {
+                if !path.exists() {
+                    return Err(format!("{}: no such file or directory", path.display()));
+                }
+                abs.push(store::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?);
+            }
+            store.paths_view(&abs).map_err(|e| format!("{e:#}"))
+        }
+    }
+}
+
+fn run_start_apply_target<T: From<Input> + Send + 'static>(
+    target: &ApplyTarget,
+    mode: &Mode,
+    karaoke: bool,
+    store: &mut Store,
+    state: &Path,
+    tx: &Sender<T>,
+    cancel: &AtomicBool,
+) {
+    let send = |input: Input| {
+        let _ = tx.send(input.into());
+    };
+    if cancel.load(Ordering::Acquire) {
+        send(Input::ApplyPrepared(ApplyPrepared::Cancelled));
+        return;
+    }
+    let loaded = load_apply_target(store, target);
+    if cancel.load(Ordering::Acquire) {
+        send(Input::ApplyPrepared(ApplyPrepared::Cancelled));
+        return;
+    }
+    let run = match loaded {
+        Ok(run) => run,
+        Err(error) => {
+            send(Input::ApplyPrepared(ApplyPrepared::Failed(error)));
+            return;
+        }
+    };
+    if !run
+        .findings
+        .iter()
+        .any(|f| run.state_of(f.id) == State::Accepted)
+    {
+        send(Input::ApplyPrepared(ApplyPrepared::NoAcceptedFixes(run)));
+        return;
+    }
+    send(Input::ApplyPrepared(ApplyPrepared::Run {
+        run: run.clone(),
+        mode: mode.clone(),
+        karaoke,
+    }));
+    let ended = run_apply_until(&run, mode, karaoke, store, state, tx, cancel);
+    send(ended);
 }
 
 /// What a panic said, for a thread that ends on one with `Input::Fatal`.
@@ -766,5 +873,169 @@ mod tests {
             ),
             "{prepared:?}"
         );
+    }
+
+    fn seed_show_with_decision(dir: &Path, accept: bool) -> (Store, PathBuf, PathBuf) {
+        let mut store = Store::open_at(&dir.join("subcheck.db")).unwrap();
+        let show = dir.join("Show");
+        std::fs::create_dir_all(&show).unwrap();
+        let file = show.join("E01.mkv");
+        std::fs::copy(crate::test_support::fixture("typos.mkv"), &file).unwrap();
+        let path_str = file.to_string_lossy().into_owned();
+        let header = crate::test_support::scan_row("claude", &["eng"]).header;
+        let scan = store
+            .begin_scan(&header, std::slice::from_ref(&file))
+            .unwrap();
+        let checked_with = crate::store::CheckedWith::new("claude", &["eng".into()], 1);
+        let finding = crate::store::Finding {
+            id: 0,
+            file: path_str.clone(),
+            style: "Default".into(),
+            original: "We should leave befor it rains.".into(),
+            suggestion: "We should leave before it rains.".into(),
+            reason: "typo".into(),
+            source: "llm".into(),
+            occurrences: vec![crate::text::Occurrence {
+                track: 0,
+                start_ms: 1000,
+                end_ms: 3000,
+            }],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: None,
+        };
+        let saved = store
+            .save(
+                &crate::store::Attempt {
+                    scan: scan.id,
+                    path: &path_str,
+                    size: 1,
+                    mtime: jiff::Timestamp::UNIX_EPOCH,
+                    tracks: &[],
+                    truncated: None,
+                    at: jiff::Timestamp::UNIX_EPOCH,
+                },
+                vec![crate::store::Made {
+                    with: checked_with,
+                    lines: 4,
+                    findings: vec![finding],
+                }],
+            )
+            .unwrap();
+        if accept {
+            store
+                .decide(&[crate::store::Decision {
+                    finding: saved.findings[0].id,
+                    state: crate::store::State::Accepted,
+                    edited: None,
+                    layout: None,
+                    at: jiff::Timestamp::UNIX_EPOCH,
+                    retime_skipped: Vec::new(),
+                }])
+                .unwrap();
+        }
+        (store, show, file)
+    }
+
+    #[test]
+    fn start_apply_target_canonicalizes_symlink_or_dotdot_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("x")).unwrap();
+        let (store, _, _) = seed_show_with_decision(dir.path(), true);
+        let (tx, rx) = mpsc::channel::<Input>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        start_apply_target_until(
+            super::super::update::ApplyTarget::Paths(vec![dir.path().join("x/../Show")]),
+            Mode::DryRun,
+            false,
+            store,
+            dir.path().join("state"),
+            tx,
+            cancel,
+        )
+        .unwrap();
+
+        let first = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert!(matches!(
+            first,
+            Input::ApplyPrepared(super::super::update::ApplyPrepared::Run { .. })
+        ));
+        let ended = loop {
+            if let Input::ApplyEnded(ended) =
+                rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap()
+            {
+                break ended;
+            }
+        };
+        assert!(matches!(ended, JobEnd::Done(_)), "{ended:?}");
+    }
+
+    #[test]
+    fn start_apply_target_returns_no_accepted_fixes_cancelled_and_missing_error() {
+        use super::super::update::{ApplyPrepared, ApplyTarget};
+
+        // 0 accepted fixes -> ApplyPrepared::NoAcceptedFixes (no ApplyEnded).
+        let dir1 = tempfile::tempdir().unwrap();
+        let (store1, show1, _) = seed_show_with_decision(dir1.path(), false);
+        let (tx1, rx1) = mpsc::channel::<Input>();
+        start_apply_target_until(
+            ApplyTarget::Folder(show1.to_string_lossy().into_owned()),
+            Mode::DryRun,
+            false,
+            store1,
+            dir1.path().join("state"),
+            tx1,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(matches!(
+            rx1.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap(),
+            Input::ApplyPrepared(ApplyPrepared::NoAcceptedFixes(_))
+        ));
+        assert!(rx1.recv().is_err());
+
+        // Pre-cancelled -> ApplyPrepared::Cancelled (no ApplyEnded).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (store2, show2, _) = seed_show_with_decision(dir2.path(), true);
+        let (tx2, rx2) = mpsc::channel::<Input>();
+        start_apply_target_until(
+            ApplyTarget::Folder(show2.to_string_lossy().into_owned()),
+            Mode::DryRun,
+            false,
+            store2,
+            dir2.path().join("state"),
+            tx2,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        assert!(matches!(
+            rx2.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap(),
+            Input::ApplyPrepared(ApplyPrepared::Cancelled)
+        ));
+        assert!(rx2.recv().is_err());
+
+        // Missing path -> ApplyPrepared::Failed (no ApplyEnded).
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = Store::open_at(&dir3.path().join("subcheck.db")).unwrap();
+        let (tx3, rx3) = mpsc::channel::<Input>();
+        start_apply_target_until(
+            ApplyTarget::Paths(vec![dir3.path().join("missing")]),
+            Mode::DryRun,
+            false,
+            store3,
+            dir3.path().join("state"),
+            tx3,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(matches!(
+            rx3.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap(),
+            Input::ApplyPrepared(ApplyPrepared::Failed(_))
+        ));
+        assert!(rx3.recv().is_err());
     }
 }

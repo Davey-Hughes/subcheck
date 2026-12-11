@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::jobs::JobEnd;
-use crate::apply::{self, patch::Outcome};
+use crate::apply::{self, ApplyKind, patch::Outcome};
 use crate::list::shell_quote;
 use crate::llm::{Spent, Wait};
 use crate::scan::{self, Event};
@@ -108,7 +108,9 @@ impl FileProgress {
     /// name, so the reason fits on the row; the detail pane keeps the paths whole.
     pub fn list_label(&self, spinner: char, name: &str) -> String {
         match &self.applying {
-            Some(ApplyStage::Failed(e)) => failed_label(&short_paths(e, &self.path, name)),
+            Some(ApplyStage::Failed { error, .. }) => {
+                failed_label(&short_paths(error, &self.path, name))
+            }
             _ => self.label(spinner),
         }
     }
@@ -203,6 +205,14 @@ pub enum PrepareStage {
     Waiting(Wait),
 }
 
+/// Where an apply run is while preparing (e.g. picking/validating options), before files are
+/// queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparingApply {
+    pub kind: ApplyKind,
+    pub cancelling: bool,
+}
+
 /// The job under way, or the last to end, as a UI shows it ([`Progress::job`]): what the status
 /// line says of it, kept until the next job starts, or the view changes.
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +223,8 @@ pub enum Job {
         stage: PrepareStage,
         cancelling: bool,
     },
+    /// An apply run preparing before files are queued.
+    PreparingApply { kind: ApplyKind, cancelling: bool },
     /// A scan running into run `run`; `adding` when it adds to that run, as a re-check does. Of the
     /// files it checks, those done, and of those the ones that failed; the findings it found; the
     /// files it is on; and what its LLM calls have used.
@@ -233,20 +245,22 @@ pub enum Job {
         adding: bool,
         ended: JobEnd<scan::Summary>,
     },
-    /// Apply running, or with `dry_run` a dry run: the files done of those with fixes, where it is,
-    /// and what the files done came to.
+    /// Apply running, in `kind`: the files done of those with fixes, where it is, and what the
+    /// files done came to.
     Applying {
-        dry_run: bool,
+        kind: ApplyKind,
         done: usize,
         queued: usize,
         at: ApplyAt,
         so_far: apply::Summary,
         cancelling: bool,
     },
-    /// The last apply or dry run, ended: what it came to, cancelled, or why it failed as a whole.
+    /// The last apply run, ended: what it came to, cancelled, or why it failed as a whole.
     Applied {
-        dry_run: bool,
+        kind: ApplyKind,
         ended: JobEnd<apply::Summary>,
+        commands: Vec<String>,
+        check_hint: Option<String>,
     },
 }
 
@@ -301,15 +315,17 @@ impl Counts {
         self.not_found += other.not_found;
     }
 
-    /// The counts that are not 0, in words: `3 applied` (for a dry run `would apply 3`),
-    /// `2 already`, `1 by hand`, `1 not found`.
-    pub fn parts(&self, dry_run: bool) -> Vec<String> {
+    /// The counts that are not 0, in words: `3 applied` (`would apply 3` for a dry run,
+    /// `3 to apply` for tracks-only, `3 verified` for check), `2 already`, `1 by hand`,
+    /// `1 not found`.
+    pub fn parts(&self, kind: ApplyKind) -> Vec<String> {
         let mut parts = Vec::new();
         if self.applied > 0 {
-            parts.push(if dry_run {
-                format!("would apply {}", self.applied)
-            } else {
-                format!("{} applied", self.applied)
+            parts.push(match kind {
+                ApplyKind::Apply => format!("{} applied", self.applied),
+                ApplyKind::DryRun => format!("would apply {}", self.applied),
+                ApplyKind::TracksOnly => format!("{} to apply", self.applied),
+                ApplyKind::Check => format!("{} verified", self.applied),
             });
         }
         for (n, what) in [
@@ -325,38 +341,44 @@ impl Counts {
     }
 }
 
-/// Where a file is in the screen's apply or dry run.
+/// Where a file is in the screen's apply run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyStage {
     /// It has fixes, and apply has not reached it.
-    Queued,
-    At(apply::Stage),
+    Queued(ApplyKind),
+    At {
+        kind: ApplyKind,
+        stage: apply::Stage,
+    },
     Done {
-        dry_run: bool,
+        kind: ApplyKind,
         remuxed: bool,
         counts: Counts,
     },
-    Failed(String),
+    Failed {
+        kind: ApplyKind,
+        error: String,
+    },
 }
 
 impl ApplyStage {
     /// The stage in a few words, as `FileProgress::label` gives it.
-    fn label(&self, spinner: char) -> String {
+    pub fn label(&self, spinner: char) -> String {
         match self {
-            ApplyStage::Queued => "queued".into(),
-            ApplyStage::At(stage) => format!("{spinner} {}", stage.word()),
+            ApplyStage::Queued(_) => "queued".into(),
+            ApplyStage::At { stage, .. } => format!("{spinner} {}", stage.word()),
             ApplyStage::Done {
-                dry_run: false,
+                kind: ApplyKind::Apply,
                 remuxed,
                 counts,
             } => {
                 let head = if *remuxed { "swapped" } else { "not remuxed" };
                 let mut parts = vec![head.to_string()];
-                parts.extend(counts.parts(false));
+                parts.extend(counts.parts(ApplyKind::Apply));
                 format!("✓ {}", parts.join(" · "))
             }
             ApplyStage::Done {
-                dry_run: true,
+                kind: ApplyKind::DryRun,
                 counts,
                 ..
             } => {
@@ -364,10 +386,38 @@ impl ApplyStage {
                 if counts.applied == 0 {
                     parts.push("nothing to apply".to_string());
                 }
-                parts.extend(counts.parts(true));
+                parts.extend(counts.parts(ApplyKind::DryRun));
                 format!("✓ {}", parts.join(" · "))
             }
-            ApplyStage::Failed(e) => failed_label(e),
+            ApplyStage::Done {
+                kind: ApplyKind::TracksOnly,
+                counts,
+                ..
+            } => {
+                let head = if counts.applied == 0 {
+                    "nothing exported"
+                } else {
+                    "exported"
+                };
+                let mut parts = vec![head.to_string()];
+                parts.extend(counts.parts(ApplyKind::TracksOnly));
+                format!("✓ {}", parts.join(" · "))
+            }
+            ApplyStage::Done {
+                kind: ApplyKind::Check,
+                counts,
+                ..
+            } => {
+                let head = if counts.applied == 0 {
+                    "nothing to check"
+                } else {
+                    "checked OK"
+                };
+                let mut parts = vec![head.to_string()];
+                parts.extend(counts.parts(ApplyKind::Check));
+                format!("✓ {}", parts.join(" · "))
+            }
+            ApplyStage::Failed { error, .. } => failed_label(error),
         }
     }
 }
@@ -377,10 +427,30 @@ fn failed_label(why: &str) -> String {
     format!("✗ failed: {why}")
 }
 
-/// The screen's apply, or a dry run: how far it is, and how it ended.
+/// How the title and status line start while `kind` runs.
+fn apply_verb(kind: ApplyKind) -> &'static str {
+    match kind {
+        ApplyKind::Apply => "applying",
+        ApplyKind::DryRun => "dry run",
+        ApplyKind::TracksOnly => "exporting",
+        ApplyKind::Check => "checking",
+    }
+}
+
+/// What the outro and cancellation lines call `kind`.
+fn apply_noun(kind: ApplyKind) -> &'static str {
+    match kind {
+        ApplyKind::Apply => "apply",
+        ApplyKind::DryRun => "dry run",
+        ApplyKind::TracksOnly => "export",
+        ApplyKind::Check => "check",
+    }
+}
+
+/// The screen's apply run: how far it is, and how it ended.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Applying {
-    pub dry_run: bool,
+    pub kind: ApplyKind,
     /// The files with fixes, in the order apply goes through them, once it has said them
     /// ([`apply::Event::Queued`]).
     pub order: Option<Vec<String>>,
@@ -401,17 +471,21 @@ pub struct Applying {
     pub failures: Vec<String>,
     /// Cooperative cancellation has been requested while this apply winds down.
     pub cancelling: bool,
+    /// Exported `mkvmerge` commands emitted in `TracksOnly` mode.
+    pub commands: Vec<String>,
+    /// Command to check remuxes produced by `TracksOnly`.
+    pub check_hint: Option<String>,
 }
 
 impl Applying {
-    /// How the title and the status line start while it runs: `applying` or `dry run`.
+    /// How the title and the status line start while it runs.
     fn verb(&self) -> &'static str {
-        if self.dry_run { "dry run" } else { "applying" }
+        apply_verb(self.kind)
     }
 
-    /// What the outro calls it: `apply` or `dry run`.
+    /// What the outro calls it.
     fn noun(&self) -> &'static str {
-        if self.dry_run { "dry run" } else { "apply" }
+        apply_noun(self.kind)
     }
 
     /// What the files done so far came to, as `apply::run` sums them.
@@ -429,6 +503,7 @@ impl Applying {
     /// The status line's text: how far it is while it runs, then its summary line, cancelled note,
     /// or why it failed.
     fn line(&self) -> String {
+        let made = self.kind == ApplyKind::Apply;
         match &self.ended {
             None => {
                 let head = if self.cancelling {
@@ -437,18 +512,20 @@ impl Applying {
                     format!("{} {}/{}", self.verb(), self.done, self.queued)
                 };
                 let mut parts = vec![head];
-                parts.extend(self.counts.parts(self.dry_run));
+                parts.extend(self.counts.parts(self.kind));
                 if self.failed > 0 {
                     parts.push(format!("{} failed", self.failed));
                 }
                 parts.join(" · ")
             }
-            Some(JobEnd::Done(s)) => apply::summary_line(s, !self.dry_run),
-            Some(JobEnd::Cancelled(s)) => format!(
-                "{} cancelled: {}",
-                self.noun(),
-                apply::summary_line(s, !self.dry_run)
-            ),
+            Some(JobEnd::Done(s)) => apply::summary_line(s, made),
+            Some(JobEnd::Cancelled(s)) => {
+                format!(
+                    "{} cancelled: {}",
+                    self.noun(),
+                    apply::summary_line(s, made)
+                )
+            }
             Some(JobEnd::Failed(e)) => format!("apply failed: {e}"),
         }
     }
@@ -478,9 +555,9 @@ pub enum Stopping {
         queued: usize,
         again: usize,
     },
-    /// Apply, or with `dry_run` a dry run: the files done of those with fixes, and where it is.
+    /// Apply in `kind`: the files done of those with fixes, and where it is.
     Apply {
-        dry_run: bool,
+        kind: ApplyKind,
         done: usize,
         queued: usize,
         at: ApplyAt,
@@ -519,8 +596,10 @@ pub struct Progress {
     pub again: Vec<(String, String)>,
     /// Cooperative cancellation has been requested while the active scan winds down.
     pub scan_cancelling: bool,
-    /// The screen's apply or dry run, as it runs or as the last ended; `None` before the first
-    /// since this view was shown.
+    /// An apply run preparing before files are queued.
+    pub apply_preparing: Option<PreparingApply>,
+    /// The screen's apply run, as it runs or as the last ended; `None` before the first since
+    /// this view was shown.
     pub apply: Option<Applying>,
     /// What the screen's earlier applies and dry runs ended with, for the outro, oldest first.
     pub earlier_applies: Vec<String>,
@@ -580,6 +659,7 @@ impl Progress {
             earlier_failed: false,
             again: Vec::new(),
             scan_cancelling: false,
+            apply_preparing: None,
             apply: None,
             earlier_applies: Vec::new(),
             earlier_apply_failed: false,
@@ -772,18 +852,38 @@ impl Progress {
         };
     }
 
-    /// Apply (with `dry_run`, a dry run) from now: running, nothing counted, no file reached.
-    /// `resume` is the command that makes the rest should it stop. What the last ended with is kept
-    /// for the outro and the exit status.
-    pub fn start_apply(&mut self, dry_run: bool, resume: String) {
-        debug_assert!(!self.busy(), "apply starts only once no job runs");
+    /// Mark an apply run as preparing before planning/picking options finishes and files are
+    /// queued. Leaves any prior finished apply intact.
+    pub fn start_preparing_apply(&mut self, kind: ApplyKind) {
+        debug_assert!(!self.busy(), "apply prepares only once no job runs");
+        self.apply_preparing = Some(PreparingApply {
+            kind,
+            cancelling: false,
+        });
+    }
+
+    /// Clear preparing-apply state when preparation ends or before starting apply; returns
+    /// whether an apply was preparing.
+    pub fn finish_preparing_apply(&mut self) -> bool {
+        self.apply_preparing.take().is_some()
+    }
+
+    /// Apply in `kind` from now: running, nothing counted, no file reached. `resume` is the
+    /// command that makes the rest should it stop. What the last ended with is kept for the outro
+    /// and the exit status.
+    pub fn start_apply(&mut self, kind: ApplyKind, resume: String, check_hint: Option<String>) {
+        debug_assert!(
+            !self.running() && self.apply.as_ref().is_none_or(|a| a.ended.is_some()),
+            "apply starts only once no job runs"
+        );
+        self.apply_preparing = None;
         self.earlier_applies.extend(self.applied_lines());
         self.earlier_apply_failed = self.apply_failed();
         for f in &mut self.files {
             f.applying = None;
         }
         self.apply = Some(Applying {
-            dry_run,
+            kind,
             order: None,
             queued: 0,
             done: 0,
@@ -794,6 +894,8 @@ impl Progress {
             resume,
             failures: Vec::new(),
             cancelling: false,
+            commands: Vec::new(),
+            check_hint,
         });
         self.apply_latest = true;
     }
@@ -802,16 +904,29 @@ impl Progress {
     pub fn apply_event(&mut self, event: &apply::Event) {
         match event {
             apply::Event::Queued(paths) => {
-                if let Some(a) = &mut self.apply {
+                let kind = self.apply.as_mut().map(|a| {
                     a.queued = paths.len();
                     a.order = Some(paths.clone());
-                }
-                for p in paths {
-                    self.set_applying(p, ApplyStage::Queued);
+                    a.kind
+                });
+                if let Some(kind) = kind {
+                    for p in paths {
+                        self.set_applying(p, ApplyStage::Queued(kind));
+                    }
                 }
             }
             apply::Event::File(_) => {}
-            apply::Event::Stage(path, stage) => self.set_applying(path, ApplyStage::At(*stage)),
+            apply::Event::Stage(path, stage) => {
+                if let Some(kind) = self.apply.as_ref().map(|a| a.kind) {
+                    self.set_applying(
+                        path,
+                        ApplyStage::At {
+                            kind,
+                            stage: *stage,
+                        },
+                    );
+                }
+            }
             apply::Event::Warned { path, text } => {
                 if let Some(f) = self.file_mut(path) {
                     f.warned.push(text.clone());
@@ -822,18 +937,21 @@ impl Progress {
                 outcomes,
                 remuxed,
                 text,
+                command,
                 ..
             } => {
                 let counts = Counts::of(outcomes.iter().map(|(_, o)| o));
-                let mut dry_run = false;
-                if let Some(a) = &mut self.apply {
-                    a.done += 1;
-                    a.remuxed += usize::from(*remuxed);
-                    a.counts.add(counts);
-                    dry_run = a.dry_run;
+                let Some(a) = &mut self.apply else {
+                    return;
+                };
+                a.done += 1;
+                a.remuxed += usize::from(*remuxed);
+                a.counts.add(counts);
+                if let Some(cmd) = command {
+                    a.commands.push(cmd.clone());
                 }
                 let stage = ApplyStage::Done {
-                    dry_run,
+                    kind: a.kind,
                     remuxed: *remuxed,
                     counts,
                 };
@@ -842,12 +960,21 @@ impl Progress {
             apply::Event::Failed {
                 path, error, text, ..
             } => {
-                if let Some(a) = &mut self.apply {
-                    a.done += 1;
-                    a.failed += 1;
-                    a.failures.push(format!("{path}: failed: {error}"));
-                }
-                self.finish_applying(path, ApplyStage::Failed(error.clone()), text);
+                let Some(a) = &mut self.apply else {
+                    return;
+                };
+                a.done += 1;
+                a.failed += 1;
+                a.failures.push(format!("{path}: failed: {error}"));
+                let kind = a.kind;
+                self.finish_applying(
+                    path,
+                    ApplyStage::Failed {
+                        kind,
+                        error: error.clone(),
+                    },
+                    text,
+                );
             }
         }
     }
@@ -856,6 +983,13 @@ impl Progress {
     /// cancelling a scan. Returns `true` if a running non-cancelling job transitioned to
     /// cancelling, or `false` if no job runs or cancellation was already requested.
     pub fn request_cancel(&mut self) -> bool {
+        if let Some(prep) = &mut self.apply_preparing {
+            if prep.cancelling {
+                return false;
+            }
+            prep.cancelling = true;
+            return true;
+        }
         if let Some(a) = self.apply.as_mut().filter(|a| a.ended.is_none()) {
             if a.cancelling {
                 return false;
@@ -899,18 +1033,22 @@ impl Progress {
     /// Apply ended: its summary, whether cancelled, or why it failed as a whole.
     pub fn apply_ended(&mut self, result: JobEnd<apply::Summary>) {
         if let Some(a) = &mut self.apply {
+            let kind = a.kind;
             a.cancelling = false;
             match &result {
                 JobEnd::Failed(e) => {
                     for f in &mut self.files {
-                        if matches!(f.applying, Some(ApplyStage::At(_))) {
-                            f.applying = Some(ApplyStage::Failed(e.clone()));
+                        if matches!(f.applying, Some(ApplyStage::At { .. })) {
+                            f.applying = Some(ApplyStage::Failed {
+                                kind,
+                                error: e.clone(),
+                            });
                         }
                     }
                 }
                 JobEnd::Cancelled(_) => {
                     for f in &mut self.files {
-                        if matches!(f.applying, Some(ApplyStage::Queued)) {
+                        if matches!(f.applying, Some(ApplyStage::Queued(_))) {
                             f.applying = None;
                         }
                     }
@@ -921,9 +1059,9 @@ impl Progress {
         }
     }
 
-    /// Whether apply or a dry run runs.
+    /// Whether an apply run is preparing or running.
     pub fn applying(&self) -> bool {
-        self.apply.as_ref().is_some_and(|a| a.ended.is_none())
+        self.apply_preparing.is_some() || self.apply.as_ref().is_some_and(|a| a.ended.is_none())
     }
 
     /// Whether a job runs, a scan or apply: the loop ticks, `Quit` asks, and quitting stops it.
@@ -944,9 +1082,17 @@ impl Progress {
     /// What a quit would stop now: apply while it runs, with the file it is on (by `label`'s name
     /// for it) and the stage, else the file it goes to next; else the scan.
     pub fn stopping(&self, label: &dyn Fn(&str) -> String) -> Stopping {
+        if let Some(prep) = &self.apply_preparing {
+            return Stopping::Apply {
+                kind: prep.kind,
+                done: 0,
+                queued: 0,
+                at: ApplyAt::Starting,
+            };
+        }
         match self.apply.as_ref().filter(|a| a.ended.is_none()) {
             Some(a) => Stopping::Apply {
-                dry_run: a.dry_run,
+                kind: a.kind,
                 done: a.done,
                 queued: a.queued,
                 at: self.whereabouts(label),
@@ -982,7 +1128,7 @@ impl Progress {
             ApplyAt::Finishing => format!("{noun} stopped after the last file, {count}"),
             ApplyAt::Starting => format!("{noun} stopped before its first file:"),
         });
-        lines.push(apply::summary_line(&a.so_far(), !a.dry_run));
+        lines.push(apply::summary_line(&a.so_far(), a.kind == ApplyKind::Apply));
         lines.push(format!("Finish it with: {}", a.resume));
         lines
     }
@@ -992,21 +1138,24 @@ impl Progress {
     fn applied_lines(&self) -> Vec<String> {
         let Some(Applying {
             ended: Some(ended),
-            dry_run,
+            kind,
             resume,
             ..
         }) = &self.apply
         else {
             return Vec::new();
         };
+        let made = *kind == ApplyKind::Apply;
         let mut lines = self.apply_failures();
         lines.push(match ended {
-            JobEnd::Done(s) => apply::summary_line(s, !dry_run),
-            JobEnd::Cancelled(s) => format!(
-                "{} cancelled: {}",
-                if *dry_run { "dry run" } else { "apply" },
-                apply::summary_line(s, !dry_run)
-            ),
+            JobEnd::Done(s) => apply::summary_line(s, made),
+            JobEnd::Cancelled(s) => {
+                format!(
+                    "{} cancelled: {}",
+                    apply_noun(*kind),
+                    apply::summary_line(s, made)
+                )
+            }
             JobEnd::Failed(e) => format!("apply failed: {e}"),
         });
         if matches!(ended, JobEnd::Cancelled(_)) && !resume.is_empty() {
@@ -1026,7 +1175,7 @@ impl Progress {
     /// The file apply is on, and its stage.
     fn apply_at(&self) -> Option<(&str, apply::Stage)> {
         self.files.iter().find_map(|f| match f.applying {
-            Some(ApplyStage::At(stage)) => Some((f.path.as_str(), stage)),
+            Some(ApplyStage::At { stage, .. }) => Some((f.path.as_str(), stage)),
             _ => None,
         })
     }
@@ -1077,9 +1226,9 @@ impl Progress {
         matches!(self.scan, Scan::Preparing { .. } | Scan::Running)
     }
 
-    /// Whether a scan is currently preparing before files are queued.
+    /// Whether a scan or apply is currently preparing before files are queued.
     pub fn preparing(&self) -> bool {
-        matches!(self.scan, Scan::Preparing { .. })
+        matches!(self.scan, Scan::Preparing { .. }) || self.apply_preparing.is_some()
     }
 
     /// While the scan runs, where it is with `path`. `None` once the scan has ended, even if it
@@ -1112,10 +1261,16 @@ impl Progress {
     /// runs or as it ended; `None` before the first since this view was shown. Files by `label`'s
     /// name for them.
     pub fn job(&self, label: &dyn Fn(&str) -> String) -> Option<Job> {
+        if let Some(prep) = &self.apply_preparing {
+            return Some(Job::PreparingApply {
+                kind: prep.kind,
+                cancelling: prep.cancelling,
+            });
+        }
         if let Some(a) = self.latest_apply() {
             return Some(match &a.ended {
                 None => Job::Applying {
-                    dry_run: a.dry_run,
+                    kind: a.kind,
                     done: a.done,
                     queued: a.queued,
                     at: self.whereabouts(label),
@@ -1123,8 +1278,14 @@ impl Progress {
                     cancelling: a.cancelling,
                 },
                 Some(ended) => Job::Applied {
-                    dry_run: a.dry_run,
+                    kind: a.kind,
                     ended: ended.clone(),
+                    commands: a.commands.clone(),
+                    check_hint: if a.commands.is_empty() {
+                        None
+                    } else {
+                        a.check_hint.clone()
+                    },
                 },
             });
         }
@@ -1226,6 +1387,14 @@ impl Progress {
             }
             Scan::None | Scan::Ended(_) => {}
         }
+        if let Some(prep) = &self.apply_preparing {
+            let verb = if prep.cancelling {
+                format!("cancelling {}", apply_noun(prep.kind))
+            } else {
+                apply_verb(prep.kind).to_string()
+            };
+            return Some(format!("{verb} {spinner}"));
+        }
         let a = self.apply.as_ref().filter(|a| a.ended.is_none())?;
         if a.cancelling {
             Some(format!(
@@ -1245,6 +1414,13 @@ impl Progress {
     /// it was left with. `None` with no scan. Once apply has started (and no scan since), apply's
     /// instead (see `Applying::line`).
     pub fn line(&self) -> Option<String> {
+        if let Some(prep) = &self.apply_preparing {
+            return Some(if prep.cancelling {
+                format!("cancelling {}…", apply_noun(prep.kind))
+            } else {
+                format!("starting {}…", apply_noun(prep.kind))
+            });
+        }
         if let Some(a) = self.latest_apply() {
             return Some(a.line());
         }
@@ -1970,7 +2146,12 @@ mod tests {
             ],
             ..Run::default()
         });
-        p.start_apply(dry_run, "subcheck apply r".into());
+        let kind = if dry_run {
+            ApplyKind::DryRun
+        } else {
+            ApplyKind::Apply
+        };
+        p.start_apply(kind, "subcheck apply r".into(), None);
         p.apply_event(&apply::Event::Queued(vec![
             "/m/E01.mkv".into(),
             "/m/E02.mkv".into(),
@@ -1987,6 +2168,7 @@ mod tests {
             marked: vec![],
             restamped: None,
             text: format!("{path}\n  remuxed\n\n"),
+            command: None,
         }
     }
 
@@ -2072,7 +2254,7 @@ mod tests {
                 ended: JobEnd::Failed("the store is locked".into()),
             })
         );
-        p.start_apply(true, "subcheck apply r --dry-run".into());
+        p.start_apply(ApplyKind::DryRun, "subcheck apply r --dry-run".into(), None);
         p.apply_event(&apply::Event::Queued(vec![
             "/m/E01.mkv".into(),
             "/m/E02.mkv".into(),
@@ -2085,7 +2267,7 @@ mod tests {
         assert_eq!(
             p.job(&short),
             Some(Job::Applying {
-                dry_run: true,
+                kind: ApplyKind::DryRun,
                 done: 1,
                 queued: 2,
                 at: ApplyAt::On {
@@ -2108,8 +2290,10 @@ mod tests {
         assert_eq!(
             p.job(&short),
             Some(Job::Applied {
-                dry_run: true,
+                kind: ApplyKind::DryRun,
                 ended: JobEnd::Done(ended),
+                commands: Vec::new(),
+                check_hint: None,
             })
         );
         p.start("r", "subcheck scan --run r /m".into(), false);
@@ -2232,7 +2416,7 @@ mod tests {
         assert_eq!(
             p.stopping(&short),
             Stopping::Apply {
-                dry_run: false,
+                kind: ApplyKind::Apply,
                 done: 1,
                 queued: 2,
                 at: ApplyAt::On {
@@ -2262,7 +2446,7 @@ mod tests {
             ],
             ..Run::default()
         });
-        p.start_apply(true, "subcheck apply r --dry-run".into());
+        p.start_apply(ApplyKind::DryRun, "subcheck apply r --dry-run".into(), None);
         p.apply_event(&apply::Event::Queued(vec![
             "/m/E01.mkv".into(),
             "/m/E02.mkv".into(),
@@ -2293,10 +2477,15 @@ mod tests {
     #[test]
     fn with_no_file_at_a_stage_the_question_and_the_outro_say_where_apply_is() {
         for dry_run in [false, true] {
+            let kind = if dry_run {
+                ApplyKind::DryRun
+            } else {
+                ApplyKind::Apply
+            };
             let noun = if dry_run { "dry run" } else { "apply" };
             let said = |p: &Progress| (p.stopping(&short), p.apply_outro(&short)[0].clone());
             let stopping = |done, queued, at| Stopping::Apply {
-                dry_run,
+                kind,
                 done,
                 queued,
                 at,
@@ -2310,7 +2499,7 @@ mod tests {
                 ],
                 ..Run::default()
             });
-            p.start_apply(dry_run, "subcheck apply r".into());
+            p.start_apply(kind, "subcheck apply r".into(), None);
             assert_eq!(
                 said(&p),
                 (
@@ -2460,9 +2649,15 @@ mod tests {
         p.apply_ended(JobEnd::Failed("mkvmerge: killed".into()));
         assert_eq!(
             p.files[0].applying,
-            Some(ApplyStage::Failed("mkvmerge: killed".into()))
+            Some(ApplyStage::Failed {
+                kind: ApplyKind::Apply,
+                error: "mkvmerge: killed".into(),
+            })
         );
-        assert_eq!(p.files[1].applying, Some(ApplyStage::Queued));
+        assert_eq!(
+            p.files[1].applying,
+            Some(ApplyStage::Queued(ApplyKind::Apply))
+        );
         assert_eq!(p.apply.as_ref().unwrap().failed, 0);
         assert_eq!(p.apply_outro(&short), ["apply failed: mkvmerge: killed"]);
     }
@@ -2475,7 +2670,7 @@ mod tests {
             p.line().as_deref(),
             Some("apply failed: mkvmerge: not found")
         );
-        p.start_apply(false, "subcheck apply r".into());
+        p.start_apply(ApplyKind::Apply, "subcheck apply r".into(), None);
         assert_eq!(p.files[0].applying, None);
         p.apply_event(&apply::Event::Queued(vec!["/m/E01.mkv".into()]));
         p.apply_event(&done("/m/E01.mkv", vec![(1, Outcome::Patched)], true));
@@ -2637,7 +2832,7 @@ mod tests {
         assert!(matches!(
             p.files[0].applying,
             Some(ApplyStage::Done {
-                dry_run: false,
+                kind: ApplyKind::Apply,
                 remuxed: true,
                 ..
             })
@@ -2648,8 +2843,10 @@ mod tests {
         assert_eq!(
             p.job(&short),
             Some(Job::Applied {
-                dry_run: false,
+                kind: ApplyKind::Apply,
                 ended: super::super::jobs::JobEnd::Cancelled(summary),
+                commands: Vec::new(),
+                check_hint: None,
             })
         );
     }
@@ -2716,7 +2913,7 @@ mod tests {
             }],
             ..Run::default()
         });
-        p.start_apply(false, "subcheck apply r".into());
+        p.start_apply(ApplyKind::Apply, "subcheck apply r".into(), None);
         p.apply_event(&apply::Event::Queued(vec![
             "/m/E01.mkv".into(),
             "/m/E02.mkv".into(),
@@ -2927,5 +3124,157 @@ mod tests {
         p.start("second", "subcheck scan --run second /m".into(), false);
         assert!(p.earlier_failed);
         assert_eq!(p.earlier, expected_earlier);
+    }
+
+    #[test]
+    fn preparing_apply_marks_busy_cancels_and_preserves_prior_apply() {
+        let mut p = Progress::of_run(&Run {
+            files: vec![record("/m/E01.mkv", 400, None)],
+            ..Run::default()
+        });
+        p.start_apply(ApplyKind::Apply, "subcheck apply r".into(), None);
+        p.apply_ended(JobEnd::Done(Summary::default()));
+        let prior = p.apply.clone();
+        assert!(!p.busy());
+
+        p.start_preparing_apply(ApplyKind::TracksOnly);
+        assert!(p.busy());
+        assert!(p.applying());
+        assert!(p.preparing());
+        assert_eq!(
+            p.job(&short),
+            Some(Job::PreparingApply {
+                kind: ApplyKind::TracksOnly,
+                cancelling: false,
+            })
+        );
+        assert_eq!(
+            p.stopping(&short),
+            Stopping::Apply {
+                kind: ApplyKind::TracksOnly,
+                done: 0,
+                queued: 0,
+                at: ApplyAt::Starting,
+            }
+        );
+
+        assert!(p.request_cancel());
+        assert!(!p.request_cancel());
+        assert_eq!(
+            p.job(&short),
+            Some(Job::PreparingApply {
+                kind: ApplyKind::TracksOnly,
+                cancelling: true,
+            })
+        );
+
+        assert!(p.finish_preparing_apply());
+        assert!(!p.busy());
+        assert_eq!(p.apply, prior);
+    }
+
+    #[test]
+    fn tracks_only_collects_commands_and_omits_check_hint_when_empty() {
+        let mut p = Progress::of_run(&Run {
+            files: vec![record("/m/E01.mkv", 400, None)],
+            ..Run::default()
+        });
+        let resume = "subcheck apply r --tracks-only /tmp/out".to_string();
+        p.start_apply(
+            ApplyKind::TracksOnly,
+            resume.clone(),
+            Some("subcheck apply r --check".into()),
+        );
+        p.apply_event(&apply::Event::Queued(vec!["/m/E01.mkv".into()]));
+        p.apply_event(&apply::Event::Done {
+            path: "/m/E01.mkv".into(),
+            outcomes: vec![(1, Outcome::Patched)],
+            remuxed: false,
+            marked: vec![],
+            restamped: None,
+            text: String::new(),
+            command: Some("mkvmerge -o ...".into()),
+        });
+        let summary_a = Summary {
+            fixed: 1,
+            ..Summary::default()
+        };
+        p.apply_ended(JobEnd::Done(summary_a));
+        assert_eq!(
+            p.job(&short),
+            Some(Job::Applied {
+                kind: ApplyKind::TracksOnly,
+                ended: JobEnd::Done(summary_a),
+                commands: vec!["mkvmerge -o ...".into()],
+                check_hint: Some("subcheck apply r --check".into()),
+            })
+        );
+
+        p.start_apply(
+            ApplyKind::TracksOnly,
+            resume,
+            Some("subcheck apply r --check".into()),
+        );
+        p.apply_event(&apply::Event::Queued(vec!["/m/E01.mkv".into()]));
+        p.apply_event(&apply::Event::Done {
+            path: "/m/E01.mkv".into(),
+            outcomes: vec![(1, Outcome::AlreadyApplied)],
+            remuxed: false,
+            marked: vec![],
+            restamped: None,
+            text: String::new(),
+            command: None,
+        });
+        let summary_b = Summary {
+            already: 1,
+            ..Summary::default()
+        };
+        p.apply_ended(JobEnd::Done(summary_b));
+        assert_eq!(
+            p.job(&short),
+            Some(Job::Applied {
+                kind: ApplyKind::TracksOnly,
+                ended: JobEnd::Done(summary_b),
+                commands: Vec::new(),
+                check_hint: None,
+            })
+        );
+    }
+
+    #[test]
+    fn apply_stage_and_counts_wording_for_tracks_only_and_check() {
+        let exported = ApplyStage::Done {
+            kind: ApplyKind::TracksOnly,
+            remuxed: false,
+            counts: Counts {
+                applied: 2,
+                already: 1,
+                ..Counts::default()
+            },
+        }
+        .label('·');
+        assert!(exported.starts_with("✓ exported · "), "{exported}");
+        assert!(exported.contains("1 already"), "{exported}");
+
+        let nothing_exported = ApplyStage::Done {
+            kind: ApplyKind::TracksOnly,
+            remuxed: false,
+            counts: Counts::default(),
+        }
+        .label('·');
+        assert_eq!(nothing_exported, "✓ nothing exported");
+
+        let checked = ApplyStage::Done {
+            kind: ApplyKind::Check,
+            remuxed: false,
+            counts: Counts {
+                applied: 2,
+                already: 1,
+                ..Counts::default()
+            },
+        }
+        .label('·');
+        assert!(checked.starts_with("✓ checked OK · "), "{checked}");
+        assert!(checked.contains("1 already"), "{checked}");
     }
 }

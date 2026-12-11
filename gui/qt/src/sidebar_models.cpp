@@ -15,6 +15,27 @@ bool valid(const QAbstractListModel &model, const QModelIndex &index) {
                                        QAbstractItemModel::CheckIndexOption::ParentIsInvalid);
 }
 
+struct ApplyStageWords {
+    const char *queued;
+    const char *at;
+    const char *done;
+    const char *failed;
+};
+
+ApplyStageWords applyWords(ApplyKind kind) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        return {"Waiting to apply", "Applying", "Applied", "Apply failed"};
+    case ApplyKind::kDryRun:
+        return {"Waiting to preview", "Previewing", "Previewed", "Preview failed"};
+    case ApplyKind::kTracksOnly:
+        return {"Waiting to export", "Exporting", "Exported", "Export failed"};
+    case ApplyKind::kCheck:
+        return {"Waiting to check", "Checking", "Checked OK", "Check failed"};
+    }
+    return {"Waiting to apply", "Applying", "Applied", "Apply failed"};
+}
+
 } // namespace
 
 int FoldersModel::rowCount(const QModelIndex &parent) const {
@@ -259,12 +280,16 @@ QString EpisodesModel::stage(const FileView &file) {
     if (file.applying) {
         return std::visit(
             Overloaded{
-                [](const FileApply::kQueued &) { return QStringLiteral("Waiting to apply"); },
-                [](const FileApply::kAt &) { return QStringLiteral("Applying"); },
-                [](const FileApply::kDone &d) {
-                    return d.dry_run ? QStringLiteral("Previewed") : QStringLiteral("Applied");
+                [](const FileApply::kQueued &q) {
+                    return QString::fromLatin1(applyWords(q.kind).queued);
                 },
-                [](const FileApply::kFailed &) { return QStringLiteral("Apply failed"); },
+                [](const FileApply::kAt &a) { return QString::fromLatin1(applyWords(a.kind).at); },
+                [](const FileApply::kDone &d) {
+                    return QString::fromLatin1(applyWords(d.kind).done);
+                },
+                [](const FileApply::kFailed &f) {
+                    return QString::fromLatin1(applyWords(f.kind).failed);
+                },
             },
             file.applying->get_variant());
     }

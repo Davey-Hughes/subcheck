@@ -105,6 +105,7 @@ JobProgress jobProgress(const std::optional<Job> &job, bool busy) {
     return std::visit(
         Overloaded{
             [](const Job::kPreparingScan &p) -> JobProgress { return {p.cancelling, true, 0.0}; },
+            [](const Job::kPreparingApply &p) -> JobProgress { return {p.cancelling, true, 0.0}; },
             [](const Job::kScanning &s) -> JobProgress {
                 if (s.queued == 1 && s.under_way.size() == 1) {
                     if (const auto *asking =
@@ -128,6 +129,70 @@ JobProgress jobProgress(const std::optional<Job> &job, bool busy) {
             [](const auto &) -> JobProgress { return {false, false, 0.0}; },
         },
         job->get_variant());
+}
+
+struct ApplyExport {
+    QStringList commands;
+    QString checkHint;
+};
+
+ApplyExport applyExport(const std::optional<Job> &job) {
+    if (!job) {
+        return {};
+    }
+    const auto extract = [](const std::vector<std::string> &commands,
+                            const std::optional<std::string> &checkHint) -> ApplyExport {
+        if (commands.empty()) {
+            return {};
+        }
+        QStringList out;
+        out.reserve(static_cast<qsizetype>(commands.size()));
+        for (const std::string &cmd : commands) {
+            out << text(cmd);
+        }
+        return {std::move(out), checkHint ? text(*checkHint) : QString()};
+    };
+    return std::visit(
+        Overloaded{
+            [&](const Job::kApplyDone &d) { return extract(d.commands, d.check_hint); },
+            [&](const Job::kApplyCancelled &c) { return extract(c.commands, c.check_hint); },
+            [](const auto &) -> ApplyExport { return {}; },
+        },
+        job->get_variant());
+}
+
+std::optional<ApplyTarget> parseApplyTarget(const QString &targetKind, const QString &targetPath) {
+    if (targetKind == QLatin1String("current")) {
+        return ApplyTarget(ApplyTarget::kCurrent{});
+    }
+    if (targetKind == QLatin1String("folder")) {
+        return ApplyTarget(ApplyTarget::kFolder{targetPath.toStdString()});
+    }
+    if (targetKind == QLatin1String("path")) {
+        std::vector<std::string> paths;
+        if (!targetPath.trimmed().isEmpty()) {
+            paths.push_back(targetPath.toStdString());
+        }
+        return ApplyTarget(ApplyTarget::kPaths{std::move(paths)});
+    }
+    return std::nullopt;
+}
+
+std::optional<ApplyMode> parseApplyMode(const QString &mode, bool keepBackup, bool fullCheck,
+                                        const QString &tracksDir) {
+    if (mode == QLatin1String("apply")) {
+        return ApplyMode(ApplyMode::kApply{keepBackup, fullCheck});
+    }
+    if (mode == QLatin1String("dryRun")) {
+        return ApplyMode(ApplyMode::kDryRun{});
+    }
+    if (mode == QLatin1String("tracksOnly")) {
+        return ApplyMode(ApplyMode::kTracksOnly{tracksDir.toStdString()});
+    }
+    if (mode == QLatin1String("check")) {
+        return ApplyMode(ApplyMode::kCheck{fullCheck});
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -445,11 +510,15 @@ bool SessionBridge::canStartScan() const {
 }
 
 bool SessionBridge::jobApplying() const {
-    return summary.job && std::holds_alternative<Job::kApplying>(summary.job->get_variant());
+    return summary.job &&
+           (std::holds_alternative<Job::kPreparingApply>(summary.job->get_variant()) ||
+            std::holds_alternative<Job::kApplying>(summary.job->get_variant()));
 }
 
 bool SessionBridge::jobPreparing() const {
-    return summary.job && std::holds_alternative<Job::kPreparingScan>(summary.job->get_variant());
+    return summary.job &&
+           (std::holds_alternative<Job::kPreparingScan>(summary.job->get_variant()) ||
+            std::holds_alternative<Job::kPreparingApply>(summary.job->get_variant()));
 }
 
 bool SessionBridge::jobCancelling() const {
@@ -495,6 +564,26 @@ bool SessionBridge::canRecheck() const {
 bool SessionBridge::canApply() const {
     return hasReview() && !quitting && !editing() && !summary.busy && summary.accepted > 0;
 }
+
+bool SessionBridge::canOpenApply() const {
+    return !quitting && opened && !editing() && !summary.busy && fatalText.isEmpty();
+}
+
+int SessionBridge::applyFixesCount() const {
+    return hasReview() ? static_cast<int>(summary.accepted) : 0;
+}
+
+int SessionBridge::applyFilesCount() const {
+    return hasReview() ? static_cast<int>(summary.apply_files) : 0;
+}
+
+int SessionBridge::applyAlreadyCount() const {
+    return hasReview() ? static_cast<int>(summary.apply_already) : 0;
+}
+
+QStringList SessionBridge::applyCommands() const { return applyExport(summary.job).commands; }
+
+QString SessionBridge::applyCheckHint() const { return applyExport(summary.job).checkHint; }
 
 bool SessionBridge::rowMenuValid() const { return menuEntry() != nullptr; }
 
@@ -646,10 +735,26 @@ void SessionBridge::applyFixes() {
     send(Action(Action::kApply{false}));
 }
 
-void SessionBridge::previewFixes() {
+void SessionBridge::runApply(const QString &targetKind, const QString &targetPath,
+                             const QString &mode, bool keepBackup, bool fullCheck,
+                             const QString &tracksDir, bool karaoke) {
+    std::optional<ApplyTarget> target = parseApplyTarget(targetKind, targetPath);
+    std::optional<ApplyMode> applyMode = parseApplyMode(mode, keepBackup, fullCheck, tracksDir);
+    if (!target || !applyMode) {
+        return;
+    }
     pendingMenu.reset();
-    send(Action(Action::kApply{true}));
+    send(Action(
+        Action::kRunApply{ApplyRequest{std::move(*target), std::move(*applyMode), karaoke}}));
 }
+
+void SessionBridge::previewFixes(bool karaoke) {
+    pendingMenu.reset();
+    send(Action(Action::kRunApply{ApplyRequest{ApplyTarget(ApplyTarget::kCurrent{}),
+                                               ApplyMode(ApplyMode::kDryRun{}), karaoke}}));
+}
+
+void SessionBridge::copyText(const QString &text) { QGuiApplication::clipboard()->setText(text); }
 
 QVariantMap SessionBridge::loadScanConfig() const {
     try {
@@ -814,7 +919,7 @@ void SessionBridge::rowMenuToggle() {
 void SessionBridge::rowMenuCopy() {
     const EntryView *entry = menuEntry();
     if (entry && entry->check != Check::kTiming) {
-        QGuiApplication::clipboard()->setText(text(entry->original));
+        copyText(text(entry->original));
     }
 }
 
@@ -837,7 +942,7 @@ bool SessionBridge::canCopyAt(int row) const {
 
 void SessionBridge::copyLine(int row) {
     if (canCopyAt(row)) {
-        QGuiApplication::clipboard()->setText(text(list.at(row)->original));
+        copyText(text(list.at(row)->original));
     }
 }
 

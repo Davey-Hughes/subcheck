@@ -15985,7 +15985,7 @@ Window {
         QTRY_VERIFY(fileMenu->property("opened").toBool());
         w.click(previewItem);
         QTRY_VERIFY(!fileMenu->property("visible").toBool());
-        QCOMPARE(w.since(from), QStringList{"Apply dry"});
+        QCOMPARE(w.since(from), QStringList{"RunApply target=current mode=dryRun"});
         QVERIFY(!dialog->property("visible").toBool());
 
         QTRY_COMPARE(applyDone.count, 1);
@@ -16008,7 +16008,7 @@ Window {
         QTRY_COMPARE(w.decision(1), "Accepted");
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_D, Qt::ShiftModifier);
-        QCOMPARE(w.since(from), QStringList{"Apply dry"});
+        QCOMPARE(w.since(from), QStringList{"RunApply target=current mode=dryRun"});
         QVERIFY(!dialog->property("visible").toBool());
 
         QTRY_COMPARE(applyDone.count, 2);
@@ -16018,16 +16018,20 @@ Window {
         QCOMPARE(Shown::item(w.delegate(1), "rowMark")->property("text").toString(),
                  QStringLiteral("Would be by hand"));
 
-        // 3. Open Apply Fixes (Shift+A) and choose Preview Only.
+        // 3. Open Apply Fixes (Shift+A), choose Preview (dry run), and click Preview Fixes.
+        QObject *applyDialog = w.find("applyDialog");
+        QVERIFY(applyDialog);
         from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
-        QTRY_VERIFY(dialog->property("opened").toBool());
-        QQuickItem *previewBtn = dialogItem(w, "questionPreview");
-        QVERIFY(previewBtn && previewBtn->isVisible());
-        QCOMPARE(previewBtn->property("text").toString(), QStringLiteral("Preview Only"));
-        w.click(previewBtn);
-        QTRY_VERIFY(!dialog->property("visible").toBool());
-        QCOMPARE(w.since(from), (QStringList{"Apply", "Answer no", "Apply dry"}));
+        QTRY_VERIFY(applyDialog->property("opened").toBool());
+        QQuickItem *previewMode = popupDialogItem(w, "applyDialog", "applyModePreview");
+        QQuickItem *applyStart = popupDialogItem(w, "applyDialog", "applyStart");
+        QVERIFY(previewMode && applyStart);
+        w.click(previewMode);
+        QTRY_COMPARE(applyStart->property("text").toString(), QStringLiteral("Preview Fixes"));
+        w.click(applyStart);
+        QTRY_VERIFY(!applyDialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{"RunApply target=current mode=dryRun"});
         QTRY_COMPARE(applyDone.count, 3);
         QVERIFY(!w.bridge.jobRunning());
 
@@ -16089,21 +16093,24 @@ Window {
         QTRY_COMPARE(w.rows(), 2);
         QVERIFY(w.find("applyFixes")->property("enabled").toBool());
 
-        // Shift+A opens Apply Fixes sheet with 3 fixes across 2 episodes and .orig note.
-        QObject *dialog = w.find("questionDialog");
+        // Shift+A opens ApplyDialog with "3 fixes in 2 episodes" summary and safe focus on Cancel.
+        QObject *dialog = w.find("applyDialog");
         QVERIFY(dialog);
         ApplyDoneWatcher applyDone(w);
         QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
         QTRY_VERIFY(dialog->property("opened").toBool());
-        QCOMPARE(dialogItem(w, "questionHeading")->property("text").toString(),
-                 QStringLiteral("Apply 3 fixes to 2 episodes?"));
-        const QString body1 = dialogItem(w, "questionBody")->property("text").toString();
-        QVERIFY2(body1.contains("Originals are kept beside the modified files (.orig)."),
-                 qPrintable(body1));
-        QVERIFY2(!body1.contains("already in"), qPrintable(body1));
+        QQuickItem *currentSummary = popupDialogItem(w, "applyDialog", "applyCurrentSummary");
+        QQuickItem *cancelBtn = popupDialogItem(w, "applyDialog", "applyCancel");
+        QQuickItem *startBtn = popupDialogItem(w, "applyDialog", "applyStart");
+        QVERIFY(currentSummary && cancelBtn && startBtn);
+        QTRY_VERIFY(cancelBtn->hasActiveFocus());
+        QCOMPARE(currentSummary->property("text").toString(),
+                 QStringLiteral("3 fixes in 2 episodes"));
+        QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Apply Fixes"));
+        QVERIFY(startBtn->isEnabled());
 
         // Cancel writes nothing and makes no .orig.
-        w.click(dialogItem(w, "questionCancel"));
+        w.click(cancelBtn);
         QTRY_VERIFY(!dialog->property("visible").toBool());
         QVERIFY(!QFile::exists(e01File + ".orig"));
         QVERIFY(!QFile::exists(e02File + ".orig"));
@@ -16133,7 +16140,7 @@ Window {
         w.click(applyItem);
         QTRY_VERIFY(!fileMenu->property("visible").toBool());
         QTRY_VERIFY(dialog->property("opened").toBool());
-        w.click(dialogItem(w, "questionAccept"));
+        w.click(startBtn);
         QTRY_VERIFY(!dialog->property("visible").toBool());
         QTRY_VERIFY_WITH_TIMEOUT(applyDone.count == 1 || !applyDone.failedError.isEmpty(), 30000);
         QVERIFY2(applyDone.failedError.isEmpty(), qPrintable(applyDone.failedError));
@@ -16170,9 +16177,9 @@ Window {
         QCOMPARE(Shown::item(w.delegate(3), "rowMark")->property("text").toString(),
                  QStringLiteral("By hand"));
 
-        // Accept E02's "befor" and apply a second time: sheet notes "1 of these is already in its
-        // file.", toolbar reports 1 fixed + 1 already applied + 2 by hand, and both "befor"
-        // members show "Applied" (collapsed row 0 rolls up to "Applied").
+        // Accept E02's "befor" and apply a second time: dialog notes "1 already applied", toolbar
+        // reports 1 fixed + 1 already applied + 2 by hand, and both "befor" members show
+        // "Applied" (collapsed row 0 rolls up to "Applied").
         w.click(w.delegate(2));
         QTRY_COMPARE(w.bridge.selected(), 2);
         QTest::keyClick(w.window, Qt::Key_A);
@@ -16182,9 +16189,9 @@ Window {
         QVERIFY(QTest::qWaitForWindowActive(w.window));
         QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
         QTRY_VERIFY(dialog->property("opened").toBool());
-        const QString body2 = dialogItem(w, "questionBody")->property("text").toString();
-        QVERIFY2(body2.contains("1 of these is already in its file."), qPrintable(body2));
-        w.click(dialogItem(w, "questionAccept"));
+        QCOMPARE(currentSummary->property("text").toString(),
+                 QStringLiteral("4 fixes in 2 episodes · 1 already applied"));
+        w.click(startBtn);
         QTRY_VERIFY(!dialog->property("visible").toBool());
         QTRY_VERIFY_WITH_TIMEOUT(applyDone.count == 2 || !applyDone.failedError.isEmpty(), 30000);
         QVERIFY2(applyDone.failedError.isEmpty(), qPrintable(applyDone.failedError));
@@ -16236,7 +16243,7 @@ Window {
         subcheck_ffi::Summary busy = standIn.last->summary;
         busy.busy = true;
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplying{true, 0, 2,
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kDryRun, 0, 2,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E01", subcheck_ffi::ApplyStage::kPlan}),
                                          subcheck_ffi::ApplySummary{}, false});
@@ -16253,7 +16260,7 @@ Window {
 
         busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
         busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
-            subcheck_ffi::Stopping::kApply{true, 0, 2,
+            subcheck_ffi::Stopping::kApply{subcheck_ffi::ApplyKind::kDryRun, 0, 2,
                                            subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                                "E01", subcheck_ffi::ApplyStage::kPlan})})});
         standIn.emitChanged(busy);
@@ -16280,12 +16287,12 @@ Window {
 
         // Progress update keeps questionId unchanged and updates heading and toolbar in place.
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplying{true, 1, 2,
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kDryRun, 1, 2,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E02", subcheck_ffi::ApplyStage::kRemux}),
                                          subcheck_ffi::ApplySummary{}, false});
         busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
-            subcheck_ffi::Stopping::kApply{true, 1, 2,
+            subcheck_ffi::Stopping::kApply{subcheck_ffi::ApplyKind::kDryRun, 1, 2,
                                            subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                                "E02", subcheck_ffi::ApplyStage::kRemux})})});
         standIn.emitChanged(busy);
@@ -16314,7 +16321,7 @@ Window {
         QVERIFY(!w.window->close());
         busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
         busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
-            subcheck_ffi::Stopping::kApply{true, 1, 2,
+            subcheck_ffi::Stopping::kApply{subcheck_ffi::ApplyKind::kDryRun, 1, 2,
                                            subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                                "E02", subcheck_ffi::ApplyStage::kSwap})})});
         standIn.emitChanged(busy);
@@ -16324,7 +16331,10 @@ Window {
         busy.busy = false;
         busy.question.reset();
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplyDone{true, subcheck_ffi::ApplySummary{1, 0, 0, 0, 0, 0}});
+            subcheck_ffi::Job::kApplyDone{subcheck_ffi::ApplyKind::kDryRun,
+                                          subcheck_ffi::ApplySummary{1, 0, 0, 0, 0, 0},
+                                          {},
+                                          std::nullopt});
         standIn.emitChanged(busy);
         QTRY_VERIFY(!dialog->property("visible").toBool());
         QCOMPARE(w.since(from), QStringList());
@@ -16334,7 +16344,7 @@ Window {
         // arrives.
         busy.busy = true;
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplying{false, 0, 1,
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kApply, 0, 1,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E01", subcheck_ffi::ApplyStage::kPlan}),
                                          subcheck_ffi::ApplySummary{}, false});
@@ -16342,7 +16352,7 @@ Window {
         QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
         busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
         busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
-            subcheck_ffi::Stopping::kApply{false, 0, 1,
+            subcheck_ffi::Stopping::kApply{subcheck_ffi::ApplyKind::kApply, 0, 1,
                                            subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                                "E01", subcheck_ffi::ApplyStage::kPlan})})});
         standIn.emitChanged(busy);
@@ -16787,10 +16797,10 @@ Window {
         QQuickItem *list = w.item("findings");
         QVERIFY(dialog && rMenu && epMenu && settingsAction && findField && list);
 
-        // 1. Open rowMenu, then trigger Apply Fixes: QuestionDialog closes rowMenu.
+        // 1. Open rowMenu, then invoke applyFixes() directly: QuestionDialog closes rowMenu.
         w.rightClick(w.delegate(0));
         QTRY_VERIFY(rMenu->property("opened").toBool());
-        QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+        w.bridge.applyFixes();
         QTRY_VERIFY(dialog->property("opened").toBool());
         QTRY_VERIFY(!rMenu->property("visible").toBool());
 
@@ -16842,11 +16852,12 @@ Window {
         w.window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(w.window));
 
-        // 2. Open episodeMenu, then trigger Apply Fixes: QuestionDialog closes episodeMenu.
+        // 2. Open episodeMenu, then invoke applyFixes() directly: QuestionDialog closes
+        // episodeMenu.
         QTRY_VERIFY(w.item("episode0"));
         w.rightClick(w.item("episode0"));
         QTRY_VERIFY(epMenu->property("opened").toBool());
-        QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+        w.bridge.applyFixes();
         QTRY_VERIFY(dialog->property("opened").toBool());
         QTRY_VERIFY(!epMenu->property("visible").toBool());
         w.click(dialogItem(w, "questionCancel"));
@@ -16858,7 +16869,7 @@ Window {
         // list on close.
         QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
         QTRY_VERIFY(findField->hasActiveFocus());
-        QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+        w.bridge.applyFixes();
         QTRY_VERIFY(dialog->property("opened").toBool());
         w.click(dialogItem(w, "questionCancel"));
         QTRY_VERIFY(!dialog->property("visible").toBool());
@@ -17059,7 +17070,7 @@ Window {
         // Apply queued=1 -> indeterminate; clicking Cancel Job sends CancelJob and leaves focus on
         // the findings list.
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplying{false, 0, 1,
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kApply, 0, 1,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E01", subcheck_ffi::ApplyStage::kRemux}),
                                          subcheck_ffi::ApplySummary{}, false});
@@ -17077,7 +17088,7 @@ Window {
 
         // Apply queued=3, done=1 -> determinate 1/3; File ▸ Cancel Job sends CancelJob.
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplying{true, 1, 3,
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kDryRun, 1, 3,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E02", subcheck_ffi::ApplyStage::kPlan}),
                                          subcheck_ffi::ApplySummary{}, false});
@@ -17096,7 +17107,7 @@ Window {
 
         // Apply cancelling disables button/menu/recheck and shows "Cancelling…".
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplying{true, 1, 3,
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kDryRun, 1, 3,
                                          subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
                                              "E02", subcheck_ffi::ApplyStage::kPlan}),
                                          subcheck_ffi::ApplySummary{}, true});
@@ -17109,7 +17120,10 @@ Window {
         // Job ends -> footer collapses back to exact idle height and minimumHeight.
         busy.busy = false;
         busy.job = subcheck_ffi::Job(
-            subcheck_ffi::Job::kApplyCancelled{true, subcheck_ffi::ApplySummary{1, 0, 0, 0, 0, 0}});
+            subcheck_ffi::Job::kApplyCancelled{subcheck_ffi::ApplyKind::kDryRun,
+                                               subcheck_ffi::ApplySummary{1, 0, 0, 0, 0, 0},
+                                               {},
+                                               std::nullopt});
         standIn.emitChanged(busy);
         QTRY_VERIFY(!jobProgress->isVisible());
         QVERIFY(!cancelJobButton->isVisible());
@@ -17402,6 +17416,8 @@ Window {
             QObject *shortcutsDialog = w.find("shortcutsDialog");
             QObject *openReviewDialog = w.find("openReviewDialog");
             QObject *costsDialog = w.find("llmCostsDialog");
+            QObject *applyDialog = w.find("applyDialog");
+            QObject *applyCommandsDialog = w.find("applyCommandsDialog");
             QObject *questionDialog = w.find("questionDialog");
             QObject *lineBreakDialog = w.find("lineBreakDialog");
             QObject *settingsAction = w.find("settings");
@@ -17411,9 +17427,11 @@ Window {
             QQuickItem *statusLine = qobject_cast<QQuickItem *>(w.find("statusLine"));
             QQuickItem *jobProgress = w.item("jobProgress");
             QQuickItem *cancelJobButton = w.item("cancelJobButton");
-            QVERIFY(shortcutsDialog && openReviewDialog && costsDialog && questionDialog &&
-                    lineBreakDialog && settingsAction && findField && findings && statusBar &&
-                    statusLine && jobProgress && cancelJobButton);
+            QQuickItem *viewCommandsButton = w.item("viewCommandsButton");
+            QVERIFY(shortcutsDialog && openReviewDialog && costsDialog && applyDialog &&
+                    applyCommandsDialog && questionDialog && lineBreakDialog && settingsAction &&
+                    findField && findings && statusBar && statusLine && jobProgress &&
+                    cancelJobButton && viewCommandsButton);
 
             // Populate folders and LLM spent for dialog layout and interaction checks.
             std::vector<subcheck_ffi::FolderView> folders = manyReviews(3);
@@ -17478,16 +17496,23 @@ Window {
             QTRY_VERIFY(!findField->hasActiveFocus());
             QTRY_VERIFY(findings->hasActiveFocus());
 
-            // OpenReviewDialog and LlmCostsDialog also hold QuestionDialog and disable Settings….
-            for (const auto &[trigger, name] :
-                 {std::pair{std::function<void()>{[&w] {
-                                QVERIFY(QMetaObject::invokeMethod(w.find("openReview"), "trigger"));
-                            }},
-                            "openReviewDialog"},
-                  std::pair{std::function<void()>{[&w] {
-                                QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
-                            }},
-                            "llmCostsDialog"}}) {
+            // OpenReviewDialog, LlmCostsDialog, and ApplyDialog also hold QuestionDialog and
+            // disable Settings….
+            for (const auto &[trigger, name, focusItem] :
+                 {std::tuple{std::function<void()>{[&w] {
+                                 QVERIFY(
+                                     QMetaObject::invokeMethod(w.find("openReview"), "trigger"));
+                             }},
+                             "openReviewDialog", "openReviewList"},
+                  std::tuple{std::function<void()>{[&w] {
+                                 QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
+                             }},
+                             "llmCostsDialog", "llmCostsClose"},
+                  std::tuple{std::function<void()>{[&w] {
+                                 QVERIFY(
+                                     QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+                             }},
+                             "applyDialog", "applyCancel"}}) {
                 trigger();
                 QObject *local = w.find(name);
                 QTRY_VERIFY2(local->property("opened").toBool(), name);
@@ -17499,12 +17524,7 @@ Window {
                 standIn.emitChanged(ask);
                 QTest::qWait(50);
                 QVERIFY(!questionDialog->property("visible").toBool());
-                QTest::keyClick(popupDialogItem(w, name,
-                                                qstrcmp(name, "openReviewDialog") == 0
-                                                    ? "openReviewList"
-                                                    : "llmCostsClose")
-                                    ->window(),
-                                Qt::Key_Escape);
+                QTest::keyClick(popupDialogItem(w, name, focusItem)->window(), Qt::Key_Escape);
                 QTRY_VERIFY(!local->property("visible").toBool());
                 QTRY_VERIFY(questionDialog->property("opened").toBool());
                 standIn.emitChanged(base);
@@ -17602,6 +17622,51 @@ Window {
             QTRY_VERIFY(costsClose->hasActiveFocus());
             QTest::keyClick(costsClose->window(), Qt::Key_Escape);
             QTRY_VERIFY(!costsDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+            // 3b. ApplyDialog at 24 pt (including Export tracks only row).
+            QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+            QTRY_VERIFY(applyDialog->property("opened").toBool());
+            verifyPopupDialogFits(w, "applyDialog", {"applyCancel", "applyStart"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            w.click(popupDialogItem(w, "applyDialog", "applyModeTracksOnly"));
+            verifyPopupDialogFits(w, "applyDialog", {"applyCancel", "applyStart"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QQuickItem *applyCancel = popupDialogItem(w, "applyDialog", "applyCancel");
+            QTest::keyClick(applyCancel->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!applyDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
+            // 3c. Footer View Commands… button + ApplyCommandsDialog at 24 pt.
+            subcheck_ffi::Summary withCmds = base;
+            withCmds.job = subcheck_ffi::Job(subcheck_ffi::Job::kApplyDone{
+                subcheck_ffi::ApplyKind::kTracksOnly,
+                subcheck_ffi::ApplySummary{1, 0, 0, 0, 0, 0},
+                {"mkvmerge -o '/tmp/very/long/path/to/output.mkv' '/tmp/input.mkv'"},
+                "subcheck apply Show --check"});
+            standIn.emitChanged(withCmds);
+            QTRY_VERIFY(viewCommandsButton->isVisible());
+            QTRY_VERIFY(viewCommandsButton->implicitWidth() <= viewCommandsButton->width() + 0.5);
+            w.click(viewCommandsButton);
+            QTRY_VERIFY(applyCommandsDialog->property("opened").toBool());
+            verifyPopupDialogFits(w, "applyCommandsDialog",
+                                  {"applyCommandsCopyAll", "applyCommandsClose"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QTest::keyClick(
+                popupDialogItem(w, "applyCommandsDialog", "applyCommandsClose")->window(),
+                Qt::Key_Escape);
+            QTRY_VERIFY(!applyCommandsDialog->property("visible").toBool());
+            standIn.emitChanged(base);
+            QTRY_VERIFY(!viewCommandsButton->isVisible());
+            QTRY_COMPARE(statusBar->height(), idleFooter24);
 
             // 4. Footer job progress + Cancel Job at 24 pt on the narrowest window.
             subcheck_ffi::Summary busy24 = base;
@@ -17669,8 +17734,8 @@ Window {
         }
 
         // Fatal error closes any open local dialog and shows the fatal dialog.
-        for (const char *name :
-             {"openReviewDialog", "checkFolderDialog", "shortcutsDialog", "llmCostsDialog"}) {
+        for (const char *name : {"openReviewDialog", "checkFolderDialog", "shortcutsDialog",
+                                 "llmCostsDialog", "applyDialog", "applyCommandsDialog"}) {
             Shown w({media()});
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
@@ -17683,8 +17748,12 @@ Window {
                 QVERIFY(QMetaObject::invokeMethod(w.find("checkAFolderAction"), "trigger"));
             } else if (qstrcmp(name, "shortcutsDialog") == 0) {
                 QVERIFY(QMetaObject::invokeMethod(w.find("keyboardShortcuts"), "trigger"));
-            } else {
+            } else if (qstrcmp(name, "llmCostsDialog") == 0) {
                 QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
+            } else if (qstrcmp(name, "applyDialog") == 0) {
+                QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+            } else {
+                QVERIFY(QMetaObject::invokeMethod(local, "openSheet"));
             }
             QTRY_VERIFY2(local->property("opened").toBool(), name);
             emit w.bridge.eventArrived(
@@ -17745,7 +17814,7 @@ Window {
         QVERIFY(checkAction->property("enabled").toBool());
 
         QVERIFY(!recheckAction->property("enabled").toBool());
-        QVERIFY(!applyAction->property("enabled").toBool());
+        QVERIFY(applyAction->property("enabled").toBool());
         QVERIFY(!previewAction->property("enabled").toBool());
         QVERIFY(!findBox->isEnabled());
         QVERIFY(!findAction->property("enabled").toBool());
@@ -17959,6 +18028,472 @@ Window {
         QTRY_COMPARE(w.bridge.statusLine(), QStringLiteral("All 1 file is already checked."));
         QVERIFY(!w.bridge.jobRunning());
         QCOMPARE(w.rows(), 2);
+
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // ApplyDialog resets mode to Apply fixes on reopen, discards unsaved flag toggles on Cancel,
+    // visually forces Full Check on when Keep .orig backups is unchecked without clobbering the
+    // stored applyFullCheck preference, persists preferences on submit, and validates TracksOnly
+    // export directory.
+    void applyDialogModeOptionsPersistenceAndCancelDiscard() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        QObject *dialog = w.find("applyDialog");
+        QQuickItem *findings = w.item("findings");
+        QVERIFY(dialog && findings);
+        QCOMPARE(dialog->property("popupType").toInt(), 1); // Popup.Window
+        ApplyDoneWatcher applyDone(w);
+
+        // 0. With 0 accepted fixes, Current review shows "No accepted fixes in this review" and
+        // applyStart is disabled.
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QQuickItem *currentSummary0 = popupDialogItem(w, "applyDialog", "applyCurrentSummary");
+        QQuickItem *startBtn0 = popupDialogItem(w, "applyDialog", "applyStart");
+        QQuickItem *cancelBtn0 = popupDialogItem(w, "applyDialog", "applyCancel");
+        QVERIFY(currentSummary0 && startBtn0 && cancelBtn0);
+        QCOMPARE(currentSummary0->property("text").toString(),
+                 QStringLiteral("No accepted fixes in this review"));
+        QVERIFY(!startBtn0->isEnabled());
+        w.click(cancelBtn0);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // Accept row 0 ("befor") so Current review has an accepted fix and applyStart is enabled.
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(0), "Accepted");
+
+        // 1. Open ApplyDialog: defaults to Current target, Apply fixes mode, keepBackup=true,
+        // fullCheck=false, karaoke=false, focus on Cancel.
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(!w.window->property("keysToReview").toBool());
+
+        QQuickItem *targetCurrent = popupDialogItem(w, "applyDialog", "applyTargetCurrent");
+        QQuickItem *targetFolder = popupDialogItem(w, "applyDialog", "applyTargetFolder");
+        QQuickItem *targetFolderPath = popupDialogItem(w, "applyDialog", "applyTargetFolderPath");
+        QQuickItem *currentSummary = popupDialogItem(w, "applyDialog", "applyCurrentSummary");
+        QQuickItem *modeApply = popupDialogItem(w, "applyDialog", "applyModeApply");
+        QQuickItem *modePreview = popupDialogItem(w, "applyDialog", "applyModePreview");
+        QQuickItem *modeTracksOnly = popupDialogItem(w, "applyDialog", "applyModeTracksOnly");
+        QQuickItem *modeCheck = popupDialogItem(w, "applyDialog", "applyModeCheck");
+        QQuickItem *tracksDirField = popupDialogItem(w, "applyDialog", "applyTracksDirField");
+        QQuickItem *keepBackupCheck = popupDialogItem(w, "applyDialog", "applyKeepBackupCheck");
+        QQuickItem *fullCheck = popupDialogItem(w, "applyDialog", "applyFullCheck");
+        QQuickItem *fullRequiredNote = popupDialogItem(w, "applyDialog", "applyFullRequiredNote");
+        QQuickItem *karaokeCheck = popupDialogItem(w, "applyDialog", "applyKaraokeCheck");
+        QQuickItem *cancelBtn = popupDialogItem(w, "applyDialog", "applyCancel");
+        QQuickItem *startBtn = popupDialogItem(w, "applyDialog", "applyStart");
+        QVERIFY(targetCurrent && targetFolder && targetFolderPath && currentSummary && modeApply &&
+                modePreview && modeTracksOnly && modeCheck && tracksDirField && keepBackupCheck &&
+                fullCheck && fullRequiredNote && karaokeCheck && cancelBtn && startBtn);
+
+        QVERIFY(targetCurrent->isVisible() && targetCurrent->property("checked").toBool());
+        QCOMPARE(currentSummary->property("text").toString(), QStringLiteral("1 fix in 1 episode"));
+        QVERIFY(modeApply->property("checked").toBool());
+        QVERIFY(keepBackupCheck->isEnabled() && keepBackupCheck->property("checked").toBool());
+        QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
+        QVERIFY(!fullRequiredNote->isVisible());
+        QVERIFY(karaokeCheck->isEnabled() && !karaokeCheck->property("checked").toBool());
+        QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Apply Fixes"));
+        QVERIFY(startBtn->isEnabled());
+        QTRY_VERIFY(cancelBtn->hasActiveFocus());
+
+        // 2. Uncheck Keep .orig backups -> Full Check visually checked + disabled with required
+        // note; check Fix karaoke; switch to Check remuxes -> Full Check returns to false + enabled
+        // and note hides; then Cancel discards all unsaved edits.
+        w.click(keepBackupCheck);
+        QVERIFY(!keepBackupCheck->property("checked").toBool());
+        QTRY_VERIFY(fullCheck->property("checked").toBool());
+        QVERIFY(!fullCheck->isEnabled());
+        QVERIFY(fullRequiredNote->isVisible());
+        QCOMPARE(fullRequiredNote->property("text").toString(),
+                 QStringLiteral("Required when backups are off"));
+
+        w.click(karaokeCheck);
+        QVERIFY(karaokeCheck->property("checked").toBool());
+
+        w.click(modeCheck);
+        QVERIFY(modeCheck->property("checked").toBool());
+        QVERIFY(!keepBackupCheck->isEnabled());
+        QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
+        QVERIFY(!fullRequiredNote->isVisible());
+        QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Check Remuxes"));
+
+        w.click(targetFolder);
+        targetFolderPath->setProperty("text", store.root.filePath("unsaved-folder"));
+
+        w.click(cancelBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(findings->hasActiveFocus());
+        QVERIFY(w.settings.applyKeepBackup());
+        QVERIFY(!w.settings.applyFullCheck());
+        QVERIFY(!w.settings.applyKaraoke());
+
+        // 3. Reopen -> target resets to Current, unsaved folder path clears, mode resets to Apply
+        // fixes, and checkboxes reload from WindowSettings.
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(targetCurrent->property("checked").toBool());
+        QCOMPARE(targetFolderPath->property("text").toString(), QString());
+        QVERIFY(modeApply->property("checked").toBool());
+        QVERIFY(keepBackupCheck->property("checked").toBool());
+        QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
+        QVERIFY(!fullRequiredNote->isVisible());
+        QVERIFY(!karaokeCheck->property("checked").toBool());
+
+        // 4. TracksOnly disables applyStart when export dir is empty and enables it once set.
+        w.click(modeTracksOnly);
+        QVERIFY(tracksDirField->isVisible());
+        QCOMPARE(tracksDirField->property("text").toString(), QString());
+        QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Export Tracks"));
+        QVERIFY(!startBtn->isEnabled());
+        tracksDirField->setProperty("text", store.root.filePath("tracks-out"));
+        QVERIFY(startBtn->isEnabled());
+        tracksDirField->setProperty("text", QString());
+        QVERIFY(!startBtn->isEnabled());
+
+        // 5. Switch back to Apply fixes, uncheck Keep .orig backups, check Fix karaoke, switch to
+        // Check and back (confirming userFullCheck stays false), then switch to Preview and submit.
+        w.click(modeApply);
+        w.click(keepBackupCheck);
+        QVERIFY(fullCheck->property("checked").toBool() && !fullCheck->isEnabled());
+        w.click(karaokeCheck);
+        w.click(modeCheck);
+        QVERIFY(!fullCheck->property("checked").toBool() && fullCheck->isEnabled());
+        w.click(modeApply);
+        QVERIFY(fullCheck->property("checked").toBool() && !fullCheck->isEnabled());
+
+        w.click(modePreview);
+        QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Preview Fixes"));
+        QVERIFY(startBtn->isEnabled());
+        const qsizetype from = w.bridge.sent.size();
+        w.click(startBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(from), QStringList{"RunApply target=current mode=dryRun karaoke"});
+        QTRY_COMPARE(applyDone.count, 1);
+
+        // Submitting preserved user's stored applyFullCheck == false while saving keepBackup=false
+        // and karaoke=true!
+        QVERIFY(!w.settings.applyKeepBackup());
+        QVERIFY(!w.settings.applyFullCheck());
+        QVERIFY(w.settings.applyKaraoke());
+
+        // 6. Next open resets mode to Apply fixes with remembered flags (keepBackup=false forces
+        // fullCheck display on, and re-enabling keepBackup drops fullCheck back to false).
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(modeApply->property("checked").toBool());
+        QVERIFY(!keepBackupCheck->property("checked").toBool());
+        QVERIFY(fullCheck->property("checked").toBool() && !fullCheck->isEnabled());
+        QVERIFY(fullRequiredNote->isVisible());
+        QVERIFY(karaokeCheck->property("checked").toBool());
+        w.click(keepBackupCheck);
+        QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
+        QVERIFY(!fullRequiredNote->isVisible());
+
+        // 7. Explicitly check fullCheck while backups are kept, submit Preview ->
+        // settings.applyFullCheck() == true is persisted and remembered on next reopen.
+        w.click(fullCheck);
+        QVERIFY(fullCheck->property("checked").toBool());
+        w.click(modePreview);
+        const qsizetype fromPreview2 = w.bridge.sent.size();
+        w.click(startBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(fromPreview2), QStringList{"RunApply target=current mode=dryRun karaoke"});
+        QTRY_COMPARE(applyDone.count, 2);
+        QVERIFY(w.settings.applyKeepBackup());
+        QVERIFY(w.settings.applyFullCheck());
+        QVERIFY(w.settings.applyKaraoke());
+
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(modeApply->property("checked").toBool());
+        QVERIFY(fullCheck->property("checked").toBool() && fullCheck->isEnabled());
+
+        // 8. Check remuxes mode sends full=true when fullCheck is checked, and when
+        // !hasReview && bridge.folders.rowCount() > 0, ApplyDialog defaults to Stored review.
+        standIn.holdQuiet();
+        const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+        w.click(modeCheck);
+        const qsizetype fromCheck = w.bridge.sent.size();
+        w.click(startBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.since(fromCheck),
+                 QStringList{"RunApply target=current mode=check full=true karaoke"});
+
+        subcheck_ffi::Summary noReview = standIn.last->summary;
+        noReview.has_review = false;
+        standIn.emitChanged(noReview, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                            manyReviews(1));
+        QTRY_VERIFY(!w.bridge.hasReview());
+        QTRY_VERIFY(w.bridge.folders()->rowCount() > 0);
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QQuickItem *targetReview = popupDialogItem(w, "applyDialog", "applyTargetReview");
+        QVERIFY(targetReview);
+        QVERIFY(!targetCurrent->isVisible());
+        QVERIFY(targetReview->isVisible() && targetReview->property("checked").toBool());
+        w.click(cancelBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+    }
+
+    // End-to-end standalone Apply: opening on ShowB (newest), targeting ShowA in ApplyDialog with
+    // Export tracks only + Fix karaoke switches the window to ShowA, writes exported track files,
+    // shows View Commands… -> ApplyCommandsDialog with mkvmerge commands, check hint, and Copy All;
+    // also verifies empty-store launch defaults to Folder on disk and leaves empty welcome intact
+    // on an unscanned folder.
+    void standaloneApplyTracksOnlySwitchesSeriesAndShowsCommands() {
+        // 1. Seed ShowA with both typo ("befor") and karaoke ("trough") accepted, then ShowB.
+        {
+            IsolatedStore store;
+            QVERIFY(store.init());
+            const QString showA = store.root.filePath("ShowA");
+            const QString showB = store.root.filePath("ShowB");
+            const QString exportDir = store.root.filePath("exported");
+            QVERIFY(QDir().mkpath(showA) && QDir().mkpath(showB));
+            const QString fixture =
+                QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures/typos.mkv");
+            QVERIFY(QFile::copy(fixture, showA + "/ShowA - E01.mkv"));
+            QVERIFY(QFile::copy(fixture, showB + "/ShowB - E01.mkv"));
+            {
+                QFile cfg(store.configPath());
+                QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                const QByteArray toml =
+                    QByteArrayLiteral("default = \"fake\"\n\n[llm.fake]\ncommand = \"'") +
+                    store.llmScript().toUtf8() + QByteArrayLiteral("'\"\n");
+                QCOMPARE(cfg.write(toml), toml.size());
+            }
+            QVERIFY(store.scan(showA, QStringLiteral("fake")));
+
+            const auto env = store.isolateEnv();
+            {
+                std::ostringstream out;
+                std::ostringstream err;
+                PlayerPort player{std::chrono::milliseconds(100)};
+                SessionBridge seeder({showA.toStdString()}, player, out, err,
+                                     std::chrono::seconds(1));
+                seeder.start();
+                QTRY_VERIFY_WITH_TIMEOUT(seeder.hasReview() && seeder.findings()->rowCount() == 2,
+                                         10000);
+                seeder.select(0);
+                QTRY_COMPARE(seeder.selected(), 0);
+                seeder.accept();
+                QTRY_COMPARE(seeder.applyFixesCount(), 1);
+                seeder.select(1);
+                QTRY_COMPARE(seeder.selected(), 1);
+                seeder.accept();
+                QTRY_COMPARE(seeder.applyFixesCount(), 2);
+                QSignalSpy seedDone(&seeder, &SessionBridge::finished);
+                seeder.quit();
+                QTRY_COMPARE(seedDone.count(), 1);
+                QCOMPARE(seedDone[0][0].toInt(), 0);
+            }
+            QVERIFY(store.scan(showB, QStringLiteral("fake")));
+
+            Shown w({});
+            QVERIFY(w.start());
+            QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+            QCOMPARE(w.bridge.title(), QStringLiteral("ShowB"));
+            QCOMPARE(w.bridge.folders()->rowCount(), 2);
+
+            QQuickItem *viewCmdBtn = w.item("viewCommandsButton");
+            QVERIFY(viewCmdBtn);
+            QVERIFY(!viewCmdBtn->isVisible());
+
+            QObject *applyDialog = w.find("applyDialog");
+            QObject *cmdsDialog = w.find("applyCommandsDialog");
+            QVERIFY(applyDialog && cmdsDialog);
+            QCOMPARE(cmdsDialog->property("popupType").toInt(), 1); // Popup.Window
+            ApplyDoneWatcher applyDone(w);
+
+            QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+            QTRY_VERIFY(applyDialog->property("opened").toBool());
+
+            QQuickItem *targetReview = popupDialogItem(w, "applyDialog", "applyTargetReview");
+            QQuickItem *reviewCombo = popupDialogItem(w, "applyDialog", "applyTargetReviewCombo");
+            QQuickItem *modeTracksOnly = popupDialogItem(w, "applyDialog", "applyModeTracksOnly");
+            QQuickItem *tracksDirField = popupDialogItem(w, "applyDialog", "applyTracksDirField");
+            QQuickItem *karaokeCheck = popupDialogItem(w, "applyDialog", "applyKaraokeCheck");
+            QQuickItem *startBtn = popupDialogItem(w, "applyDialog", "applyStart");
+            QVERIFY(targetReview && reviewCombo && modeTracksOnly && tracksDirField &&
+                    karaokeCheck && startBtn);
+
+            int showAIndex = -1;
+            for (int i = 0; i < w.bridge.folders()->rowCount(); ++i) {
+                const QModelIndex idx = w.bridge.folders()->index(i);
+                if (w.bridge.folders()->data(idx, FoldersModel::NameRole).toString() == "ShowA") {
+                    showAIndex = i;
+                    break;
+                }
+            }
+            QVERIFY(showAIndex >= 0);
+
+            w.click(targetReview);
+            reviewCombo->setProperty("currentIndex", showAIndex);
+            w.click(modeTracksOnly);
+            QVERIFY(!startBtn->isEnabled());
+            tracksDirField->setProperty("text", exportDir);
+            QVERIFY(startBtn->isEnabled());
+            w.click(karaokeCheck);
+            QVERIFY(karaokeCheck->property("checked").toBool());
+
+            w.click(startBtn);
+            QTRY_VERIFY(!applyDialog->property("visible").toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(applyDone.count == 1 && !w.bridge.jobRunning(), 15000);
+            QVERIFY2(applyDone.failedError.isEmpty(), qPrintable(applyDone.failedError));
+
+            QCOMPARE(w.bridge.title(), QStringLiteral("ShowA"));
+            QVERIFY(w.bridge.hasReview());
+            QCOMPARE(w.rows(), 2);
+            QCOMPARE(w.settings.lastTracksDir(), exportDir);
+            QVERIFY(!QDir(exportDir).entryList(QDir::Files).isEmpty());
+            QTRY_VERIFY(viewCmdBtn->isVisible() && viewCmdBtn->isEnabled());
+            QVERIFY(!w.bridge.applyCommands().isEmpty());
+            QVERIFY(w.bridge.applyCheckHint().contains("--check"));
+
+            // Open ApplyCommandsDialog, inspect commands + hint, test Copy All & reopen reset.
+            w.click(viewCmdBtn);
+            QTRY_VERIFY(cmdsDialog->property("opened").toBool());
+            QVERIFY(!w.window->property("keysToReview").toBool());
+
+            QQuickItem *cmdsText = popupDialogItem(w, "applyCommandsDialog", "applyCommandsText");
+            QQuickItem *cmdsHint = popupDialogItem(w, "applyCommandsDialog", "applyCommandsHint");
+            QQuickItem *cmdsCopied =
+                popupDialogItem(w, "applyCommandsDialog", "applyCommandsCopied");
+            QQuickItem *cmdsCopyAll =
+                popupDialogItem(w, "applyCommandsDialog", "applyCommandsCopyAll");
+            QQuickItem *cmdsClose = popupDialogItem(w, "applyCommandsDialog", "applyCommandsClose");
+            QVERIFY(cmdsText && cmdsHint && cmdsCopied && cmdsCopyAll && cmdsClose);
+            QVERIFY(cmdsText->property("text").toString().contains("mkvmerge "));
+            QVERIFY(cmdsHint->property("text").toString().contains(w.bridge.applyCheckHint()));
+            QVERIFY(cmdsHint->property("text").toString().contains("Check remuxes"));
+            QVERIFY(!cmdsCopied->isVisible());
+
+            QClipboard *clipboard = QGuiApplication::clipboard();
+            clipboard->clear();
+            w.click(cmdsCopyAll);
+            QTRY_VERIFY(cmdsCopied->isVisible());
+            QCOMPARE(clipboard->text(), w.bridge.applyCommands().join("\n"));
+
+            w.click(cmdsClose);
+            QTRY_VERIFY(!cmdsDialog->property("visible").toBool());
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+            QTRY_VERIFY(w.item("findings")->hasActiveFocus());
+
+            // Reopening resets transient "Copied" label.
+            w.click(viewCmdBtn);
+            QTRY_VERIFY(cmdsDialog->property("opened").toBool());
+            QVERIFY(!cmdsCopied->isVisible());
+            QTest::keyClick(cmdsClose->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!cmdsDialog->property("visible").toBool());
+
+            QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+            w.bridge.quit();
+            QTRY_COMPARE(finished.count(), 1);
+            QCOMPARE(finished[0][0].toInt(), 0);
+        }
+
+        // 2. Empty store defaults ApplyDialog to Folder on disk and keeps welcome intact on error.
+        {
+            IsolatedStore emptyStore;
+            QVERIFY(emptyStore.init());
+            const QString unscannedDir = emptyStore.root.filePath("Unscanned");
+            QVERIFY(QDir().mkpath(unscannedDir));
+            const QString fixture =
+                QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures/typos.mkv");
+            QVERIFY(QFile::copy(fixture, unscannedDir + "/Unscanned - E01.mkv"));
+            const auto env = emptyStore.isolateEnv();
+
+            Shown w({});
+            QVERIFY(w.start());
+            QTRY_VERIFY(w.bridge.canOpenApply());
+            QVERIFY(!w.bridge.hasReview());
+            QVERIFY(w.item("emptyWelcome")->isVisible());
+
+            QObject *applyDialog = w.find("applyDialog");
+            QVERIFY(applyDialog);
+            QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
+            QTRY_VERIFY(applyDialog->property("opened").toBool());
+
+            QQuickItem *targetCurrent = popupDialogItem(w, "applyDialog", "applyTargetCurrent");
+            QQuickItem *targetReview = popupDialogItem(w, "applyDialog", "applyTargetReview");
+            QQuickItem *targetFolder = popupDialogItem(w, "applyDialog", "applyTargetFolder");
+            QQuickItem *targetPath = popupDialogItem(w, "applyDialog", "applyTargetFolderPath");
+            QQuickItem *startBtn = popupDialogItem(w, "applyDialog", "applyStart");
+            QVERIFY(targetCurrent && targetReview && targetFolder && targetPath && startBtn);
+
+            QVERIFY(!targetCurrent->isVisible());
+            QVERIFY(!targetReview->isVisible());
+            QVERIFY(targetFolder->isVisible() && targetFolder->property("checked").toBool());
+            QCOMPARE(targetPath->property("text").toString(), QString());
+            QVERIFY(!startBtn->isEnabled());
+
+            targetPath->setProperty("text", unscannedDir);
+            QVERIFY(startBtn->isEnabled());
+            w.click(startBtn);
+            QTRY_VERIFY(!applyDialog->property("visible").toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(!w.bridge.jobRunning() &&
+                                         w.bridge.statusLine().startsWith("Could not apply: "),
+                                     10000);
+            QVERIFY(!w.bridge.hasReview());
+            QVERIFY(w.item("emptyWelcome")->isVisible());
+
+            QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+            w.bridge.quit();
+            QTRY_COMPARE(finished.count(), 1);
+            QCOMPARE(finished[0][0].toInt(), 0);
+        }
+    }
+
+    // Shift+D Preview Fixes sends Action::kRunApply in DryRun mode with the remembered applyKaraoke
+    // setting.
+    void previewFixesShortcutRespectsRememberedKaraoke() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+
+        // Accept row 1 ("trough", Song per-letter karaoke).
+        w.click(w.delegate(1));
+        QTRY_COMPARE(w.bridge.selected(), 1);
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTRY_COMPARE(w.decision(1), "Accepted");
+
+        ApplyDoneWatcher applyDone(w);
+        w.settings.setApplyKaraoke(true);
+        const qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_D, Qt::ShiftModifier);
+        QCOMPARE(w.since(from), QStringList{"RunApply target=current mode=dryRun karaoke"});
+        QTRY_COMPARE(applyDone.count, 1);
+        QVERIFY(
+            w.item("counts")->property("text").toString().startsWith("Preview: 1 would apply · "));
 
         QSignalSpy finished(&w.bridge, &SessionBridge::finished);
         w.bridge.quit();

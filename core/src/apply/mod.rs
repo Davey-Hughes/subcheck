@@ -51,6 +51,33 @@ pub enum Mode {
     Check { full: bool },
 }
 
+/// Which mode apply ran in, without its per-run options or paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyKind {
+    Apply,
+    DryRun,
+    TracksOnly,
+    Check,
+}
+
+impl Mode {
+    /// The kind of apply run, without its options or output path.
+    pub fn kind(&self) -> ApplyKind {
+        match self {
+            Mode::Apply { .. } => ApplyKind::Apply,
+            Mode::DryRun => ApplyKind::DryRun,
+            Mode::TracksOnly(_) => ApplyKind::TracksOnly,
+            Mode::Check { .. } => ApplyKind::Check,
+        }
+    }
+}
+
+/// The CLI command to verify remuxed tracks produced by `TracksOnly`.
+pub fn check_hint(run_name: &str, karaoke: bool) -> String {
+    let flag = if karaoke { " --karaoke" } else { "" };
+    format!("subcheck apply {run_name} --check{flag}")
+}
+
 /// What a run of apply came to.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
@@ -85,7 +112,7 @@ pub enum Event {
     Warned { path: String, text: String },
     /// A file done: each fix's outcome, by finding; whether it was remuxed; the findings saved as
     /// applied; the size and mtime its checks moved to, when any did ([`Store::mark_applied`]);
-    /// and its block as `out` got it.
+    /// its block as `out` got it; and for `TracksOnly`, the `mkvmerge` command emitted.
     Done {
         path: String,
         outcomes: Vec<(u64, Outcome)>,
@@ -93,6 +120,7 @@ pub enum Event {
         marked: Vec<u64>,
         restamped: Option<(u64, Timestamp)>,
         text: String,
+        command: Option<String>,
     },
     /// A file that failed: why, its block, and the findings it was to fix (its accepted fixes and
     /// timing findings, those `Done`'s outcomes would cover).
@@ -348,6 +376,7 @@ pub fn run_until(
                     marked,
                     restamped,
                     text: out.take(),
+                    command: done.command,
                 }
             }
             Err(e) => {
@@ -368,11 +397,10 @@ pub fn run_until(
     writeln!(out, "{}", summary_line(&s, marking))?;
     // The check plans the fixes again, and must plan them as these tracks were.
     if matches!(mode, Mode::TracksOnly(_)) && s.fixed > 0 {
-        let flag = if karaoke { " --karaoke" } else { "" };
         writeln!(
             out,
-            "Once they are remuxed, check them with: subcheck apply {} --check{flag}",
-            run.name
+            "Once they are remuxed, check them with: {}",
+            check_hint(&run.name, karaoke)
         )?;
     }
     Ok(ApplyEnd::Done(summary))
@@ -459,12 +487,20 @@ struct Job<'a> {
     report: &'a dyn Fn(Event),
 }
 
-/// A file done: each fix's outcome, whether it was remuxed, and for a file swapped in its size and
-/// mtime before and after, when both could be read.
+/// A file done: each fix's outcome, whether it was remuxed, for a file swapped in its size and
+/// mtime before and after when both could be read, and for `TracksOnly` the emitted `mkvmerge`
+/// command.
 struct Done {
     outcomes: Vec<(u64, Outcome)>,
     remuxed: bool,
     stamps: Option<((u64, Timestamp), (u64, Timestamp))>,
+    command: Option<String>,
+}
+
+/// What [`Job::act`] did for the file.
+struct Acted {
+    remuxed: bool,
+    command: Option<String>,
 }
 
 /// How far after its time a video frame may be stored: one shown before a keyframe can come after
@@ -1063,21 +1099,25 @@ impl Job<'_> {
             None
         };
         source.check_stamp(self.path, stamp)?;
-        let remuxed = if fixed.is_empty() {
-            false
+        let acted = if fixed.is_empty() {
+            Acted {
+                remuxed: false,
+                command: None,
+            }
         } else {
             self.act(&source, &fixed, stamp, out)?
         };
         // Only a swap (the default mode's remux) changes the file.
-        let stamps = if remuxed {
+        let stamps = if acted.remuxed {
             before.zip(file_stamp(self.path).ok())
         } else {
             None
         };
         Ok(Done {
             outcomes: plan.outcomes,
-            remuxed,
+            remuxed: acted.remuxed,
             stamps,
+            command: acted.command,
         })
     }
 
@@ -1588,21 +1628,24 @@ fn timing_shift(
 }
 
 impl Job<'_> {
-    /// What the mode does with a file that has fixes to make; whether it was remuxed.
+    /// What the mode does with a file that has fixes to make.
     fn act(
         &self,
         o: &Source,
         fixed: &[Fixed],
         stamp: Option<SourceStamp>,
         out: &mut impl Write,
-    ) -> Result<bool, String> {
+    ) -> Result<Acted, String> {
         match self.mode {
             // What apply checks before it writes, for the apply that keeps a backup: --dry-run does
             // not go with --no-backup, and the screen's apply always keeps one.
             Mode::DryRun => {
                 self.preflight(true)?;
                 o.check_stamp(self.path, stamp)?;
-                Ok(false)
+                Ok(Acted {
+                    remuxed: false,
+                    command: None,
+                })
             }
             Mode::TracksOnly(dir) => {
                 fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
@@ -1647,8 +1690,12 @@ impl Job<'_> {
                     .iter()
                     .map(|a| shell_quote(&a.to_string_lossy()))
                     .collect();
-                say(out, &format!("mkvmerge {}", line.join(" ")))?;
-                Ok(false)
+                let cmd = format!("mkvmerge {}", line.join(" "));
+                say(out, &cmd)?;
+                Ok(Acted {
+                    remuxed: false,
+                    command: Some(cmd),
+                })
             }
             Mode::Check { full } => {
                 let remuxed = remux_path(self.path);
@@ -1670,7 +1717,10 @@ impl Job<'_> {
                         quick_or_full(*full)
                     ),
                 )?;
-                Ok(false)
+                Ok(Acted {
+                    remuxed: false,
+                    command: None,
+                })
             }
             Mode::Apply { backup, full } => {
                 let full = *full || !backup;
@@ -1686,7 +1736,10 @@ impl Job<'_> {
                         ))
                     ),
                 )?;
-                Ok(true)
+                Ok(Acted {
+                    remuxed: true,
+                    command: None,
+                })
             }
         }
     }
@@ -3346,5 +3399,90 @@ mod tests {
         assert_eq!(patched[0].timestamp, 1_500);
         assert_eq!(patched[0].duration, Some(1_500));
         assert_eq!(patched[0].payload, b"<i>Hello there</i>");
+    }
+
+    #[test]
+    fn mode_kind_and_check_hint_cover_all_modes() {
+        assert_eq!(
+            Mode::Apply {
+                backup: true,
+                full: false
+            }
+            .kind(),
+            ApplyKind::Apply
+        );
+        assert_eq!(Mode::DryRun.kind(), ApplyKind::DryRun);
+        assert_eq!(
+            Mode::TracksOnly(PathBuf::from("/tmp")).kind(),
+            ApplyKind::TracksOnly
+        );
+        assert_eq!(Mode::Check { full: true }.kind(), ApplyKind::Check);
+        assert_eq!(
+            check_hint("2026-10-17T10-00-00", false),
+            "subcheck apply 2026-10-17T10-00-00 --check"
+        );
+        assert_eq!(
+            check_hint("2026-10-17T10-00-00", true),
+            "subcheck apply 2026-10-17T10-00-00 --check --karaoke"
+        );
+    }
+
+    #[test]
+    fn tracks_only_emits_mkvmerge_command_in_done_event_and_dry_run_emits_none() {
+        use std::cell::RefCell;
+
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        let out_dir = dir.path().join("tracks");
+        let events = RefCell::new(Vec::new());
+        let mut out = Vec::new();
+        run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::TracksOnly(out_dir),
+            false,
+            OsStr::new("nonexistent-mkvmerge"),
+            &mut out,
+            &|e| events.borrow_mut().push(e),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        let Some(Event::Done { text, command, .. }) =
+            events.iter().find(|e| matches!(e, Event::Done { .. }))
+        else {
+            panic!("expected Done event: {events:?}");
+        };
+        let cmd = command
+            .as_deref()
+            .expect("TracksOnly should emit mkvmerge command");
+        assert!(cmd.starts_with("mkvmerge "), "{cmd}");
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("  ").filter(|s| s.starts_with("mkvmerge ")))
+            .expect("text should include mkvmerge command line");
+        assert_eq!(cmd, line);
+
+        let dry_events = RefCell::new(Vec::new());
+        let mut dry_out = Vec::new();
+        run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::DryRun,
+            false,
+            OsStr::new("nonexistent-mkvmerge"),
+            &mut dry_out,
+            &|e| dry_events.borrow_mut().push(e),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let dry_events = dry_events.into_inner();
+        let Some(Event::Done { command, .. }) =
+            dry_events.iter().find(|e| matches!(e, Event::Done { .. }))
+        else {
+            panic!("expected Done event: {dry_events:?}");
+        };
+        assert!(command.is_none(), "{command:?}");
     }
 }

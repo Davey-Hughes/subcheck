@@ -176,7 +176,9 @@ void a_run_opens_and_each_part_of_a_change_crosses(const std::string &folder) {
     check(first.spent.calls == 0 && first.spent.priced == 0 && first.spent.cost_usd == 0.0,
           "the view's LLM calls, none recorded");
     check(first.of_paths, "a folder's view is of paths");
-    check(first.selected == 0u && first.pending == 4 && first.accepted == 0, "four pending");
+    check(first.selected == 0u && first.pending == 4 && first.accepted == 0 &&
+              first.apply_files == 0 && first.apply_already == 0,
+          "four pending");
     // The files list, its first file selected, and that file's log; the selected row's detail.
     check(ui.files.size() == 2 && first.file_selected == 0u, "the run's two files, E01 selected");
     if (ui.files.size() == 2) {
@@ -222,6 +224,8 @@ void a_run_opens_and_each_part_of_a_change_crosses(const std::string &folder) {
     ui.until("moving", [](const Ui &ui) { return ui.summary->selected == 1u; });
     s->send(Action(Action::kAccept{}));
     ui.until("accepting", [](const Ui &ui) { return ui.summary->accepted == 1; });
+    check(ui.summary->apply_files == 1 && ui.summary->apply_already == 0,
+          "one file has an accepted fix, none applied yet");
     check(!ui.rows.empty() && ui.rows[0].mixed && ui.rows[0].state == State::kPending,
           "the row's members differ");
     check(ui.rows.size() > 1 && ui.rows[1].state == State::kAccepted && !ui.rows[1].mixed,
@@ -262,14 +266,16 @@ void a_run_opens_and_each_part_of_a_change_crosses(const std::string &folder) {
     s->send(Action(Action::kApply{true}));
     ui.until("a dry run", [](const Ui &ui) { return ui.job<Job::kApplyDone>() != nullptr; });
     const Job::kApplyDone dry = *ui.job<Job::kApplyDone>();
-    check(dry.dry_run && dry.summary.fixed == 1 && dry.summary.failed == 0,
+    check(dry.kind == ApplyKind::kDryRun && dry.summary.fixed == 1 && dry.summary.failed == 0 &&
+              dry.commands.empty() && !dry.check_hint,
           "the dry run would make the one fix");
     check(ui.detail && ui.detail->mark && as<Mark::kWouldApply>(*ui.detail->mark),
           "the selected row's first finding would be applied");
     const FileApply::kDone *would = ui.files.empty() || !ui.files[0].applying
                                         ? nullptr
                                         : as<FileApply::kDone>(*ui.files[0].applying);
-    check(would && would->dry_run && would->counts.applied == 1 && !would->remuxed,
+    check(would && would->kind == ApplyKind::kDryRun && would->counts.applied == 1 &&
+              !would->remuxed,
           "E01's line says what the dry run would do");
     check(ui.logs && !ui.logs->apply_log.empty(), "and its log, what the dry run wrote");
     // The first row, expanded: one of its two findings would be applied, and that is its member.

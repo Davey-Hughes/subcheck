@@ -82,6 +82,124 @@ QString markKindWord(MarkKind kind) {
     return QStringLiteral("?");
 }
 
+QString applyTitleNoun(ApplyKind kind) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        return QStringLiteral("Apply");
+    case ApplyKind::kDryRun:
+        return QStringLiteral("Preview");
+    case ApplyKind::kTracksOnly:
+        return QStringLiteral("Export");
+    case ApplyKind::kCheck:
+        return QStringLiteral("Check");
+    }
+    return QStringLiteral("Apply");
+}
+
+QString applyLowerNoun(ApplyKind kind) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        return QStringLiteral("apply");
+    case ApplyKind::kDryRun:
+        return QStringLiteral("preview");
+    case ApplyKind::kTracksOnly:
+        return QStringLiteral("export");
+    case ApplyKind::kCheck:
+        return QStringLiteral("check");
+    }
+    return QStringLiteral("apply");
+}
+
+QString applyVerb(ApplyKind kind) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        return QStringLiteral("Applying");
+    case ApplyKind::kDryRun:
+        return QStringLiteral("Previewing");
+    case ApplyKind::kTracksOnly:
+        return QStringLiteral("Exporting");
+    case ApplyKind::kCheck:
+        return QStringLiteral("Checking");
+    }
+    return QStringLiteral("Applying");
+}
+
+QString applySoFarWord(ApplyKind kind, uint64_t fixed) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        return QStringLiteral("%1 applied").arg(fixed);
+    case ApplyKind::kDryRun:
+        return QStringLiteral("%1 would apply").arg(fixed);
+    case ApplyKind::kTracksOnly:
+        return QStringLiteral("%1 exported").arg(fixed);
+    case ApplyKind::kCheck:
+        return QStringLiteral("%1 verified").arg(fixed);
+    }
+    return QStringLiteral("%1 applied").arg(fixed);
+}
+
+QString applyQuitBody(ApplyKind kind) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        return QStringLiteral(
+            "The episode under way is left as it was; finished episodes stay applied.");
+    case ApplyKind::kDryRun:
+    case ApplyKind::kCheck:
+        return QStringLiteral("Nothing has been written to any file.");
+    case ApplyKind::kTracksOnly:
+        return QStringLiteral(
+            "Already exported tracks stay on disk; original files are untouched.");
+    }
+    return QStringLiteral(
+        "The episode under way is left as it was; finished episodes stay applied.");
+}
+
+QString applyDoneHead(ApplyKind kind, const ApplySummary &summary) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        if (summary.fixed == 0 && summary.remuxed == 0) {
+            return QStringLiteral("No fixes written");
+        }
+        return QStringLiteral("Applied %1 in %2")
+            .arg(fixes(summary.fixed), episodes(summary.remuxed));
+    case ApplyKind::kDryRun:
+        return QStringLiteral("Preview: %1 would apply").arg(summary.fixed);
+    case ApplyKind::kTracksOnly:
+        return summary.fixed == 0 ? QStringLiteral("No tracks exported")
+                                  : QStringLiteral("Exported %1").arg(fixes(summary.fixed));
+    case ApplyKind::kCheck:
+        return summary.fixed == 0 ? QStringLiteral("No fixes verified")
+                                  : QStringLiteral("Verified %1").arg(fixes(summary.fixed));
+    }
+    return QStringLiteral("No fixes written");
+}
+
+void appendApplyCancelledProgress(QStringList &parts, ApplyKind kind, const ApplySummary &summary) {
+    switch (kind) {
+    case ApplyKind::kApply:
+        if (summary.fixed > 0 || summary.remuxed > 0) {
+            parts << QStringLiteral("Applied %1 in %2")
+                         .arg(fixes(summary.fixed), episodes(summary.remuxed));
+        }
+        break;
+    case ApplyKind::kDryRun:
+        if (summary.fixed > 0) {
+            parts << QStringLiteral("%1 would apply").arg(summary.fixed);
+        }
+        break;
+    case ApplyKind::kTracksOnly:
+        if (summary.fixed > 0) {
+            parts << QStringLiteral("Exported %1").arg(fixes(summary.fixed));
+        }
+        break;
+    case ApplyKind::kCheck:
+        if (summary.fixed > 0) {
+            parts << QStringLiteral("Verified %1").arg(fixes(summary.fixed));
+        }
+        break;
+    }
+}
+
 void appendApplyOutcomes(QStringList &parts, const ApplySummary &summary) {
     if (summary.already > 0) {
         parts << QStringLiteral("%1 already applied").arg(summary.already);
@@ -112,8 +230,7 @@ QString quitHeading(const Stopping &stopping) {
                 return QStringLiteral("%1. Stop it and quit?").arg(line);
             },
             [](const Stopping::kApply &a) {
-                const QString noun =
-                    a.dry_run ? QStringLiteral("Preview") : QStringLiteral("Apply");
+                const QString noun = applyTitleNoun(a.kind);
                 const QString count =
                     QStringLiteral("%1 of %2").arg(a.done).arg(episodes(a.queued));
                 return std::visit(
@@ -147,12 +264,7 @@ QString quitBody(const Stopping &stopping) {
                 return QStringLiteral(
                     "Any work already saved is kept; unfinished episodes are left as they were.");
             },
-            [](const Stopping::kApply &a) {
-                return a.dry_run
-                           ? QStringLiteral("Nothing has been written to any file.")
-                           : QStringLiteral("The episode under way is left as it was; finished "
-                                            "episodes stay applied.");
-            },
+            [](const Stopping::kApply &a) { return applyQuitBody(a.kind); },
         },
         stopping.get_variant());
 }
@@ -286,6 +398,10 @@ QString jobSummary(const Job &job) {
                     },
                     p.stage.get_variant());
             },
+            [](const Job::kPreparingApply &p) {
+                return p.cancelling ? QStringLiteral("Cancelling…")
+                                    : QStringLiteral("Loading folder…");
+            },
             [](const Job::kScanning &s) {
                 if (s.cancelling) {
                     return s.queued > 1 ? QStringLiteral("Cancelling check… · %1/%2")
@@ -349,16 +465,14 @@ QString jobSummary(const Job &job) {
             },
             [](const Job::kApplying &a) {
                 if (a.cancelling) {
-                    const QString noun =
-                        a.dry_run ? QStringLiteral("preview") : QStringLiteral("apply");
+                    const QString noun = applyLowerNoun(a.kind);
                     return a.queued > 0 ? QStringLiteral("Cancelling %1… · %2/%3")
                                               .arg(noun)
                                               .arg(a.done)
                                               .arg(a.queued)
                                         : QStringLiteral("Cancelling %1…").arg(noun);
                 }
-                const QString verb =
-                    a.dry_run ? QStringLiteral("Previewing") : QStringLiteral("Applying");
+                const QString verb = applyVerb(a.kind);
                 QStringList parts;
                 if (std::holds_alternative<ApplyAt::kStarting>(a.at.get_variant()) &&
                     a.queued == 0) {
@@ -383,43 +497,24 @@ QString jobSummary(const Job &job) {
                                a.at.get_variant());
                 }
                 if (a.so_far.fixed > 0) {
-                    parts << (a.dry_run ? QStringLiteral("%1 would apply").arg(a.so_far.fixed)
-                                        : QStringLiteral("%1 applied").arg(a.so_far.fixed));
+                    parts << applySoFarWord(a.kind, a.so_far.fixed);
                 }
                 appendApplyOutcomes(parts, a.so_far);
                 return parts.join(QStringLiteral(" · "));
             },
             [](const Job::kApplyDone &d) {
-                QStringList parts;
-                if (d.dry_run) {
-                    parts << QStringLiteral("Preview: %1 would apply").arg(d.summary.fixed);
-                } else if (d.summary.fixed == 0 && d.summary.remuxed == 0) {
-                    parts << QStringLiteral("No fixes written");
-                } else {
-                    parts << QStringLiteral("Applied %1 in %2")
-                                 .arg(fixes(d.summary.fixed), episodes(d.summary.remuxed));
-                }
+                QStringList parts{applyDoneHead(d.kind, d.summary)};
                 appendApplyOutcomes(parts, d.summary);
                 return parts.join(QStringLiteral(" · "));
             },
             [](const Job::kApplyCancelled &c) {
-                QStringList parts{c.dry_run ? QStringLiteral("Preview cancelled")
-                                            : QStringLiteral("Apply cancelled")};
-                if (c.dry_run) {
-                    if (c.summary.fixed > 0) {
-                        parts << QStringLiteral("%1 would apply").arg(c.summary.fixed);
-                    }
-                } else if (c.summary.fixed > 0 || c.summary.remuxed > 0) {
-                    parts << QStringLiteral("Applied %1 in %2")
-                                 .arg(fixes(c.summary.fixed), episodes(c.summary.remuxed));
-                }
+                QStringList parts{QStringLiteral("%1 cancelled").arg(applyTitleNoun(c.kind))};
+                appendApplyCancelledProgress(parts, c.kind, c.summary);
                 appendApplyOutcomes(parts, c.summary);
                 return parts.join(QStringLiteral(" · "));
             },
             [](const Job::kApplyFailed &f) {
-                return QStringLiteral("%1 failed: %2")
-                    .arg(f.dry_run ? QStringLiteral("Preview") : QStringLiteral("Apply"),
-                         text(f.error));
+                return QStringLiteral("%1 failed: %2").arg(applyTitleNoun(f.kind), text(f.error));
             },
         },
         job.get_variant());

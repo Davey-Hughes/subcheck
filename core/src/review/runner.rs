@@ -19,8 +19,8 @@ use super::jobs;
 use super::model;
 use super::progress;
 use super::update::{
-    FRESH_LINE_BREAK, Input, Job, LineBreakReadError, ScanPrepared, ScanRequest, Switch, Task,
-    WriteFor,
+    ApplyPrepared, ApplyTarget, FRESH_LINE_BREAK, Input, Job, LineBreakReadError, ScanPrepared,
+    ScanRequest, Switch, Task, WriteFor,
 };
 use crate::apply;
 use crate::llm::Via;
@@ -218,11 +218,14 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             Task::Recheck { run, paths } => {
                 start_recheck(store, tx, settings.as_deref(), active_cancel, &run, paths)
             }
-            Task::StartApply {
-                run,
-                dry_run,
+            Task::StartApply { run, mode, karaoke } => {
+                start_apply(store, state, tx, active_cancel, run, mode, karaoke)
+            }
+            Task::StartApplyTarget {
+                target,
+                mode,
                 karaoke,
-            } => start_apply(store, state, tx, active_cancel, run, dry_run, karaoke),
+            } => return start_apply_target(store, state, tx, active_cancel, target, mode, karaoke),
             Task::StartScan(req) => {
                 return start_scan(store, tx, settings.as_deref(), active_cancel, req);
             }
@@ -352,14 +355,14 @@ fn start_recheck<T: From<Input> + Send + 'static>(
     }
 }
 
-/// Start `apply` (or a dry run) on a thread of its own, storing its cancel flag on `active_cancel`.
+/// Start `apply` in `mode` on a thread of its own, storing its cancel flag on `active_cancel`.
 fn start_apply<T: From<Input> + Send + 'static>(
     store: &Store,
     state: &Path,
     tx: &Sender<T>,
     active_cancel: &mut Option<Arc<AtomicBool>>,
     run: Run,
-    dry_run: bool,
+    mode: apply::Mode,
     karaoke: bool,
 ) -> Input {
     *active_cancel = None;
@@ -370,7 +373,7 @@ fn start_apply<T: From<Input> + Send + 'static>(
         .and_then(|applying| {
             jobs::apply_until(
                 run,
-                dry_run,
+                mode,
                 karaoke,
                 applying,
                 state.to_path_buf(),
@@ -383,6 +386,42 @@ fn start_apply<T: From<Input> + Send + 'static>(
         *active_cancel = Some(cancel);
     }
     Input::ApplyStarted(started)
+}
+
+/// Start background target loading and apply execution on a dedicated store connection.
+fn start_apply_target<T: From<Input> + Send + 'static>(
+    store: &Store,
+    state: &Path,
+    tx: &Sender<T>,
+    active_cancel: &mut Option<Arc<AtomicBool>>,
+    target: ApplyTarget,
+    mode: apply::Mode,
+    karaoke: bool,
+) -> Option<Input> {
+    *active_cancel = None;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = store
+        .reopen()
+        .map_err(|e| e.to_string())
+        .and_then(|applying| {
+            jobs::start_apply_target_until(
+                target,
+                mode,
+                karaoke,
+                applying,
+                state.to_path_buf(),
+                tx.clone(),
+                Arc::clone(&cancel),
+            )
+            .map_err(|e| e.to_string())
+        });
+    match started {
+        Ok(()) => {
+            *active_cancel = Some(cancel);
+            None
+        }
+        Err(error) => Some(Input::ApplyPrepared(ApplyPrepared::Failed(error))),
+    }
 }
 
 /// Start a fresh background scan on a dedicated store connection and record its cancel flag.
@@ -1002,7 +1041,7 @@ mod tests {
         let mut runner = Runner::new(store, dir.path().join("state"), tx);
         let task = Task::StartApply {
             run: Run::default(),
-            dry_run: true,
+            mode: apply::Mode::DryRun,
             karaoke: false,
         };
         assert_eq!(runner.run(task), Some(Input::ApplyStarted(Ok(()))));
@@ -1086,7 +1125,7 @@ mod tests {
         let mut runner3 = Runner::new(apply_store, apply_dir.path().join("state"), tx3);
         let started = runner3.run(Task::StartApply {
             run,
-            dry_run: true,
+            mode: apply::Mode::DryRun,
             karaoke: false,
         });
         assert_eq!(started, Some(Input::ApplyStarted(Ok(()))));
@@ -1186,13 +1225,71 @@ mod tests {
         std::fs::remove_dir_all(&db_dir).unwrap();
         let input = runner.run(Task::StartApply {
             run: Run::default(),
-            dry_run: true,
+            mode: apply::Mode::DryRun,
             karaoke: false,
         });
         assert!(matches!(input, Some(Input::ApplyStarted(Err(_)))));
         assert!(runner.active_cancel.is_none());
         assert_eq!(runner.run(Task::CancelJob), None);
         assert!(!stale_apply.load(Ordering::Acquire));
+
+        let stale_target = Arc::new(AtomicBool::new(false));
+        runner.active_cancel = Some(Arc::clone(&stale_target));
+        let input = runner.run(Task::StartApplyTarget {
+            target: ApplyTarget::Folder("/m/Show".into()),
+            mode: apply::Mode::DryRun,
+            karaoke: false,
+        });
+        assert!(matches!(
+            input,
+            Some(Input::ApplyPrepared(ApplyPrepared::Failed(_)))
+        ));
+        assert!(runner.active_cancel.is_none());
+        assert_eq!(runner.run(Task::CancelJob), None);
+        assert!(!stale_target.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn runner_start_apply_target_loads_folder_and_supports_cancel_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Show");
+        std::fs::create_dir_all(&show).unwrap();
+        let _ = accepted_apply_run(&show, 4);
+        let store = Store::open_at(&show.join("subcheck.db")).unwrap();
+        let (tx, rx) = mpsc::channel::<Input>();
+        let mut runner = Runner::new(store, dir.path().join("state"), tx);
+
+        let result = runner.run(Task::StartApplyTarget {
+            target: ApplyTarget::Folder(show.to_string_lossy().into_owned()),
+            mode: apply::Mode::DryRun,
+            karaoke: false,
+        });
+        assert_eq!(result, None);
+        assert_eq!(runner.run(Task::CancelJob), None);
+        assert!(
+            runner
+                .active_cancel
+                .as_ref()
+                .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::Acquire))
+        );
+
+        let prepared = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(matches!(
+            prepared,
+            Input::ApplyPrepared(ApplyPrepared::Run { .. } | ApplyPrepared::Cancelled)
+        ));
+        if matches!(prepared, Input::ApplyPrepared(ApplyPrepared::Run { .. })) {
+            let ended = loop {
+                if let Input::ApplyEnded(ended) = rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                {
+                    break ended;
+                }
+            };
+            assert!(
+                matches!(ended, JobEnd::Cancelled(_) | JobEnd::Done(_)),
+                "{ended:?}"
+            );
+        }
     }
 
     fn accepted_apply_run(dir: &Path, episodes: usize) -> Run {

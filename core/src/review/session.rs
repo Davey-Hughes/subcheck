@@ -106,6 +106,10 @@ pub struct Summary {
     pub pending: usize,
     pub accepted: usize,
     pub rejected: usize,
+    /// Distinct files holding accepted fixes (`Review::apply_counts`).
+    pub apply_files: usize,
+    /// Accepted fixes already recorded as applied in their files (`Review::apply_counts`).
+    pub apply_already: usize,
     /// Whether a job runs ([`crate::review::progress::Progress::busy`]).
     pub busy: bool,
     /// `Play` waits for its file's check ([`Review::stamping`]), which on a slow share takes long,
@@ -375,6 +379,7 @@ fn summary(
     saving: bool,
 ) -> Summary {
     let (pending, accepted, rejected) = m.counts();
+    let (_, apply_files, apply_already) = m.apply_counts();
     Summary {
         has_review: m.has_review,
         title: m.run.shown_name(),
@@ -383,6 +388,8 @@ fn summary(
         pending,
         accepted,
         rejected,
+        apply_files,
+        apply_already,
         busy: m.progress.busy(),
         stamping: m.stamping.is_some(),
         open_follows,
@@ -967,7 +974,12 @@ fn may_run(effect: &Effect, shared: &Mutex<Shared>) -> bool {
     }
     if matches!(
         effect,
-        Effect::Task(Task::StartApply { .. } | Task::Recheck { .. } | Task::StartScan(_))
+        Effect::Task(
+            Task::StartApply { .. }
+                | Task::StartApplyTarget { .. }
+                | Task::Recheck { .. }
+                | Task::StartScan(_)
+        )
     ) {
         shared.job = true;
     }
@@ -975,14 +987,18 @@ fn may_run(effect: &Effect, shared: &Mutex<Shared>) -> bool {
 }
 
 /// Whether the show folders are read again after `input`: a decision written, whose finding a
-/// folder's count holds; a prepared scan opening or cleaning up; a check or an apply ended, or
-/// another view taken, after which what another process recorded since shows too.
+/// folder's count holds; a prepared scan opening or cleaning up; a prepared apply target switching
+/// views; a check or an apply ended, or another view taken, after which what another process
+/// recorded since shows too.
 fn moves_folders(input: &Input) -> bool {
     matches!(
         input,
         Input::Written { result: Ok(_), .. }
             | Input::ScanPrepared(_)
             | Input::ScanEnded(_)
+            | Input::ApplyPrepared(
+                update::ApplyPrepared::Run { .. } | update::ApplyPrepared::NoAcceptedFixes(_)
+            )
             | Input::ApplyEnded(_)
             | Input::Switched { result: Ok(_), .. }
     )
@@ -1136,6 +1152,8 @@ mod tests {
                 pending: 4,
                 accepted: 0,
                 rejected: 0,
+                apply_files: 0,
+                apply_already: 0,
                 busy: false,
                 filter: Filter::All,
                 pane: Pane::Findings,
@@ -1932,7 +1950,7 @@ mod tests {
         assert_eq!(
             summary.job,
             Some(Job::Applying {
-                dry_run: true,
+                kind: apply::ApplyKind::DryRun,
                 done: 0,
                 queued: 0,
                 at: ApplyAt::Starting,
@@ -1948,8 +1966,10 @@ mod tests {
         assert_eq!(
             changed(&mut sent, &m).1.job,
             Some(Job::Applied {
-                dry_run: true,
+                kind: apply::ApplyKind::DryRun,
                 ended: JobEnd::Failed("no threads".into()),
+                commands: Vec::new(),
+                check_hint: None,
             })
         );
     }
@@ -3365,7 +3385,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), |review| {
             let p = &mut review.progress;
-            p.start_apply(true, String::new());
+            p.start_apply(apply::ApplyKind::DryRun, String::new(), None);
             p.apply_ended(JobEnd::Failed("stopped".into()));
             p.adding = true;
             p.scan = Scan::Ended(JobEnd::Done(scan::Summary {
@@ -4200,9 +4220,11 @@ mod tests {
         go(&mut review, &mut sent, failed, &mut held);
         assert_eq!(turning(&held), 0, "{held:?}");
         // A dry run of E02's fix: its file's stage and log, and its findings' marks.
-        review
-            .progress
-            .start_apply(true, format!("subcheck apply {run} --dry-run"));
+        review.progress.start_apply(
+            apply::ApplyKind::DryRun,
+            format!("subcheck apply {run} --dry-run"),
+            None,
+        );
         let dry = [
             apply::Event::Queued(vec![tests_support::path(2)]),
             apply::Event::Stage(tests_support::path(2), apply::Stage::Plan),
@@ -4213,6 +4235,7 @@ mod tests {
                 marked: vec![],
                 restamped: None,
                 text: "E02: would apply 1".into(),
+                command: None,
             },
         ];
         for event in dry {
@@ -4226,7 +4249,7 @@ mod tests {
         assert_eq!(
             held.files[1].applying,
             Some(ApplyStage::Done {
-                dry_run: true,
+                kind: apply::ApplyKind::DryRun,
                 remuxed: false,
                 counts: Counts {
                     applied: 1,
@@ -4925,6 +4948,19 @@ mod tests {
     }
 
     #[test]
+    fn summary_exposes_apply_files_and_apply_already_from_apply_counts() {
+        let mut m = sample();
+        decide_as(&mut m, &[1, 3], State::Accepted, None);
+        m.run.applied.insert(3);
+        assert_eq!(m.apply_counts(), (2, 2, 1));
+        let (_, summary) = changed(&mut Sent::default(), &m);
+        assert_eq!(
+            (summary.accepted, summary.apply_files, summary.apply_already),
+            (2, 2, 1)
+        );
+    }
+
+    #[test]
     fn opening_with_no_selector_skips_legacy_zero_check_scan_row() {
         // DB with scan1 (has 1 checked file + finding) and newer scan2 (begin_scan only, 0 checks).
         let dir = tempfile::tempdir().unwrap();
@@ -5586,5 +5622,113 @@ mod tests {
         assert_cancel_during_sizing_cleans_up(200, "{\"done\":true}");
         assert_cancel_during_sizing_cleans_up(500, "{\"error\":\"oom\"}");
         assert_cancel_during_ready_error_is_cancelled();
+    }
+
+    #[test]
+    fn session_empty_store_run_apply_folder_populates_view_and_emits_tracks_only_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("subcheck.db");
+        let store = Store::open_at(&db).unwrap();
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start(move || opened(store, state, &[], false)));
+
+        let (_, initial) = next_change(&s);
+        assert!(!initial.has_review);
+        assert_eq!((initial.apply_files, initial.apply_already), (0, 0));
+
+        // Populate a scanned show + 1 accepted fix into that same DB via a separate Store connection.
+        let (show, _) = copy_fixture_to(dir.path(), "Show", "E01.mkv");
+        let config = write_fake_llm_config(dir.path());
+        let mut separate = Store::open_at(&db).unwrap();
+        pre_scan_show(&show, &config, &mut separate);
+        let folder_run = separate.folder_view(&show).unwrap();
+        assert_eq!(folder_run.findings.len(), 2);
+        separate
+            .decide(&[Decision {
+                finding: folder_run.findings[0].id,
+                state: State::Accepted,
+                edited: None,
+                layout: None,
+                at: Timestamp::UNIX_EPOCH,
+                retime_skipped: Vec::new(),
+            }])
+            .unwrap();
+
+        let show_dir = show.to_string_lossy().into_owned();
+        let out_dir = dir.path().join("exported");
+        s.send(Action::RunApply(update::ApplyRequest {
+            target: update::ApplyTarget::Folder(show_dir.clone()),
+            mode: apply::Mode::TracksOnly(out_dir.clone()),
+            karaoke: false,
+        }));
+
+        let mut saw_preparing = false;
+        let mut saw_populated = false;
+        let mut final_folders = None;
+        let final_summary = loop {
+            let Some(event) = next(&s) else {
+                panic!("stream ended unexpectedly before apply finished");
+            };
+            if let Event::Changed {
+                rows,
+                summary,
+                files,
+                folders,
+                ..
+            } = event
+            {
+                if matches!(summary.job, Some(Job::PreparingApply { .. })) {
+                    saw_preparing = true;
+                }
+                if summary.has_review {
+                    assert!(summary.of_paths);
+                    assert_eq!(summary.accepted, 1);
+                    assert_eq!(summary.pending, 1);
+                    assert_eq!((summary.apply_files, summary.apply_already), (1, 0));
+                    if rows.is_some_and(|sp| !sp.inserted.is_empty())
+                        && files.is_some_and(|sp| !sp.inserted.is_empty())
+                    {
+                        saw_populated = true;
+                    }
+                }
+                if folders.is_some() {
+                    final_folders = folders;
+                }
+                if matches!(summary.job, Some(Job::Applied { .. })) {
+                    assert!(!summary.busy);
+                    break summary;
+                }
+            }
+        };
+        assert!(saw_preparing);
+        assert!(saw_populated);
+        assert!(final_summary.has_review);
+        assert_eq!(
+            (final_summary.apply_files, final_summary.apply_already),
+            (1, 0)
+        );
+        let folders = final_folders.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, show_dir);
+        assert!(folders[0].open);
+
+        let Some(Job::Applied {
+            kind: apply::ApplyKind::TracksOnly,
+            ended: JobEnd::Done(applied),
+            commands,
+            check_hint,
+        }) = final_summary.job
+        else {
+            panic!("expected Job::Applied(TracksOnly): {:?}", final_summary.job);
+        };
+        assert_eq!(applied.fixed, 1);
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].starts_with("mkvmerge "), "{commands:?}");
+        assert_eq!(check_hint, Some(apply::check_hint(&folder_run.name, false)));
+        assert!(out_dir.exists());
+
+        s.send(Action::Quit);
+        let events = to_the_end(&s);
+        assert_eq!(end_of(&events).0, None);
     }
 }

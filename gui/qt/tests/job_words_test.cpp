@@ -100,48 +100,57 @@ private slots:
             {ApplyStage::kCheck, "check"},
             {ApplyStage::kSwap, "swap"},
         };
-        for (const bool dryRun : {false, true}) {
-            const QString noun = dryRun ? QStringLiteral("Preview") : QStringLiteral("Apply");
-            const QString expectedBody =
-                dryRun ? QStringLiteral("Nothing has been written to any file.")
-                       : QStringLiteral(
-                             "The episode under way is left as it was; finished episodes stay "
-                             "applied.");
+        const struct KindCase {
+            ApplyKind kind;
+            QString noun;
+            QString body;
+        } kinds[] = {
+            {ApplyKind::kApply, QStringLiteral("Apply"),
+             QStringLiteral("The episode under way is left as it was; finished episodes stay "
+                            "applied.")},
+            {ApplyKind::kDryRun, QStringLiteral("Preview"),
+             QStringLiteral("Nothing has been written to any file.")},
+            {ApplyKind::kTracksOnly, QStringLiteral("Export"),
+             QStringLiteral("Already exported tracks stay on disk; original files are untouched.")},
+            {ApplyKind::kCheck, QStringLiteral("Check"),
+             QStringLiteral("Nothing has been written to any file.")},
+        };
+        for (const KindCase &k : kinds) {
             for (const StageCase &s : stages) {
                 const QuestionWords q = questionWords(Question(Question::kQuit{Stopping(
-                    Stopping::kApply{dryRun, 1, 4, ApplyAt(ApplyAt::kOn{"E03", s.stage})})}));
+                    Stopping::kApply{k.kind, 1, 4, ApplyAt(ApplyAt::kOn{"E03", s.stage})})}));
                 QCOMPARE(q.kind, "quit");
                 QCOMPARE(q.title, "Stop and Quit");
                 QCOMPARE(q.heading,
                          QStringLiteral("%1 is on E03 (%2), 1 of 4 episodes. Stop it and quit?")
-                             .arg(noun, s.word));
-                QCOMPARE(q.body, expectedBody);
+                             .arg(k.noun, s.word));
+                QCOMPARE(q.body, k.body);
                 QCOMPARE(q.acceptLabel, "Stop and Quit");
                 QCOMPARE(q.cancelLabel, "Keep Working");
                 QCOMPARE(q.canPreview, false);
             }
 
             const QuestionWords before = questionWords(Question(Question::kQuit{
-                Stopping(Stopping::kApply{dryRun, 1, 1, ApplyAt(ApplyAt::kBefore{"E04"})})}));
+                Stopping(Stopping::kApply{k.kind, 1, 1, ApplyAt(ApplyAt::kBefore{"E04"})})}));
             QCOMPARE(
                 before.heading,
-                QStringLiteral("%1 is before E04, 1 of 1 episode. Stop it and quit?").arg(noun));
+                QStringLiteral("%1 is before E04, 1 of 1 episode. Stop it and quit?").arg(k.noun));
 
             const QuestionWords finishing = questionWords(Question(Question::kQuit{
-                Stopping(Stopping::kApply{dryRun, 4, 4, ApplyAt(ApplyAt::kFinishing{})})}));
+                Stopping(Stopping::kApply{k.kind, 4, 4, ApplyAt(ApplyAt::kFinishing{})})}));
             QCOMPARE(
                 finishing.heading,
-                QStringLiteral("%1 is finishing, 4 of 4 episodes. Stop it and quit?").arg(noun));
+                QStringLiteral("%1 is finishing, 4 of 4 episodes. Stop it and quit?").arg(k.noun));
 
             const QuestionWords starting = questionWords(Question(Question::kQuit{
-                Stopping(Stopping::kApply{dryRun, 0, 0, ApplyAt(ApplyAt::kStarting{})})}));
+                Stopping(Stopping::kApply{k.kind, 0, 0, ApplyAt(ApplyAt::kStarting{})})}));
             QCOMPARE(starting.heading,
-                     QStringLiteral("%1 is starting. Stop it and quit?").arg(noun));
+                     QStringLiteral("%1 is starting. Stop it and quit?").arg(k.noun));
         }
 
         // `%1`/`%4` in file label stays literal.
-        const QuestionWords pct = questionWords(Question(Question::kQuit{Stopping(
-            Stopping::kApply{false, 1, 4, ApplyAt(ApplyAt::kOn{"E%4", ApplyStage::kRemux})})}));
+        const QuestionWords pct = questionWords(Question(Question::kQuit{Stopping(Stopping::kApply{
+            ApplyKind::kApply, 1, 4, ApplyAt(ApplyAt::kOn{"E%4", ApplyStage::kRemux})})}));
         QCOMPARE(pct.heading, "Apply is on E%4 (remux), 1 of 4 episodes. Stop it and quit?");
     }
 
@@ -250,59 +259,123 @@ private slots:
                  "Check failed: no API key %1");
     }
 
+    void preparingApplySummaries() {
+        for (const ApplyKind kind :
+             {ApplyKind::kApply, ApplyKind::kDryRun, ApplyKind::kTracksOnly, ApplyKind::kCheck}) {
+            QCOMPARE(jobSummary(Job(Job::kPreparingApply{kind, false})), "Loading folder…");
+            QCOMPARE(jobSummary(Job(Job::kPreparingApply{kind, true})), "Cancelling…");
+        }
+    }
+
     void applyingAndApplyDoneAndFailedSummaries() {
-        QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 0, ApplyAt(ApplyAt::kStarting{}),
-                                               emptyApplySummary(), false})),
-                 "Applying…");
-        QCOMPARE(jobSummary(Job(Job::kApplying{true, 0, 0, ApplyAt(ApplyAt::kStarting{}),
-                                               emptyApplySummary(), false})),
-                 "Previewing…");
-        QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 2, ApplyAt(ApplyAt::kStarting{}),
-                                               emptyApplySummary(), false})),
-                 "Applying 0/2 · starting");
-        QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 2,
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kApply, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                          emptyApplySummary(), false})),
+            "Applying…");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kDryRun, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                          emptyApplySummary(), false})),
+            "Previewing…");
+        QCOMPARE(jobSummary(
+                     Job(Job::kApplying{ApplyKind::kTracksOnly, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                        emptyApplySummary(), false})),
+                 "Exporting…");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kCheck, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                          emptyApplySummary(), false})),
+            "Checking…");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kApply, 0, 2, ApplyAt(ApplyAt::kStarting{}),
+                                          emptyApplySummary(), false})),
+            "Applying 0/2 · starting");
+        QCOMPARE(jobSummary(Job(Job::kApplying{ApplyKind::kApply, 1, 2,
                                                ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kRemux}),
                                                emptyApplySummary(), false})),
                  "Applying 1/2 · E01 (remux)");
-        QCOMPARE(jobSummary(
-                     Job(Job::kApplying{true, 1, 2, ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kPlan}),
-                                        emptyApplySummary(), false})),
+        QCOMPARE(jobSummary(Job(Job::kApplying{ApplyKind::kDryRun, 1, 2,
+                                               ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kPlan}),
+                                               emptyApplySummary(), false})),
                  "Previewing 1/2 · E01 (plan)");
-        QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 3,
+        QCOMPARE(jobSummary(Job(Job::kApplying{ApplyKind::kTracksOnly, 1, 2,
+                                               ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kPlan}),
+                                               ApplySummary{2, 0, 0, 0, 0, 0}, false})),
+                 "Exporting 1/2 · E01 (plan) · 2 exported");
+        QCOMPARE(jobSummary(Job(Job::kApplying{ApplyKind::kCheck, 1, 2,
+                                               ApplyAt(ApplyAt::kOn{"E01", ApplyStage::kCheck}),
+                                               ApplySummary{3, 1, 0, 0, 0, 0}, false})),
+                 "Checking 1/2 · E01 (check) · 3 verified · 1 already applied");
+        QCOMPARE(jobSummary(Job(Job::kApplying{ApplyKind::kApply, 1, 3,
                                                ApplyAt(ApplyAt::kOn{"E02", ApplyStage::kCheck}),
                                                ApplySummary{2, 1, 0, 0, 1, 0}, false})),
                  "Applying 1/3 · E02 (check) · 2 applied · 1 already applied");
-        QCOMPARE(jobSummary(Job(Job::kApplying{true, 1, 3, ApplyAt(ApplyAt::kBefore{"E03"}),
-                                               ApplySummary{2, 0, 1, 0, 0, 0}, false})),
+        QCOMPARE(jobSummary(
+                     Job(Job::kApplying{ApplyKind::kDryRun, 1, 3, ApplyAt(ApplyAt::kBefore{"E03"}),
+                                        ApplySummary{2, 0, 1, 0, 0, 0}, false})),
                  "Previewing 1/3 · before E03 · 2 would apply · 1 by hand");
-        QCOMPARE(jobSummary(Job(Job::kApplying{false, 2, 2, ApplyAt(ApplyAt::kFinishing{}),
-                                               ApplySummary{1, 0, 0, 1, 1, 1}, false})),
-                 "Applying 2/2 · finishing · 1 applied · 1 not found · 1 failed");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kApply, 2, 2, ApplyAt(ApplyAt::kFinishing{}),
+                                          ApplySummary{1, 0, 0, 1, 1, 1}, false})),
+            "Applying 2/2 · finishing · 1 applied · 1 not found · 1 failed");
 
         // ApplyDone (real)
-        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{3, 0, 0, 0, 2, 0}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kApply, ApplySummary{3, 0, 0, 0, 2, 0}, {}, std::nullopt})),
                  "Applied 3 fixes in 2 episodes");
-        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{1, 2, 3, 4, 1, 5}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kApply, ApplySummary{1, 2, 3, 4, 1, 5}, {}, std::nullopt})),
                  "Applied 1 fix in 1 episode · 2 already applied · 3 by hand · 4 not found · "
                  "5 failed");
-        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{0, 0, 2, 0, 0, 0}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kApply, ApplySummary{0, 0, 2, 0, 0, 0}, {}, std::nullopt})),
                  "No fixes written · 2 by hand");
-        QCOMPARE(jobSummary(Job(Job::kApplyDone{false, ApplySummary{0, 2, 0, 0, 0, 0}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kApply, ApplySummary{0, 2, 0, 0, 0, 0}, {}, std::nullopt})),
                  "No fixes written · 2 already applied");
 
         // ApplyDone (dry run)
-        QCOMPARE(jobSummary(Job(Job::kApplyDone{true, ApplySummary{3, 0, 0, 0, 0, 0}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kDryRun, ApplySummary{3, 0, 0, 0, 0, 0}, {}, std::nullopt})),
                  "Preview: 3 would apply");
-        QCOMPARE(jobSummary(Job(Job::kApplyDone{true, ApplySummary{2, 1, 3, 1, 0, 2}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kDryRun, ApplySummary{2, 1, 3, 1, 0, 2}, {}, std::nullopt})),
                  "Preview: 2 would apply · 1 already applied · 3 by hand · 1 not found · 2 failed");
-        QCOMPARE(jobSummary(Job(Job::kApplyDone{true, ApplySummary{0, 2, 0, 0, 0, 0}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kDryRun, ApplySummary{0, 2, 0, 0, 0, 0}, {}, std::nullopt})),
                  "Preview: 0 would apply · 2 already applied");
 
+        // ApplyDone (tracks only)
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{ApplyKind::kTracksOnly,
+                                                ApplySummary{3, 1, 0, 0, 0, 0},
+                                                {"mkvmerge -o out.mkv in.mkv"},
+                                                "subcheck apply r --check"})),
+                 "Exported 3 fixes · 1 already applied");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kTracksOnly, ApplySummary{1, 0, 0, 0, 0, 0}, {}, std::nullopt})),
+                 "Exported 1 fix");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kTracksOnly, ApplySummary{0, 2, 1, 0, 0, 0}, {}, std::nullopt})),
+                 "No tracks exported · 2 already applied · 1 by hand");
+
+        // ApplyDone (check)
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kCheck, ApplySummary{3, 0, 0, 0, 0, 1}, {}, std::nullopt})),
+                 "Verified 3 fixes · 1 failed");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kCheck, ApplySummary{1, 0, 0, 0, 0, 0}, {}, std::nullopt})),
+                 "Verified 1 fix");
+        QCOMPARE(jobSummary(Job(Job::kApplyDone{
+                     ApplyKind::kCheck, ApplySummary{0, 1, 0, 0, 0, 0}, {}, std::nullopt})),
+                 "No fixes verified · 1 already applied");
+
         // ApplyFailed
-        QCOMPARE(jobSummary(Job(Job::kApplyFailed{false, "mkvmerge failed %1"})),
+        QCOMPARE(jobSummary(Job(Job::kApplyFailed{ApplyKind::kApply, "mkvmerge failed %1"})),
                  "Apply failed: mkvmerge failed %1");
-        QCOMPARE(jobSummary(Job(Job::kApplyFailed{true, "disk full %2"})),
+        QCOMPARE(jobSummary(Job(Job::kApplyFailed{ApplyKind::kDryRun, "disk full %2"})),
                  "Preview failed: disk full %2");
+        QCOMPARE(jobSummary(Job(Job::kApplyFailed{ApplyKind::kTracksOnly, "bad dir %1"})),
+                 "Export failed: bad dir %1");
+        QCOMPARE(jobSummary(Job(Job::kApplyFailed{ApplyKind::kCheck, "missing remux %1"})),
+                 "Check failed: missing remux %1");
     }
 
     void entryMarksTextFormatsEmptyUniformPartialAndMixed() {
@@ -351,15 +424,38 @@ private slots:
                      true,
                  })),
                  "Cancelling check… · 1/3");
-        QCOMPARE(jobSummary(Job(Job::kApplying{false, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kApply, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                          emptyApplySummary(), true})),
+            "Cancelling apply…");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kApply, 1, 3, ApplyAt(ApplyAt::kBefore{"E02"}),
+                                          emptyApplySummary(), true})),
+            "Cancelling apply… · 1/3");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kDryRun, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                          emptyApplySummary(), true})),
+            "Cancelling preview…");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kDryRun, 1, 2, ApplyAt(ApplyAt::kFinishing{}),
+                                          emptyApplySummary(), true})),
+            "Cancelling preview… · 1/2");
+        QCOMPARE(jobSummary(
+                     Job(Job::kApplying{ApplyKind::kTracksOnly, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                        emptyApplySummary(), true})),
+                 "Cancelling export…");
+        QCOMPARE(jobSummary(Job(Job::kApplying{ApplyKind::kTracksOnly, 1, 3,
+                                               ApplyAt(ApplyAt::kBefore{"E02"}),
                                                emptyApplySummary(), true})),
-                 "Cancelling apply…");
-        QCOMPARE(jobSummary(Job(Job::kApplying{false, 1, 3, ApplyAt(ApplyAt::kBefore{"E02"}),
-                                               emptyApplySummary(), true})),
-                 "Cancelling apply… · 1/3");
-        QCOMPARE(jobSummary(Job(Job::kApplying{true, 1, 2, ApplyAt(ApplyAt::kFinishing{}),
-                                               emptyApplySummary(), true})),
-                 "Cancelling preview… · 1/2");
+                 "Cancelling export… · 1/3");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kCheck, 0, 0, ApplyAt(ApplyAt::kStarting{}),
+                                          emptyApplySummary(), true})),
+            "Cancelling check…");
+        QCOMPARE(
+            jobSummary(Job(Job::kApplying{ApplyKind::kCheck, 1, 2, ApplyAt(ApplyAt::kFinishing{}),
+                                          emptyApplySummary(), true})),
+            "Cancelling check… · 1/2");
     }
 
     void cancelledJobSummaryWords() {
@@ -374,14 +470,30 @@ private slots:
                  "Check cancelled · Checked 2 episodes · 3 findings");
         QCOMPARE(jobSummary(Job(Job::kScanCancelled{true, scanSummary(1, 1, 0)})),
                  "Check cancelled · Checked 1 episode · 0 findings · 1 failed");
-        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{false, emptyApplySummary()})),
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kApply, emptyApplySummary(), {}, std::nullopt})),
                  "Apply cancelled");
-        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{false, ApplySummary{2, 0, 1, 0, 1, 0}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kApply, ApplySummary{2, 0, 1, 0, 1, 0}, {}, std::nullopt})),
                  "Apply cancelled · Applied 2 fixes in 1 episode · 1 by hand");
-        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{true, emptyApplySummary()})),
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kDryRun, emptyApplySummary(), {}, std::nullopt})),
                  "Preview cancelled");
-        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{true, ApplySummary{3, 1, 0, 0, 0, 0}})),
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kDryRun, ApplySummary{3, 1, 0, 0, 0, 0}, {}, std::nullopt})),
                  "Preview cancelled · 3 would apply · 1 already applied");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kTracksOnly, emptyApplySummary(), {}, std::nullopt})),
+                 "Export cancelled");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kTracksOnly, ApplySummary{2, 0, 1, 0, 0, 0}, {}, std::nullopt})),
+                 "Export cancelled · Exported 2 fixes · 1 by hand");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kCheck, emptyApplySummary(), {}, std::nullopt})),
+                 "Check cancelled");
+        QCOMPARE(jobSummary(Job(Job::kApplyCancelled{
+                     ApplyKind::kCheck, ApplySummary{3, 0, 0, 1, 0, 0}, {}, std::nullopt})),
+                 "Check cancelled · Verified 3 fixes · 1 not found");
     }
 
     void spentLinesFormatting() {
