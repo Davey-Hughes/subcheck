@@ -693,6 +693,19 @@ impl Review {
         m
     }
 
+    /// The opened paths when a review paths/folder view is active, otherwise empty.
+    pub fn view_paths(&self) -> Vec<String> {
+        if self.has_review && self.run.of_paths {
+            self.run
+                .paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Take file `path` as the store shows it now (`view`, from `Store::file_view`): its record,
     /// findings, decisions and applied marks replace those the run had, and the rows are made
     /// again. What pointed at a finding that went (the selection, the edit's findings, an expanded

@@ -264,6 +264,15 @@ bool EpisodesModel::hasNoFindingsAt(int row) const {
     return row >= 0 && row < rowCount() && hasNoFindings(files[static_cast<size_t>(row)]);
 }
 
+std::vector<std::string> EpisodesModel::allPaths() const {
+    std::vector<std::string> paths;
+    paths.reserve(files.size());
+    for (const FileView &file : files) {
+        paths.push_back(file.path);
+    }
+    return paths;
+}
+
 int EpisodesModel::rowOf(const std::string &file) const {
     if (file.empty()) {
         return -1;

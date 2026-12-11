@@ -2670,8 +2670,8 @@ private slots:
 
         // The line-break item has its own seeded case.
         const std::vector<std::pair<const char *, int>> counts = {
-            {"&File", 12}, {"&Edit", 4},     {"&View", 8},  {"&Show", 4},
-            {"&Rows", 3},  {"F&inding", 11}, {"Vi&deo", 9}, {"&Help", 2}};
+            {"&File", 12},    {"&Edit", 4},  {"&View", 8},  {"&Show", 4}, {"&Rows", 3},
+            {"F&inding", 11}, {"Vi&deo", 9}, {"&Tools", 2}, {"&Help", 2}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
             QVERIFY2(each, title);
@@ -2729,8 +2729,8 @@ private slots:
         Shown w({media()});
         QVERIFY(w.start());
         QTRY_COMPARE(w.rows(), 2);
-        const QList<const char *> titles = {"&File",    "&Edit",  "&View",
-                                            "F&inding", "Vi&deo", "&Help"};
+        const QList<const char *> titles = {"&File",  "&Edit",  "&View", "F&inding",
+                                            "Vi&deo", "&Tools", "&Help"};
         const auto noneOpen = [&] {
             return std::none_of(titles.begin(), titles.end(), [&w](const char *title) {
                 return w.menu(title)->property("visible").toBool();
@@ -3169,8 +3169,8 @@ Window {
         Shown w({media()});
         QVERIFY(w.show());
         QStringList inTheScene;
-        for (const char *title :
-             {"&File", "&Edit", "&View", "&Show", "&Rows", "F&inding", "Vi&deo"}) {
+        for (const char *title : {"&File", "&Edit", "&View", "&Show", "&Rows", "F&inding", "Vi&deo",
+                                  "&Tools", "&Help"}) {
             QObject *menu = w.menu(title);
             QVERIFY2(menu, title);
             if (menu->property("popupType").toInt() != 1) {
@@ -3284,7 +3284,7 @@ Window {
         QObject *bar = w.window->property("menuBar").value<QObject *>();
         QVERIFY(bar);
         const int barCount = bar->property("count").toInt();
-        QCOMPARE(barCount, 6);
+        QCOMPARE(barCount, 7);
         for (int i = 0; i < barCount; ++i) {
             QQuickItem *entry = w.barEntry(i);
             QVERIFY(entry);
@@ -17664,9 +17664,28 @@ Window {
                 popupDialogItem(w, "applyCommandsDialog", "applyCommandsClose")->window(),
                 Qt::Key_Escape);
             QTRY_VERIFY(!applyCommandsDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
             standIn.emitChanged(base);
             QTRY_VERIFY(!viewCommandsButton->isVisible());
             QTRY_COMPARE(statusBar->height(), idleFooter24);
+
+            // 3d. ExtractDialog at 24 pt.
+            QObject *extractDialog = w.find("extractDialog");
+            QVERIFY(extractDialog);
+            QVERIFY(QMetaObject::invokeMethod(w.find("extractSubtitleAction"), "trigger"));
+            QTRY_VERIFY(extractDialog->property("opened").toBool());
+            verifyPopupDialogFits(w, "extractDialog", {"extractClose", "extractStart"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QQuickItem *extractClose = popupDialogItem(w, "extractDialog", "extractClose");
+            QVERIFY(extractClose);
+            QTRY_VERIFY(extractClose->hasActiveFocus());
+            QTest::keyClick(extractClose->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!extractDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
 
             // 4. Footer job progress + Cancel Job at 24 pt on the narrowest window.
             subcheck_ffi::Summary busy24 = base;
@@ -17734,8 +17753,9 @@ Window {
         }
 
         // Fatal error closes any open local dialog and shows the fatal dialog.
-        for (const char *name : {"openReviewDialog", "checkFolderDialog", "shortcutsDialog",
-                                 "llmCostsDialog", "applyDialog", "applyCommandsDialog"}) {
+        for (const char *name :
+             {"openReviewDialog", "checkFolderDialog", "shortcutsDialog", "llmCostsDialog",
+              "applyDialog", "applyCommandsDialog", "extractDialog"}) {
             Shown w({media()});
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
@@ -17752,6 +17772,8 @@ Window {
                 QVERIFY(QMetaObject::invokeMethod(w.find("llmCosts"), "trigger"));
             } else if (qstrcmp(name, "applyDialog") == 0) {
                 QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
+            } else if (qstrcmp(name, "extractDialog") == 0) {
+                QVERIFY(QMetaObject::invokeMethod(w.find("extractSubtitleAction"), "trigger"));
             } else {
                 QVERIFY(QMetaObject::invokeMethod(local, "openSheet"));
             }
@@ -18772,6 +18794,666 @@ Window {
                  QStringList{QStringLiteral("StartScan paths=[%1] llm=<default> langs=[eng] asr "
                                             "asr_only")
                                  .arg(showDir)});
+    }
+
+    // Tools menu sits between Video and Help, stays enabled on empty launch and during active jobs,
+    // disables Extract Subtitle Track while editing, and disables both on fatal.
+    void toolsMenuEnabledOnEmptyLaunch() {
+        {
+            IsolatedStore store;
+            QVERIFY(store.init());
+            const auto env = store.isolateEnv();
+
+            Shown w({});
+            QVERIFY(w.start());
+            QTRY_VERIFY(w.bridge.canStartScan());
+            QVERIFY(!w.bridge.hasReview());
+
+            QObject *toolsMenu = w.menu("&Tools");
+            QObject *checkTiming = w.find("checkTimingAction");
+            QObject *extractSub = w.find("extractSubtitleAction");
+            QVERIFY(toolsMenu && checkTiming && extractSub);
+
+            QCOMPARE(w.barEntry(4)->property("text").toString(), QStringLiteral("Vi&deo"));
+            QCOMPARE(w.barEntry(5)->property("text").toString(), QStringLiteral("&Tools"));
+            QCOMPARE(w.barEntry(6)->property("text").toString(), QStringLiteral("&Help"));
+
+            QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(extractSub->property("enabled").toBool());
+
+            QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+            w.bridge.quit();
+            QTRY_COMPARE(finished.count(), 1);
+            QCOMPARE(finished[0][0].toInt(), 0);
+        }
+
+        // During an active job both stay enabled; while editing, Extract disables; on fatal both
+        // disable.
+        {
+            Shown w({media()});
+            StandIn standIn(w);
+            QVERIFY(w.start());
+            QTRY_COMPARE(w.rows(), 2);
+            standIn.holdQuiet();
+            const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+
+            QObject *checkTiming = w.find("checkTimingAction");
+            QObject *extractSub = w.find("extractSubtitleAction");
+            QVERIFY(checkTiming && extractSub);
+            QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(extractSub->property("enabled").toBool());
+
+            subcheck_ffi::Summary busy = standIn.last->summary;
+            busy.busy = true;
+            busy.job = subcheck_ffi::Job(
+                subcheck_ffi::Job::kScanning{"r1", false, 0, 2, 0, 0, {}, busy.spent, false});
+            standIn.emitChanged(busy);
+            QTRY_VERIFY(w.bridge.jobRunning());
+            QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(extractSub->property("enabled").toBool());
+
+            subcheck_ffi::Summary editing = busy;
+            editing.edit = subcheck_ffi::Editing{w.bridge.findings()->at(0)->key, "before"};
+            standIn.emitChanged(editing);
+            QTRY_VERIFY(w.bridge.editing());
+            QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(!extractSub->property("enabled").toBool());
+
+            emit w.bridge.eventArrived(
+                subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal error"), {}}));
+            QTRY_VERIFY(!w.bridge.fatal().isEmpty());
+            QVERIFY(!checkTiming->property("enabled").toBool());
+            QVERIFY(!extractSub->property("enabled").toBool());
+        }
+    }
+
+    // Check Timing… seeds targets from currentReviewPaths(), runs against timing.mkv and audio.mkv,
+    // updates the Master-Detail inspector on J/K stepping, reconciles selection onto an issue row
+    // when Issues only hides audio.mkv and clean tracks, and exports commands/text.
+    void timingReportWindowSeedsAndInspects() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+        QCOMPARE(w.bridge.currentReviewPaths(), QStringList{store.mediaPath()});
+
+        QObject *checkTiming = w.find("checkTimingAction");
+        QQuickWindow *timingWin = qobject_cast<QQuickWindow *>(w.find("timingWindow"));
+        QVERIFY(checkTiming && timingWin);
+        QVERIFY(!timingWin->isVisible());
+
+        QVERIFY(QMetaObject::invokeMethod(checkTiming, "trigger"));
+        QTRY_VERIFY(timingWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(timingWin));
+        timingWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(timingWin));
+        QCOMPARE(timingWin->modality(), Qt::NonModal);
+        QVERIFY(!w.window->property("localDialogOpen").toBool());
+        QVERIFY(w.window->property("keysToReview").toBool());
+
+        QObject *timingBridge = timingWin->findChild<QObject *>("timingBridge");
+        QQuickItem *optionsLoader = Shown::item(timingWin->contentItem(), "reportOptionsLoader");
+        QVERIFY(timingBridge && optionsLoader);
+        QQuickItem *optionsItem = optionsLoader->property("item").value<QQuickItem *>();
+        QVERIFY(optionsItem);
+        QTRY_VERIFY(optionsItem->implicitWidth() > 0);
+        QTRY_VERIFY(optionsLoader->width() >= optionsItem->implicitWidth() - 0.5);
+        QCOMPARE(timingBridge->property("targets").toStringList(), QStringList{store.mediaPath()});
+
+        // Replace seeded targets with timing.mkv and audio.mkv (0 text subtitle tracks).
+        const QString fixturesDir =
+            QDir::cleanPath(QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures"));
+        const QString timingMkv = fixturesDir + "/timing.mkv";
+        const QString audioMkv = fixturesDir + "/audio.mkv";
+
+        QQuickItem *clearBtn = Shown::item(timingWin->contentItem(), "reportClearTargets");
+        QQuickItem *runBtn = Shown::item(timingWin->contentItem(), "reportRunButton");
+        QQuickItem *allFilter = Shown::item(timingWin->contentItem(), "reportFilterAll");
+        QQuickItem *issuesFilter = Shown::item(timingWin->contentItem(), "reportFilterIssues");
+        QQuickItem *copyAllSync = Shown::item(timingWin->contentItem(), "reportCopyCommands");
+        QQuickItem *copyTextBtn = Shown::item(timingWin->contentItem(), "reportCopyText");
+        QQuickItem *saveReportBtn = Shown::item(timingWin->contentItem(), "reportSaveReport");
+        QObject *savePicker = timingWin->findChild<QObject *>("reportSavePicker");
+        QQuickItem *copiedLabel = Shown::item(timingWin->contentItem(), "reportCopiedLabel");
+        QQuickItem *reportList = Shown::item(timingWin->contentItem(), "reportList");
+        QVERIFY(clearBtn && runBtn && allFilter && issuesFilter && copyAllSync && copyTextBtn &&
+                saveReportBtn && savePicker && copiedLabel && reportList);
+
+        w.click(timingWin, clearBtn);
+        QCOMPARE(timingBridge->property("targets").toStringList(), QStringList{});
+        QVERIFY(!runBtn->isEnabled());
+
+        const QStringList nextTargets{timingMkv, audioMkv};
+        QVERIFY(
+            QMetaObject::invokeMethod(timingBridge, "setTargets", Q_ARG(QStringList, nextTargets)));
+        QCOMPARE(timingBridge->property("targets").toStringList(), nextTargets);
+        QVERIFY(runBtn->isEnabled());
+
+        w.click(timingWin, runBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!timingBridge->property("running").toBool() &&
+                                     timingBridge->property("fileCount").toInt() == 2,
+                                 10000);
+        // 2 headers + 1 empty-file row (audio.mkv) + 4 tracks (timing.mkv) = 7 rows.
+        QCOMPARE(reportList->property("count").toInt(), 7);
+        QCOMPARE(timingBridge->property("selectedRow").toInt(), 1);
+        QCOMPARE(timingBridge->property("selectedDetail").toMap().value("isEmptyFile").toBool(),
+                 true);
+
+        // Step with J/K through audio.mkv -> timing.mkv track 1 (inSync) -> track 2 (shifted).
+        reportList->forceActiveFocus();
+        QTest::keyClick(timingWin, Qt::Key_J);
+        QTRY_COMPARE(timingBridge->property("selectedDetail").toMap().value("trackId").toInt(), 1);
+        QCOMPARE(timingBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("inSync"));
+        QQuickItem *inspectorTitle = Shown::item(timingWin->contentItem(), "timingInspectorTitle");
+        QQuickItem *inspectorVerdict =
+            Shown::item(timingWin->contentItem(), "timingInspectorVerdict");
+        QQuickItem *styleTable = Shown::item(timingWin->contentItem(), "timingStyleTable");
+        QVERIFY(inspectorTitle && inspectorVerdict && styleTable);
+        QVERIFY(inspectorTitle->property("text").toString().contains("Track 1"));
+        QCOMPARE(inspectorVerdict->property("text").toString(), QStringLiteral("in sync"));
+        QVERIFY(styleTable->isVisible());
+
+        QTest::keyClick(timingWin, Qt::Key_J);
+        QTRY_COMPARE(timingBridge->property("selectedDetail").toMap().value("trackId").toInt(), 2);
+        QCOMPARE(timingBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("shifted"));
+        QQuickItem *syncBox = Shown::item(timingWin->contentItem(), "timingSyncBox");
+        QQuickItem *syncCmd = Shown::item(timingWin->contentItem(), "timingSyncCommand");
+        QQuickItem *copySyncBtn = Shown::item(timingWin->contentItem(), "timingCopySync");
+        QVERIFY(syncBox && syncCmd && copySyncBtn);
+        QTRY_VERIFY(syncBox->isVisible());
+        QCOMPARE(syncCmd->property("text").toString(), QStringLiteral("mkvmerge --sync 2:-500"));
+
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->clear();
+        w.click(timingWin, copySyncBtn);
+        QCOMPARE(clipboard->text(), QStringLiteral("mkvmerge --sync 2:-500"));
+
+        // Step back with K to clean track 1 (inSync).
+        QTest::keyClick(timingWin, Qt::Key_K);
+        QTRY_COMPARE(timingBridge->property("selectedDetail").toMap().value("trackId").toInt(), 1);
+        QCOMPARE(timingBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("inSync"));
+
+        // Toggling Issues only while clean track 1 is selected hides audio.mkv and moves selection
+        // cleanly onto the first remaining issue row (track 2).
+        w.click(timingWin, issuesFilter);
+        QTRY_VERIFY(timingBridge->property("issuesOnly").toBool());
+        QVERIFY(!allFilter->property("checked").toBool());
+        QVERIFY(issuesFilter->property("checked").toBool());
+        QCOMPARE(reportList->property("count").toInt(), 3); // header + track 2 + track 4
+        QCOMPARE(timingBridge->property("selectedRow").toInt(), 1);
+        QCOMPARE(timingBridge->property("selectedDetail").toMap().value("trackId").toInt(), 2);
+        QCOMPARE(timingBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("shifted"));
+
+        // Programmatic issuesOnly updates keep both filter buttons synchronized.
+        timingBridge->setProperty("issuesOnly", false);
+        QTRY_VERIFY(!timingBridge->property("issuesOnly").toBool());
+        QVERIFY(allFilter->property("checked").toBool());
+        QVERIFY(!issuesFilter->property("checked").toBool());
+        timingBridge->setProperty("issuesOnly", true);
+        QTRY_VERIFY(timingBridge->property("issuesOnly").toBool());
+        QVERIFY(!allFilter->property("checked").toBool());
+        QVERIFY(issuesFilter->property("checked").toBool());
+
+        // Copy All --sync & Copy Text.
+        clipboard->clear();
+        w.click(timingWin, copyAllSync);
+        QTRY_VERIFY(copiedLabel->isVisible());
+        QCOMPARE(clipboard->text(),
+                 QStringLiteral("# timing.mkv\nmkvmerge --sync 2:-500\nmkvmerge --sync 4:-500"));
+
+        clipboard->clear();
+        w.click(timingWin, copyTextBtn);
+        QVERIFY(clipboard->text().contains("timing.mkv"));
+        QVERIFY(clipboard->text().contains("audio.mkv"));
+        QVERIFY(clipboard->text().contains("no text subtitle tracks to check"));
+
+        // Save Report… pre-fills savePicker.selectedFile from defaultReportFilename
+        // ("timing-report.txt"), and saveReport writes the verbose report file.
+        w.click(timingWin, saveReportBtn);
+        QTRY_VERIFY(savePicker->property("visible").toBool());
+        const QUrl prefilledSave = savePicker->property("selectedFile").toUrl();
+        QVERIFY(prefilledSave.isLocalFile());
+        QCOMPARE(prefilledSave.fileName(), QStringLiteral("timing-report.txt"));
+        QCOMPARE(QFileInfo(prefilledSave.toLocalFile()).absolutePath(),
+                 QFileInfo(w.settings.lastToolFolderUrl().toLocalFile()).absoluteFilePath());
+        QVERIFY(QMetaObject::invokeMethod(savePicker, "close"));
+        QTRY_VERIFY(!savePicker->property("visible").toBool());
+
+        // optionsLoader.width expands to accommodate optionsContent at 24 pt windowTextSize, and
+        // styleTable becomes horizontally scrollable instead of clipping at minimum window width.
+        const int savedWidth = timingWin->width();
+        timingWin->setWidth(760);
+        w.settings.setWindowTextSize(24);
+        QTRY_VERIFY(optionsItem->implicitWidth() > 260);
+        QTRY_VERIFY(optionsLoader->width() >= optionsItem->implicitWidth() - 0.5);
+        QTRY_VERIFY(optionsItem->width() >= optionsItem->implicitWidth() - 0.5);
+        QQuickItem *styleTableFlick = Shown::item(timingWin->contentItem(), "timingStyleFlick");
+        QQuickItem *styleTableScroll = Shown::item(timingWin->contentItem(), "timingStyleScroll");
+        QVERIFY(styleTableFlick && styleTableScroll);
+        QTRY_VERIFY(styleTable->property("implicitWidth").toReal() > styleTableFlick->width());
+        QCOMPARE(styleTableFlick->property("contentWidth").toReal(),
+                 styleTable->property("implicitWidth").toReal());
+        QVERIFY(styleTable->width() >= styleTable->property("implicitWidth").toReal() - 0.5);
+        QVERIFY(styleTableScroll->isVisible());
+        styleTableFlick->setProperty("contentX", 32.0);
+        QCOMPARE(styleTableFlick->property("contentX").toReal(), 32.0);
+        w.settings.useSystemTextSizes();
+        timingWin->setWidth(savedWidth);
+        QTRY_COMPARE(timingWin->width(), savedWidth);
+
+        QTemporaryDir outDir;
+        QVERIFY(outDir.isValid());
+        const QString savedPath = outDir.filePath("timing.txt");
+        bool ok = false;
+        QVERIFY(QMetaObject::invokeMethod(timingBridge, "saveReport", Q_RETURN_ARG(bool, ok),
+                                          Q_ARG(QUrl, QUrl::fromLocalFile(savedPath))));
+        QVERIFY(ok);
+        QVERIFY(QFileInfo::exists(savedPath));
+
+        // Truncated MKVs wrap warning text inside Frame padding, and long unsupported verdicts
+        // elide cleanly inside VerdictPill while keeping the full message in the inspector.
+        const QString truncTiming =
+            outDir.filePath("truncated-episode-with-a-long-filename-for-frame-wrap-check.mkv");
+        QVERIFY(QFile::copy(timingMkv, truncTiming));
+        {
+            QFile tf(truncTiming);
+            QVERIFY(tf.open(QIODevice::ReadWrite));
+            QVERIFY(tf.resize(tf.size() - 1));
+        }
+        const QString multiMkv = outDir.filePath("multi.mkv");
+        QVERIFY(QFile::copy(fixturesDir + "/multi.mkv", multiMkv));
+        const QStringList diagTargets{truncTiming, multiMkv};
+        timingBridge->setProperty("issuesOnly", false);
+        QVERIFY(
+            QMetaObject::invokeMethod(timingBridge, "setTargets", Q_ARG(QStringList, diagTargets)));
+        w.click(timingWin, runBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!timingBridge->property("running").toBool() &&
+                                     timingBridge->property("fileCount").toInt() == 2,
+                                 10000);
+
+        bool sawTruncated = false;
+        bool sawUnsupported = false;
+        for (int step = 0; step < 12 && (!sawTruncated || !sawUnsupported); ++step) {
+            const QVariantMap detail = timingBridge->property("selectedDetail").toMap();
+            if (!sawTruncated && !detail.value("truncatedWarning").toString().isEmpty()) {
+                sawTruncated = true;
+                QQuickItem *inspScroll =
+                    Shown::item(timingWin->contentItem(), "reportInspectorScroll");
+                QQuickItem *truncFrame =
+                    Shown::item(timingWin->contentItem(), "timingTruncatedFrame");
+                QQuickItem *truncLabel =
+                    Shown::item(timingWin->contentItem(), "timingTruncatedLabel");
+                QVERIFY(inspScroll && truncFrame && truncLabel);
+                QTRY_VERIFY(truncFrame->isVisible());
+                auto verifyTruncatedFits = [&] {
+                    const qreal availW = truncFrame->property("availableWidth").toReal();
+                    const qreal availH = truncFrame->property("availableHeight").toReal();
+                    return truncFrame->width() > 0.0 &&
+                           truncFrame->width() <= inspScroll->width() + 0.5 &&
+                           truncLabel->width() <= availW + 0.5 &&
+                           truncLabel->height() <= availH + 0.5 &&
+                           truncLabel->property("contentWidth").toReal() <= availW + 0.5 &&
+                           truncLabel->property("contentHeight").toReal() <= availH + 0.5 &&
+                           truncLabel->property("lineCount").toInt() > 1;
+                };
+                QTRY_VERIFY(verifyTruncatedFits());
+
+                // Narrow to minimumWidth so wrapped truncation text reflows cleanly inside Frame.
+                const QSize wideSize = timingWin->size();
+                QVERIFY(wideSize.width() > 760);
+                timingWin->resize(760, wideSize.height());
+                QTRY_COMPARE(timingWin->width(), 760);
+                QTRY_VERIFY(verifyTruncatedFits());
+                timingWin->resize(wideSize);
+                QTRY_COMPARE(timingWin->width(), wideSize.width());
+                QTRY_VERIFY(verifyTruncatedFits());
+            }
+            if (!sawUnsupported &&
+                detail.value("verdictKind").toString() == QStringLiteral("unsupported")) {
+                sawUnsupported = true;
+                const int multiTrack3Row = timingBridge->property("selectedRow").toInt();
+                const QByteArray multiRowName =
+                    QStringLiteral("timingRow%1").arg(multiTrack3Row).toUtf8();
+                QQuickItem *multiRow = nullptr;
+                QTRY_VERIFY((multiRow = Shown::item(timingWin->contentItem(),
+                                                    multiRowName.constData())) != nullptr);
+                QQuickItem *rowLabel = Shown::item(multiRow, "timingRowLabel");
+                QQuickItem *rowPill = Shown::item(multiRow, "timingVerdictPill");
+                QQuickItem *rowPillText = Shown::item(multiRow, "timingVerdictText");
+                QVERIFY(rowLabel && rowPill && rowPillText);
+                QTRY_VERIFY(rowPillText->property("truncated").toBool());
+                QVERIFY(rowPillText->x() >= 4.5);
+                QVERIFY(rowPillText->x() + rowPillText->width() <= rowPill->width() - 4.5);
+                QVERIFY(rowLabel->mapToItem(multiRow, QPointF(rowLabel->width(), 0)).x() <=
+                        rowPill->mapToItem(multiRow, QPointF(0, 0)).x() + 0.5);
+
+                QQuickItem *inspPill = Shown::item(timingWin->contentItem(), "timingInspectorPill");
+                QQuickItem *inspDetail =
+                    Shown::item(timingWin->contentItem(), "timingInspectorDetail");
+                QVERIFY(inspPill && inspDetail);
+                QCOMPARE(inspectorVerdict->property("text").toString(),
+                         QStringLiteral("unsupported"));
+                QVERIFY(inspectorVerdict->x() >= 4.5);
+                QVERIFY(inspectorVerdict->x() + inspectorVerdict->width() <=
+                        inspPill->width() - 4.5);
+                QVERIFY(inspectorTitle->width() > inspPill->width());
+                QVERIFY(
+                    inspectorTitle
+                        ->mapToItem(timingWin->contentItem(), QPointF(inspectorTitle->width(), 0))
+                        .x() <=
+                    inspPill->mapToItem(timingWin->contentItem(), QPointF(0, 0)).x() + 0.5);
+                QVERIFY(inspDetail->isVisible());
+                QCOMPARE(inspDetail->property("text").toString(),
+                         QStringLiteral("unsupported: only 2 video keyframes in the Cues"));
+            }
+            if (!sawTruncated || !sawUnsupported) {
+                QVERIFY(QMetaObject::invokeMethod(timingBridge, "stepSelection", Q_ARG(int, 1)));
+            }
+        }
+        QVERIFY(sawTruncated);
+        QVERIFY(sawUnsupported);
+
+        // Closing timingWindow directly leaves main window open.
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        timingWin->close();
+        QTRY_VERIFY(!timingWin->isVisible());
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(w.window->isVisible());
+
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // Extract Subtitle Track… pre-fills from currentEpisodePath(), switches to multi.mkv, updates
+    // default output path on track change, extracts to temp path, and blocks overwrite until
+    // checkbox is enabled.
+    void extractDialogInspectsAndExtracts() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+        const QString expectedEp = w.bridge.currentEpisodePath();
+        QVERIFY(!expectedEp.isEmpty());
+
+        QObject *extractAction = w.find("extractSubtitleAction");
+        QObject *dialog = w.find("extractDialog");
+        QVERIFY(extractAction && dialog);
+        QCOMPARE(dialog->property("popupType").toInt(), 1); // Popup.Window
+
+        QVERIFY(QMetaObject::invokeMethod(extractAction, "trigger"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(w.window->property("localDialogOpen").toBool());
+        QVERIFY(!w.window->property("keysToReview").toBool());
+
+        QObject *extractBridge = dialog->findChild<QObject *>("extractBridge");
+        QQuickItem *sourceField = popupDialogItem(w, "extractDialog", "extractSourceField");
+        QQuickItem *trackList = popupDialogItem(w, "extractDialog", "extractTrackList");
+        QQuickItem *outputField = popupDialogItem(w, "extractDialog", "extractOutputField");
+        QQuickItem *overwriteCheck = popupDialogItem(w, "extractDialog", "extractOverwriteCheck");
+        QQuickItem *statusLabel = popupDialogItem(w, "extractDialog", "extractStatus");
+        QQuickItem *closeBtn = popupDialogItem(w, "extractDialog", "extractClose");
+        QQuickItem *extractBtn = popupDialogItem(w, "extractDialog", "extractStart");
+        QVERIFY(extractBridge && sourceField && trackList && outputField && overwriteCheck &&
+                statusLabel && closeBtn && extractBtn);
+
+        QCOMPARE(sourceField->property("text").toString(), expectedEp);
+        QTRY_VERIFY(!extractBridge->property("inspecting").toBool());
+
+        // Switch source to multi.mkv and verify 3 tracks + default output beside multi.mkv.
+        const QString fixturesDir =
+            QDir::cleanPath(QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures"));
+        const QString multiMkv = fixturesDir + "/multi.mkv";
+        QVERIFY(
+            QMetaObject::invokeMethod(extractBridge, "setSourceFile", Q_ARG(QString, multiMkv)));
+        QTRY_VERIFY(!extractBridge->property("inspecting").toBool());
+        QCOMPARE(sourceField->property("text").toString(), multiMkv);
+        QCOMPARE(trackList->property("count").toInt(), 3);
+        QCOMPARE(extractBridge->property("selectedTrackIndex").toInt(), 0);
+        QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track1.ass");
+
+        QQuickItem *track1 = popupDialogItem(w, "extractDialog", "extractTrackItem1");
+        QVERIFY(track1);
+        w.click(track1);
+        QCOMPARE(extractBridge->property("selectedTrackIndex").toInt(), 1);
+        QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track2.ass");
+
+        // Typing spaces into outputField preserves user input while keeping bridge path trimmed
+        // (regression check: two-way sync must not strip trailing spaces mid-typing).
+        QTemporaryDir outDir;
+        QVERIFY(outDir.isValid());
+        outputField->setProperty("text", outDir.path() + "/");
+        outputField->forceActiveFocus();
+        QTRY_VERIFY(outputField->hasActiveFocus());
+        QTest::keyClick(outputField->window(), Qt::Key_End);
+        for (const char ch : std::string_view("Episode ")) {
+            QTest::keyClick(outputField->window(), ch);
+        }
+        QTRY_COMPARE(outputField->property("text").toString(), outDir.path() + "/Episode ");
+        QCOMPARE(outputField->property("cursorPosition").toInt(),
+                 (outDir.path() + "/Episode ").size());
+        QCOMPARE(extractBridge->property("outputPath").toString(), outDir.path() + "/Episode");
+        for (const char ch : std::string_view("01.ass")) {
+            QTest::keyClick(outputField->window(), ch);
+        }
+        const QString outPath = outDir.filePath("Episode 01.ass");
+        QCOMPARE(outputField->property("text").toString(), outPath);
+        QCOMPARE(extractBridge->property("outputPath").toString(), outPath);
+        QVERIFY(extractBridge->property("outputCustomized").toBool());
+        QVERIFY(!overwriteCheck->isVisible());
+        QVERIFY(extractBtn->isEnabled());
+
+        w.click(extractBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !extractBridge->property("extracting").toBool() && QFileInfo::exists(outPath), 10000);
+        QVERIFY(statusLabel->property("text").toString().contains("Extracted"));
+        QVERIFY(!extractBridge->property("statusIsError").toBool());
+
+        // Overwrite guard: output exists -> checkbox becomes visible and Extract blocks until
+        // checked.
+        QTRY_VERIFY(overwriteCheck->isVisible());
+        QVERIFY(!overwriteCheck->property("checked").toBool());
+        QVERIFY(!extractBtn->isEnabled());
+
+        // Direct extract() call without overwrite also blocks with error status.
+        QVERIFY(QMetaObject::invokeMethod(extractBridge, "extract"));
+        QVERIFY(extractBridge->property("statusIsError").toBool());
+
+        w.click(overwriteCheck);
+        QTRY_VERIFY(overwriteCheck->property("checked").toBool());
+        QVERIFY(extractBtn->isEnabled());
+        QTRY_VERIFY(extractBtn->window() &&
+                    extractBtn->mapToScene(QPointF(0, extractBtn->height())).y() <=
+                        extractBtn->window()->height() + 0.5);
+        w.click(extractBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!extractBridge->property("extracting").toBool() &&
+                                     !extractBridge->property("statusIsError").toBool(),
+                                 10000);
+        QVERIFY(statusLabel->property("text").toString().contains("Extracted"));
+
+        // Programmatic source/track changes still update outputField.text even when outputField
+        // holds active focus.
+        outputField->forceActiveFocus();
+        QTRY_VERIFY(outputField->hasActiveFocus());
+        QVERIFY(
+            QMetaObject::invokeMethod(extractBridge, "setSourceFile", Q_ARG(QString, multiMkv)));
+        QTRY_VERIFY(!extractBridge->property("inspecting").toBool());
+        QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track1.ass");
+        QVERIFY(QMetaObject::invokeMethod(extractBridge, "selectTrack", Q_ARG(int, 1)));
+        QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track2.ass");
+        QQuickItem *reloadedTrack2 = popupDialogItem(w, "extractDialog", "extractTrackItem2");
+        QVERIFY(reloadedTrack2);
+        w.click(reloadedTrack2);
+        QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track3.srt");
+
+        // Save As… seeds outputPicker.selectedFile from current outputPath and clears stale paths
+        // after switching tracks/MKVs or emptying the output field.
+        QQuickItem *saveAsBtn = popupDialogItem(w, "extractDialog", "extractOutputBrowse");
+        QObject *outputPicker = dialog->findChild<QObject *>("extractOutputPicker");
+        QVERIFY(saveAsBtn && outputPicker);
+        outputPicker->setProperty("selectedFile", QUrl::fromLocalFile(outPath));
+        w.click(saveAsBtn);
+        QTRY_VERIFY(outputPicker->property("visible").toBool());
+        QCOMPARE(outputPicker->property("selectedFile").toUrl().toLocalFile(),
+                 fixturesDir + "/multi.track3.srt");
+        QVERIFY(QMetaObject::invokeMethod(outputPicker, "close"));
+        QTRY_VERIFY(!outputPicker->property("visible").toBool());
+
+        outputField->setProperty("text", QString());
+        QCOMPARE(extractBridge->property("outputPath").toString(), QString());
+        w.click(saveAsBtn);
+        QTRY_VERIFY(outputPicker->property("visible").toBool());
+        QVERIFY(outputPicker->property("selectedFile").toUrl().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(outputPicker, "close"));
+        QTRY_VERIFY(!outputPicker->property("visible").toBool());
+
+        w.click(closeBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(w.item("findings")->hasActiveFocus());
+
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // Quit confirmation Keep Working leaves TimingReportWindow open and running; closing
+    // TimingReportWindow directly cancels active timing check without quitting main window;
+    // normal exit (finished) and fatal errors close TimingReportWindow cleanly.
+    void timingWindowSurvivesQuitCancelAndClosesOnExit() {
+        QTemporaryDir manyDir;
+        QVERIFY(manyDir.isValid());
+        const QString timingSrc = QDir::cleanPath(
+            QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures/timing.mkv"));
+        QStringList manyTargets;
+        for (int i = 0; i < 200; ++i) {
+            const QString link =
+                manyDir.filePath(QStringLiteral("ep_%1.mkv").arg(i, 3, 10, QChar('0')));
+            QVERIFY(QFile::link(timingSrc, link));
+            manyTargets << link;
+        }
+
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        standIn.holdQuiet();
+        const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+
+        QObject *checkTiming = w.find("checkTimingAction");
+        QQuickWindow *timingWin = qobject_cast<QQuickWindow *>(w.find("timingWindow"));
+        QObject *questionDialog = w.find("questionDialog");
+        QVERIFY(checkTiming && timingWin && questionDialog);
+
+        QVERIFY(QMetaObject::invokeMethod(checkTiming, "trigger"));
+        QTRY_VERIFY(timingWin->isVisible());
+        QObject *timingBridge = timingWin->findChild<QObject *>("timingBridge");
+        QVERIFY(timingBridge);
+
+        // Start a 200-file timing run so it is actively running while main has an active job.
+        QVERIFY(
+            QMetaObject::invokeMethod(timingBridge, "setTargets", Q_ARG(QStringList, manyTargets)));
+        QVERIFY(QMetaObject::invokeMethod(timingBridge, "start"));
+        QTRY_VERIFY(timingBridge->property("running").toBool());
+
+        subcheck_ffi::Summary busy = standIn.last->summary;
+        busy.busy = true;
+        busy.job = subcheck_ffi::Job(
+            subcheck_ffi::Job::kApplying{subcheck_ffi::ApplyKind::kDryRun, 0, 2,
+                                         subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                             "E01", subcheck_ffi::ApplyStage::kPlan}),
+                                         subcheck_ffi::ApplySummary{}, false});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(w.bridge.jobRunning());
+
+        // Closing main opens Quit confirmation sheet without closing TimingReportWindow.
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        QVERIFY(!w.window->close());
+        busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
+            subcheck_ffi::Stopping::kApply{subcheck_ffi::ApplyKind::kDryRun, 0, 2,
+                                           subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                               "E01", subcheck_ffi::ApplyStage::kPlan})})});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(questionDialog->property("opened").toBool());
+        QVERIFY(timingWin->isVisible());
+
+        // Answering Keep Working leaves TimingReportWindow open.
+        w.click(dialogItem(w, "questionCancel"));
+        busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        busy.question.reset();
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(!questionDialog->property("visible").toBool());
+        QVERIFY(timingWin->isVisible());
+        QCOMPARE(finished.count(), 0);
+
+        // Closing TimingReportWindow directly cancels an active run without quitting main window.
+        if (!timingBridge->property("running").toBool()) {
+            QVERIFY(QMetaObject::invokeMethod(timingBridge, "start"));
+            QTRY_VERIFY(timingBridge->property("running").toBool());
+        }
+        timingWin->close();
+        QTRY_VERIFY(!timingWin->isVisible());
+        QTRY_VERIFY(!timingBridge->property("running").toBool());
+        QVERIFY(timingBridge->property("statusText").toString().startsWith("Cancelled") ||
+                timingBridge->property("doneCount").toInt() < manyTargets.size());
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(w.window->isVisible());
+
+        // Reopen TimingReportWindow and start another run, then quit main -> TimingReportWindow
+        // closes cleanly when finished arrives.
+        QVERIFY(QMetaObject::invokeMethod(checkTiming, "trigger"));
+        QTRY_VERIFY(timingWin->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(timingBridge, "start"));
+        QTRY_VERIFY(timingBridge->property("running").toBool());
+
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
+        busy.question = subcheck_ffi::Question(subcheck_ffi::Question::kQuit{subcheck_ffi::Stopping(
+            subcheck_ffi::Stopping::kApply{subcheck_ffi::ApplyKind::kDryRun, 0, 2,
+                                           subcheck_ffi::ApplyAt(subcheck_ffi::ApplyAt::kOn{
+                                               "E01", subcheck_ffi::ApplyStage::kPlan})})});
+        standIn.emitChanged(busy);
+        QTRY_VERIFY(questionDialog->property("opened").toBool());
+        w.click(dialogItem(w, "questionAccept"));
+        emit w.bridge.eventArrived(
+            subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::nullopt, {}}));
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+        QTRY_VERIFY(!timingWin->isVisible());
+        QTRY_VERIFY(!timingBridge->property("running").toBool());
+
+        // Fatal error also closes an open TimingReportWindow cleanly.
+        {
+            Shown wFatal({media()});
+            QVERIFY(wFatal.start());
+            QTRY_COMPARE(wFatal.rows(), 2);
+            QQuickWindow *fatalTimingWin =
+                qobject_cast<QQuickWindow *>(wFatal.find("timingWindow"));
+            QVERIFY(fatalTimingWin);
+            QVERIFY(QMetaObject::invokeMethod(wFatal.find("checkTimingAction"), "trigger"));
+            QTRY_VERIFY(fatalTimingWin->isVisible());
+            emit wFatal.bridge.eventArrived(
+                subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal failure"), {}}));
+            QTRY_VERIFY(!fatalTimingWin->isVisible());
+        }
     }
 };
 

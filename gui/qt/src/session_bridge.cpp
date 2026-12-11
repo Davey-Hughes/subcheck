@@ -24,8 +24,9 @@ using namespace subcheck_ffi;
 
 namespace {
 
-QStringList subtitleRows(const std::vector<std::string> &rows) {
+QStringList toQStringList(const std::vector<std::string> &rows) {
     QStringList result;
+    result.reserve(static_cast<qsizetype>(rows.size()));
     for (const std::string &row : rows) {
         result << text(row);
     }
@@ -373,12 +374,12 @@ QString SessionBridge::lineBreakPreviewId() const {
 }
 
 QStringList SessionBridge::lineBreakSourceRows() const {
-    return summary.line_break_preview ? subtitleRows(summary.line_break_preview->source_rows)
+    return summary.line_break_preview ? toQStringList(summary.line_break_preview->source_rows)
                                       : QStringList();
 }
 
 QStringList SessionBridge::lineBreakResultRows() const {
-    return summary.line_break_preview ? subtitleRows(summary.line_break_preview->result_rows)
+    return summary.line_break_preview ? toQStringList(summary.line_break_preview->result_rows)
                                       : QStringList();
 }
 
@@ -570,7 +571,7 @@ QString SessionBridge::toolbarSubtitle() const {
 
 bool SessionBridge::canRecheck() const {
     return hasReview() && !quitting && !editing() && !jobApplying() && !jobPreparing() &&
-           !jobCancelling() && !currentEpisodePath().empty();
+           !jobCancelling() && !activeEpisodePath().empty();
 }
 
 bool SessionBridge::canApply() const {
@@ -721,7 +722,7 @@ void SessionBridge::cancelLineBreak(const QString &preview) {
 }
 
 void SessionBridge::recheckCurrent() {
-    const std::string path = currentEpisodePath();
+    const std::string path = activeEpisodePath();
     if (!path.empty()) {
         pendingMenu.reset();
         send(Action(Action::kRecheckFile{path}));
@@ -838,6 +839,11 @@ QString SessionBridge::urlToLocalPath(const QUrl &url) const {
     return local.isEmpty() ? QString() : QDir::cleanPath(local);
 }
 
+QUrl SessionBridge::localPathToUrl(const QString &path) const {
+    const QString trimmed = path.trimmed();
+    return trimmed.isEmpty() ? QUrl() : QUrl::fromLocalFile(QDir::cleanPath(trimmed));
+}
+
 QStringList SessionBridge::urlsToLocalPaths(const QList<QUrl> &urls) const {
     QStringList paths;
     paths.reserve(urls.size());
@@ -849,6 +855,15 @@ QStringList SessionBridge::urlsToLocalPaths(const QList<QUrl> &urls) const {
     }
     return paths;
 }
+
+QStringList SessionBridge::currentReviewPaths() const {
+    if (!hasReview()) {
+        return {};
+    }
+    return toQStringList(summary.view_paths.empty() ? files.allPaths() : summary.view_paths);
+}
+
+QString SessionBridge::currentEpisodePath() const { return text(activeEpisodePath()); }
 
 void SessionBridge::cancelJob() {
     if (!session || quitting) {
@@ -1374,7 +1389,10 @@ bool SessionBridge::showView(const std::optional<std::string> &path,
     return showsQuietEpisode();
 }
 
-std::string SessionBridge::currentEpisodePath() const {
+std::string SessionBridge::activeEpisodePath() const {
+    if (!hasReview()) {
+        return {};
+    }
     // The greyed episode whose view shows; or the one last clicked while it is the selected
     // finding's or one of its row's, so that a click on an episode whose first finding is in a row
     // of several marks it; else the selected finding's own. Each is the episode the details panel
@@ -1390,7 +1408,7 @@ std::string SessionBridge::currentEpisodePath() const {
     return details.file();
 }
 
-void SessionBridge::markEpisode() { files.follow(currentEpisodePath()); }
+void SessionBridge::markEpisode() { files.follow(activeEpisodePath()); }
 
 bool SessionBridge::updateQuestion(const Question *question, bool forceNewId) {
     const QuestionWords next = question ? questionWords(*question) : QuestionWords{};

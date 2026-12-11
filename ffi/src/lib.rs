@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use subcheck_core::review::{detail, jobs::JobEnd, model, progress, session, status, update};
-use subcheck_core::{apply, asr, group, list, llm, login_env, mkv, player, scan, store};
+use subcheck_core::{apply, asr, group, list, llm, login_env, mkv, player, scan, store, tools};
 
 uniffi::setup_scaffolding!();
 
@@ -105,6 +105,215 @@ pub struct ScanConfig {
 #[uniffi::export]
 pub fn scan_config() -> ScanConfig {
     ScanConfig::from(scan::config())
+}
+
+/// Cancellable streaming runner for read-only tool jobs ([`tools::ToolRun`]).
+#[derive(uniffi::Object)]
+pub struct ToolRun(tools::ToolRun);
+
+#[uniffi::export]
+impl ToolRun {
+    /// Start executing `request` on a detached background worker thread.
+    #[uniffi::constructor]
+    pub fn start(request: ToolRequest) -> Arc<ToolRun> {
+        Arc::new(ToolRun(tools::ToolRun::start(request.into())))
+    }
+
+    /// Block until the next event is ready, returning `None` once finished or closed.
+    pub fn next_event(&self) -> Option<ToolEvent> {
+        self.0.next_event().map(ToolEvent::from)
+    }
+
+    /// Request cooperative cancellation before remaining files are processed.
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    /// Cancel and unblock any waiting `next_event()` immediately without joining the worker.
+    pub fn close(&self) {
+        self.0.close();
+    }
+}
+
+/// What a streaming [`ToolRun`] executes ([`tools::ToolRequest`]).
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum ToolRequest {
+    Timing {
+        paths: Vec<String>,
+        langs: Vec<String>,
+    },
+}
+
+/// Events emitted in order by [`ToolRun::next_event`] ([`tools::ToolEvent`]).
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // UniFFI enum variants cannot be boxed
+pub enum ToolEvent {
+    Started {
+        total: u64,
+        warnings: Vec<String>,
+        errors: Vec<String>,
+    },
+    TimingFile {
+        done: u64,
+        total: u64,
+        report: TimingFileReport,
+    },
+    Finished {
+        cancelled: bool,
+        failed: u64,
+    },
+}
+
+/// Effective timing verdict category ([`tools::timing::TimingVerdictKind`]).
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingVerdictKind {
+    InSync,
+    Shifted,
+    Partial,
+    Conflict,
+    TooFew,
+    Unclear,
+    Unsupported,
+    ReadError,
+}
+
+/// One time range row under a partial or masked shifted track ([`tools::timing::TimingRangeRow`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct TimingRangeRow {
+    pub label: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// One style row in the per-offset table ([`tools::timing::TimingStyleRow`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct TimingStyleRow {
+    pub style: String,
+    pub counts: Vec<u64>,
+    pub used: bool,
+}
+
+/// Structured timing report for one subtitle track ([`tools::timing::TrackTimingItem`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct TimingTrackReport {
+    pub track_id: u64,
+    pub track_name: String,
+    pub verdict_kind: TimingVerdictKind,
+    pub verdict_label: String,
+    pub own_verdict_label: Option<String>,
+    pub is_issue: bool,
+    pub detail: Option<String>,
+    pub sync_command: Option<String>,
+    pub stretches: Vec<TimingRangeRow>,
+    pub rival_note: Option<String>,
+    pub shared_note: Option<String>,
+    pub mixed_note: Option<String>,
+    pub offset_headers: Vec<String>,
+    pub style_rows: Vec<TimingStyleRow>,
+    pub wide_peaks: Vec<String>,
+}
+
+/// Structured timing report for one MKV file ([`tools::timing::FileTimingReport`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct TimingFileReport {
+    pub path: String,
+    pub label: String,
+    pub truncated_warning: Option<String>,
+    pub video_fps: Option<String>,
+    pub cuts_summary: Option<String>,
+    pub error: Option<String>,
+    pub tracks: Vec<TimingTrackReport>,
+    pub rendered_text: String,
+    pub rendered_verbose_text: String,
+}
+
+/// Metadata for one text subtitle track in an MKV file ([`tools::extract::SubtitleTrackInfo`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleTrackInfo {
+    pub id: u64,
+    pub format: String,
+    pub extension: String,
+    pub language: String,
+    pub name: Option<String>,
+    pub default_output_path: String,
+}
+
+/// Text subtitle tracks discovered in one MKV file ([`tools::extract::InspectTracksResult`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct InspectTracksResult {
+    pub path: String,
+    pub truncated_warning: Option<String>,
+    pub tracks: Vec<SubtitleTrackInfo>,
+}
+
+/// Result of [`inspect_subtitle_tracks`], avoiding UniFFI exceptions.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum InspectTracksOutcome {
+    Ok { result: InspectTracksResult },
+    Err { message: String },
+}
+
+/// Request to extract one subtitle track to disk ([`tools::extract::ExtractRequest`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct ExtractRequest {
+    pub file: String,
+    pub track_id: u64,
+    pub output: String,
+    pub overwrite: bool,
+}
+
+/// Result of extracting one subtitle track to disk ([`tools::extract::ExtractResult`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct ExtractResult {
+    pub track_id: u64,
+    pub events: u64,
+    pub output: String,
+    pub truncated_warning: Option<String>,
+}
+
+/// Result of [`extract_subtitle_track`], avoiding UniFFI exceptions.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum ExtractOutcome {
+    Ok { result: ExtractResult },
+    Err { message: String },
+}
+
+/// Open `path`'s Matroska headers and list its text subtitle tracks.
+#[uniffi::export]
+#[allow(clippy::needless_pass_by_value)] // UniFFI export boundary takes owned String
+pub fn inspect_subtitle_tracks(path: String) -> InspectTracksOutcome {
+    match tools::extract::inspect_subtitle_tracks(std::path::Path::new(&path)) {
+        Ok(result) => InspectTracksOutcome::Ok {
+            result: result.into(),
+        },
+        Err(message) => InspectTracksOutcome::Err { message },
+    }
+}
+
+/// Extract the requested subtitle track in memory and write it to disk without silent overwrite.
+#[uniffi::export]
+pub fn extract_subtitle_track(request: ExtractRequest) -> ExtractOutcome {
+    match tools::extract::extract_track(&request.into()) {
+        Ok(result) => ExtractOutcome::Ok {
+            result: result.into(),
+        },
+        Err(message) => ExtractOutcome::Err { message },
+    }
+}
+
+/// Split a comma/whitespace-separated language filter string into ISO 639-2 codes.
+#[uniffi::export]
+#[allow(clippy::needless_pass_by_value)] // UniFFI export boundary takes owned String
+pub fn parse_tool_langs(input: String) -> Vec<String> {
+    tools::timing::parse_langs(&input)
+}
+
+/// Format all whole-track `mkvmerge --sync` fixes grouped by `# <label>`.
+#[uniffi::export]
+pub fn format_timing_sync_commands(files: Vec<TimingFileReport>) -> String {
+    let core_files: Vec<tools::timing::FileTimingReport> =
+        files.into_iter().map(Into::into).collect();
+    tools::timing::format_all_sync_commands(&core_files)
 }
 
 /// Which mode an apply run is in ([`apply::ApplyKind`]).
@@ -453,6 +662,9 @@ pub struct Summary {
     /// `SwitchView` opens from it, the newest run that named the selected file where a run's view
     /// opens the run's folders.
     pub of_paths: bool,
+    /// Active view paths when a paths/folder view is open; empty in a run view or before any view
+    /// opens.
+    pub view_paths: Vec<String>,
     /// Outcome of the last non-empty `Find`, if any.
     pub last_find: Option<FindOutcome>,
     /// How many of the UI's actions review has taken. Each one adds to it, so every action is
@@ -1955,6 +2167,7 @@ impl From<session::Summary> for Summary {
             file_selected,
             spent,
             of_paths,
+            view_paths,
             last_find,
             answered,
         } = summary;
@@ -1990,6 +2203,7 @@ impl From<session::Summary> for Summary {
             file_selected: file_selected.map(wide),
             spent: spent.into(),
             of_paths,
+            view_paths,
             last_find: last_find.map(FindOutcome::from),
             answered,
         }
@@ -3039,6 +3253,447 @@ impl From<PlayerReport> for session::PlayerReport {
     }
 }
 
+impl From<ToolRequest> for tools::ToolRequest {
+    fn from(request: ToolRequest) -> tools::ToolRequest {
+        match request {
+            ToolRequest::Timing { paths, langs } => tools::ToolRequest::Timing {
+                paths: paths.into_iter().map(PathBuf::from).collect(),
+                langs,
+            },
+        }
+    }
+}
+
+impl From<tools::ToolRequest> for ToolRequest {
+    fn from(request: tools::ToolRequest) -> ToolRequest {
+        match request {
+            tools::ToolRequest::Timing { paths, langs } => ToolRequest::Timing {
+                paths: paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                langs,
+            },
+        }
+    }
+}
+
+impl From<tools::timing::TimingVerdictKind> for TimingVerdictKind {
+    fn from(kind: tools::timing::TimingVerdictKind) -> TimingVerdictKind {
+        match kind {
+            tools::timing::TimingVerdictKind::InSync => TimingVerdictKind::InSync,
+            tools::timing::TimingVerdictKind::Shifted => TimingVerdictKind::Shifted,
+            tools::timing::TimingVerdictKind::Partial => TimingVerdictKind::Partial,
+            tools::timing::TimingVerdictKind::Conflict => TimingVerdictKind::Conflict,
+            tools::timing::TimingVerdictKind::TooFew => TimingVerdictKind::TooFew,
+            tools::timing::TimingVerdictKind::Unclear => TimingVerdictKind::Unclear,
+            tools::timing::TimingVerdictKind::Unsupported => TimingVerdictKind::Unsupported,
+            tools::timing::TimingVerdictKind::ReadError => TimingVerdictKind::ReadError,
+        }
+    }
+}
+
+impl From<TimingVerdictKind> for tools::timing::TimingVerdictKind {
+    fn from(kind: TimingVerdictKind) -> tools::timing::TimingVerdictKind {
+        match kind {
+            TimingVerdictKind::InSync => tools::timing::TimingVerdictKind::InSync,
+            TimingVerdictKind::Shifted => tools::timing::TimingVerdictKind::Shifted,
+            TimingVerdictKind::Partial => tools::timing::TimingVerdictKind::Partial,
+            TimingVerdictKind::Conflict => tools::timing::TimingVerdictKind::Conflict,
+            TimingVerdictKind::TooFew => tools::timing::TimingVerdictKind::TooFew,
+            TimingVerdictKind::Unclear => tools::timing::TimingVerdictKind::Unclear,
+            TimingVerdictKind::Unsupported => tools::timing::TimingVerdictKind::Unsupported,
+            TimingVerdictKind::ReadError => tools::timing::TimingVerdictKind::ReadError,
+        }
+    }
+}
+
+impl From<tools::timing::TimingRangeRow> for TimingRangeRow {
+    fn from(row: tools::timing::TimingRangeRow) -> TimingRangeRow {
+        let tools::timing::TimingRangeRow { label, from, to } = row;
+        TimingRangeRow { label, from, to }
+    }
+}
+
+impl From<TimingRangeRow> for tools::timing::TimingRangeRow {
+    fn from(row: TimingRangeRow) -> tools::timing::TimingRangeRow {
+        let TimingRangeRow { label, from, to } = row;
+        tools::timing::TimingRangeRow { label, from, to }
+    }
+}
+
+impl From<tools::timing::TimingStyleRow> for TimingStyleRow {
+    fn from(row: tools::timing::TimingStyleRow) -> TimingStyleRow {
+        let tools::timing::TimingStyleRow {
+            style,
+            counts,
+            used,
+        } = row;
+        TimingStyleRow {
+            style,
+            counts,
+            used,
+        }
+    }
+}
+
+impl From<TimingStyleRow> for tools::timing::TimingStyleRow {
+    fn from(row: TimingStyleRow) -> tools::timing::TimingStyleRow {
+        let TimingStyleRow {
+            style,
+            counts,
+            used,
+        } = row;
+        tools::timing::TimingStyleRow {
+            style,
+            counts,
+            used,
+        }
+    }
+}
+
+impl From<tools::timing::TrackTimingItem> for TimingTrackReport {
+    fn from(item: tools::timing::TrackTimingItem) -> TimingTrackReport {
+        let tools::timing::TrackTimingItem {
+            track_id,
+            track_name,
+            verdict_kind,
+            verdict_label,
+            own_verdict_label,
+            is_issue,
+            detail,
+            sync_command,
+            stretches,
+            rival_note,
+            shared_note,
+            mixed_note,
+            offset_headers,
+            style_rows,
+            wide_peaks,
+        } = item;
+        TimingTrackReport {
+            track_id: wide(track_id),
+            track_name,
+            verdict_kind: verdict_kind.into(),
+            verdict_label,
+            own_verdict_label,
+            is_issue,
+            detail,
+            sync_command,
+            stretches: stretches.into_iter().map(TimingRangeRow::from).collect(),
+            rival_note,
+            shared_note,
+            mixed_note,
+            offset_headers,
+            style_rows: style_rows.into_iter().map(TimingStyleRow::from).collect(),
+            wide_peaks,
+        }
+    }
+}
+
+impl From<TimingTrackReport> for tools::timing::TrackTimingItem {
+    fn from(report: TimingTrackReport) -> tools::timing::TrackTimingItem {
+        let TimingTrackReport {
+            track_id,
+            track_name,
+            verdict_kind,
+            verdict_label,
+            own_verdict_label,
+            is_issue,
+            detail,
+            sync_command,
+            stretches,
+            rival_note,
+            shared_note,
+            mixed_note,
+            offset_headers,
+            style_rows,
+            wide_peaks,
+        } = report;
+        tools::timing::TrackTimingItem {
+            track_id: narrow(track_id),
+            track_name,
+            verdict_kind: verdict_kind.into(),
+            verdict_label,
+            own_verdict_label,
+            is_issue,
+            detail,
+            sync_command,
+            stretches: stretches
+                .into_iter()
+                .map(tools::timing::TimingRangeRow::from)
+                .collect(),
+            rival_note,
+            shared_note,
+            mixed_note,
+            offset_headers,
+            style_rows: style_rows
+                .into_iter()
+                .map(tools::timing::TimingStyleRow::from)
+                .collect(),
+            wide_peaks,
+        }
+    }
+}
+
+impl From<tools::timing::FileTimingReport> for TimingFileReport {
+    fn from(report: tools::timing::FileTimingReport) -> TimingFileReport {
+        let tools::timing::FileTimingReport {
+            path,
+            label,
+            truncated_warning,
+            video_fps,
+            cuts_summary,
+            error,
+            tracks,
+            rendered_text,
+            rendered_verbose_text,
+        } = report;
+        TimingFileReport {
+            path,
+            label,
+            truncated_warning,
+            video_fps,
+            cuts_summary,
+            error,
+            tracks: tracks.into_iter().map(TimingTrackReport::from).collect(),
+            rendered_text,
+            rendered_verbose_text,
+        }
+    }
+}
+
+impl From<TimingFileReport> for tools::timing::FileTimingReport {
+    fn from(report: TimingFileReport) -> tools::timing::FileTimingReport {
+        let TimingFileReport {
+            path,
+            label,
+            truncated_warning,
+            video_fps,
+            cuts_summary,
+            error,
+            tracks,
+            rendered_text,
+            rendered_verbose_text,
+        } = report;
+        tools::timing::FileTimingReport {
+            path,
+            label,
+            truncated_warning,
+            video_fps,
+            cuts_summary,
+            error,
+            tracks: tracks
+                .into_iter()
+                .map(tools::timing::TrackTimingItem::from)
+                .collect(),
+            rendered_text,
+            rendered_verbose_text,
+        }
+    }
+}
+
+impl From<tools::ToolEvent> for ToolEvent {
+    fn from(event: tools::ToolEvent) -> ToolEvent {
+        match event {
+            tools::ToolEvent::Started {
+                total,
+                warnings,
+                errors,
+            } => ToolEvent::Started {
+                total: wide(total),
+                warnings,
+                errors,
+            },
+            tools::ToolEvent::TimingFile {
+                done,
+                total,
+                report,
+            } => ToolEvent::TimingFile {
+                done: wide(done),
+                total: wide(total),
+                report: report.into(),
+            },
+            tools::ToolEvent::Finished { cancelled, failed } => ToolEvent::Finished {
+                cancelled,
+                failed: wide(failed),
+            },
+        }
+    }
+}
+
+impl From<ToolEvent> for tools::ToolEvent {
+    fn from(event: ToolEvent) -> tools::ToolEvent {
+        match event {
+            ToolEvent::Started {
+                total,
+                warnings,
+                errors,
+            } => tools::ToolEvent::Started {
+                total: narrow(total),
+                warnings,
+                errors,
+            },
+            ToolEvent::TimingFile {
+                done,
+                total,
+                report,
+            } => tools::ToolEvent::TimingFile {
+                done: narrow(done),
+                total: narrow(total),
+                report: report.into(),
+            },
+            ToolEvent::Finished { cancelled, failed } => tools::ToolEvent::Finished {
+                cancelled,
+                failed: narrow(failed),
+            },
+        }
+    }
+}
+
+impl From<tools::extract::SubtitleTrackInfo> for SubtitleTrackInfo {
+    fn from(info: tools::extract::SubtitleTrackInfo) -> SubtitleTrackInfo {
+        let tools::extract::SubtitleTrackInfo {
+            id,
+            format,
+            extension,
+            language,
+            name,
+            default_output_path,
+        } = info;
+        SubtitleTrackInfo {
+            id: wide(id),
+            format,
+            extension,
+            language,
+            name,
+            default_output_path,
+        }
+    }
+}
+
+impl From<SubtitleTrackInfo> for tools::extract::SubtitleTrackInfo {
+    fn from(info: SubtitleTrackInfo) -> tools::extract::SubtitleTrackInfo {
+        let SubtitleTrackInfo {
+            id,
+            format,
+            extension,
+            language,
+            name,
+            default_output_path,
+        } = info;
+        tools::extract::SubtitleTrackInfo {
+            id: narrow(id),
+            format,
+            extension,
+            language,
+            name,
+            default_output_path,
+        }
+    }
+}
+
+impl From<tools::extract::InspectTracksResult> for InspectTracksResult {
+    fn from(result: tools::extract::InspectTracksResult) -> InspectTracksResult {
+        let tools::extract::InspectTracksResult {
+            path,
+            truncated_warning,
+            tracks,
+        } = result;
+        InspectTracksResult {
+            path,
+            truncated_warning,
+            tracks: tracks.into_iter().map(SubtitleTrackInfo::from).collect(),
+        }
+    }
+}
+
+impl From<InspectTracksResult> for tools::extract::InspectTracksResult {
+    fn from(result: InspectTracksResult) -> tools::extract::InspectTracksResult {
+        let InspectTracksResult {
+            path,
+            truncated_warning,
+            tracks,
+        } = result;
+        tools::extract::InspectTracksResult {
+            path,
+            truncated_warning,
+            tracks: tracks
+                .into_iter()
+                .map(tools::extract::SubtitleTrackInfo::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<ExtractRequest> for tools::extract::ExtractRequest {
+    fn from(request: ExtractRequest) -> tools::extract::ExtractRequest {
+        let ExtractRequest {
+            file,
+            track_id,
+            output,
+            overwrite,
+        } = request;
+        tools::extract::ExtractRequest {
+            file: PathBuf::from(file),
+            track_id: narrow(track_id),
+            output: PathBuf::from(output),
+            overwrite,
+        }
+    }
+}
+
+impl From<tools::extract::ExtractRequest> for ExtractRequest {
+    fn from(request: tools::extract::ExtractRequest) -> ExtractRequest {
+        let tools::extract::ExtractRequest {
+            file,
+            track_id,
+            output,
+            overwrite,
+        } = request;
+        ExtractRequest {
+            file: file.to_string_lossy().into_owned(),
+            track_id: wide(track_id),
+            output: output.to_string_lossy().into_owned(),
+            overwrite,
+        }
+    }
+}
+
+impl From<tools::extract::ExtractResult> for ExtractResult {
+    fn from(result: tools::extract::ExtractResult) -> ExtractResult {
+        let tools::extract::ExtractResult {
+            track_id,
+            events,
+            output,
+            truncated_warning,
+        } = result;
+        ExtractResult {
+            track_id: wide(track_id),
+            events: wide(events),
+            output,
+            truncated_warning,
+        }
+    }
+}
+
+impl From<ExtractResult> for tools::extract::ExtractResult {
+    fn from(result: ExtractResult) -> tools::extract::ExtractResult {
+        let ExtractResult {
+            track_id,
+            events,
+            output,
+            truncated_warning,
+        } = result;
+        tools::extract::ExtractResult {
+            track_id: narrow(track_id),
+            events: narrow(events),
+            output,
+            truncated_warning,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3194,6 +3849,7 @@ mod tests {
             file_selected: None,
             spent: llm::Spent::default(),
             of_paths: false,
+            view_paths: Vec::new(),
             last_find: None,
             answered: 0,
         }
@@ -3600,6 +4256,7 @@ mod tests {
                     cost_usd: 1.5,
                 },
                 of_paths: false,
+                view_paths: vec!["/m/Show".into(), "/m/E02.mkv".into()],
                 last_find: Some(model::FindOutcome {
                     seq: 4,
                     matched: true,
@@ -3702,6 +4359,7 @@ mod tests {
                     cost_usd: 1.5,
                 },
                 of_paths: false,
+                view_paths: vec!["/m/Show".into(), "/m/E02.mkv".into()],
                 last_find: Some(FindOutcome {
                     seq: 4,
                     matched: true,
@@ -6304,6 +6962,512 @@ mod tests {
         assert!(
             dir.path().join("ran").exists(),
             "the child ran nothing: {said}"
+        );
+    }
+
+    #[test]
+    fn summary_view_paths_crosses_ffi() {
+        let converted = Summary::from(session::Summary {
+            of_paths: true,
+            view_paths: vec!["/m/Show".into(), "/m/Other/E01.mkv".into()],
+            ..core_summary_with_nothing_set()
+        });
+        assert_eq!(
+            converted.view_paths,
+            vec!["/m/Show".to_string(), "/m/Other/E01.mkv".to_string()]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // exhaustive round-trip assertions for all tool types
+    fn tool_types_convert_round_trip_across_ffi() {
+        use subcheck_core::tools;
+
+        for (core, ffi) in [
+            (
+                tools::timing::TimingVerdictKind::InSync,
+                TimingVerdictKind::InSync,
+            ),
+            (
+                tools::timing::TimingVerdictKind::Shifted,
+                TimingVerdictKind::Shifted,
+            ),
+            (
+                tools::timing::TimingVerdictKind::Partial,
+                TimingVerdictKind::Partial,
+            ),
+            (
+                tools::timing::TimingVerdictKind::Conflict,
+                TimingVerdictKind::Conflict,
+            ),
+            (
+                tools::timing::TimingVerdictKind::TooFew,
+                TimingVerdictKind::TooFew,
+            ),
+            (
+                tools::timing::TimingVerdictKind::Unclear,
+                TimingVerdictKind::Unclear,
+            ),
+            (
+                tools::timing::TimingVerdictKind::Unsupported,
+                TimingVerdictKind::Unsupported,
+            ),
+            (
+                tools::timing::TimingVerdictKind::ReadError,
+                TimingVerdictKind::ReadError,
+            ),
+        ] {
+            assert_eq!(TimingVerdictKind::from(core), ffi);
+            assert_eq!(tools::timing::TimingVerdictKind::from(ffi), core);
+        }
+
+        let core_range = tools::timing::TimingRangeRow {
+            label: "2 frames late".into(),
+            from: "0:01:00.00".into(),
+            to: "0:02:00.00".into(),
+        };
+        let ffi_range = TimingRangeRow {
+            label: "2 frames late".into(),
+            from: "0:01:00.00".into(),
+            to: "0:02:00.00".into(),
+        };
+        assert_eq!(TimingRangeRow::from(core_range.clone()), ffi_range);
+        assert_eq!(
+            tools::timing::TimingRangeRow::from(ffi_range.clone()),
+            core_range
+        );
+
+        let core_style = tools::timing::TimingStyleRow {
+            style: "Default".into(),
+            counts: vec![0, 1, 100, 2, 0, 0, 0],
+            used: true,
+        };
+        let ffi_style = TimingStyleRow {
+            style: "Default".into(),
+            counts: vec![0, 1, 100, 2, 0, 0, 0],
+            used: true,
+        };
+        assert_eq!(TimingStyleRow::from(core_style.clone()), ffi_style);
+        assert_eq!(
+            tools::timing::TimingStyleRow::from(ffi_style.clone()),
+            core_style
+        );
+
+        let core_track = tools::timing::TrackTimingItem {
+            track_id: 4,
+            track_name: "English Signs".into(),
+            verdict_kind: tools::timing::TimingVerdictKind::Shifted,
+            verdict_label: "12 frames early".into(),
+            own_verdict_label: Some("too few lines".into()),
+            is_issue: true,
+            detail: Some("detail note".into()),
+            sync_command: Some("mkvmerge --sync 4:-500".into()),
+            stretches: vec![core_range.clone()],
+            rival_note: Some("rival note".into()),
+            shared_note: Some("shared note".into()),
+            mixed_note: Some("mixed note".into()),
+            offset_headers: vec![
+                "-15".into(),
+                "-14".into(),
+                "-13".into(),
+                "-12".into(),
+                "-11".into(),
+                "-10".into(),
+                "-9".into(),
+            ],
+            style_rows: vec![core_style.clone()],
+            wide_peaks: vec!["-12 (40)".into()],
+        };
+        let ffi_track = TimingTrackReport {
+            track_id: 4,
+            track_name: "English Signs".into(),
+            verdict_kind: TimingVerdictKind::Shifted,
+            verdict_label: "12 frames early".into(),
+            own_verdict_label: Some("too few lines".into()),
+            is_issue: true,
+            detail: Some("detail note".into()),
+            sync_command: Some("mkvmerge --sync 4:-500".into()),
+            stretches: vec![ffi_range.clone()],
+            rival_note: Some("rival note".into()),
+            shared_note: Some("shared note".into()),
+            mixed_note: Some("mixed note".into()),
+            offset_headers: vec![
+                "-15".into(),
+                "-14".into(),
+                "-13".into(),
+                "-12".into(),
+                "-11".into(),
+                "-10".into(),
+                "-9".into(),
+            ],
+            style_rows: vec![ffi_style.clone()],
+            wide_peaks: vec!["-12 (40)".into()],
+        };
+        assert_eq!(TimingTrackReport::from(core_track.clone()), ffi_track);
+        assert_eq!(
+            tools::timing::TrackTimingItem::from(ffi_track.clone()),
+            core_track
+        );
+
+        let core_file = tools::timing::FileTimingReport {
+            path: "/m/Show/E01.mkv".into(),
+            label: "E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            video_fps: Some("23.976 fps".into()),
+            cuts_summary: Some("120 cuts".into()),
+            error: Some("partial read".into()),
+            tracks: vec![core_track.clone()],
+            rendered_text: "plain".into(),
+            rendered_verbose_text: "verbose".into(),
+        };
+        let ffi_file = TimingFileReport {
+            path: "/m/Show/E01.mkv".into(),
+            label: "E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            video_fps: Some("23.976 fps".into()),
+            cuts_summary: Some("120 cuts".into()),
+            error: Some("partial read".into()),
+            tracks: vec![ffi_track.clone()],
+            rendered_text: "plain".into(),
+            rendered_verbose_text: "verbose".into(),
+        };
+        assert_eq!(TimingFileReport::from(core_file.clone()), ffi_file);
+        assert_eq!(
+            tools::timing::FileTimingReport::from(ffi_file.clone()),
+            core_file
+        );
+
+        let req_ffi = ToolRequest::Timing {
+            paths: vec!["/m/Show".into(), "/m/E02.mkv".into()],
+            langs: vec!["eng".into(), "jpn".into()],
+        };
+        let req_core = tools::ToolRequest::Timing {
+            paths: vec![PathBuf::from("/m/Show"), PathBuf::from("/m/E02.mkv")],
+            langs: vec!["eng".into(), "jpn".into()],
+        };
+        assert_eq!(tools::ToolRequest::from(req_ffi.clone()), req_core);
+        assert_eq!(ToolRequest::from(req_core), req_ffi);
+
+        for (core_ev, ffi_ev) in [
+            (
+                tools::ToolEvent::Started {
+                    total: 3,
+                    warnings: vec!["warn".into()],
+                    errors: vec!["err".into()],
+                },
+                ToolEvent::Started {
+                    total: 3,
+                    warnings: vec!["warn".into()],
+                    errors: vec!["err".into()],
+                },
+            ),
+            (
+                tools::ToolEvent::TimingFile {
+                    done: 1,
+                    total: 3,
+                    report: core_file.clone(),
+                },
+                ToolEvent::TimingFile {
+                    done: 1,
+                    total: 3,
+                    report: ffi_file.clone(),
+                },
+            ),
+            (
+                tools::ToolEvent::Finished {
+                    cancelled: true,
+                    failed: 2,
+                },
+                ToolEvent::Finished {
+                    cancelled: true,
+                    failed: 2,
+                },
+            ),
+        ] {
+            assert_eq!(ToolEvent::from(core_ev.clone()), ffi_ev);
+            assert_eq!(tools::ToolEvent::from(ffi_ev), core_ev);
+        }
+
+        let core_track_info = tools::extract::SubtitleTrackInfo {
+            id: 2,
+            format: "ASS".into(),
+            extension: "ass".into(),
+            language: "eng".into(),
+            name: Some("English Signs".into()),
+            default_output_path: "/m/E01.track2.ass".into(),
+        };
+        let ffi_track_info = SubtitleTrackInfo {
+            id: 2,
+            format: "ASS".into(),
+            extension: "ass".into(),
+            language: "eng".into(),
+            name: Some("English Signs".into()),
+            default_output_path: "/m/E01.track2.ass".into(),
+        };
+        assert_eq!(
+            SubtitleTrackInfo::from(core_track_info.clone()),
+            ffi_track_info
+        );
+        assert_eq!(
+            tools::extract::SubtitleTrackInfo::from(ffi_track_info.clone()),
+            core_track_info
+        );
+
+        let core_inspect = tools::extract::InspectTracksResult {
+            path: "/m/E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            tracks: vec![core_track_info],
+        };
+        let ffi_inspect = InspectTracksResult {
+            path: "/m/E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            tracks: vec![ffi_track_info],
+        };
+        assert_eq!(InspectTracksResult::from(core_inspect.clone()), ffi_inspect);
+        assert_eq!(
+            tools::extract::InspectTracksResult::from(ffi_inspect),
+            core_inspect
+        );
+
+        let core_request = tools::extract::ExtractRequest {
+            file: PathBuf::from("/m/E01.mkv"),
+            track_id: 2,
+            output: PathBuf::from("/tmp/out.ass"),
+            overwrite: true,
+        };
+        let ffi_request = ExtractRequest {
+            file: "/m/E01.mkv".into(),
+            track_id: 2,
+            output: "/tmp/out.ass".into(),
+            overwrite: true,
+        };
+        assert_eq!(
+            tools::extract::ExtractRequest::from(ffi_request.clone()),
+            core_request
+        );
+        assert_eq!(ExtractRequest::from(core_request), ffi_request);
+
+        let core_outcome = tools::extract::ExtractResult {
+            track_id: 2,
+            events: 42,
+            output: "/tmp/out.ass".into(),
+            truncated_warning: Some("truncated".into()),
+        };
+        let ffi_outcome = ExtractResult {
+            track_id: 2,
+            events: 42,
+            output: "/tmp/out.ass".into(),
+            truncated_warning: Some("truncated".into()),
+        };
+        assert_eq!(ExtractResult::from(core_outcome.clone()), ffi_outcome);
+        assert_eq!(
+            tools::extract::ExtractResult::from(ffi_outcome),
+            core_outcome
+        );
+    }
+
+    #[test]
+    fn tool_run_streams_timing_fixture_and_close_unblocks() {
+        let timing_mkv = subcheck_core::test_support::fixture("timing.mkv");
+        let run = ToolRun::start(ToolRequest::Timing {
+            paths: vec![timing_mkv.to_string_lossy().into_owned()],
+            langs: Vec::new(),
+        });
+
+        assert_eq!(
+            run.next_event(),
+            Some(ToolEvent::Started {
+                total: 1,
+                warnings: Vec::new(),
+                errors: Vec::new(),
+            })
+        );
+        let Some(ToolEvent::TimingFile {
+            done,
+            total,
+            report,
+        }) = run.next_event()
+        else {
+            panic!("expected TimingFile event");
+        };
+        assert_eq!((done, total), (1, 1));
+        assert_eq!(report.label, "timing.mkv");
+        assert_eq!(report.error, None);
+        assert_eq!(report.tracks.len(), 4);
+        assert_eq!(
+            run.next_event(),
+            Some(ToolEvent::Finished {
+                cancelled: false,
+                failed: 0,
+            })
+        );
+        assert_eq!(run.next_event(), None);
+
+        // close() immediately unblocks / terminates waiting stream.
+        let dir = tempfile::tempdir().unwrap();
+        let src = subcheck_core::test_support::fixture("timing.mkv");
+        let mut many = Vec::new();
+        for i in 0..100 {
+            let p = dir.path().join(format!("ep_{i:03}.mkv"));
+            std::os::unix::fs::symlink(&src, &p).unwrap();
+            many.push(p.to_string_lossy().into_owned());
+        }
+        let close_run = ToolRun::start(ToolRequest::Timing {
+            paths: many.clone(),
+            langs: Vec::new(),
+        });
+        assert!(matches!(
+            close_run.next_event(),
+            Some(ToolEvent::Started { total: 100, .. })
+        ));
+        close_run.close();
+        assert_eq!(close_run.next_event(), None);
+
+        // cancel() stops before all remaining files and emits Finished { cancelled: true, .. }.
+        let cancel_run = ToolRun::start(ToolRequest::Timing {
+            paths: many,
+            langs: Vec::new(),
+        });
+        assert!(matches!(
+            cancel_run.next_event(),
+            Some(ToolEvent::Started { total: 100, .. })
+        ));
+        cancel_run.cancel();
+        let mut saw_finished = None;
+        while let Some(ev) = cancel_run.next_event() {
+            if let ToolEvent::Finished { cancelled, failed } = ev {
+                saw_finished = Some((cancelled, failed));
+            }
+        }
+        assert_eq!(saw_finished, Some((true, 0)));
+    }
+
+    #[test]
+    fn extract_free_functions_work_across_ffi() {
+        let multi = subcheck_core::test_support::fixture("multi.mkv");
+        let InspectTracksOutcome::Ok { result } =
+            inspect_subtitle_tracks(multi.to_string_lossy().into_owned())
+        else {
+            panic!("expected Ok on multi.mkv");
+        };
+        assert_eq!(result.tracks.len(), 3);
+        assert_eq!(result.tracks[0].id, 1);
+        assert_eq!(result.tracks[0].format, "ASS");
+        assert_eq!(result.tracks[0].language, "en");
+        assert_eq!(result.tracks[0].name.as_deref(), Some("English Full"));
+
+        let missing = subcheck_core::test_support::fixture("no-such-file.mkv");
+        assert!(matches!(
+            inspect_subtitle_tracks(missing.to_string_lossy().into_owned()),
+            InspectTracksOutcome::Err { .. }
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("extracted.ass");
+        let out_str = out_path.to_string_lossy().into_owned();
+        let ass_plain = subcheck_core::test_support::fixture("ass-plain.mkv");
+        let ExtractOutcome::Ok { result: extracted } = extract_subtitle_track(ExtractRequest {
+            file: ass_plain.to_string_lossy().into_owned(),
+            track_id: 0,
+            output: out_str.clone(),
+            overwrite: false,
+        }) else {
+            panic!("expected Ok extraction");
+        };
+        assert_eq!(extracted.track_id, 0);
+        assert!(extracted.events > 0);
+        assert_eq!(extracted.output, out_str);
+        assert_eq!(
+            std::fs::read(&out_path).unwrap(),
+            std::fs::read(subcheck_core::test_support::fixture(
+                "expected/ass-plain.track0.ass"
+            ))
+            .unwrap()
+        );
+
+        std::fs::write(&out_path, b"keep").unwrap();
+        assert!(matches!(
+            extract_subtitle_track(ExtractRequest {
+                file: ass_plain.to_string_lossy().into_owned(),
+                track_id: 0,
+                output: out_str,
+                overwrite: false,
+            }),
+            ExtractOutcome::Err { .. }
+        ));
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn timing_free_functions_work_across_ffi() {
+        assert_eq!(
+            parse_tool_langs("eng, jpn  spa".into()),
+            vec!["eng", "jpn", "spa"]
+        );
+        assert_eq!(parse_tool_langs("  , ".into()), Vec::<String>::new());
+
+        let files = vec![
+            TimingFileReport {
+                path: "/m/E01.mkv".into(),
+                label: "E01.mkv".into(),
+                truncated_warning: None,
+                video_fps: None,
+                cuts_summary: None,
+                error: None,
+                tracks: vec![
+                    TimingTrackReport {
+                        track_id: 1,
+                        track_name: "Dialogue".into(),
+                        verdict_kind: TimingVerdictKind::InSync,
+                        verdict_label: "in sync".into(),
+                        own_verdict_label: None,
+                        is_issue: false,
+                        detail: None,
+                        sync_command: None,
+                        stretches: Vec::new(),
+                        rival_note: None,
+                        shared_note: None,
+                        mixed_note: None,
+                        offset_headers: Vec::new(),
+                        style_rows: Vec::new(),
+                        wide_peaks: Vec::new(),
+                    },
+                    TimingTrackReport {
+                        track_id: 2,
+                        track_name: "Signs".into(),
+                        verdict_kind: TimingVerdictKind::Shifted,
+                        verdict_label: "1 frame late".into(),
+                        own_verdict_label: None,
+                        is_issue: true,
+                        detail: None,
+                        sync_command: Some("mkvmerge --sync 2:-42".into()),
+                        stretches: Vec::new(),
+                        rival_note: None,
+                        shared_note: None,
+                        mixed_note: None,
+                        offset_headers: Vec::new(),
+                        style_rows: Vec::new(),
+                        wide_peaks: Vec::new(),
+                    },
+                ],
+                rendered_text: String::new(),
+                rendered_verbose_text: String::new(),
+            },
+            TimingFileReport {
+                path: "/m/E02.mkv".into(),
+                label: "E02.mkv".into(),
+                truncated_warning: None,
+                video_fps: None,
+                cuts_summary: None,
+                error: None,
+                tracks: Vec::new(),
+                rendered_text: String::new(),
+                rendered_verbose_text: String::new(),
+            },
+        ];
+        assert_eq!(
+            format_timing_sync_commands(files),
+            "# E01.mkv\nmkvmerge --sync 2:-42"
         );
     }
 }

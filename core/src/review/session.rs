@@ -161,6 +161,9 @@ pub struct Summary {
     /// ([`Run::of_paths`]): what `SwitchView` opens from it, the newest run that named the
     /// selected file where a run's view opens the run's folders.
     pub of_paths: bool,
+    /// Active view paths when a paths/folder view is open; empty in a run view or before any view
+    /// opens ([`Review::view_paths`]).
+    pub view_paths: Vec<String>,
     /// Outcome of the last non-empty `Find`, if any.
     pub last_find: Option<FindOutcome>,
     /// How many of the UI's actions review has taken ([`Session::send`]). Each one adds to it, so
@@ -413,6 +416,7 @@ fn summary(
         file_selected: (m.file_selected < files).then_some(m.file_selected),
         spent: m.run.spent.clone(),
         of_paths: m.run.of_paths,
+        view_paths: m.view_paths(),
         last_find: m.last_find,
         answered,
     }
@@ -1165,6 +1169,7 @@ mod tests {
                 file_selected: Some(0),
                 spent: Spent::default(),
                 of_paths: false,
+                view_paths: Vec::new(),
                 last_find: None,
                 answered: 0,
                 stamping: false,
@@ -5738,5 +5743,85 @@ mod tests {
         s.send(Action::Quit);
         let events = to_the_end(&s);
         assert_eq!(end_of(&events).0, None);
+    }
+
+    #[test]
+    fn summary_view_paths_reflects_folder_file_run_and_empty_views() {
+        // Empty-store launch has empty view_paths.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_store = Store::open_at(&empty_dir.path().join("subcheck.db")).unwrap();
+        let empty_state = empty_dir.path().join("state");
+        let empty_session = Arc::new(Session::start(move || {
+            opened(empty_store, empty_state, &[], false)
+        }));
+        let (_, empty_summary) = next_change(&empty_session);
+        assert!(!empty_summary.has_review);
+        assert_eq!(empty_summary.view_paths, Vec::<String>::new());
+        empty_session.send(Action::Quit);
+        to_the_end(&empty_session);
+
+        // Seeded store with two files on disk under `Show/`.
+        let dir = tempfile::tempdir().unwrap();
+        let (show, file1) = copy_fixture_to(dir.path(), "Show", "Show - E01.mkv");
+        let (_, file2) = copy_fixture_to(dir.path(), "Show", "Show - E02.mkv");
+        let show_str = show.to_string_lossy().into_owned();
+        let file1_str = file1.to_string_lossy().into_owned();
+        let file2_str = file2.to_string_lossy().into_owned();
+
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let scan = begin(&mut store, &[file1, file2]);
+        for (idx, id, at_ms, path) in [
+            (1_u32, 1_u64, 1_000_i64, &file1_str),
+            (2_u32, 2_u64, 2_000_i64, &file2_str),
+        ] {
+            let record = FileRecord {
+                path: path.clone(),
+                ..tests_support::file(idx)
+            };
+            let mut f = finding(id, idx, "teh", "the", at_ms);
+            f.file = path.clone();
+            save(&mut store, scan.id, &record, vec![f]);
+        }
+
+        // Opening folder view via empty selector (`NewestFolders`) sets view_paths to `[Show]`.
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start(move || opened(store, state, &[], false)));
+        let (_, folder_summary) = next_change(&s);
+        assert!(folder_summary.has_review);
+        assert!(folder_summary.of_paths);
+        assert_eq!(folder_summary.view_paths, vec![show_str.clone()]);
+
+        // Switching to single-run view (`V`) clears view_paths.
+        s.send(Action::SwitchView);
+        let run_summary = loop {
+            let (_, summary) = next_change(&s);
+            if !summary.of_paths {
+                break summary;
+            }
+        };
+        assert_eq!(run_summary.view_paths, Vec::<String>::new());
+
+        // Opening single-file view sets view_paths to that 1 file path.
+        s.send(Action::OpenView(vec![file1_str.clone()]));
+        let file_summary = loop {
+            let (_, summary) = next_change(&s);
+            if summary.of_paths && summary.title != show_str {
+                break summary;
+            }
+        };
+        assert_eq!(file_summary.view_paths, vec![file1_str]);
+
+        // Opening folder view explicitly restores `[Show]`.
+        s.send(Action::OpenFolder(show_str.clone()));
+        let back_to_folder = loop {
+            let (_, summary) = next_change(&s);
+            if summary.view_paths == vec![show_str.clone()] {
+                break summary;
+            }
+        };
+        assert!(back_to_folder.of_paths);
+
+        s.send(Action::Quit);
+        to_the_end(&s);
     }
 }

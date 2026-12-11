@@ -3971,6 +3971,11 @@ private slots:
             QUrl(),
         };
         QCOMPARE(o.bridge.urlsToLocalPaths(urls), (QStringList{"/tmp/one", "/tmp/two folder"}));
+        QCOMPARE(o.bridge.localPathToUrl("  /tmp/show folder/ep #1.ass "),
+                 QUrl::fromLocalFile("/tmp/show folder/ep #1.ass"));
+        QCOMPARE(o.bridge.urlToLocalPath(o.bridge.localPathToUrl("/tmp/show folder/ep #1.ass")),
+                 "/tmp/show folder/ep #1.ass");
+        QCOMPARE(o.bridge.localPathToUrl("   "), QUrl());
     }
 
     void preparingScanProgressAndCapabilities() {
@@ -4227,6 +4232,112 @@ private slots:
         QVERIFY(s.bridge.canOpenApply());
         s.bridge.quit();
         QVERIFY(!s.bridge.canOpenApply());
+    }
+
+    void currentReviewPathsAndCurrentEpisodePathTrackActiveView() {
+        const QString cleanFile = QString::fromStdString(clean()) + "/typos.mkv";
+        const QString e01File = QString::fromStdString(media()) + "/typos - E01.mkv";
+        const QString e02File = QString::fromStdString(media()) + "/typos - E02.mkv";
+
+        // 1. Empty store launch: !hasReview -> empty paths and empty episode path.
+        {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const ScopedEnv dbEnv("SUBCHECK_DB", dir.filePath("subcheck.db").toUtf8());
+            const ScopedEnv stateEnv("XDG_STATE_HOME", dir.filePath("state").toUtf8());
+
+            Opened empty({});
+            QCOMPARE(empty.bridge.currentReviewPaths(), QStringList{});
+            QCOMPARE(empty.bridge.currentEpisodePath(), QString());
+
+            empty.bridge.start();
+            QTRY_VERIFY(empty.bridge.canStartScan());
+            QVERIFY(!empty.bridge.hasReview());
+            QCOMPARE(empty.bridge.currentReviewPaths(), QStringList{});
+            QCOMPARE(empty.bridge.currentEpisodePath(), QString());
+        }
+
+        // 2. Folder view -> exact view_paths; switchView to single-run (of_paths == false) ->
+        //    EpisodesModel paths; single-file OpenView -> that 1 file path.
+        {
+            Opened o({media()});
+            QCOMPARE(o.bridge.currentReviewPaths(), QStringList{});
+            QCOMPARE(o.bridge.currentEpisodePath(), QString());
+
+            o.bridge.start();
+            QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
+            QVERIFY(o.bridge.hasReview());
+            QCOMPARE(o.bridge.currentReviewPaths(), QStringList{QString::fromStdString(media())});
+            QCOMPARE(o.bridge.currentEpisodePath(), e01File);
+
+            o.bridge.switchView();
+            QTRY_COMPARE(o.bridge.switchLabel(), "Show Folders");
+            QCOMPARE(o.bridge.currentReviewPaths(), (QStringList{e01File, e02File}));
+            QCOMPARE(o.bridge.currentEpisodePath(), e01File);
+
+            o.bridge.switchView();
+            QTRY_COMPARE(o.bridge.switchLabel(), "Show Newest Check");
+            QCOMPARE(o.bridge.currentReviewPaths(), QStringList{QString::fromStdString(media())});
+
+            o.bridge.send(Action(Action::kOpenView{{e02File.toStdString()}}));
+            QTRY_COMPARE(o.bridge.episodes()->rowCount(), 1);
+            QCOMPARE(o.bridge.currentReviewPaths(), QStringList{e02File});
+            QCOMPARE(o.bridge.currentEpisodePath(), e02File);
+        }
+
+        // 3. Multi-folder view + episode marking across multi-episode rows and greyed episodes.
+        {
+            Opened multi({clean(), media()});
+            multi.bridge.start();
+            QTRY_COMPARE(multi.bridge.findings()->rowCount(), 2);
+            QCOMPARE(
+                multi.bridge.currentReviewPaths(),
+                (QStringList{QString::fromStdString(clean()), QString::fromStdString(media())}));
+            QCOMPARE(multi.bridge.currentEpisodePath(), e01File);
+
+            multi.bridge.openEpisode(2);
+            QTRY_COMPARE(multi.bridge.episodeName(), "E02");
+            QCOMPARE(multi.bridge.currentEpisodePath(), e02File);
+
+            multi.bridge.openEpisode(0);
+            QTRY_VERIFY(multi.bridge.showingEpisode());
+            QCOMPARE(multi.bridge.currentEpisodePath(), cleanFile);
+        }
+
+        // 4. Clean run with no findings: empty episode path until a greyed episode is clicked.
+        {
+            Opened emptyRun({clean()});
+            emptyRun.bridge.start();
+            QTRY_COMPARE(emptyRun.bridge.emptyWords(), "No findings in this run");
+            QCOMPARE(emptyRun.bridge.currentReviewPaths(),
+                     QStringList{QString::fromStdString(clean())});
+            QCOMPARE(emptyRun.bridge.currentEpisodePath(), QString());
+
+            emptyRun.bridge.openEpisode(0);
+            QTRY_VERIFY(emptyRun.bridge.showingEpisode());
+            QCOMPARE(emptyRun.bridge.currentEpisodePath(), cleanFile);
+        }
+
+        // 5. Transitioning !hasReview clears both currentReviewPaths and currentEpisodePath.
+        {
+            StandIn s;
+            s.bridge.start();
+            QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+            s.holdOnceQuiet();
+            QVERIFY(s.last && s.last->summary.file_selected);
+            QCOMPARE(s.bridge.currentEpisodePath(), e01File);
+
+            const uint64_t file = *s.last->summary.file_selected;
+            const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+            Summary next = s.last->summary;
+            next.has_review = false;
+            next.view_paths.clear();
+            s.last->summary = next;
+            s.answer(count, file, 0);
+            QTRY_VERIFY(!s.bridge.hasReview());
+            QCOMPARE(s.bridge.currentReviewPaths(), QStringList{});
+            QCOMPARE(s.bridge.currentEpisodePath(), QString());
+        }
     }
 };
 

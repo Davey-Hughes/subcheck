@@ -48,6 +48,7 @@ ApplicationWindow {
     readonly property bool localDialogOpen: openReviewDialog.visible || checkFolderDialog.visible
                                             || shortcutsDialog.visible || llmCostsDialog.visible
                                             || applyDialog.visible || applyCommandsDialog.visible
+                                            || extractDialog.visible
     readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
                                          && !questionDialog.visible && !window.localDialogOpen
 
@@ -116,6 +117,7 @@ ApplicationWindow {
             window.settings.prepareVideo(videoWindow);
         }
     }
+    Component.onDestruction: timingWindow.closeTool()
 
     // Takes the video's window out of the details panel, a window of its own beside this one. Its
     // transient parent is set again, to this window, so that this window's shortcuts and menu
@@ -680,6 +682,25 @@ ApplicationWindow {
                 text: qsTr("&Close Video")
                 shortcut: "Shift+O"
                 onTriggered: window.bridge.closePlayer()
+            }
+        }
+        WholeMenu {
+            title: qsTr("&Tools")
+            popupType: Popup.Window
+            font: window.font
+
+            Action {
+                objectName: "checkTimingAction"
+                enabled: window.keysToReview && window.bridge.fatal === ""
+                text: qsTr("Check &Timing…")
+                onTriggered: timingWindow.openTool()
+            }
+            Action {
+                objectName: "extractSubtitleAction"
+                enabled: window.keysToReview && !window.bridge.editing
+                         && window.bridge.fatal === ""
+                text: qsTr("Extract &Subtitle Track…")
+                onTriggered: extractDialog.openDialog()
             }
         }
         WholeMenu {
@@ -1292,6 +1313,7 @@ ApplicationWindow {
         }
         function onFatalChanged() {
             if (window.bridge.fatal !== "") {
+                timingWindow.closeTool();
                 videoWindow.visible = false;
                 // Out, this window takes the keys the pop-out had, so that Esc reaches the error's
                 // dialog: not every window manager gives a hidden window's keys to the window it
@@ -1300,6 +1322,9 @@ ApplicationWindow {
                     window.requestActivate();
                 }
             }
+        }
+        function onFinished() {
+            timingWindow.closeTool();
         }
         // An edit opened while the video is out, by E typed in the pop-out say, gives this window
         // the keys, so that the edit's field has them: left with the pop-out, whose keys are this
@@ -1751,6 +1776,7 @@ ApplicationWindow {
                           || questionDialog.visible || checkFolderDialog.visible
                           || shortcutsDialog.visible || llmCostsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
+                          || extractDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1769,6 +1795,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || shortcutsDialog.visible || llmCostsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
+                          || extractDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1786,6 +1813,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || llmCostsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
+                          || extractDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1803,6 +1831,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
+                          || extractDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1821,6 +1850,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
                           || llmCostsDialog.visible || applyCommandsDialog.visible
+                          || extractDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1838,6 +1868,35 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
                           || llmCostsDialog.visible || applyDialog.visible
+                          || extractDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: window.restoreReviewFocus()
+    }
+
+    TimingReportWindow {
+        id: timingWindow
+
+        objectName: "timingWindow"
+        sessionBridge: window.bridge
+        settings: window.settings
+        parentWindow: window
+    }
+
+    ExtractDialog {
+        id: extractDialog
+
+        bridge: window.bridge
+        settings: window.settings
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || openReviewDialog.visible
+                          || checkFolderDialog.visible || shortcutsDialog.visible
+                          || llmCostsDialog.visible || applyDialog.visible
+                          || applyCommandsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1873,6 +1932,7 @@ ApplicationWindow {
             llmCostsDialog.close();
             applyDialog.close();
             applyCommandsDialog.close();
+            extractDialog.close();
         }
         onClosed: window.bridge.dismiss()
 

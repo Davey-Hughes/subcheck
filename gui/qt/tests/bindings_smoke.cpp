@@ -14,10 +14,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <utime.h>
 #include <variant>
@@ -176,6 +179,8 @@ void a_run_opens_and_each_part_of_a_change_crosses(const std::string &folder) {
     check(first.spent.calls == 0 && first.spent.priced == 0 && first.spent.cost_usd == 0.0,
           "the view's LLM calls, none recorded");
     check(first.of_paths, "a folder's view is of paths");
+    check(first.view_paths == std::vector<std::string>{folder},
+          "folder view populates Summary.view_paths");
     check(first.selected == 0u && first.pending == 4 && first.accepted == 0 &&
               first.apply_files == 0 && first.apply_already == 0,
           "four pending");
@@ -392,10 +397,13 @@ void a_run_opens_and_each_part_of_a_change_crosses(const std::string &folder) {
     s->send(Action(Action::kSwitchView{}));
     ui.until("the run's view", [](const Ui &ui) { return !ui.summary->of_paths; });
     check(ui.summary->title.starts_with("run "), "the run's view, by its name");
+    check(ui.summary->view_paths.empty(), "run view clears Summary.view_paths");
     check(ui.folders.size() == 1 && !ui.folders[0].open, "no folder open in a run's view");
     s->send(Action(Action::kOpenFolder{folder}));
     ui.until("the folder's view", [](const Ui &ui) { return ui.summary->of_paths; });
     check(ui.summary->title == "media", "the folder's view, by its name");
+    check(ui.summary->view_paths == std::vector<std::string>{folder},
+          "reopening folder view restores Summary.view_paths");
     check(ui.folders.size() == 1 && ui.folders[0].open, "the folder open in its own view");
 
     // Atomic find, toggle, and per-file recheck actions.
@@ -459,6 +467,150 @@ void a_run_that_is_not_there_ends_at_once() {
           "the first event says why; came: " + came(e));
 }
 
+struct TempDir {
+    std::filesystem::path path;
+
+    TempDir() {
+        std::random_device rd;
+        const std::filesystem::path base = std::filesystem::temp_directory_path();
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const std::filesystem::path candidate =
+                base / ("subcheck-bindings-smoke-" + std::to_string(rd()));
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec)) {
+                path = candidate;
+                return;
+            }
+        }
+        throw std::runtime_error("failed to create temporary directory");
+    }
+
+    ~TempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+
+    TempDir(const TempDir &) = delete;
+    TempDir &operator=(const TempDir &) = delete;
+};
+
+void tools_cross_and_run_across_bindings() {
+    const std::filesystem::path fixtures =
+        (std::filesystem::path(SUBCHECK_REPO_ROOT) / "core" / "tests" / "fixtures")
+            .lexically_normal();
+
+    check(parse_tool_langs("eng, jpn  spa") == std::vector<std::string>{"eng", "jpn", "spa"},
+          "parse_tool_langs splits comma and whitespace");
+    check(parse_tool_langs(" , ").empty(), "parse_tool_langs ignores blank tokens");
+
+    const std::string multiPath = (fixtures / "multi.mkv").string();
+    const InspectTracksOutcome multiOut = inspect_subtitle_tracks(multiPath);
+    const InspectTracksOutcome::kOk *multiOk = as<InspectTracksOutcome::kOk>(multiOut);
+    check(multiOk && multiOk->result.tracks.size() == 3,
+          "inspect_subtitle_tracks lists all three text subtitle tracks in multi.mkv");
+    if (multiOk && multiOk->result.tracks.size() == 3) {
+        const SubtitleTrackInfo &t0 = multiOk->result.tracks[0];
+        check(t0.id == 1 && t0.format == "ASS" && t0.extension == "ass" && t0.language == "en" &&
+                  t0.name == "English Full",
+              "track 1 metadata crosses intact");
+    }
+
+    const InspectTracksOutcome audioOut =
+        inspect_subtitle_tracks((fixtures / "audio.mkv").string());
+    const InspectTracksOutcome::kOk *audioOk = as<InspectTracksOutcome::kOk>(audioOut);
+    check(audioOk && audioOk->result.tracks.empty(), "audio.mkv has zero text subtitle tracks");
+
+    const InspectTracksOutcome missingOut =
+        inspect_subtitle_tracks((fixtures / "no-such-file.mkv").string());
+    const InspectTracksOutcome::kErr *missingErr = as<InspectTracksOutcome::kErr>(missingOut);
+    check(missingErr && !missingErr->message.empty(),
+          "inspect_subtitle_tracks returns Err on missing file");
+
+    TempDir tmp;
+    const std::filesystem::path outAss = tmp.path / "multi.track1.ass";
+    const ExtractOutcome extractOkOut =
+        extract_subtitle_track(ExtractRequest{multiPath, 1, outAss.string(), false});
+    const ExtractOutcome::kOk *extractOk = as<ExtractOutcome::kOk>(extractOkOut);
+    check(extractOk && extractOk->result.track_id == 1 && extractOk->result.events > 0 &&
+              extractOk->result.output == outAss.string() && std::filesystem::exists(outAss) &&
+              std::filesystem::file_size(outAss) > 0,
+          "extract_subtitle_track writes track 1 to disk");
+
+    const ExtractOutcome overwriteBlocked =
+        extract_subtitle_track(ExtractRequest{multiPath, 1, outAss.string(), false});
+    check(as<ExtractOutcome::kErr>(overwriteBlocked) != nullptr,
+          "extract_subtitle_track blocks silent overwrite when overwrite=false");
+
+    const ExtractOutcome overwriteAllowed =
+        extract_subtitle_track(ExtractRequest{multiPath, 1, outAss.string(), true});
+    check(as<ExtractOutcome::kOk>(overwriteAllowed) != nullptr,
+          "extract_subtitle_track allows overwrite when overwrite=true");
+
+    const std::string timingPath = (fixtures / "timing.mkv").string();
+    std::shared_ptr<ToolRun> run =
+        ToolRun::start(ToolRequest(ToolRequest::kTiming{{timingPath}, {}}));
+
+    const std::optional<ToolEvent> ev1 = run->next_event();
+    const ToolEvent::kStarted *started = ev1 ? as<ToolEvent::kStarted>(*ev1) : nullptr;
+    check(started && started->total == 1 && started->warnings.empty() && started->errors.empty(),
+          "ToolRun emits Started for timing.mkv");
+
+    const std::optional<ToolEvent> ev2 = run->next_event();
+    const ToolEvent::kTimingFile *fileEv = ev2 ? as<ToolEvent::kTimingFile>(*ev2) : nullptr;
+    check(fileEv && fileEv->done == 1 && fileEv->total == 1 &&
+              fileEv->report.label == "timing.mkv" && !fileEv->report.error &&
+              fileEv->report.tracks.size() == 4,
+          "ToolRun emits TimingFile report for timing.mkv");
+    if (fileEv && fileEv->report.tracks.size() == 4) {
+        check(fileEv->report.tracks[1].verdict_kind == TimingVerdictKind::kShifted &&
+                  fileEv->report.tracks[1].sync_command == "mkvmerge --sync 2:-500" &&
+                  fileEv->report.tracks[3].verdict_kind == TimingVerdictKind::kShifted &&
+                  fileEv->report.tracks[3].sync_command == "mkvmerge --sync 4:-500",
+              "TimingTrackReport exposes verdict kind and sync command");
+        check(format_timing_sync_commands({fileEv->report}) ==
+                  "# timing.mkv\nmkvmerge --sync 2:-500\nmkvmerge --sync 4:-500",
+              "format_timing_sync_commands formats whole-track sync commands");
+    }
+
+    const std::optional<ToolEvent> ev3 = run->next_event();
+    const ToolEvent::kFinished *finished = ev3 ? as<ToolEvent::kFinished>(*ev3) : nullptr;
+    check(finished && !finished->cancelled && finished->failed == 0,
+          "ToolRun emits Finished cleanly");
+    check(!run->next_event().has_value(), "ToolRun returns nullopt after Finished");
+
+    std::shared_ptr<ToolRun> closedRun =
+        ToolRun::start(ToolRequest(ToolRequest::kTiming{{timingPath}, {}}));
+    closedRun->close();
+    check(!closedRun->next_event().has_value(), "ToolRun::close ends stream immediately");
+
+    const std::filesystem::path cancelDir = tmp.path / "cancel_many";
+    std::filesystem::create_directory(cancelDir);
+    std::vector<std::string> manyPaths;
+    manyPaths.reserve(100);
+    for (int i = 0; i < 100; ++i) {
+        const std::filesystem::path link = cancelDir / ("ep_" + std::to_string(i) + ".mkv");
+        std::filesystem::create_symlink(timingPath, link);
+        manyPaths.push_back(link.string());
+    }
+    std::shared_ptr<ToolRun> cancelRun =
+        ToolRun::start(ToolRequest(ToolRequest::kTiming{manyPaths, {}}));
+    const std::optional<ToolEvent> cancelStart = cancelRun->next_event();
+    const ToolEvent::kStarted *cancelStarted =
+        cancelStart ? as<ToolEvent::kStarted>(*cancelStart) : nullptr;
+    check(cancelStarted && cancelStarted->total == 100, "ToolRun cancel test starts 100 files");
+    cancelRun->cancel();
+    std::optional<ToolEvent::kFinished> cancelFinished;
+    while (std::optional<ToolEvent> ev = cancelRun->next_event()) {
+        if (const ToolEvent::kFinished *fin = as<ToolEvent::kFinished>(*ev)) {
+            cancelFinished = *fin;
+        }
+    }
+    check(cancelFinished && cancelFinished->cancelled && cancelFinished->failed == 0,
+          "ToolRun::cancel finishes with cancelled=true");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -473,6 +625,7 @@ int main(int argc, char **argv) {
         a_run_opens_and_each_part_of_a_change_crosses(argv[1]);
         a_closed_session_ends_its_stream(argv[1]);
         a_run_that_is_not_there_ends_at_once();
+        tools_cross_and_run_across_bindings();
         // No signal is ending this process, so it returns at once.
         finish();
     } catch (const std::exception &e) {

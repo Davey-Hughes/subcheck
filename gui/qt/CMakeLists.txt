@@ -113,7 +113,8 @@ qt_add_qml_module(subcheck_window
             qml/FindBox.qml qml/WholeMenu.qml qml/VideoPane.qml qml/ControlBar.qml
             qml/PlayGlyph.qml qml/QuestionDialog.qml qml/OpenReviewDialog.qml
             qml/CheckFolderDialog.qml qml/ShortcutsDialog.qml qml/LlmCostsDialog.qml
-            qml/ApplyDialog.qml qml/ApplyCommandsDialog.qml
+            qml/ApplyDialog.qml qml/ApplyCommandsDialog.qml qml/ReportWindow.qml
+            qml/TimingReportWindow.qml qml/ExtractDialog.qml
     SOURCES src/findings_model.h src/findings_model.cpp src/session_bridge.h
             src/session_bridge.cpp src/status_words.h src/status_words.cpp src/job_words.h
             src/job_words.cpp src/player_port.h
@@ -122,7 +123,10 @@ qt_add_qml_module(subcheck_window
             src/detail_view.h src/detail_view.cpp src/window_settings.h src/window_settings.cpp
             src/menu_keys.h src/menu_keys.cpp src/loading_flag.h src/loading_flag.cpp
             src/ending.h src/ending.cpp src/reveal.h src/reveal.cpp src/press_away.h
-            src/press_away.cpp src/key_names.h src/key_names.cpp)
+            src/press_away.cpp src/key_names.h src/key_names.cpp
+            src/timing_report_model.h src/timing_report_model.cpp
+            src/timing_report_bridge.h src/timing_report_bridge.cpp
+            src/extract_bridge.h src/extract_bridge.cpp)
 target_include_directories(subcheck_window PUBLIC src)
 target_link_libraries(subcheck_window PUBLIC subcheck_bindings Qt6::Quick MpvQt::MpvQt)
 # Show File in Folder asks the file manager over the session bus on Linux (reveal.h); macOS has the
@@ -188,6 +192,7 @@ set(SEEDED_ENV "SUBCHECK_DB=${SEEDED}/subcheck.db" "XDG_STATE_HOME=${SEEDED}/sta
 # members whose decisions can differ.
 set(dir "${CMAKE_BINARY_DIR}/seeded-bindings_smoke")
 add_executable(bindings_smoke tests/bindings_smoke.cpp)
+target_compile_definitions(bindings_smoke PRIVATE "SUBCHECK_REPO_ROOT=\"${REPO_ROOT}\"")
 target_link_libraries(bindings_smoke PRIVATE subcheck_bindings)
 subcheck_warnings(bindings_smoke)
 add_test(NAME bindings_smoke
@@ -268,6 +273,25 @@ target_link_libraries(player_port_test PRIVATE subcheck_window Qt6::Test)
 subcheck_warnings(player_port_test)
 add_test(NAME player_port_test COMMAND player_port_test)
 set_tests_properties(player_port_test PROPERTIES
+    ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT ${SUBCHECK_TEST_TIMEOUT})
+
+# Standalone Timing & Extract tool models and bridges.
+qt_add_executable(timing_report_model_test tests/timing_report_model_test.cpp)
+target_compile_definitions(timing_report_model_test PRIVATE
+    "SUBCHECK_FIXTURES_DIR=\"${REPO_ROOT}/core/tests/fixtures\"")
+target_link_libraries(timing_report_model_test PRIVATE subcheck_window Qt6::Test)
+subcheck_warnings(timing_report_model_test)
+add_test(NAME timing_report_model_test COMMAND timing_report_model_test)
+set_tests_properties(timing_report_model_test PROPERTIES
+    ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT ${SUBCHECK_TEST_TIMEOUT})
+
+qt_add_executable(tools_bridge_test tests/tools_bridge_test.cpp)
+target_compile_definitions(tools_bridge_test PRIVATE
+    "SUBCHECK_FIXTURES_DIR=\"${REPO_ROOT}/core/tests/fixtures\"")
+target_link_libraries(tools_bridge_test PRIVATE subcheck_window subcheck_windowplugin Qt6::Test)
+subcheck_warnings(tools_bridge_test)
+add_test(NAME tools_bridge_test COMMAND tools_bridge_test)
+set_tests_properties(tools_bridge_test PROPERTIES
     ENVIRONMENT QT_QPA_PLATFORM=offscreen TIMEOUT ${SUBCHECK_TEST_TIMEOUT})
 
 # A Qt test of the window's code, `tests/<name>.cpp`, on runs of its own (see the smoke's): two

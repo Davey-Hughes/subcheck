@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QFontInfo>
 #include <QFontMetricsF>
 #include <QGuiApplication>
@@ -45,16 +46,25 @@ const QString applyKeepBackupKey = QStringLiteral("apply/keepBackup");
 const QString applyFullCheckKey = QStringLiteral("apply/fullCheck");
 const QString applyKaraokeKey = QStringLiteral("apply/karaoke");
 const QString lastTracksDirKey = QStringLiteral("apply/lastTracksDir");
+const QString lastToolDirKey = QStringLiteral("tools/lastDir");
+const QString lastExtractDirKey = QStringLiteral("tools/lastExtractDir");
+const QString reportListWidthKey = QStringLiteral("tools/reportListWidth");
+const QString reportSizeKey = QStringLiteral("tools/reportSize");
+const QString reportPlaceKey = QStringLiteral("tools/reportPlace");
 const QString rowStyleKey = QStringLiteral("rows/style");
 const QString defaultRowStyle = QStringLiteral("twoLines");
 const QSize defaultSize(1280, 800);
 // The popped-out video's, until it has one of its own: the whole window, its control bar in it.
 const QSize defaultVideoSize(960, 540);
+const QSize defaultReportSize(960, 620);
 const int defaultSidebar = 220;
 const int defaultDetails = 480;
 // One by One's slim list, until it has a width of its own: the list's least (Main.qml's listLeast),
 // so that the details panel, One by One's main area, has the most room.
 const int defaultList = 260;
+constexpr int defaultReportListWidth = 340;
+constexpr int minReportListWidth = 220;
+constexpr int maxReportListWidth = 900;
 
 // The sizes the Settings window offers, in points. A size kept outside them was not set there, and
 // reads as the platform's, so that a file edited by hand cannot make the window's text unreadable.
@@ -126,8 +136,9 @@ WindowSettings::Watch::Watch(QString size, QString place, QString maximized)
 WindowSettings::WindowSettings(std::unique_ptr<QSettings> store, const QString &platform,
                                std::chrono::milliseconds settle, QObject *parent)
     : QObject(parent), store(std::move(store)), placed(places(platform)),
-      mainWatch(sizeKey, placeKey, maximizedKey), videoWatch(videoSizeKey, videoPlaceKey, {}) {
-    for (Watch *each : {&mainWatch, &videoWatch}) {
+      mainWatch(sizeKey, placeKey, maximizedKey), videoWatch(videoSizeKey, videoPlaceKey, {}),
+      reportWatch(reportSizeKey, reportPlaceKey, {}) {
+    for (Watch *each : {&mainWatch, &videoWatch, &reportWatch}) {
         each->settled.setSingleShot(true);
         each->settled.setInterval(settle);
         // A window manager can report the frame's margins after the window's last move, and a
@@ -210,7 +221,10 @@ std::pair<QSize, bool> WindowSettings::restore(const Watch &watch, QQuickWindow 
     }
     // The screen the window comes back to bounds its size, as until it is placed the window is on
     // the primary one, which can be smaller or larger than that screen.
-    size = store->value(watch.sizeKey, size).toSize();
+    const QSize keptSize = store->value(watch.sizeKey).toSize();
+    if (keptSize.isValid() && !keptSize.isEmpty()) {
+        size = keptSize;
+    }
     const QScreen *const there = place ? screenFor(*place, size) : nullptr;
     if (const QScreen *bound = there ? there : screen) {
         size = size.boundedTo(bound->availableSize());
@@ -230,6 +244,9 @@ std::pair<QSize, bool> WindowSettings::restore(const Watch &watch, QQuickWindow 
 }
 
 void WindowSettings::watch(Watch &watch, QQuickWindow *window) {
+    if (watch.window && watch.window != window) {
+        disconnect(watch.window, nullptr, this, nullptr);
+    }
     watch.window = window;
     const auto read = [&watch, window] {
         // Held by another window, it has the size and place its holder gives it, not its own.
@@ -261,19 +278,35 @@ void WindowSettings::show(QQuickWindow *window) {
     }
 }
 
-void WindowSettings::showVideo(QQuickWindow *video, QQuickWindow *main) {
-    const QScreen *const screen = main->screen();
-    const auto [size, back] = restore(videoWatch, video, defaultVideoSize, screen);
+void WindowSettings::showAux(Watch &targetWatch, QQuickWindow *target, QSize defaultSize,
+                             QQuickWindow *main) {
+    if (!target) {
+        return;
+    }
+    const QScreen *const screen = main ? main->screen() : target->screen();
+    const auto [size, back] = restore(targetWatch, target, defaultSize, screen);
     if (!back && placed && screen) {
         // Its top left corner in view, should its least size be larger than the free area.
         const QRect room = screen->availableGeometry();
-        video->setFramePosition({room.x() + std::max(0, (room.width() - size.width()) / 2),
-                                 room.y() + std::max(0, (room.height() - size.height()) / 2)});
+        target->setFramePosition({room.x() + std::max(0, (room.width() - size.width()) / 2),
+                                  room.y() + std::max(0, (room.height() - size.height()) / 2)});
     }
-    video->show();
-    if (videoWatch.window != video) {
-        watch(videoWatch, video);
+    target->show();
+    if (targetWatch.window != target) {
+        watch(targetWatch, target);
     }
+}
+
+void WindowSettings::showVideo(QQuickWindow *video, QQuickWindow *main) {
+    showAux(videoWatch, video, defaultVideoSize, main);
+}
+
+void WindowSettings::showReportWindow(QQuickWindow *report, QQuickWindow *main) {
+    if (!report || (reportWatch.window == report && report->isVisible())) {
+        return;
+    }
+    keepSaid(reportWatch);
+    showAux(reportWatch, report, defaultReportSize, main);
 }
 
 void WindowSettings::prepareVideo(QQuickWindow *video) {
@@ -294,6 +327,7 @@ void WindowSettings::prepareVideo(QQuickWindow *video) {
 }
 
 void WindowSettings::keepSaid(Watch &watch) {
+    watch.settled.stop();
     if (!watch.said) {
         return;
     }
@@ -312,12 +346,15 @@ void WindowSettings::keepSaid(Watch &watch) {
 void WindowSettings::keep() {
     keepSaid(mainWatch);
     keepSaid(videoWatch);
+    keepSaid(reportWatch);
     // Now, not as the store would, at the event loop's next pass or as it is destroyed: the
     // window's hard end (main.cpp) ends the process straight after this, which runs neither.
     store->sync();
 }
 
 void WindowSettings::keepVideo() { keepSaid(videoWatch); }
+
+void WindowSettings::keepReportWindow() { keepSaid(reportWatch); }
 
 int WindowSettings::sidebarWidth() const {
     return store->value(sidebarKey, defaultSidebar).toInt();
@@ -490,18 +527,24 @@ void WindowSettings::setVideoFollows(bool on) {
     emit videoFollowsChanged();
 }
 
+bool WindowSettings::setDirKey(const QString &key, const QString &dir) {
+    if (dir == store->value(key).toString()) {
+        return false;
+    }
+    if (dir.isEmpty()) {
+        store->remove(key);
+    } else {
+        store->setValue(key, dir);
+    }
+    return true;
+}
+
 QString WindowSettings::lastScanDir() const { return store->value(lastScanDirKey).toString(); }
 
 void WindowSettings::setLastScanDir(const QString &dir) {
-    if (dir == lastScanDir()) {
-        return;
+    if (setDirKey(lastScanDirKey, dir)) {
+        emit lastScanDirChanged();
     }
-    if (dir.isEmpty()) {
-        store->remove(lastScanDirKey);
-    } else {
-        store->setValue(lastScanDirKey, dir);
-    }
-    emit lastScanDirChanged();
 }
 
 QUrl WindowSettings::lastScanFolderUrl() const {
@@ -550,15 +593,9 @@ void WindowSettings::setApplyKaraoke(bool on) {
 QString WindowSettings::lastTracksDir() const { return store->value(lastTracksDirKey).toString(); }
 
 void WindowSettings::setLastTracksDir(const QString &dir) {
-    if (dir == lastTracksDir()) {
-        return;
+    if (setDirKey(lastTracksDirKey, dir)) {
+        emit lastTracksDirChanged();
     }
-    if (dir.isEmpty()) {
-        store->remove(lastTracksDirKey);
-    } else {
-        store->setValue(lastTracksDirKey, dir);
-    }
-    emit lastTracksDirChanged();
 }
 
 QUrl WindowSettings::lastTracksFolderUrl() const {
@@ -566,4 +603,59 @@ QUrl WindowSettings::lastTracksFolderUrl() const {
         return *url;
     }
     return lastScanFolderUrl();
+}
+
+QString WindowSettings::lastToolDir() const { return store->value(lastToolDirKey).toString(); }
+
+void WindowSettings::setLastToolDir(const QString &dir) {
+    if (setDirKey(lastToolDirKey, dir)) {
+        emit lastToolDirChanged();
+    }
+}
+
+QUrl WindowSettings::lastToolFolderUrl() const {
+    if (std::optional<QUrl> url = existingDirUrl(lastToolDir())) {
+        return *url;
+    }
+    return lastScanFolderUrl();
+}
+
+QString WindowSettings::lastExtractDir() const {
+    return store->value(lastExtractDirKey).toString();
+}
+
+void WindowSettings::setLastExtractDir(const QString &dir) {
+    if (setDirKey(lastExtractDirKey, dir)) {
+        emit lastExtractDirChanged();
+    }
+}
+
+QUrl WindowSettings::lastExtractFolderUrl(const QString &fallbackFile) const {
+    if (std::optional<QUrl> url = existingDirUrl(lastExtractDir())) {
+        return *url;
+    }
+    if (!fallbackFile.isEmpty() && QDir::isAbsolutePath(fallbackFile)) {
+        if (std::optional<QUrl> url = existingDirUrl(QFileInfo(fallbackFile).absolutePath())) {
+            return *url;
+        }
+    }
+    return lastToolFolderUrl();
+}
+
+int WindowSettings::reportListWidth() const {
+    bool ok = false;
+    const int kept = store->value(reportListWidthKey).toInt(&ok);
+    if (!ok) {
+        return defaultReportListWidth;
+    }
+    return std::clamp(kept, minReportListWidth, maxReportListWidth);
+}
+
+void WindowSettings::setReportListWidth(int width) {
+    const int clamped = std::clamp(width, minReportListWidth, maxReportListWidth);
+    if (clamped == reportListWidth()) {
+        return;
+    }
+    store->setValue(reportListWidthKey, clamped);
+    emit reportListWidthChanged();
 }

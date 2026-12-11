@@ -123,6 +123,8 @@ public:
     std::optional<std::string> labelOf(const std::string &file) const;
     // Whether the file at `row` has no findings; false outside the list.
     bool hasNoFindingsAt(int row) const;
+    // All file paths in the list, in review's order.
+    std::vector<std::string> allPaths() const;
 
     // Where a file is in a word: apply's stage while an apply has it, else the check's.
     static QString stage(const subcheck_ffi::FileView &file);

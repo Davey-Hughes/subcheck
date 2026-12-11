@@ -1193,6 +1193,351 @@ private slots:
         QVERIFY(!in(dir)->contains("apply/lastTracksDir"));
         QCOMPARE(reopened.lastTracksFolderUrl(), homeUrl);
     }
+
+    void lastToolDirPersistsAndFallsBackToLastScanDirOrHome() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QUrl homeUrl =
+            QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+        const QString scanDir = dir.filePath("shows");
+        const QString toolDir = dir.filePath("timing-targets");
+        QVERIFY(QDir().mkpath(scanDir));
+        QVERIFY(QDir().mkpath(toolDir));
+
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QCOMPARE(settings.lastToolDir(), "");
+            QCOMPARE(settings.lastToolFolderUrl(), homeUrl);
+
+            settings.setLastScanDir(scanDir);
+            QCOMPARE(settings.lastToolFolderUrl(), QUrl::fromLocalFile(scanDir));
+
+            QSignalSpy changed(&settings, &WindowSettings::lastToolDirChanged);
+            settings.setLastToolDir(toolDir);
+            QCOMPARE(changed.count(), 1);
+            QCOMPARE(settings.lastToolDir(), toolDir);
+            QCOMPARE(settings.lastToolFolderUrl(), QUrl::fromLocalFile(toolDir));
+
+            // Setting the same path again emits nothing.
+            settings.setLastToolDir(toolDir);
+            QCOMPARE(changed.count(), 1);
+        }
+
+        WindowSettings reopened(in(dir), "offscreen");
+        QCOMPARE(reopened.lastToolDir(), toolDir);
+        QCOMPARE(in(dir)->value("tools/lastDir").toString(), toolDir);
+        QCOMPARE(reopened.lastToolFolderUrl(), QUrl::fromLocalFile(toolDir));
+
+        // Missing directories are ignored and fall back to lastScanDir, then home.
+        QVERIFY(QDir().rmdir(toolDir));
+        QCOMPARE(reopened.lastToolFolderUrl(), QUrl::fromLocalFile(scanDir));
+        QVERIFY(QDir().rmdir(scanDir));
+        QCOMPARE(reopened.lastToolFolderUrl(), homeUrl);
+
+        QSignalSpy cleared(&reopened, &WindowSettings::lastToolDirChanged);
+        reopened.setLastToolDir("");
+        QCOMPARE(cleared.count(), 1);
+        QCOMPARE(reopened.lastToolDir(), "");
+        QVERIFY(!in(dir)->contains("tools/lastDir"));
+        QCOMPARE(reopened.lastToolFolderUrl(), homeUrl);
+    }
+
+    void lastExtractDirPersistsAndFallsBackToSourceParentDir() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QUrl homeUrl =
+            QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+        const QString scanDir = dir.filePath("scan");
+        const QString sourceDir = dir.filePath("episodes");
+        const QString extractDir = dir.filePath("extracted");
+        QVERIFY(QDir().mkpath(scanDir));
+        QVERIFY(QDir().mkpath(sourceDir));
+        QVERIFY(QDir().mkpath(extractDir));
+        const QString sourceMkv = QDir(sourceDir).filePath("E01.mkv");
+
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QCOMPARE(settings.lastExtractDir(), "");
+            QCOMPARE(settings.lastExtractFolderUrl(""), homeUrl);
+            QCOMPARE(settings.lastExtractFolderUrl("relative/E01.mkv"), homeUrl);
+            QCOMPARE(settings.lastExtractFolderUrl(dir.filePath("missing/E01.mkv")), homeUrl);
+
+            settings.setLastScanDir(scanDir);
+            QCOMPARE(settings.lastExtractFolderUrl(""), QUrl::fromLocalFile(scanDir));
+            QCOMPARE(settings.lastExtractFolderUrl(sourceMkv), QUrl::fromLocalFile(sourceDir));
+
+            QSignalSpy changed(&settings, &WindowSettings::lastExtractDirChanged);
+            settings.setLastExtractDir(extractDir);
+            QCOMPARE(changed.count(), 1);
+            QCOMPARE(settings.lastExtractDir(), extractDir);
+            QCOMPARE(settings.lastExtractFolderUrl(sourceMkv), QUrl::fromLocalFile(extractDir));
+
+            // Setting the same path again emits nothing.
+            settings.setLastExtractDir(extractDir);
+            QCOMPARE(changed.count(), 1);
+        }
+
+        WindowSettings reopened(in(dir), "offscreen");
+        QCOMPARE(reopened.lastExtractDir(), extractDir);
+        QCOMPARE(in(dir)->value("tools/lastExtractDir").toString(), extractDir);
+        QCOMPARE(reopened.lastExtractFolderUrl(sourceMkv), QUrl::fromLocalFile(extractDir));
+
+        // Missing extractDir falls back to sourceMkv's parent dir.
+        QVERIFY(QDir().rmdir(extractDir));
+        QCOMPARE(reopened.lastExtractFolderUrl(sourceMkv), QUrl::fromLocalFile(sourceDir));
+
+        QSignalSpy cleared(&reopened, &WindowSettings::lastExtractDirChanged);
+        reopened.setLastExtractDir("");
+        QCOMPARE(cleared.count(), 1);
+        QCOMPARE(reopened.lastExtractDir(), "");
+        QVERIFY(!in(dir)->contains("tools/lastExtractDir"));
+        QCOMPARE(reopened.lastExtractFolderUrl(sourceMkv), QUrl::fromLocalFile(sourceDir));
+    }
+
+    void reportListWidthDefaultsPersistsAndClampsInvalidValues() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QCOMPARE(settings.reportListWidth(), 340);
+
+            QSignalSpy changed(&settings, &WindowSettings::reportListWidthChanged);
+            settings.setReportListWidth(460);
+            QCOMPARE(changed.count(), 1);
+            QCOMPARE(settings.reportListWidth(), 460);
+
+            settings.setReportListWidth(460);
+            QCOMPARE(changed.count(), 1);
+
+            settings.setReportListWidth(100);
+            QCOMPARE(changed.count(), 2);
+            QCOMPARE(settings.reportListWidth(), 220);
+
+            settings.setReportListWidth(1200);
+            QCOMPARE(changed.count(), 3);
+            QCOMPARE(settings.reportListWidth(), 900);
+        }
+
+        WindowSettings reopened(in(dir), "offscreen");
+        QCOMPARE(reopened.reportListWidth(), 900);
+        QCOMPARE(in(dir)->value("tools/reportListWidth").toInt(), 900);
+
+        in(dir)->setValue("tools/reportListWidth", 120);
+        QCOMPARE(WindowSettings(in(dir), "offscreen").reportListWidth(), 220);
+
+        in(dir)->setValue("tools/reportListWidth", 1500);
+        QCOMPARE(WindowSettings(in(dir), "offscreen").reportListWidth(), 900);
+
+        in(dir)->setValue("tools/reportListWidth", "invalid");
+        QCOMPARE(WindowSettings(in(dir), "offscreen").reportListWidth(), 340);
+    }
+
+    void reportWindowOpensAt960By620CentredOnMainScreen_data() {
+        QTest::addColumn<QString>("screen");
+        QTest::addColumn<QSize>("size");
+        QTest::addColumn<QPoint>("at");
+        QTest::newRow("large") << "large" << QSize(960, 620) << QPoint(480, 230);
+        QTest::newRow("small") << "small" << QSize(960, 600) << QPoint(1952, 0);
+    }
+
+    void reportWindowOpensAt960By620CentredOnMainScreen() {
+        QFETCH(QString, screen);
+        QFETCH(QSize, size);
+        QFETCH(QPoint, at);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        WindowSettings settings(in(dir), "offscreen");
+        QQuickWindow main;
+        settings.show(&main);
+        if (screen == "small") {
+            main.setFramePosition(QPoint(1950, 10));
+        }
+        QTRY_COMPARE(main.screen()->name(), screen);
+        QQuickWindow report;
+        settings.showReportWindow(&report, &main);
+        QVERIFY(QTest::qWaitForWindowExposed(&report));
+        QCOMPARE(report.size(), size);
+        QCOMPARE(report.framePosition(), at);
+    }
+
+    void reportWindowPersistsGeometryOnPlacedAndWaylandAndKeepsKeysIsolated() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        {
+            WindowSettings settings(in(dir), "offscreen", std::chrono::milliseconds(1));
+            QQuickWindow main;
+            settings.show(&main);
+            QQuickWindow video;
+            settings.showVideo(&video, &main);
+            QQuickWindow report;
+            settings.showReportWindow(&report, &main);
+            QTRY_COMPARE(in(dir)->value("tools/reportSize").toSize(), QSize(960, 620));
+
+            QVERIFY(move(report, QSize(820, 520), QPoint(240, 140)));
+            QTRY_COMPARE(in(dir)->value("tools/reportSize").toSize(), QSize(820, 520));
+            QTRY_COMPARE(in(dir)->value("tools/reportPlace").toPoint(), QPoint(240, 140) - frame);
+            QCOMPARE(in(dir)->value("window/size").toSize(), QSize(1280, 800));
+            QCOMPARE(in(dir)->value("video/size").toSize(), QSize(960, 540));
+
+            // Calling showReportWindow while already visible does not clobber live geometry.
+            settings.showReportWindow(&report, &main);
+            QCOMPARE(report.size(), QSize(820, 520));
+            QCOMPARE(report.position(), QPoint(240, 140));
+        }
+
+        {
+            WindowSettings reopened(in(dir), "offscreen", std::chrono::hours(1));
+            QQuickWindow main;
+            reopened.show(&main);
+            QQuickWindow report;
+            reopened.showReportWindow(&report, &main);
+            QCOMPARE(report.size(), QSize(820, 520));
+            QCOMPARE(report.position(), QPoint(240, 140));
+
+            // Reopening the same window after closing flushes unsettled moves and restores them.
+            QVERIFY(move(report, QSize(780, 500), QPoint(260, 160)));
+            report.close();
+            reopened.showReportWindow(&report, &main);
+            QCOMPARE(report.size(), QSize(780, 500));
+            QCOMPARE(report.position(), QPoint(260, 160));
+
+            // Null target is a no-op; null main falls back to the report window's screen.
+            reopened.showReportWindow(nullptr, &main);
+            QQuickWindow replaced;
+            reopened.showReportWindow(&replaced, nullptr);
+            QCOMPARE(replaced.size(), QSize(780, 500));
+        }
+
+        // Corrupted/empty stored reportSize falls back to default 960 x 620.
+        in(dir)->setValue("tools/reportSize", QSize(0, 0));
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QQuickWindow main;
+            settings.show(&main);
+            QQuickWindow report;
+            settings.showReportWindow(&report, &main);
+            QCOMPARE(report.size(), QSize(960, 620));
+        }
+
+        // On Wayland, only size persists and frame position is never written or applied.
+        QTemporaryDir waylandDir;
+        QVERIFY(waylandDir.isValid());
+        {
+            WindowSettings settings(in(waylandDir), "wayland", std::chrono::milliseconds(1));
+            QQuickWindow main;
+            settings.show(&main);
+            QQuickWindow report;
+            report.setPosition(5, 6);
+            settings.showReportWindow(&report, &main);
+            QCOMPARE(report.position(), QPoint(5, 6));
+            QVERIFY(move(report, QSize(800, 480), QPoint(300, 200)));
+            QTRY_COMPARE(in(waylandDir)->value("tools/reportSize").toSize(), QSize(800, 480));
+        }
+        QVERIFY(!in(waylandDir)->contains("tools/reportPlace"));
+        {
+            WindowSettings settings(in(waylandDir), "wayland");
+            QQuickWindow main;
+            settings.show(&main);
+            QQuickWindow report;
+            report.setPosition(5, 6);
+            settings.showReportWindow(&report, &main);
+            QCOMPARE(report.size(), QSize(800, 480));
+            QCOMPARE(report.position(), QPoint(5, 6));
+        }
+    }
+
+    void keepReportWindowAndKeepFlushReportGeometryWithoutClobberingOthers() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        WindowSettings settings(in(dir), "offscreen", std::chrono::hours(1));
+        QQuickWindow main;
+        settings.show(&main);
+        QVERIFY(move(main, QSize(1100, 750), QPoint(50, 60)));
+        QQuickWindow video;
+        settings.showVideo(&video, &main);
+        QVERIFY(move(video, QSize(720, 420), QPoint(120, 130)));
+        settings.keep();
+
+        QQuickWindow report;
+        settings.showReportWindow(&report, &main);
+        QVERIFY(move(report, QSize(880, 580), QPoint(200, 160)));
+        QVERIFY(move(main, QSize(1900, 1000), QPoint(10, 10)));
+        QVERIFY(move(video, QSize(640, 360), QPoint(80, 90)));
+        settings.keepReportWindow();
+
+        {
+            const auto kept = in(dir);
+            QCOMPARE(kept->value("tools/reportSize").toSize(), QSize(880, 580));
+            QCOMPARE(kept->value("tools/reportPlace").toPoint(), QPoint(200, 160) - frame);
+            QCOMPARE(kept->value("window/size").toSize(), QSize(1100, 750));
+            QCOMPARE(kept->value("video/size").toSize(), QSize(720, 420));
+        }
+
+        QVERIFY(move(report, QSize(840, 540), QPoint(210, 170)));
+        settings.keep();
+        QFile file(dir.filePath("subcheck-qt.conf"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray text = file.readAll();
+        QVERIFY2(text.contains("size=@Size(1900 1000)"), text.constData());
+        QVERIFY2(text.contains("size=@Size(640 360)"), text.constData());
+        QVERIFY2(text.contains("reportSize=@Size(840 540)"), text.constData());
+    }
+
+    void replacingUnsettledReportWindowFlushesGeometryAndStopsTimer() {
+        // 1. Unsettled move on closed/destroyed report1 must flush before report2 restores.
+        {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            WindowSettings settings(in(dir), "offscreen", std::chrono::hours(1));
+            QQuickWindow main;
+            settings.show(&main);
+
+            auto report1 = std::make_unique<QQuickWindow>();
+            settings.showReportWindow(report1.get(), &main);
+            QVERIFY(move(*report1, QSize(860, 560), QPoint(180, 120)));
+            report1->close();
+            report1.reset();
+
+            QQuickWindow report2;
+            settings.showReportWindow(&report2, &main);
+            QCOMPARE(report2.size(), QSize(860, 560));
+            QCOMPARE(report2.position(), QPoint(180, 120));
+            QCOMPARE(in(dir)->value("tools/reportSize").toSize(), QSize(860, 560));
+            QCOMPARE(in(dir)->value("tools/reportPlace").toPoint(), QPoint(180, 120) - frame);
+        }
+
+        // 2. Replacing an unsettled window before a short settle timer expires stops the pending
+        //    timer and never mixes report1's size with report2's frame position.
+        {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            WindowSettings settings(in(dir), "offscreen", std::chrono::milliseconds(40));
+            QQuickWindow main;
+            settings.show(&main);
+
+            auto report1 = std::make_unique<QQuickWindow>();
+            settings.showReportWindow(report1.get(), &main);
+            QTRY_COMPARE(in(dir)->value("tools/reportSize").toSize(), QSize(960, 620));
+
+            {
+                const QSignalBlocker unheard(*report1);
+                report1->resize(QSize(770, 510));
+                report1->setPosition(150, 110);
+            }
+            emit report1->xChanged(report1->x());
+            report1->close();
+            report1.reset();
+
+            QQuickWindow report2;
+            settings.showReportWindow(&report2, &main);
+            QCOMPARE(report2.size(), QSize(770, 510));
+            QCOMPARE(report2.position(), QPoint(150, 110));
+
+            QTest::qWait(80);
+            QCOMPARE(in(dir)->value("tools/reportSize").toSize(), QSize(770, 510));
+            QCOMPARE(in(dir)->value("tools/reportPlace").toPoint(), QPoint(150, 110) - frame);
+        }
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(WindowSettingsTest)

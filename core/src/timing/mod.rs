@@ -814,7 +814,7 @@ fn fix(indent: &str, id: usize, v: &Verdict, frame_ns: u64, unshifted: &[(i64, i
 }
 
 /// "as track 5", "1 frame after track 5", "2 frames before track 5".
-fn relation(gap: i64, source: usize) -> String {
+pub(crate) fn relation(gap: i64, source: usize) -> String {
     if gap == 0 {
         return format!("as track {source}");
     }
@@ -843,7 +843,7 @@ pub fn frame_count(frames: i64) -> String {
     format!("{n} {unit}")
 }
 
-fn verdict_label(v: &Verdict) -> String {
+pub(crate) fn verdict_label(v: &Verdict) -> String {
     match v {
         Verdict::InSync => shift_label(0),
         Verdict::Shifted(frames) => shift_label(*frames),
@@ -854,7 +854,7 @@ fn verdict_label(v: &Verdict) -> String {
 }
 
 /// "+1", "0", "-2".
-fn signed(offset: i64) -> String {
+pub(crate) fn signed(offset: i64) -> String {
     if offset == 0 {
         "0".into()
     } else {
@@ -863,7 +863,7 @@ fn signed(offset: i64) -> String {
 }
 
 /// What a verdict rests on: the windows that agree, or the pool when no window decided.
-fn detail(a: &Analysis) -> Option<String> {
+pub(crate) fn detail(a: &Analysis) -> Option<String> {
     let offset = match a.verdict {
         Verdict::InSync => 0,
         Verdict::Shifted(frames) => frames,
@@ -892,9 +892,11 @@ fn detail(a: &Analysis) -> Option<String> {
     })
 }
 
-/// A track's stretches, one per line, `1 frame late  start      – 0:07:55.78`, then the blocks of
-/// lines that stay where they are.
-fn ranges(indent: &str, stretches: &[Stretch], unshifted: &[(i64, i64)]) -> String {
+/// Stretches formatted as `(verdict, start, end)` rows, followed by unshifted ranges.
+pub(crate) fn range_rows(
+    stretches: &[Stretch],
+    unshifted: &[(i64, i64)],
+) -> Vec<(String, String, String)> {
     let mut rows: Vec<(String, String, String)> = stretches
         .iter()
         .map(|s| {
@@ -912,6 +914,13 @@ fn ranges(indent: &str, stretches: &[Stretch], unshifted: &[(i64, i64)]) -> Stri
             text::timestamp(to),
         )
     }));
+    rows
+}
+
+/// A track's stretches, one per line, `1 frame late  start      – 0:07:55.78`, then the blocks of
+/// lines that stay where they are.
+fn ranges(indent: &str, stretches: &[Stretch], unshifted: &[(i64, i64)]) -> String {
+    let rows = range_rows(stretches, unshifted);
     let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
     let mut out = String::new();
     for (label, from, to) in rows {
@@ -920,18 +929,19 @@ fn ranges(indent: &str, stretches: &[Stretch], unshifted: &[(i64, i64)]) -> Stri
     out
 }
 
+pub(crate) fn style_name(s: &StyleCounts) -> String {
+    if s.style.is_empty() {
+        "(none)".to_string()
+    } else {
+        s.style.clone()
+    }
+}
+
 /// Each style's count at each offset around `centre`, and whether its times were used.
 fn style_table(indent: &str, styles: &[StyleCounts], centre: i64) -> String {
-    let name = |s: &StyleCounts| {
-        if s.style.is_empty() {
-            "(none)".to_string()
-        } else {
-            s.style.clone()
-        }
-    };
     let width = styles
         .iter()
-        .map(|s| name(s).chars().count())
+        .map(|s| style_name(s).chars().count())
         .chain(["style".len()])
         .max()
         .unwrap_or(0);
@@ -941,7 +951,7 @@ fn style_table(indent: &str, styles: &[StyleCounts], centre: i64) -> String {
     }
     out.push('\n');
     for s in styles {
-        let _ = write!(out, "{indent}{:<width$}", name(s));
+        let _ = write!(out, "{indent}{:<width$}", style_name(s));
         for n in s.counts {
             let _ = write!(out, " {n:>4}");
         }

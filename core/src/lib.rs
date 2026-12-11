@@ -26,3 +26,4 @@ pub mod subs;
 pub mod test_support;
 pub mod text;
 pub mod timing;
+pub mod tools;

@@ -301,7 +301,13 @@ public:
                                const QString &langsText, bool force, bool asrEnabled = false,
                                bool asrOnly = false);
     Q_INVOKABLE QString urlToLocalPath(const QUrl &url) const;
+    Q_INVOKABLE QUrl localPathToUrl(const QString &path) const;
     Q_INVOKABLE QStringList urlsToLocalPaths(const QList<QUrl> &urls) const;
+    // Active paths for the open review view (folder/file paths in paths views, else the view's
+    // episode paths); empty when no review is open.
+    Q_INVOKABLE QStringList currentReviewPaths() const;
+    // Path of the active marked episode when a review is open; empty otherwise.
+    Q_INVOKABLE QString currentEpisodePath() const;
     Q_INVOKABLE void cancelJob();
     Q_INVOKABLE void answerQuestion(bool yes);
     Q_INVOKABLE void previewFromApplyQuestion();
@@ -498,8 +504,9 @@ private:
     // that names it has it: the episode only while review has `file`, its file, selected. Whether a
     // click's episode now shows.
     bool showView(const std::optional<std::string> &path, const std::optional<std::string> &file);
-    // The path of the episode highlighted in the sidebar, shared by markEpisode and recheckCurrent.
-    std::string currentEpisodePath() const;
+    // The path of the episode highlighted in the sidebar, shared by markEpisode, recheckCurrent,
+    // and currentEpisodePath.
+    std::string activeEpisodePath() const;
     // Marks in the sidebar the episode the details panel shows.
     void markEpisode();
     // Updates cached question words and `currentQuestionId`; returns true when properties changed.

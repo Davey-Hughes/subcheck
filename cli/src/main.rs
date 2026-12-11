@@ -11,19 +11,18 @@ use subcheck_cli::tui;
 use subcheck_core::apply::{self, Mode};
 use subcheck_core::asr;
 use subcheck_core::audio::{self, correlate, decode};
-use subcheck_core::blocks::{self, ReadPath};
-use subcheck_core::ebml;
+use subcheck_core::blocks::ReadPath;
 use subcheck_core::group;
 use subcheck_core::list::{self, Filter};
 use subcheck_core::llm::{self, Backend, WaitLines, Waits};
-use subcheck_core::mkv::{self, Track};
+use subcheck_core::mkv;
 use subcheck_core::review;
 use subcheck_core::scan::{self, Planned};
 use subcheck_core::settings::{MAX_TIMEOUT_MINUTES, Settings};
 use subcheck_core::store::{self, Selector, State, Store};
-use subcheck_core::subs::{self, Kind};
-use subcheck_core::text;
-use subcheck_core::timing::{self, Analysis, TrackReport};
+use subcheck_core::subs;
+use subcheck_core::timing;
+use subcheck_core::tools;
 
 #[derive(Parser)]
 #[command(
@@ -596,14 +595,16 @@ fn extract(
     if let Some(t) = layout.truncated {
         eprintln!("{}", t.warning(file));
     }
-    let track = pick_track(&layout.tracks, track)?;
+    let track = tools::extract::pick_track(&layout.tracks, track)?;
 
     // Built in memory, then written in one go: a failed extraction leaves no partial file behind.
     let mut buf = Vec::new();
     let done = subs::extract(&r, &layout, track, walk, &mut buf)
         .with_context(|| format!("extracting track {} of {}", track.id, file.display()))?;
 
-    let output = output.unwrap_or_else(|| default_output(file, track.id, done.kind));
+    let output = output.unwrap_or_else(|| {
+        PathBuf::from(tools::extract::default_filename(file, track.id, done.kind))
+    });
     if output == Path::new("-") {
         std::io::stdout().write_all(&buf)?;
     } else {
@@ -645,10 +646,16 @@ fn extract(
 fn timing(paths: &[PathBuf], langs: &[String], verbose: bool) -> ExitCode {
     let (files, mut failed) = labelled_files(paths);
     for (file, name) in &files {
-        match timing_file(file, langs) {
-            Ok((tracks, unread, video)) => {
-                print!("{}", timing::render(name, video.as_ref(), &tracks, verbose));
-                failed |= unread;
+        match tools::timing::analyze_file(file, langs) {
+            Ok(analyzed) => {
+                if let Some(t) = analyzed.truncated {
+                    eprintln!("{}", t.warning(file));
+                }
+                print!(
+                    "{}",
+                    timing::render(name, analyzed.video.as_ref(), &analyzed.tracks, verbose)
+                );
+                failed |= analyzed.unread;
             }
             Err(e) => {
                 eprintln!("subcheck: {}: {e:#}", file.display());
@@ -747,163 +754,24 @@ fn retime(
 /// The MKV files under `paths`, by path, each with the label its block is headed by, and whether
 /// a path could not be read (said on stderr). Says so when there are none.
 fn labelled_files(paths: &[PathBuf]) -> (Vec<(PathBuf, String)>, bool) {
-    let mut failed = false;
-    let mut files = Vec::new();
-    for p in paths {
-        match scan::mkv_files(std::slice::from_ref(p)) {
-            Ok((found, warnings)) => {
-                for w in warnings {
-                    eprintln!("warning: {w}");
-                }
-                let root = subcheck_core::store::absolute(p)
-                    .ok()
-                    .filter(|r| r.is_dir());
-                files.extend(found.into_iter().map(|f| {
-                    let (short, long) = timing_labels(p, root.as_deref(), &f);
-                    (f, short, long)
-                }));
-            }
-            Err(e) => {
-                eprintln!("subcheck: {e}");
-                failed = true;
-            }
-        }
+    let discovered =
+        tools::discover_mkv_files(paths, &AtomicBool::new(false)).expect("uncancelled");
+    for w in &discovered.warnings {
+        eprintln!("warning: {w}");
     }
-    // By path; a file reached through two arguments keeps the same label whatever their order.
-    files.sort();
-    files.dedup_by(|a, b| a.0 == b.0);
-    if files.is_empty() && !failed {
+    for e in &discovered.errors {
+        eprintln!("subcheck: {e}");
+    }
+    let failed = !discovered.errors.is_empty();
+    if discovered.files.is_empty() && !failed {
         eprintln!("Nothing to check: no MKV files found");
     }
-    let labelled = files
-        .iter()
-        .map(|(file, short, long)| {
-            let alike = files.iter().filter(|(_, s, _)| s == short).count() > 1;
-            (file.clone(), if alike { long } else { short }.clone())
-        })
+    let labelled = discovered
+        .files
+        .into_iter()
+        .map(|f| (f.path, f.label))
         .collect();
     (labelled, failed)
-}
-
-/// How a file's block is headed: its path below the directory argument it was found under (`root`),
-/// so two seasons' `01.mkv` can be told apart, or its name when the argument named the file. Second,
-/// its path as given, for when two files in the run would share that.
-fn timing_labels(arg: &Path, root: Option<&Path>, file: &Path) -> (String, String) {
-    let below = root.and_then(|r| file.strip_prefix(r).ok());
-    let short = below.map_or_else(
-        || PathBuf::from(file.file_name().unwrap_or(file.as_os_str())),
-        Path::to_path_buf,
-    );
-    let long = below.map_or_else(|| arg.to_path_buf(), |b| arg.join(b));
-    (
-        short.to_string_lossy().into_owned(),
-        long.to_string_lossy().into_owned(),
-    )
-}
-
-/// A track's events and their analysis, or what to print in place of a verdict.
-type Analysed<'a> = (&'a Track, Result<(Vec<text::Event>, Analysis), String>);
-
-/// Every chosen text track of one file against its video, whether a track could not be read, and
-/// the video, when it could stand in for the cuts.
-fn timing_file(
-    file: &Path,
-    langs: &[String],
-) -> Result<(Vec<TrackReport>, bool, Option<timing::Video>)> {
-    let (r, layout) = mkv::open(file)?;
-    if let Some(t) = layout.truncated {
-        eprintln!("{}", t.warning(file));
-    }
-    let chosen: Vec<(&Track, Kind)> = layout
-        .tracks
-        .iter()
-        .filter(|t| t.is_text_subtitle())
-        .filter_map(|t| Some((t, Kind::of(t)?)))
-        .filter(|(t, _)| langs.is_empty() || scan::wanted_language(t, langs))
-        .collect();
-    let video = match timing::video(&layout) {
-        Ok(v) => v,
-        Err(reason) => {
-            let tracks = chosen
-                .iter()
-                .map(|(t, _)| TrackReport {
-                    id: t.id,
-                    name: t.shown_name(),
-                    result: Err(format!("unsupported: {reason}")),
-                    lines: None,
-                    mixed: None,
-                })
-                .collect();
-            return Ok((tracks, false, None));
-        }
-    };
-    let numbers: Vec<u64> = chosen.iter().map(|(t, _)| t.number).collect();
-    let reads = blocks::read_each(&r, &layout, &numbers);
-    let mut unread = false;
-    let read: Vec<Analysed> = chosen
-        .into_iter()
-        .zip(reads)
-        .map(|((t, kind), read)| {
-            let result = match read {
-                Ok(b) => {
-                    let events = text::events(
-                        t.id,
-                        kind,
-                        &b.blocks,
-                        layout.timestamp_scale,
-                        t.default_duration,
-                    );
-                    let a = timing::analyse(&video, &events);
-                    Ok((events, a))
-                }
-                // Already reads `unsupported: …`.
-                Err(e @ ebml::Error::Unsupported(_)) => Err(e.to_string()),
-                Err(e) => {
-                    unread = true;
-                    Err(format!("cannot read: {e}"))
-                }
-            };
-            (t, result)
-        })
-        .collect();
-    let analysed: Vec<(usize, &[text::Event], &Analysis)> = read
-        .iter()
-        .filter_map(|(t, r)| r.as_ref().ok().map(|(e, a)| (t.id, e.as_slice(), a)))
-        .collect();
-    let said = timing::shared::lines_of(&video, &analysed);
-    let views: Vec<_> = analysed
-        .iter()
-        .zip(&said)
-        .map(|(&(id, events, analysis), lines)| timing::record::Track {
-            id,
-            events,
-            analysis,
-            lines: lines.as_ref(),
-        })
-        .collect();
-    let mixed = timing::record::mixed(&r, &layout, &video, &file.to_string_lossy(), &views);
-    let mut decisions = said.into_iter().zip(mixed);
-    let tracks = read
-        .iter()
-        .map(|(t, result)| {
-            let (lines, mixed) = if result.is_ok() {
-                decisions.next().expect("one decision per successful track")
-            } else {
-                (None, None)
-            };
-            TrackReport {
-                id: t.id,
-                name: t.shown_name(),
-                result: result
-                    .as_ref()
-                    .map(|(_, a)| a.clone())
-                    .map_err(Clone::clone),
-                lines,
-                mixed,
-            }
-        })
-        .collect();
-    Ok((tracks, unread, Some(video)))
 }
 
 /// One file's audio tracks, its windows' starts, and every pair's lag in each window.
@@ -976,44 +844,4 @@ fn audio_file(
         }
     }
     Ok((tracks, windows.iter().map(|w| w.0).collect(), pairs))
-}
-
-fn pick_track(tracks: &[Track], id: Option<usize>) -> Result<&Track> {
-    if let Some(id) = id {
-        return tracks
-            .iter()
-            .find(|t| t.id == id)
-            .with_context(|| format!("no track with ID {id}"));
-    }
-    let text: Vec<&Track> = tracks.iter().filter(|t| t.is_text_subtitle()).collect();
-    match text.as_slice() {
-        [only] => Ok(only),
-        [] => bail!("no text subtitle tracks"),
-        many => {
-            let list: Vec<String> = many
-                .iter()
-                .map(|t| {
-                    let mut line = format!("  {}: {} {}", t.id, t.codec, t.shown_language());
-                    if let Some(name) = &t.name {
-                        line.push(' ');
-                        line.push_str(name);
-                    }
-                    line
-                })
-                .collect();
-            bail!(
-                "{} text subtitle tracks; pick one with --track:\n{}",
-                many.len(),
-                list.join("\n")
-            )
-        }
-    }
-}
-
-fn default_output(file: &Path, id: usize, kind: Kind) -> PathBuf {
-    let stem = file
-        .file_stem()
-        .unwrap_or(file.as_os_str())
-        .to_string_lossy();
-    PathBuf::from(format!("{stem}.track{id}.{}", kind.extension()))
 }

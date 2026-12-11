@@ -81,6 +81,12 @@ class WindowSettings : public QObject {
     Q_PROPERTY(bool applyKaraoke READ applyKaraoke WRITE setApplyKaraoke NOTIFY applyPrefsChanged)
     Q_PROPERTY(
         QString lastTracksDir READ lastTracksDir WRITE setLastTracksDir NOTIFY lastTracksDirChanged)
+    // Remembered tool directories, splitter width, and report window geometry.
+    Q_PROPERTY(QString lastToolDir READ lastToolDir WRITE setLastToolDir NOTIFY lastToolDirChanged)
+    Q_PROPERTY(QString lastExtractDir READ lastExtractDir WRITE setLastExtractDir NOTIFY
+                   lastExtractDirChanged)
+    Q_PROPERTY(int reportListWidth READ reportListWidth WRITE setReportListWidth NOTIFY
+                   reportListWidthChanged)
 
 public:
     // `store` is where they stick: the app's own settings (appStore), or a test's file. `platform`
@@ -148,6 +154,10 @@ public:
     // must run before the container first holds the window, and so before the main window first
     // shows.
     Q_INVOKABLE void prepareVideo(QQuickWindow *video);
+    // Shows `report`, a non-modal tool report window beside `main`, at its size from last time,
+    // else 960 by 620, centred on `main`'s screen on first show, Wayland-safe via `places()`.
+    // Already-visible report windows are left untouched.
+    Q_INVOKABLE void showReportWindow(QQuickWindow *report, QQuickWindow *main);
 
     // Keeps what each window last said, if it has said anything since this last ran, and writes
     // everything kept to the store at once.
@@ -157,6 +167,8 @@ public:
     // as it settles, by its own wait. Not written to the file at once: the store writes it at the
     // event loop's next pass, and keep at the run's end.
     Q_INVOKABLE void keepVideo();
+    // Keeps what the report window last said, without flushing the main or video windows.
+    Q_INVOKABLE void keepReportWindow();
 
     int sidebarWidth() const;
     int detailsWidth() const;
@@ -229,6 +241,20 @@ public:
     // `lastTracksDir` as a file URL when absolute and existing, else `lastScanFolderUrl()`.
     Q_INVOKABLE QUrl lastTracksFolderUrl() const;
 
+    QString lastToolDir() const;
+    void setLastToolDir(const QString &dir);
+    // `lastToolDir` as a file URL when absolute and existing, else `lastScanFolderUrl()`.
+    Q_INVOKABLE QUrl lastToolFolderUrl() const;
+
+    QString lastExtractDir() const;
+    void setLastExtractDir(const QString &dir);
+    // `lastExtractDir` as a file URL when absolute and existing, else `fallbackFile`'s parent
+    // directory when absolute and existing, else `lastToolFolderUrl()`.
+    Q_INVOKABLE QUrl lastExtractFolderUrl(const QString &fallbackFile = {}) const;
+
+    int reportListWidth() const;
+    void setReportListWidth(int width);
+
 signals:
     void columnsChanged();
     void coloursChanged();
@@ -240,6 +266,9 @@ signals:
     void lastScanDirChanged();
     void applyPrefsChanged();
     void lastTracksDirChanged();
+    void lastToolDirChanged();
+    void lastExtractDirChanged();
+    void reportListWidthChanged();
 
 private:
     // The window as it last said it was, read whole at each thing it says: a platform can report a
@@ -273,10 +302,12 @@ private:
     // comes back to none. The size given, and whether the window was placed.
     std::pair<QSize, bool> restore(const Watch &watch, QQuickWindow *window, QSize size,
                                    const QScreen *screen);
+    void showAux(Watch &targetWatch, QQuickWindow *target, QSize defaultSize, QQuickWindow *main);
     // Has `watch` hear what `window` says from now on.
     void watch(Watch &watch, QQuickWindow *window);
     // Writes what `watch`'s window last said, if anything, to the store.
     void keepSaid(Watch &watch);
+    bool setDirKey(const QString &key, const QString &dir);
 
     qreal textSize(const QString &key) const;
     void setTextSize(const QString &key, qreal points);
@@ -285,4 +316,5 @@ private:
     bool placed;
     Watch mainWatch;
     Watch videoWatch;
+    Watch reportWatch;
 };
