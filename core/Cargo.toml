@@ -48,5 +48,10 @@ name = "bench"
 path = "examples/bench/main.rs"
 test = true
 
+[[example]]
+name = "asr_eval"
+path = "examples/asr_eval/main.rs"
+test = true
+
 [lints]
 workspace = true
