@@ -429,6 +429,10 @@ protected:
     // that a test sees each file the window asks to show, and no test asks a real file manager.
     virtual void reveal(const QString &file);
 
+    // Whether a scheduled Wake timer is still pending, an action sent to review has yet to be
+    // answered, or review is still saving to the store.
+    bool reviewBusy() const;
+
     // The actions sent to review, which review's count reaches once it has taken them all. Here, so
     // that a test that holds actions back from review, to stand in for its answers, counts them.
     uint64_t asked = 0;

@@ -13,10 +13,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, Once, PoisonError, RwLock, RwLockWriteGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, RwLock, RwLockWriteGuard, mpsc};
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::iterator::Signals;
 use signal_hook::low_level::emulate_default_handler;
 
@@ -328,12 +328,53 @@ pub fn output(cmd: &mut Command) -> Result<Output, Failed> {
     child.wait_with_output().map_err(Failed::Wait)
 }
 
+fn read_pipe(
+    mut pipe: impl io::Read + Send + 'static,
+) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<io::Result<()>>) {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let weak = Arc::downgrade(&buf);
+    let handle = std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = match pipe.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let Some(buf) = weak.upgrade() else {
+                // Caller cancelled and dropped its buffer; stop reading and close the read end.
+                return Ok(());
+            };
+            buf.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(&chunk[..n]);
+        }
+    });
+    (buf, handle)
+}
+
+/// Wait until `pid` terminates without reaping it, keeping its PID and process group pinned in the
+/// kernel so a follow-up `kill_process_group` cannot hit a reused PID.
+fn wait_for_exit_unreaped(pid: Pid) -> io::Result<()> {
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(io::Error::from(e)),
+        }
+    }
+}
+
 /// Run `cmd` inside `scope`, returning `Ok(None)` if `scope` cancels before or during execution.
 pub fn output_in(cmd: &mut Command, scope: &CancelScope) -> Result<Option<Output>, Failed> {
     if scope.is_cancelled() {
         return Ok(None);
     }
-    let (child, _running) = match spawn(
+    let (mut child, _running) = match spawn(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -344,12 +385,40 @@ pub fn output_in(cmd: &mut Command, scope: &CancelScope) -> Result<Option<Output
     };
     let pid = Pid::from_child(&child);
     let scope_guard = scope.register(pid);
-    let out = child.wait_with_output();
+    // Drain pipes off-thread and wait on the leader without reaping it first: once it is a zombie,
+    // it cannot fork again and its PID/PGID stay kernel-pinned so a second SIGKILL or a late
+    // cancel during pipe drain cannot hit a reused PID.
+    let (out_buf, out_thread) = read_pipe(child.stdout.take().expect("stdout piped"));
+    let (err_buf, err_thread) = read_pipe(child.stderr.take().expect("stderr piped"));
+    let waited = wait_for_exit_unreaped(pid);
+    if scope.is_cancelled() {
+        let _ = kill_process_group(pid, Signal::KILL);
+        drop(scope_guard);
+        let _ = child.wait();
+        return Ok(None);
+    }
+    let out_res = out_thread
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("stdout reader panicked")));
+    let err_res = err_thread
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("stderr reader panicked")));
     drop(scope_guard);
+    let status = child.wait();
     if scope.is_cancelled() {
         return Ok(None);
     }
-    out.map(Some).map_err(Failed::Wait)
+    waited.map_err(Failed::Wait)?;
+    out_res.map_err(Failed::Wait)?;
+    err_res.map_err(Failed::Wait)?;
+    let status = status.map_err(Failed::Wait)?;
+    let stdout = std::mem::take(&mut *out_buf.lock().unwrap_or_else(PoisonError::into_inner));
+    let stderr = std::mem::take(&mut *err_buf.lock().unwrap_or_else(PoisonError::into_inner));
+    Ok(Some(Output {
+        status,
+        stdout,
+        stderr,
+    }))
 }
 
 /// Kill the process group `child` leads, as [`spawn`] started it.
@@ -1419,7 +1488,7 @@ mod tests {
         let (tx1, rx1) = mpsc::channel();
         let t1 = std::thread::spawn(move || {
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", "printf ok > \"$1\"; sleep 30", "sh"])
+            cmd.args(["-c", "printf ok > \"$1\"; exec sleep 30", "sh"])
                 .arg(&scoped_ready_bg);
             let res = output_in(&mut cmd, &scope_bg);
             let _ = tx1.send((res, Instant::now()));
@@ -1495,5 +1564,98 @@ mod tests {
             !marker.exists(),
             "pre-cancelled scope must not spawn command"
         );
+    }
+
+    #[test]
+    fn cancel_scope_kills_in_group_descendant_holding_stdout_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("descendant.started");
+        let scope = std::sync::Arc::new(CancelScope::new());
+        let scope_bg = std::sync::Arc::clone(&scope);
+        let marker_bg = marker.clone();
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 & printf ok > \"$1\"", "sh"])
+                .arg(&marker_bg);
+            let _ = tx.send(output_in(&mut cmd, &scope_bg));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(marker.exists(), "leader never started");
+        // Give the leader time to exit so pipe drain is what holds output_in open.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            rx.try_recv().is_err(),
+            "output_in returned while in-group descendant still held stdout"
+        );
+
+        let cancel_at = Instant::now();
+        scope.cancel();
+        let res = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("cancel should kill in-group descendant holding stdout");
+        assert!(matches!(res, Ok(None)), "{res:?}");
+        assert!(
+            cancel_at.elapsed() <= Duration::from_millis(500),
+            "elapsed: {:?}",
+            cancel_at.elapsed()
+        );
+        t.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancel_scope_does_not_wait_for_a_process_out_of_its_group_holding_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("detached.pid");
+        let scope = std::sync::Arc::new(CancelScope::new());
+        let scope_bg = std::sync::Arc::clone(&scope);
+        let marker_bg = marker.clone();
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "setsid sh -c 'printf \"%d\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 6' sh \"$1\" & exec sleep 30",
+                "sh",
+            ])
+            .arg(&marker_bg);
+            let _ = tx.send(output_in(&mut cmd, &scope_bg));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(marker.exists(), "detached child never wrote its pid");
+        let detached_raw: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let detached_pid = Pid::from_raw(detached_raw).unwrap();
+
+        let cancel_at = Instant::now();
+        scope.cancel();
+        let res = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("output_in should return promptly despite detached stdout holder");
+        assert!(matches!(res, Ok(None)), "{res:?}");
+        assert!(
+            cancel_at.elapsed() <= Duration::from_millis(500),
+            "elapsed: {:?}",
+            cancel_at.elapsed()
+        );
+        // Proves the detached child was still alive holding stdout when output_in returned, and
+        // cleans it up immediately so it does not linger for 6 seconds.
+        assert!(
+            kill_process(detached_pid, Signal::KILL).is_ok(),
+            "detached holder was not alive after cancel"
+        );
+        t.join().unwrap();
     }
 }

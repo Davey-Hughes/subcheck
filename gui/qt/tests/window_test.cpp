@@ -1590,13 +1590,19 @@ QString toggling(Shown &w, int row) {
                  : QStringLiteral("(no row %1)").arg(row);
 }
 
-// Runs the events until review has gone quiet, with no event of its for a while: by then it has
-// answered the actions sent, and the window has heard each answer.
+// Runs the events until review has gone quiet, with no event of its for a while, no action sent
+// (such as a scheduled Wake), and no pending wake, unanswered action, or save in flight.
 void untilReviewQuiet(Shown &w) {
     QSignalSpy arrived(&w.bridge, &SessionBridge::eventArrived);
-    for (qsizetype before = -1; before != arrived.count();) {
-        before = arrived.count();
+    QElapsedTimer limit;
+    limit.start();
+    for (qsizetype beforeArrived = -1, beforeSent = -1;
+         beforeArrived != arrived.count() || beforeSent != w.bridge.sent.size() ||
+         (!w.bridge.holding && w.bridge.reviewBusy());) {
+        beforeArrived = arrived.count();
+        beforeSent = w.bridge.sent.size();
         QTest::qWait(300);
+        QVERIFY2(limit.elapsed() < 10'000, "review did not go quiet within 10 s");
     }
 }
 
@@ -19855,8 +19861,18 @@ Window {
         QCOMPARE(extractBridge->property("selectedTrackIndex").toInt(), 0);
         QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track1.ass");
 
-        QQuickItem *track1 = popupDialogItem(w, "extractDialog", "extractTrackItem1");
-        QVERIFY(track1);
+        const auto trackRowReady = [&](const char *name, QQuickItem *&out) {
+            out = popupDialogItem(w, "extractDialog", name);
+            if (!out || out->width() <= 0.0 || out->height() <= 0.0) {
+                return false;
+            }
+            const QPointF mid =
+                out->mapToItem(trackList, QPointF(out->width() / 2.0, out->height() / 2.0));
+            return mid.y() >= 0.0 && mid.y() <= trackList->height();
+        };
+
+        QQuickItem *track1 = nullptr;
+        QTRY_VERIFY(trackRowReady("extractTrackItem1", track1));
         w.click(track1);
         QCOMPARE(extractBridge->property("selectedTrackIndex").toInt(), 1);
         QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track2.ass");
@@ -19924,8 +19940,8 @@ Window {
         QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track1.ass");
         QVERIFY(QMetaObject::invokeMethod(extractBridge, "selectTrack", Q_ARG(int, 1)));
         QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track2.ass");
-        QQuickItem *reloadedTrack2 = popupDialogItem(w, "extractDialog", "extractTrackItem2");
-        QVERIFY(reloadedTrack2);
+        QQuickItem *reloadedTrack2 = nullptr;
+        QTRY_VERIFY(trackRowReady("extractTrackItem2", reloadedTrack2));
         w.click(reloadedTrack2);
         QCOMPARE(outputField->property("text").toString(), fixturesDir + "/multi.track3.srt");
 

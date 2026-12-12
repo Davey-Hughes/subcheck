@@ -970,7 +970,7 @@ printf '[[950, 1450]]\n'
             dir.path(),
             "slow-vad.sh",
             &format!(
-                "printf '%s' \"$SUBCHECK_ASR_AUDIO\" > '{}'\nmv '{}' '{}'\nsleep 30\n",
+                "printf '%s' \"$SUBCHECK_ASR_AUDIO\" > '{}'\nmv '{}' '{}'\nexec sleep 30\n",
                 vad_marker_tmp.display(),
                 vad_marker_tmp.display(),
                 vad_marker.display(),

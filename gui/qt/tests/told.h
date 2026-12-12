@@ -217,6 +217,7 @@ inline QString told(const subcheck_ffi::Action &action) {
 // is asked to show in the file manager, which no test asks a real one to show.
 class Telling : public SessionBridge {
 public:
+    using SessionBridge::reviewBusy;
     using SessionBridge::SessionBridge;
 
     QStringList sent;

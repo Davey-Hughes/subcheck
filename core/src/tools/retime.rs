@@ -822,7 +822,7 @@ mod tests {
             dir.path(),
             "slow-asr.sh",
             &format!(
-                "dirname \"$SUBCHECK_ASR_AUDIO\" > '{}' && mv '{}' '{}'\nsleep 30\n",
+                "dirname \"$SUBCHECK_ASR_AUDIO\" > '{}' && mv '{}' '{}'\nexec sleep 30\n",
                 tmp_marker.display(),
                 tmp_marker.display(),
                 dir_marker.display()
@@ -1020,7 +1020,7 @@ mod tests {
         let slow_ffmpeg = script(
             dir.path(),
             "slow-ffmpeg",
-            &format!("printf ok > '{}'\nsleep 30\n", ff_marker.display()),
+            &format!("printf ok > '{}'\nexec sleep 30\n", ff_marker.display()),
         );
         let decode_scope = std::sync::Arc::new(group::CancelScope::new());
         let decode_scope_bg = std::sync::Arc::clone(&decode_scope);
