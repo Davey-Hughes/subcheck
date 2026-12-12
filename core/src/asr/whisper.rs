@@ -148,6 +148,63 @@ pub fn reconstruct_dtw_words(seg_start_ms: i64, tokens: &[DtwToken]) -> Vec<AsrW
     words
 }
 
+/// Whether this binary was compiled with a whisper.cpp GPU backend feature.
+pub const fn has_gpu_backend() -> bool {
+    cfg!(any(
+        feature = "asr-vulkan",
+        feature = "asr-metal",
+        feature = "asr-cuda"
+    ))
+}
+
+/// Validated runtime GPU parameters applied when initializing a whisper.cpp context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuConfig {
+    pub use_gpu: bool,
+    pub gpu_device: i32,
+}
+
+/// Resolve `[asr]` GPU settings against whether a GPU backend is compiled in.
+pub fn resolve_gpu_config(
+    compiled_gpu: bool,
+    use_gpu: Option<bool>,
+    gpu_device: Option<u32>,
+) -> Result<GpuConfig, String> {
+    if use_gpu == Some(false) && gpu_device.is_some() {
+        return Err("gpu_device cannot be set when use_gpu is false".to_owned());
+    }
+    let has_device = gpu_device.is_some();
+    let device = match gpu_device {
+        Some(d) => {
+            i32::try_from(d).map_err(|_| "gpu_device exceeds maximum device index".to_owned())?
+        }
+        None => 0,
+    };
+    if !compiled_gpu {
+        if use_gpu == Some(true) {
+            return Err(
+                "whisper GPU acceleration is not compiled in (rebuild with --features asr-vulkan, asr-metal, or asr-cuda, or set use_gpu = false)"
+                    .to_owned(),
+            );
+        }
+        if has_device {
+            return Err(
+                "gpu_device requires whisper GPU acceleration, which is not compiled in (rebuild with --features asr-vulkan, asr-metal, or asr-cuda)"
+                    .to_owned(),
+            );
+        }
+        return Ok(GpuConfig {
+            use_gpu: false,
+            gpu_device: 0,
+        });
+    }
+    let use_gpu = use_gpu.unwrap_or(true);
+    Ok(GpuConfig {
+        use_gpu,
+        gpu_device: if use_gpu { device } else { 0 },
+    })
+}
+
 #[cfg(feature = "asr")]
 fn ensure_logging_hooks() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -257,6 +314,7 @@ pub struct WhisperProvider {
     label: String,
     dtw_preset: DtwPreset,
     threads: usize,
+    gpu: GpuConfig,
     ctx: std::sync::Mutex<Option<whisper_rs::WhisperContext>>,
 }
 
@@ -345,11 +403,13 @@ impl WhisperProvider {
         if threads == 0 {
             return Err("whisper threads must be at least 1".to_owned());
         }
+        let gpu = resolve_gpu_config(has_gpu_backend(), entry.use_gpu, entry.gpu_device)?;
         Ok(Self {
             entry,
             label,
             dtw_preset,
             threads,
+            gpu,
             ctx: std::sync::Mutex::new(None),
         })
     }
@@ -391,7 +451,10 @@ impl WhisperProvider {
         if guard.is_none() {
             ensure_regular_file(&self.entry.model, "whisper model")?;
             let mut cparams = whisper_rs::WhisperContextParameters::new();
-            cparams.use_gpu(false);
+            cparams.use_gpu(self.gpu.use_gpu);
+            // whisper.cpp disables DTW token timestamps when flash attention is enabled.
+            cparams.flash_attn(false);
+            cparams.gpu_device(self.gpu.gpu_device);
             cparams.dtw_parameters(whisper_rs::DtwParameters {
                 mode: dtw_mode(self.dtw_preset),
                 ..Default::default()
@@ -577,6 +640,8 @@ mod tests {
                 vad_model: None,
                 threads: Some(2),
                 dtw_preset: None,
+                use_gpu: None,
+                gpu_device: None,
             },
             "whisper:test".to_owned(),
         )
@@ -594,6 +659,8 @@ mod tests {
                 vad_model: Some(missing_vad.clone()),
                 threads: None,
                 dtw_preset: Some("tiny.en".to_owned()),
+                use_gpu: None,
+                gpu_device: None,
             },
             "whisper:test".to_owned(),
         )
@@ -610,6 +677,8 @@ mod tests {
                 vad_model: Some(existing_vad.clone()),
                 threads: Some(1),
                 dtw_preset: None,
+                use_gpu: None,
+                gpu_device: None,
             },
             "whisper:test".to_owned(),
         )
@@ -631,6 +700,8 @@ mod tests {
                     vad_model: None,
                     threads: Some(0),
                     dtw_preset: None,
+                    use_gpu: None,
+                    gpu_device: None,
                 },
                 "whisper:zero".to_owned(),
             )
@@ -651,5 +722,125 @@ mod tests {
                 }
             }
         }
+
+        check_whisper_provider_gpu_validation(&dir.path().join("m.bin"));
+    }
+
+    #[cfg(feature = "asr")]
+    fn check_whisper_provider_gpu_validation(model: &Path) {
+        let new_provider = |use_gpu, gpu_device| {
+            WhisperProvider::new(
+                WhisperAsrEntry {
+                    model: model.to_path_buf(),
+                    vad_model: None,
+                    threads: None,
+                    dtw_preset: None,
+                    use_gpu,
+                    gpu_device,
+                },
+                "whisper:gpu-test".to_owned(),
+            )
+        };
+
+        let err_false_device = new_provider(Some(false), Some(0)).unwrap_err();
+        assert!(
+            err_false_device.contains("gpu_device"),
+            "{err_false_device}"
+        );
+
+        if has_gpu_backend() {
+            assert!(new_provider(Some(true), Some(0)).is_ok());
+            assert!(new_provider(Some(false), None).is_ok());
+        } else {
+            let err_use_gpu = new_provider(Some(true), None).unwrap_err();
+            assert!(err_use_gpu.contains("asr-vulkan"), "{err_use_gpu}");
+
+            let err_device = new_provider(None, Some(0)).unwrap_err();
+            assert!(err_device.contains("asr-vulkan"), "{err_device}");
+        }
+    }
+
+    #[test]
+    fn resolve_gpu_config_handles_cpu_and_gpu_builds_and_errors() {
+        assert_eq!(
+            has_gpu_backend(),
+            cfg!(any(
+                feature = "asr-vulkan",
+                feature = "asr-metal",
+                feature = "asr-cuda"
+            ))
+        );
+
+        assert_eq!(
+            resolve_gpu_config(false, None, None),
+            Ok(GpuConfig {
+                use_gpu: false,
+                gpu_device: 0,
+            })
+        );
+        assert_eq!(
+            resolve_gpu_config(false, Some(false), None),
+            Ok(GpuConfig {
+                use_gpu: false,
+                gpu_device: 0,
+            })
+        );
+        let err = resolve_gpu_config(false, Some(true), None).unwrap_err();
+        assert!(
+            err.contains("--features asr-vulkan, asr-metal, or asr-cuda")
+                && err.contains("use_gpu = false"),
+            "{err}"
+        );
+        let err = resolve_gpu_config(false, None, Some(1)).unwrap_err();
+        assert!(
+            err.contains("--features asr-vulkan, asr-metal, or asr-cuda")
+                && err.contains("gpu_device"),
+            "{err}"
+        );
+        let err = resolve_gpu_config(false, Some(false), Some(0)).unwrap_err();
+        assert!(
+            err.contains("gpu_device") && err.contains("use_gpu"),
+            "{err}"
+        );
+
+        assert_eq!(
+            resolve_gpu_config(true, None, None),
+            Ok(GpuConfig {
+                use_gpu: true,
+                gpu_device: 0,
+            })
+        );
+        assert_eq!(
+            resolve_gpu_config(true, Some(true), None),
+            Ok(GpuConfig {
+                use_gpu: true,
+                gpu_device: 0,
+            })
+        );
+        assert_eq!(
+            resolve_gpu_config(true, None, Some(2)),
+            Ok(GpuConfig {
+                use_gpu: true,
+                gpu_device: 2,
+            })
+        );
+        assert_eq!(
+            resolve_gpu_config(true, Some(true), Some(3)),
+            Ok(GpuConfig {
+                use_gpu: true,
+                gpu_device: 3,
+            })
+        );
+        assert_eq!(
+            resolve_gpu_config(true, Some(false), None),
+            Ok(GpuConfig {
+                use_gpu: false,
+                gpu_device: 0,
+            })
+        );
+        let err = resolve_gpu_config(true, Some(false), Some(0)).unwrap_err();
+        assert!(err.contains("gpu_device"), "{err}");
+        let err = resolve_gpu_config(true, Some(true), Some(u32::MAX)).unwrap_err();
+        assert!(err.contains("gpu_device"), "{err}");
     }
 }

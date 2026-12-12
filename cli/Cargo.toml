@@ -14,6 +14,9 @@ name = "subcheck_cli"
 [features]
 default = ["asr"]
 asr = ["subcheck-core/asr"]
+asr-vulkan = ["asr", "subcheck-core/asr-vulkan"]
+asr-metal = ["asr", "subcheck-core/asr-metal"]
+asr-cuda = ["asr", "subcheck-core/asr-cuda"]
 
 [dependencies]
 subcheck-core = { path = "../core" }

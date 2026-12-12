@@ -158,6 +158,8 @@ pub struct WhisperAsrEntry {
     pub vad_model: Option<PathBuf>,
     pub threads: Option<usize>,
     pub dtw_preset: Option<String>,
+    pub use_gpu: Option<bool>,
+    pub gpu_device: Option<u32>,
 }
 
 /// External command ASR configuration under `[asr]`.
@@ -271,6 +273,8 @@ struct AsrShape {
     vad_command: Option<String>,
     threads: Option<usize>,
     dtw_preset: Option<String>,
+    use_gpu: Option<bool>,
+    gpu_device: Option<u32>,
     command: Option<String>,
     url: Option<String>,
     api_key_env: Option<String>,
@@ -550,6 +554,12 @@ fn asr_whisper_entry(shape: &AsrShape, model: &str) -> Result<WhisperAsrEntry, S
     if shape.threads == Some(0) {
         return Err("threads must be at least 1".into());
     }
+    if shape.use_gpu == Some(false) && shape.gpu_device.is_some() {
+        return Err("gpu_device cannot be set when use_gpu is false".into());
+    }
+    if shape.gpu_device.is_some_and(|d| i32::try_from(d).is_err()) {
+        return Err("gpu_device exceeds maximum device index".into());
+    }
     let dtw_preset = match shape.dtw_preset.as_deref() {
         Some(preset) => {
             let lower = preset.to_ascii_lowercase();
@@ -568,6 +578,8 @@ fn asr_whisper_entry(shape: &AsrShape, model: &str) -> Result<WhisperAsrEntry, S
         vad_model: shape.vad_model.as_deref().map(PathBuf::from),
         threads: shape.threads,
         dtw_preset,
+        use_gpu: shape.use_gpu,
+        gpu_device: shape.gpu_device,
     })
 }
 
@@ -576,6 +588,8 @@ fn asr_command_entry(shape: &AsrShape, command: &str) -> Result<CommandAsrEntry,
         &[
             ("threads", shape.threads.is_some()),
             ("dtw_preset", shape.dtw_preset.is_some()),
+            ("use_gpu", shape.use_gpu.is_some()),
+            ("gpu_device", shape.gpu_device.is_some()),
             ("api_key_env", shape.api_key_env.is_some()),
             ("api_key_cmd", shape.api_key_cmd.is_some()),
             ("timeout_minutes", shape.timeout_minutes.is_some()),
@@ -594,6 +608,8 @@ fn asr_server_entry(shape: &AsrShape, url: &str, model: &str) -> Result<ServerAs
         &[
             ("threads", shape.threads.is_some()),
             ("dtw_preset", shape.dtw_preset.is_some()),
+            ("use_gpu", shape.use_gpu.is_some()),
+            ("gpu_device", shape.gpu_device.is_some()),
         ],
         "for a server [asr]",
     )?;
@@ -1046,8 +1062,8 @@ mod tests {
         let full = at(
             "[asr]\nenabled = false\nmodel = \"/models/ggml-small.en-q5_1.bin\"\n\
              vad_model = \"/models/ggml-silero-v6.2.0.bin\"\nthreads = 6\n\
-             dtw_preset = \"Small.EN\"\nlead_ms = 120\nmin_match_percent = 85\n\
-             ffmpeg = \"/opt/ffmpeg\"\n",
+             dtw_preset = \"Small.EN\"\nuse_gpu = true\ngpu_device = 1\nlead_ms = 120\n\
+             min_match_percent = 85\nffmpeg = \"/opt/ffmpeg\"\n",
         )
         .unwrap();
         let asr = full.asr.expect("full [asr]");
@@ -1060,6 +1076,8 @@ mod tests {
                     vad_model: Some(PathBuf::from("/models/ggml-silero-v6.2.0.bin")),
                     threads: Some(6),
                     dtw_preset: Some("small.en".into()),
+                    use_gpu: Some(true),
+                    gpu_device: Some(1),
                 }),
                 lead_ms: Some(120),
                 min_match_percent: Some(85),
@@ -1090,6 +1108,8 @@ mod tests {
                     vad_model: None,
                     threads: None,
                     dtw_preset: None,
+                    use_gpu: None,
+                    gpu_device: None,
                 }),
                 lead_ms: None,
                 min_match_percent: None,
@@ -1098,6 +1118,38 @@ mod tests {
         );
         assert_eq!(minimal.backend_label(), "whisper:ggml-small.en-q5_1");
         assert_eq!(minimal.place_config(), crate::asr::PlaceConfig::default());
+
+        let gpu_off = at("[asr]\nmodel = \"/m.bin\"\nuse_gpu = false\n")
+            .unwrap()
+            .asr
+            .expect("gpu_off [asr]");
+        assert_eq!(
+            gpu_off.backend,
+            AsrBackend::Whisper(WhisperAsrEntry {
+                model: PathBuf::from("/m.bin"),
+                vad_model: None,
+                threads: None,
+                dtw_preset: None,
+                use_gpu: Some(false),
+                gpu_device: None,
+            })
+        );
+
+        let device_zero = at("[asr]\nmodel = \"/m.bin\"\ngpu_device = 0\n")
+            .unwrap()
+            .asr
+            .expect("device_zero [asr]");
+        assert_eq!(
+            device_zero.backend,
+            AsrBackend::Whisper(WhisperAsrEntry {
+                model: PathBuf::from("/m.bin"),
+                vad_model: None,
+                threads: None,
+                dtw_preset: None,
+                use_gpu: None,
+                gpu_device: Some(0),
+            })
+        );
 
         for preset in KNOWN_DTW_PRESETS {
             assert!(
@@ -1303,11 +1355,18 @@ mod tests {
             // Whisper-only keys on server/command
             "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\ndtw_preset = \"small.en\"\n",
             "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\nthreads = 4\n",
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\nuse_gpu = true\n",
+            "[asr]\nurl = \"http://h/v1\"\nmodel = \"m\"\ngpu_device = 0\n",
             "[asr]\ncommand = \"x\"\ndtw_preset = \"small.en\"\n",
             "[asr]\ncommand = \"x\"\nthreads = 4\n",
+            "[asr]\ncommand = \"x\"\nuse_gpu = true\n",
+            "[asr]\ncommand = \"x\"\ngpu_device = 0\n",
             // Out-of-range / invalid values
             "[asr]\nmodel = \"/m.bin\"\nthreads = 0\n",
             "[asr]\nmodel = \"/m.bin\"\ndtw_preset = \"bogus\"\n",
+            "[asr]\nmodel = \"/m.bin\"\nuse_gpu = false\ngpu_device = 0\n",
+            "[asr]\nmodel = \"/m.bin\"\ngpu_device = -1\n",
+            "[asr]\nmodel = \"/m.bin\"\ngpu_device = 2147483648\n",
             "[asr]\nmodel = \"/m.bin\"\nlead_ms = -1\n",
             "[asr]\nmodel = \"/m.bin\"\nlead_ms = 501\n",
             "[asr]\nmodel = \"/m.bin\"\nmin_match_percent = 0\n",

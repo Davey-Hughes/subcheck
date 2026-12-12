@@ -62,6 +62,17 @@ without built-in Whisper (where external `command` and HTTP `url` ASR providers 
 cargo build --release --no-default-features
 ```
 
+To enable GPU acceleration in built-in `whisper.cpp` (each GPU feature implies `asr`):
+
+- **Vulkan** (`--features asr-vulkan`): needs `glslc` (from shaderc) and Vulkan headers/loader
+  (`vulkan-headers`, `vulkan-icd-loader`, or equivalent).
+- **Metal** (`--features asr-metal`, macOS): needs Xcode Command Line Tools.
+- **CUDA** (`--features asr-cuda`): needs the CUDA toolkit (`nvcc`, `cudart`, `cublas`).
+
+```sh
+cargo build --release --features asr-vulkan   # or asr-metal, asr-cuda
+```
+
 At run time:
 
 | Needs | For |
@@ -331,6 +342,9 @@ cmake -S gui/qt -B ~/.cache/subcheck-qt-build -G Ninja -DCMAKE_BUILD_TYPE=Releas
 cmake --build ~/.cache/subcheck-qt-build --target subcheck-qt
 ~/.cache/subcheck-qt-build/subcheck-qt
 ```
+
+Pass `-DSUBCHECK_ASR_GPU=vulkan` (or `metal` on macOS, or `cuda`) when configuring to build
+`subcheck-qt` with GPU-accelerated `whisper.cpp` (default `OFF`).
 
 On macOS, Homebrew has no MpvQt, so it is built from its release first, into a prefix of its
 own, and the app's build is told where it is and where Homebrew's Qt and mpv are. The third
@@ -1277,10 +1291,19 @@ Configure one of three backends under `[asr]` in `config.toml` ([LLM settings](#
    vad_model = "/home/<you>/.local/share/subcheck/models/ggml-silero-v6.2.0.bin"
    threads = 8              # optional; default min(8, cores)
    dtw_preset = "small.en"  # optional; inferred from model filename when omitted
+   # use_gpu = true         # optional; defaults to true when built with a GPU feature
+   # gpu_device = 0         # optional; 0-based GPU index (default 0)
    ```
 
    Known `dtw_preset` values are `tiny.en`, `tiny`, `base.en`, `base`, `small.en`, `small`,
    `medium.en`, `medium`, `large-v1`, `large-v2`, `large-v3`, `large-v3-turbo`, and `top-most`.
+
+   When compiled with a GPU feature (`asr-vulkan`, `asr-metal`, or `asr-cuda`), `use_gpu` defaults
+   to `true` and `gpu_device` selects the 0-based GPU index (default `0`); set `use_gpu = false`
+   to force CPU execution (`gpu_device` cannot be set when `use_gpu = false`). On a CPU-only
+   build, `use_gpu = true` or setting `gpu_device` returns an error pointing to the GPU features.
+   Silero VAD always runs on CPU, and flash attention stays off so DTW word timestamps remain
+   available.
 
 2. **External `command`:**
 

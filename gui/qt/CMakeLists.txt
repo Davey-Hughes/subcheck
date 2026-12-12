@@ -50,9 +50,43 @@ if(SUBCHECK_COVERAGE)
     add_link_options(--coverage)
 endif()
 
+# Optional whisper.cpp GPU backend; OFF by default so CI and standard builds stay CPU-only.
+set(SUBCHECK_ASR_GPU "OFF" CACHE STRING "Whisper GPU backend: OFF, vulkan, metal, or cuda")
+set_property(CACHE SUBCHECK_ASR_GPU PROPERTY STRINGS OFF vulkan metal cuda)
+string(TOLOWER "${SUBCHECK_ASR_GPU}" subcheck_asr_gpu)
+set(SUBCHECK_CARGO_FEATURES "")
+if(subcheck_asr_gpu STREQUAL "" OR subcheck_asr_gpu STREQUAL "off"
+   OR subcheck_asr_gpu STREQUAL "none" OR subcheck_asr_gpu STREQUAL "false"
+   OR subcheck_asr_gpu STREQUAL "0")
+elseif(subcheck_asr_gpu STREQUAL "vulkan")
+    set(SUBCHECK_CARGO_FEATURES asr-vulkan)
+    find_package(Vulkan REQUIRED)
+elseif(subcheck_asr_gpu STREQUAL "metal")
+    if(NOT APPLE)
+        message(FATAL_ERROR "SUBCHECK_ASR_GPU=metal is only supported on macOS")
+    endif()
+    set(SUBCHECK_CARGO_FEATURES asr-metal)
+elseif(subcheck_asr_gpu STREQUAL "cuda")
+    set(SUBCHECK_CARGO_FEATURES asr-cuda)
+    find_package(CUDAToolkit REQUIRED)
+else()
+    message(FATAL_ERROR "SUBCHECK_ASR_GPU must be OFF, vulkan, metal, or cuda (got: ${SUBCHECK_ASR_GPU})")
+endif()
+
 # `subcheck` is for the tests, which seed their runs with a real scan. LOCKED: a build never
 # changes Cargo.lock.
-corrosion_import_crate(MANIFEST_PATH "${REPO_ROOT}/Cargo.toml" CRATES subcheck-ffi subcheck LOCKED)
+if(SUBCHECK_CARGO_FEATURES)
+    corrosion_import_crate(
+        MANIFEST_PATH "${REPO_ROOT}/Cargo.toml"
+        CRATES subcheck-ffi subcheck
+        FEATURES ${SUBCHECK_CARGO_FEATURES}
+        LOCKED)
+else()
+    corrosion_import_crate(
+        MANIFEST_PATH "${REPO_ROOT}/Cargo.toml"
+        CRATES subcheck-ffi subcheck
+        LOCKED)
+endif()
 
 # The bindings, from the cdylib: library mode reads the interface out of it, and runs `cargo
 # metadata`, which needs the repository as its working directory. A new cdylib, or a newer
@@ -86,6 +120,20 @@ target_link_libraries(subcheck_bindings PUBLIC subcheck_ffi-static Threads::Thre
 if(APPLE)
     target_link_libraries(subcheck_ffi-static INTERFACE
         "-framework Security" "-framework CoreFoundation" "-framework Accelerate")
+endif()
+# Enabled GPU backends need their native driver/framework libraries linked into the final binary
+# because a Rust staticlib carries no link line of its own.
+if(subcheck_asr_gpu STREQUAL "vulkan")
+    target_link_libraries(subcheck_ffi-static INTERFACE Vulkan::Vulkan)
+elseif(subcheck_asr_gpu STREQUAL "metal")
+    target_link_libraries(subcheck_ffi-static INTERFACE
+        "-framework Foundation" "-framework Metal" "-framework MetalKit")
+elseif(subcheck_asr_gpu STREQUAL "cuda")
+    target_link_libraries(subcheck_ffi-static INTERFACE
+        CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)
+    if(TARGET CUDA::culibos)
+        target_link_libraries(subcheck_ffi-static INTERFACE CUDA::culibos)
+    endif()
 endif()
 
 # Our own code is held to these, and a warning in it fails the build. So is the C++ Qt generates

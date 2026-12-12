@@ -15,6 +15,9 @@ test-support = []
 # cmake and bindgen; `cli` and `ffi` enable it by default and build cleanly without it via
 # `--no-default-features`.
 asr = ["dep:whisper-rs"]
+asr-vulkan = ["asr", "whisper-rs/vulkan"]
+asr-metal = ["asr", "whisper-rs/metal"]
+asr-cuda = ["asr", "whisper-rs/cuda"]
 
 [dependencies]
 libc.workspace = true
