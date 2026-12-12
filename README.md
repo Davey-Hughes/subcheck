@@ -1376,6 +1376,20 @@ Building with `cargo build --release --no-default-features` omits `whisper-rs` (
 `vad_model` report a clear error pointing to `--features asr`), while `command` and `url` backends
 (with or without `vad_command`) work normally.
 
+### Evaluating retiming
+
+From a checkout, `asr_eval` measures model-free speech-band (`250–3500 Hz`) onset energy
+tightening and optional two-model placement stability across MKV episodes without modifying files:
+
+```sh
+cargo run --release -p subcheck-core --features asr --example asr_eval -- <paths...> \
+  [--compare-model <PATH> | --compare-config <TOML>] [--cache <DIR>] [-v]
+```
+
+Use `--lang`, `--lead-ms`, `--min-match-percent`, and `--ffmpeg` to override `[asr]` defaults,
+`--cache <DIR>` to reuse per-episode `AsrOutput` JSON across tuning sweeps, and `-v` to list the
+top 20 per-cue disagreements when comparing two models.
+
 ## Apply
 
 `subcheck apply` takes the accepted fixes of the newest run's folders (or those of the run named,

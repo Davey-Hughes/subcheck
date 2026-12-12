@@ -181,6 +181,7 @@ pub fn compute_speech_envelope(audio: &DecodedAudio) -> EnergyEnvelope {
 }
 
 /// Evaluate speech-band onset statistics for a single track's cue start timestamps.
+#[cfg(test)]
 pub fn evaluate_cues(
     envelope: &EnergyEnvelope,
     starts_ms: &[i64],
