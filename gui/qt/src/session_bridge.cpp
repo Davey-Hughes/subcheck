@@ -1616,6 +1616,10 @@ void SessionBridge::closeSession(Session &session) { session.close(); }
 
 void SessionBridge::reveal(const QString &file) { revealFile(file, platformReveal()); }
 
+bool SessionBridge::reviewBusy() const {
+    return wake.isActive() || (session && (summary.answered < asked || summary.saving));
+}
+
 // On every way out: close, so that the pump's wait ends whatever the core thread is doing; join
 // the pump; then let go. A pump left waiting would hold the session and its core thread for good.
 // Returns the stream's last end, which the pump keeps: close's own, whose outro says how to finish

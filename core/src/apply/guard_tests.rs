@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 fn element(id: u32, body: &[u8]) -> Vec<u8> {
     let id = id.to_be_bytes();
@@ -680,14 +679,11 @@ fn job<'a>(path: &'a Path, timing: &'a [&'a Finding], mode: &'a Mode, tool: &'a 
 }
 
 fn fake_mkvmerge(dir: &Path) -> PathBuf {
-    let tool = dir.join("fake-mkvmerge");
-    fs::write(
-        &tool,
-        "#!/bin/sh\ncase \"$1\" in\n  --version) exit 0 ;;\n  -J) printf '%s\\n' '{\"tracks\":[]}' ;;\n  *) cp \"$(dirname \"$0\")/output-fixture.mkv\" \"$3\" ;;\nesac\n",
+    crate::test_support::script(
+        dir,
+        "fake-mkvmerge",
+        "case \"$1\" in\n  --version) exit 0 ;;\n  -J) printf '%s\\n' '{\"tracks\":[]}' ;;\n  *) cp \"$(dirname \"$0\")/output-fixture.mkv\" \"$3\" ;;\nesac\n",
     )
-    .unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
-    tool
 }
 
 #[test]

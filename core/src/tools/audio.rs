@@ -920,7 +920,7 @@ mod tests {
             dir.path(),
             "ffmpeg",
             &format!(
-                "[ \"$1\" = -version ] && exit 0\nprintf ok > '{}'\nsleep 30\n",
+                "[ \"$1\" = -version ] && exit 0\nprintf ok > '{}'\nexec sleep 30\n",
                 marker.display()
             ),
         );
