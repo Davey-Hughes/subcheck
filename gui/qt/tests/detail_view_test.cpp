@@ -256,6 +256,7 @@ private slots:
             .shifted = 1,
             .sound = 1,
             .skipped_count = 1,
+            .untouched_blocks = 0,
             .locked = false,
             .flagged =
                 {
@@ -352,6 +353,19 @@ private slots:
         QCOMPARE(view.technical(),
                  (QStringList{"File: /m/S1/E03.mkv", "Track 2, sid 1: English Full (en)",
                               "Audio track 1"}));
+
+        rd.untouched_blocks = 14;
+        d.kind = Kind(Kind::kRetime{rd});
+        view.show(d);
+        QCOMPARE(view.retimeSummary(),
+                 (QStringList{
+                     "92% word match · no VAD · 12 cues",
+                     "Moves: median 140 ms · p90 620 ms · max 1850 ms",
+                     "Cues: 7 VAD-confirmed, 2 word-only, 1 gap-filled, 1 shifted, 1 sound · 14 "
+                     "non-dialogue untouched",
+                     "Already applied; restore .orig or recheck to change skips",
+                     "Show in Video opens it at 0:00:04.000, on cue #2",
+                 }));
     }
 
     // The tones the panel's blocks are drawn in are the palette's for taken out and put in, the

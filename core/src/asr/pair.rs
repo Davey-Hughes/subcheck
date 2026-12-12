@@ -1,9 +1,10 @@
-//! Same-language SRT superset/subset track-pair detection and subset cue timestamp derivation.
+//! Same-language SRT/ASS/SSA superset/subset track-pair detection and subset cue timestamp derivation.
 
 use std::cmp::Reverse;
 
 use super::CueInput;
 use super::align::normalize_words;
+use super::place::{TrackGrid, originally_overlapped};
 
 const TIME_TOLERANCE_MS: i64 = 1;
 const FALLBACK_WINDOW_MS: i64 = 5_000;
@@ -60,6 +61,18 @@ fn count_time_matches(superset_sorted: &[(i64, i64)], subset: &[CueInput]) -> us
         .count()
 }
 
+fn has_ninety_percent_time_match(superset_sorted: &[(i64, i64)], subset: &[CueInput]) -> bool {
+    !subset.is_empty()
+        && count_time_matches(superset_sorted, subset).saturating_mul(10)
+            >= subset.len().saturating_mul(9)
+}
+
+/// Return whether `superset` covers at least 90% of `subset`'s cue timestamps.
+pub fn is_valid_subset_pair(superset: &[CueInput], subset: &[CueInput]) -> bool {
+    let superset_times = sorted_times(superset);
+    has_ninety_percent_time_match(&superset_times, subset)
+}
+
 fn can_pair_as_superset(sup: &TrackSummary<'_>, sub: &TrackSummary<'_>) -> bool {
     if sub.cues.is_empty() || !sup.language.eq_ignore_ascii_case(sub.language) {
         return false;
@@ -99,8 +112,7 @@ pub fn detect_pairs(tracks: &[TrackSummary<'_>]) -> Vec<TrackGroup> {
             if !can_pair_as_superset(primary, candidate) {
                 continue;
             }
-            let matched = count_time_matches(&primary_times, candidate.cues);
-            if matched.saturating_mul(10) >= candidate.cues.len().saturating_mul(9) {
+            if has_ninety_percent_time_match(&primary_times, candidate.cues) {
                 assigned[s_idx] = true;
                 paired.push(candidate.id);
             }
@@ -378,19 +390,44 @@ pub fn map_subset_twins(superset: &[CueInput], subset: &[CueInput]) -> Vec<TwinM
     mappings
 }
 
-/// Derive placed `(start_ms, end_ms)` pairs for `subset_orig` from placed `superset_times`.
+/// Derive placed `(start_ms, end_ms)` pairs for `subset_orig` from placed `superset_times`
+/// using `TrackGrid::SRT`.
 pub fn derive_subset_times(
     superset_times: &[(i64, i64)],
     superset_orig: &[CueInput],
     subset_orig: &[CueInput],
     twins: &[TwinMapping],
 ) -> Vec<(i64, i64)> {
+    derive_subset_times_on_grid(
+        superset_times,
+        superset_orig,
+        subset_orig,
+        twins,
+        TrackGrid::SRT,
+    )
+}
+
+/// Derive placed `(start_ms, end_ms)` pairs for `subset_orig` from placed `superset_times` on
+/// `grid`, preserving originally overlapping cues when `grid.preserve_overlaps` is enabled.
+pub fn derive_subset_times_on_grid(
+    superset_times: &[(i64, i64)],
+    superset_orig: &[CueInput],
+    subset_orig: &[CueInput],
+    twins: &[TwinMapping],
+    grid: TrackGrid,
+) -> Vec<(i64, i64)> {
     let _ = superset_orig;
+    let step = grid.step_ms.max(1);
+    let gap = grid.handover_gap_ms.max(0);
     let mut derived: Vec<(i64, i64)> = subset_orig
         .iter()
         .map(|c| {
-            let dur = c.end_ms.saturating_sub(c.start_ms).max(1);
-            (c.start_ms, c.start_ms.saturating_add(dur))
+            let start = grid.snap(c.start_ms);
+            let dur = c.end_ms.saturating_sub(c.start_ms).max(step);
+            let end = grid
+                .snap(start.saturating_add(dur))
+                .max(start.saturating_add(step));
+            (start, end)
         })
         .collect();
 
@@ -402,26 +439,54 @@ pub fn derive_subset_times(
             continue;
         };
         derived[twin.subset_index] = if twin.exact_time {
-            let dur = sup_end.saturating_sub(sup_start).max(1);
-            (sup_start, sup_start.saturating_add(dur))
+            let start = grid.snap(sup_start);
+            let end = grid.snap(sup_end).max(start.saturating_add(step));
+            (start, end)
         } else {
-            let dur = sub.end_ms.saturating_sub(sub.start_ms).max(1);
-            (sup_start, sup_start.saturating_add(dur))
+            let start = grid.snap(sup_start);
+            let dur = sub.end_ms.saturating_sub(sub.start_ms).max(step);
+            let end = grid
+                .snap(start.saturating_add(dur))
+                .max(start.saturating_add(step));
+            (start, end)
         };
     }
 
     for i in 0..derived.len().saturating_sub(1) {
         let (start, end) = derived[i];
-        // Need at least 2 ms between adjacent starts so start[i] < end[i] < start[i + 1] holds in integers.
-        let min_next_start = start.saturating_add(2);
+        let overlapped = grid.preserve_overlaps
+            && originally_overlapped(
+                subset_orig[i].start_ms,
+                subset_orig[i].end_ms,
+                subset_orig[i + 1].start_ms,
+            );
+        if overlapped {
+            if derived[i + 1].0 < start {
+                let next_dur = derived[i + 1].1.saturating_sub(derived[i + 1].0).max(step);
+                let next_end = grid
+                    .snap(start.saturating_add(next_dur))
+                    .max(start.saturating_add(step));
+                derived[i + 1] = (start, next_end);
+            }
+            continue;
+        }
+
+        // Need at least `step + gap` between adjacent starts so `start[i] + step <= end[i] <= start[i + 1] - gap`.
+        let min_next_start = start.saturating_add(step.saturating_add(gap));
         if derived[i + 1].0 < min_next_start {
-            let next_dur = derived[i + 1].1.saturating_sub(derived[i + 1].0).max(1);
-            derived[i + 1] = (min_next_start, min_next_start.saturating_add(next_dur));
+            let next_dur = derived[i + 1].1.saturating_sub(derived[i + 1].0).max(step);
+            let next_start = grid.snap(min_next_start).max(min_next_start);
+            let next_end = grid
+                .snap(next_start.saturating_add(next_dur))
+                .max(next_start.saturating_add(step));
+            derived[i + 1] = (next_start, next_end);
         }
         let next_start = derived[i + 1].0;
-        derived[i].1 = end
-            .min(next_start.saturating_sub(1))
-            .max(start.saturating_add(1));
+        let limit = next_start.saturating_sub(gap);
+        derived[i].1 = grid
+            .snap(end.min(limit))
+            .min(limit)
+            .max(start.saturating_add(step));
     }
 
     derived
@@ -878,5 +943,107 @@ mod tests {
         let extreme_twins = map_subset_twins(&extreme_superset, &extreme_subset);
         assert_eq!(extreme_twins[0].superset_index, 0);
         assert!(!extreme_twins[0].exact_time);
+    }
+
+    #[test]
+    fn derive_subset_times_on_grid_ass_snaps_fallbacks_uses_zero_handover_and_preserves_overlaps() {
+        use crate::asr::place::TrackGrid;
+
+        let grid = TrackGrid::ass(3);
+        let superset_orig = vec![
+            cue(0, 1_003, 2_503, "Exact line"),
+            cue(1, 3_003, 4_203, "[sighs] Fallback line"),
+            cue(2, 4_203, 5_603, "Next sequential"),
+            cue(3, 8_003, 10_003, "Speaker A"),
+            cue(4, 8_003, 9_503, "Speaker B"),
+        ];
+        let superset_times = vec![
+            (1_403, 2_903),
+            (3_403, 4_603),
+            (4_203, 5_603),
+            (8_403, 10_403),
+            (8_403, 9_903),
+        ];
+        // Cue 1 has odd ms duration (1_004 ms) and is non-exact; its fallback end collides with
+        // cue 2 (not originally overlapping), while cues 3 & 4 originally overlap simultaneously.
+        let subset_orig = vec![
+            cue(0, 1_003, 2_503, "Exact line"),
+            cue(1, 3_053, 4_057, "Fallback line"),
+            cue(2, 4_203, 5_603, "Next sequential"),
+            cue(3, 8_003, 10_003, "Speaker A"),
+            cue(4, 8_003, 9_503, "Speaker B"),
+        ];
+        let twins = vec![
+            TwinMapping {
+                subset_index: 0,
+                superset_index: 0,
+                exact_time: true,
+            },
+            TwinMapping {
+                subset_index: 1,
+                superset_index: 1,
+                exact_time: false,
+            },
+            TwinMapping {
+                subset_index: 2,
+                superset_index: 2,
+                exact_time: true,
+            },
+            TwinMapping {
+                subset_index: 3,
+                superset_index: 3,
+                exact_time: true,
+            },
+            TwinMapping {
+                subset_index: 4,
+                superset_index: 4,
+                exact_time: true,
+            },
+        ];
+
+        let derived = derive_subset_times_on_grid(
+            &superset_times,
+            &superset_orig,
+            &subset_orig,
+            &twins,
+            grid,
+        );
+
+        assert_eq!(derived[0], (1_403, 2_903));
+        // Cue 1 snaps start/end onto % 10 == 3 and clamps end to cue 2's start with 0 ms gap.
+        assert_eq!(derived[1].0.rem_euclid(10), 3);
+        assert_eq!(derived[1].1.rem_euclid(10), 3);
+        assert_eq!(derived[1], (3_403, 4_203));
+        assert_eq!(derived[2], (4_203, 5_603));
+        // Originally overlapping speakers keep their full overlapping durations.
+        assert_eq!(derived[3], (8_403, 10_403));
+        assert_eq!(derived[4], (8_403, 9_903));
+        assert!(derived[3].1 > derived[4].0);
+    }
+
+    #[test]
+    fn is_valid_subset_pair_checks_ninety_percent_threshold() {
+        let superset: Vec<CueInput> = (1_i64..=10)
+            .enumerate()
+            .map(|(i, n)| cue(i, n * 3_000, n * 3_000 + 1_500, "Sup"))
+            .collect();
+        let nine_of_ten: Vec<CueInput> = (1_i64..=10)
+            .enumerate()
+            .map(|(i, n)| {
+                let start = if i < 9 { n * 3_000 } else { 90_000 };
+                cue(i, start, start + 1_500, "Sub")
+            })
+            .collect();
+        let eight_of_ten: Vec<CueInput> = (1_i64..=10)
+            .enumerate()
+            .map(|(i, n)| {
+                let start = if i < 8 { n * 3_000 } else { 90_000 + n * 2_000 };
+                cue(i, start, start + 1_500, "Sub")
+            })
+            .collect();
+
+        assert!(is_valid_subset_pair(&superset, &nine_of_ten));
+        assert!(!is_valid_subset_pair(&superset, &eight_of_ten));
+        assert!(!is_valid_subset_pair(&superset, &[]));
     }
 }

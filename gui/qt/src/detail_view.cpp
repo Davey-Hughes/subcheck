@@ -247,6 +247,9 @@ QStringList DetailView::retimeSummary() const {
     if (rd.skipped_count > 0) {
         breakdown += QStringLiteral(" · %1 skipped").arg(rd.skipped_count);
     }
+    if (rd.untouched_blocks > 0) {
+        breakdown += QStringLiteral(" · %1 non-dialogue untouched").arg(rd.untouched_blocks);
+    }
     out << breakdown;
     if (rd.locked) {
         out << QStringLiteral("Already applied; restore .orig or recheck to change skips");

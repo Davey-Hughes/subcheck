@@ -1,28 +1,31 @@
-//! File-level ASR retime orchestration, audio caching across SRT tracks, and report formatting.
+//! File-level ASR retime orchestration, audio caching across subtitle tracks, and report formatting.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::apply::shift;
-use crate::asr::place::{CueFlag, PlaceOutcome, PlacePlan, PlacementClass};
+use crate::apply::{exact, shift};
+use crate::asr::ass;
+use crate::asr::place::{CueFlag, PlaceOutcome, PlacePlan, PlacementClass, TrackGrid};
 use crate::asr::provider::AsrProvider;
 use crate::asr::{AsrOutput, CueInput, PlaceConfig, audio, pair, place};
 use crate::blocks::{self, Block};
 use crate::mkv::{self, TRACK_TYPE_SUBTITLE, Track};
 use crate::scan::wanted_language;
-use crate::store::{Finding, PairedCue, PairedRetimeTrack, RetimeCue, RetimeFix};
+use crate::store::{Finding, PairedCue, PairedRetimeTrack, RetimeCue, RetimeFix, RetimeTrackKind};
 use crate::subs::{self, Kind};
 use crate::text::{self, Occurrence};
 
-/// Per-track retiming result produced for a qualifying SRT track (and any paired subset tracks).
+/// Per-track retiming result produced for a qualifying subtitle track (and any paired subset tracks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackRetimeReport {
     pub track_id: usize,
     pub track_name: String,
+    pub kind: Kind,
+    pub untouched_blocks: usize,
     pub paired_tracks: Vec<(usize, String)>,
     pub audio_track_id: usize,
     pub audio_name: String,
@@ -32,7 +35,11 @@ pub struct TrackRetimeReport {
 /// Informational or failure note for a subtitle track skipped before placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackNote {
-    NonSrt {
+    UnsupportedFormat {
+        track_id: usize,
+        track_name: String,
+    },
+    NoDialogue {
         track_id: usize,
         track_name: String,
     },
@@ -51,7 +58,8 @@ pub enum TrackNote {
 impl TrackNote {
     const fn track_id(&self) -> usize {
         match self {
-            Self::NonSrt { track_id, .. }
+            Self::UnsupportedFormat { track_id, .. }
+            | Self::NoDialogue { track_id, .. }
             | Self::NoMatchingAudio { track_id, .. }
             | Self::ReadFailed { track_id, .. } => *track_id,
         }
@@ -59,7 +67,8 @@ impl TrackNote {
 
     fn track_name(&self) -> &str {
         match self {
-            Self::NonSrt { track_name, .. }
+            Self::UnsupportedFormat { track_name, .. }
+            | Self::NoDialogue { track_name, .. }
             | Self::NoMatchingAudio { track_name, .. }
             | Self::ReadFailed { track_name, .. } => track_name,
         }
@@ -74,13 +83,72 @@ pub struct FileRetimeReport {
     pub notes: Vec<TrackNote>,
 }
 
-struct SrtTrackData<'a> {
+struct SubTrackData<'a> {
     track: &'a Track,
+    kind: Kind,
     name: String,
     lang_key: String,
     sdh: bool,
+    phase_ms: i64,
     blocks: Vec<Block>,
     cues: Vec<CueInput>,
+    cue_blocks: Vec<usize>,
+    cue_styles: Vec<String>,
+    untouched_blocks: usize,
+}
+
+impl SubTrackData<'_> {
+    fn grid(&self) -> TrackGrid {
+        match self.kind {
+            Kind::Srt => TrackGrid::SRT,
+            Kind::Ass | Kind::Ssa => TrackGrid::ass(self.phase_ms),
+        }
+    }
+
+    fn ass_candidates(&self) -> Vec<ass::AssCandidate> {
+        self.cues
+            .iter()
+            .zip(&self.cue_blocks)
+            .zip(&self.cue_styles)
+            .map(|((cue, &block), style)| ass::AssCandidate {
+                block,
+                style: style.clone(),
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms,
+                text: cue.text.clone(),
+            })
+            .collect()
+    }
+
+    fn drop_styles(&mut self, dropped: &BTreeSet<String>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let before = self.cues.len();
+        let mut kept_cues = Vec::with_capacity(before);
+        let mut kept_blocks = Vec::with_capacity(before);
+        let mut kept_styles = Vec::with_capacity(before);
+
+        for ((mut cue, block), style) in self
+            .cues
+            .drain(..)
+            .zip(self.cue_blocks.drain(..))
+            .zip(self.cue_styles.drain(..))
+        {
+            if dropped.contains(&style) {
+                continue;
+            }
+            cue.index = kept_cues.len();
+            kept_cues.push(cue);
+            kept_blocks.push(block);
+            kept_styles.push(style);
+        }
+
+        self.untouched_blocks += before - kept_cues.len();
+        self.cues = kept_cues;
+        self.cue_blocks = kept_blocks;
+        self.cue_styles = kept_styles;
+    }
 }
 
 fn is_sdh_track(track: &Track) -> bool {
@@ -99,47 +167,129 @@ fn normalized_lang_key(track: &Track) -> String {
     audio::track_iso639_1(track).unwrap_or_else(|| track.shown_language().to_ascii_lowercase())
 }
 
-fn read_srt_tracks<'a>(
+const fn kind_order(kind: Kind) -> u8 {
+    match kind {
+        Kind::Srt => 0,
+        Kind::Ass => 1,
+        Kind::Ssa => 2,
+    }
+}
+
+fn build_sub_track_data<'a>(
+    track: &'a Track,
+    kind: Kind,
+    mut blocks: Vec<Block>,
+    layout: &mkv::Layout,
+    notes: &mut Vec<TrackNote>,
+) -> Option<SubTrackData<'a>> {
+    // Match apply::Source::open so scan-time before_ns reflects explicit Lavf zeroes.
+    exact::preserve_lavf_ass_zeroes(layout.writing_app.as_deref(), track, &mut blocks);
+    match kind {
+        Kind::Srt => {
+            let cues: Vec<CueInput> = text::events(
+                track.id,
+                Kind::Srt,
+                &blocks,
+                layout.timestamp_scale,
+                track.default_duration,
+            )
+            .into_iter()
+            .enumerate()
+            .map(|(index, ev)| CueInput {
+                index,
+                start_ms: ev.start_ms,
+                end_ms: ev.end_ms,
+                // Preserve raw line breaks and HTML tags so multi-line SDH speaker labels strip cleanly.
+                text: ev.raw,
+            })
+            .collect();
+            let cue_blocks = (0..cues.len()).collect();
+            let cue_styles = vec![String::new(); cues.len()];
+            Some(SubTrackData {
+                track,
+                kind,
+                name: track.shown_name(),
+                lang_key: normalized_lang_key(track),
+                sdh: is_sdh_track(track),
+                phase_ms: 0,
+                blocks,
+                cues,
+                cue_blocks,
+                cue_styles,
+                untouched_blocks: 0,
+            })
+        }
+        Kind::Ass | Kind::Ssa => {
+            let phase_ms = exact::track_early_ms(
+                kind,
+                &blocks,
+                layout.timestamp_scale,
+                track.default_duration,
+            );
+            let filtered = ass::filter_stage12(
+                track.id,
+                kind,
+                &blocks,
+                layout.timestamp_scale,
+                track.default_duration,
+            );
+            if filtered.candidates.is_empty() {
+                notes.push(TrackNote::NoDialogue {
+                    track_id: track.id,
+                    track_name: track.shown_name(),
+                });
+                return None;
+            }
+            let count = filtered.candidates.len();
+            let mut cues = Vec::with_capacity(count);
+            let mut cue_blocks = Vec::with_capacity(count);
+            let mut cue_styles = Vec::with_capacity(count);
+            for (index, c) in filtered.candidates.into_iter().enumerate() {
+                cues.push(CueInput {
+                    index,
+                    start_ms: c.start_ms,
+                    end_ms: c.end_ms,
+                    text: c.text,
+                });
+                cue_blocks.push(c.block);
+                cue_styles.push(c.style);
+            }
+            Some(SubTrackData {
+                track,
+                kind,
+                name: track.shown_name(),
+                lang_key: normalized_lang_key(track),
+                sdh: is_sdh_track(track),
+                phase_ms,
+                blocks,
+                cues,
+                cue_blocks,
+                cue_styles,
+                untouched_blocks: filtered.untouched_blocks,
+            })
+        }
+    }
+}
+
+fn read_sub_tracks<'a>(
     r: &crate::ebml::Reader,
     layout: &mkv::Layout,
-    srt_tracks: Vec<&'a Track>,
+    sub_tracks: Vec<(&'a Track, Kind)>,
     notes: &mut Vec<TrackNote>,
-) -> Vec<SrtTrackData<'a>> {
-    if srt_tracks.is_empty() {
+) -> Vec<SubTrackData<'a>> {
+    if sub_tracks.is_empty() {
         return Vec::new();
     }
-    let numbers: Vec<u64> = srt_tracks.iter().map(|t| t.number).collect();
+    let numbers: Vec<u64> = sub_tracks.iter().map(|(t, _)| t.number).collect();
     let reads = blocks::read_each(r, layout, &numbers);
-    let mut data = Vec::with_capacity(srt_tracks.len());
+    let mut data = Vec::with_capacity(sub_tracks.len());
 
-    for (track, read) in srt_tracks.into_iter().zip(reads) {
+    for ((track, kind), read) in sub_tracks.into_iter().zip(reads) {
         match read {
             Ok(tb) => {
-                let cues = text::events(
-                    track.id,
-                    Kind::Srt,
-                    &tb.blocks,
-                    layout.timestamp_scale,
-                    track.default_duration,
-                )
-                .into_iter()
-                .enumerate()
-                .map(|(index, ev)| CueInput {
-                    index,
-                    start_ms: ev.start_ms,
-                    end_ms: ev.end_ms,
-                    // Preserve raw line breaks and HTML tags so multi-line SDH speaker labels strip cleanly.
-                    text: ev.raw,
-                })
-                .collect();
-                data.push(SrtTrackData {
-                    track,
-                    name: track.shown_name(),
-                    lang_key: normalized_lang_key(track),
-                    sdh: is_sdh_track(track),
-                    blocks: tb.blocks,
-                    cues,
-                });
+                if let Some(item) = build_sub_track_data(track, kind, tb.blocks, layout, notes) {
+                    data.push(item);
+                }
             }
             Err(err) => notes.push(TrackNote::ReadFailed {
                 track_id: track.id,
@@ -153,10 +303,10 @@ fn read_srt_tracks<'a>(
 
 #[cfg(debug_assertions)]
 fn validate_paired_subsets(
-    primary: &SrtTrackData<'_>,
-    paired_indices: &[usize],
-    srt_data: &[SrtTrackData<'_>],
+    primary: &SubTrackData<'_>,
+    paired: &[SubTrackData<'_>],
     outcome: &PlaceOutcome,
+    grid: TrackGrid,
 ) {
     let PlaceOutcome::Retimed(plan) = outcome else {
         return;
@@ -166,28 +316,33 @@ fn validate_paired_subsets(
         .iter()
         .map(|c| (c.new_start_ms, c.new_end_ms))
         .collect();
-    for &sub_idx in paired_indices {
-        let sub = &srt_data[sub_idx];
+    for sub in paired {
         let twins = pair::map_subset_twins(&primary.cues, &sub.cues);
-        let derived = pair::derive_subset_times(&superset_times, &primary.cues, &sub.cues, &twins);
+        let derived = pair::derive_subset_times_on_grid(
+            &superset_times,
+            &primary.cues,
+            &sub.cues,
+            &twins,
+            grid,
+        );
         debug_assert_eq!(derived.len(), sub.cues.len());
     }
 }
 
 struct AnalyzedTrack<'a> {
-    primary: &'a SrtTrackData<'a>,
-    paired: Vec<&'a SrtTrackData<'a>>,
+    primary: SubTrackData<'a>,
+    paired: Vec<SubTrackData<'a>>,
     selected: audio::SelectedAudio,
     outcome: PlaceOutcome,
 }
 
-fn collect_srt_data<'a>(
+fn collect_sub_data<'a>(
     r: &crate::ebml::Reader,
     layout: &'a mkv::Layout,
     langs: &[String],
     notes: &mut Vec<TrackNote>,
-) -> Vec<SrtTrackData<'a>> {
-    let mut srt_tracks = Vec::new();
+) -> Vec<SubTrackData<'a>> {
+    let mut sub_tracks = Vec::new();
     for track in &layout.tracks {
         if track.kind != TRACK_TYPE_SUBTITLE {
             continue;
@@ -195,44 +350,62 @@ fn collect_srt_data<'a>(
         if !langs.is_empty() && !wanted_language(track, langs) {
             continue;
         }
-        if Kind::of(track) == Some(Kind::Srt) {
-            srt_tracks.push(track);
-        } else {
-            notes.push(TrackNote::NonSrt {
+        match Kind::of(track) {
+            Some(kind @ (Kind::Srt | Kind::Ass | Kind::Ssa)) => sub_tracks.push((track, kind)),
+            None => notes.push(TrackNote::UnsupportedFormat {
                 track_id: track.id,
                 track_name: track.shown_name(),
-            });
+            }),
         }
     }
-    read_srt_tracks(r, layout, srt_tracks, notes)
+    read_sub_tracks(r, layout, sub_tracks, notes)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_groups<'a>(
-    path: &Path,
-    r: &crate::ebml::Reader,
-    layout: &mkv::Layout,
-    srt_data: &'a [SrtTrackData<'a>],
-    ffmpeg: &OsStr,
-    provider: &dyn AsrProvider,
+fn place_unpaired_subset<'a>(
+    mut sub: SubTrackData<'a>,
+    asr_output: &AsrOutput,
     cfg: &PlaceConfig,
-    cancel: &AtomicBool,
+    grid: TrackGrid,
+    selected: &audio::SelectedAudio,
+    analyzed: &mut Vec<AnalyzedTrack<'a>>,
     notes: &mut Vec<TrackNote>,
-) -> Result<Option<Vec<AnalyzedTrack<'a>>>, String> {
-    let mut by_lang: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (idx, item) in srt_data.iter().enumerate() {
-        by_lang.entry(&item.lang_key).or_default().push(idx);
+) {
+    if matches!(sub.kind, Kind::Ass | Kind::Ssa) {
+        let dropped = ass::filter_stage3_styles(&sub.ass_candidates(), asr_output, cfg);
+        sub.drop_styles(&dropped);
+    }
+    if sub.cues.is_empty() {
+        notes.push(TrackNote::NoDialogue {
+            track_id: sub.track.id,
+            track_name: sub.name,
+        });
+        return;
+    }
+    let outcome = place::place_track_with_grid(&sub.cues, asr_output, cfg, grid);
+    analyzed.push(AnalyzedTrack {
+        primary: sub,
+        paired: Vec::new(),
+        selected: selected.clone(),
+        outcome,
+    });
+}
+
+fn build_pair_groups(sub_data: &[SubTrackData<'_>]) -> Vec<pair::TrackGroup> {
+    let mut by_key: BTreeMap<(&str, u8, i64), Vec<usize>> = BTreeMap::new();
+    for (idx, item) in sub_data.iter().enumerate() {
+        by_key
+            .entry((&item.lang_key, kind_order(item.kind), item.phase_ms))
+            .or_default()
+            .push(idx);
     }
 
-    let mut audio_cache: HashMap<usize, AsrOutput> = HashMap::new();
-    let mut analyzed = Vec::new();
-
-    for indices in by_lang.values() {
-        // `srt_data` is already ordered by `track.id`, so `idx` preserves track-ID tie-breaking.
+    let mut groups = Vec::new();
+    for indices in by_key.values() {
+        // `sub_data` is already ordered by `track.id`, so `idx` preserves track-ID tie-breaking.
         let summaries: Vec<pair::TrackSummary<'_>> = indices
             .iter()
             .map(|&idx| {
-                let item = &srt_data[idx];
+                let item = &sub_data[idx];
                 pair::TrackSummary {
                     id: idx,
                     language: &item.lang_key,
@@ -241,53 +414,145 @@ fn run_groups<'a>(
                 }
             })
             .collect();
+        groups.extend(pair::detect_pairs(&summaries));
+    }
+    groups
+}
 
-        for group in pair::detect_pairs(&summaries) {
-            let primary = &srt_data[group.primary];
-            let Some(selected) = audio::select_audio_track(&layout.tracks, primary.track) else {
-                for &idx in std::iter::once(&group.primary).chain(&group.paired) {
-                    let item = &srt_data[idx];
-                    notes.push(TrackNote::NoMatchingAudio {
-                        track_id: item.track.id,
-                        track_name: item.name.clone(),
-                        language: item.track.shown_language().to_owned(),
-                    });
-                }
-                continue;
-            };
-
-            let asr_output = match audio_cache.entry(selected.audio_index) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    if cancel.load(Ordering::Acquire) {
-                        return Ok(None);
-                    }
-                    let origin_ms = audio::first_audio_origin_ms(r, layout, selected.track_number);
-                    let decoded =
-                        audio::decode_16k_mono(ffmpeg, path, selected.audio_index, origin_ms)?;
-                    if cancel.load(Ordering::Acquire) {
-                        return Ok(None);
-                    }
-                    let output = provider.transcribe(&decoded, selected.iso639_1.as_deref())?;
-                    entry.insert(output)
-                }
-            };
-
-            let outcome = place::place_track(&primary.cues, asr_output, cfg);
-            #[cfg(debug_assertions)]
-            validate_paired_subsets(primary, &group.paired, srt_data, &outcome);
-
-            let mut paired: Vec<&SrtTrackData<'_>> =
-                group.paired.iter().map(|&idx| &srt_data[idx]).collect();
-            paired.sort_by_key(|sub| sub.track.id);
-
-            analyzed.push(AnalyzedTrack {
-                primary,
-                paired,
-                selected,
-                outcome,
-            });
+#[allow(clippy::too_many_arguments)]
+fn apply_stage3_and_unpair<'a>(
+    primary: &mut SubTrackData<'a>,
+    subs: Vec<SubTrackData<'a>>,
+    asr_output: &AsrOutput,
+    cfg: &PlaceConfig,
+    grid: TrackGrid,
+    selected: &audio::SelectedAudio,
+    analyzed: &mut Vec<AnalyzedTrack<'a>>,
+    notes: &mut Vec<TrackNote>,
+) -> Option<Vec<SubTrackData<'a>>> {
+    if !matches!(primary.kind, Kind::Ass | Kind::Ssa) {
+        return Some(subs);
+    }
+    let candidates = primary.ass_candidates();
+    let dropped_styles = ass::filter_stage3_styles(&candidates, asr_output, cfg);
+    if dropped_styles.is_empty() {
+        return Some(subs);
+    }
+    primary.drop_styles(&dropped_styles);
+    let mut subs = subs;
+    for sub in &mut subs {
+        sub.drop_styles(&dropped_styles);
+    }
+    if primary.cues.is_empty() {
+        notes.push(TrackNote::NoDialogue {
+            track_id: primary.track.id,
+            track_name: primary.name.clone(),
+        });
+        for sub in subs {
+            place_unpaired_subset(sub, asr_output, cfg, grid, selected, analyzed, notes);
         }
+        return None;
+    }
+    let mut kept_paired = Vec::with_capacity(subs.len());
+    for sub in subs {
+        let keeps_cardinality = primary.cues.len() > sub.cues.len()
+            || (primary.cues.len() == sub.cues.len() && primary.sdh && !sub.sdh);
+        if !sub.cues.is_empty()
+            && keeps_cardinality
+            && pair::is_valid_subset_pair(&primary.cues, &sub.cues)
+        {
+            kept_paired.push(sub);
+        } else {
+            place_unpaired_subset(sub, asr_output, cfg, grid, selected, analyzed, notes);
+        }
+    }
+    Some(kept_paired)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_groups<'a>(
+    path: &Path,
+    r: &crate::ebml::Reader,
+    layout: &mkv::Layout,
+    sub_data: Vec<SubTrackData<'a>>,
+    ffmpeg: &OsStr,
+    provider: &dyn AsrProvider,
+    cfg: &PlaceConfig,
+    cancel: &AtomicBool,
+    notes: &mut Vec<TrackNote>,
+) -> Result<Option<Vec<AnalyzedTrack<'a>>>, String> {
+    let groups = build_pair_groups(&sub_data);
+    let mut slots: Vec<Option<SubTrackData<'a>>> = sub_data.into_iter().map(Some).collect();
+    let mut audio_cache: HashMap<usize, AsrOutput> = HashMap::new();
+    let mut analyzed = Vec::new();
+
+    for group in groups {
+        let mut primary = slots[group.primary]
+            .take()
+            .expect("each track index appears in one group");
+        let subs: Vec<SubTrackData<'a>> = group
+            .paired
+            .iter()
+            .map(|&idx| {
+                slots[idx]
+                    .take()
+                    .expect("each paired track index appears in one group")
+            })
+            .collect();
+
+        let Some(selected) = audio::select_audio_track(&layout.tracks, primary.track) else {
+            for item in std::iter::once(&primary).chain(&subs) {
+                notes.push(TrackNote::NoMatchingAudio {
+                    track_id: item.track.id,
+                    track_name: item.name.clone(),
+                    language: item.track.shown_language().to_owned(),
+                });
+            }
+            continue;
+        };
+
+        let asr_output = match audio_cache.entry(selected.audio_index) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let origin_ms = audio::first_audio_origin_ms(r, layout, selected.track_number);
+                let decoded =
+                    audio::decode_16k_mono(ffmpeg, path, selected.audio_index, origin_ms)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let output = provider.transcribe(&decoded, selected.iso639_1.as_deref())?;
+                entry.insert(output)
+            }
+        };
+
+        let grid = primary.grid();
+        let Some(mut subs) = apply_stage3_and_unpair(
+            &mut primary,
+            subs,
+            asr_output,
+            cfg,
+            grid,
+            &selected,
+            &mut analyzed,
+            notes,
+        ) else {
+            continue;
+        };
+
+        let outcome = place::place_track_with_grid(&primary.cues, asr_output, cfg, grid);
+        #[cfg(debug_assertions)]
+        validate_paired_subsets(&primary, &subs, &outcome, grid);
+
+        subs.sort_by_key(|sub| sub.track.id);
+        analyzed.push(AnalyzedTrack {
+            primary,
+            paired: subs,
+            selected,
+            outcome,
+        });
     }
 
     analyzed.sort_by_key(|t| t.primary.track.id);
@@ -295,26 +560,27 @@ fn run_groups<'a>(
     Ok(Some(analyzed))
 }
 
-fn clean_srt_raw(block: &Block) -> Option<String> {
+fn clean_cue_raw(kind: Kind, block: &Block) -> Option<String> {
     let payload = std::str::from_utf8(subs::c_bytes(&block.payload)).ok()?;
-    Some(payload.replace('\r', ""))
+    Some(text::raw(kind, payload).replace('\r', ""))
 }
 
 fn build_retime_fix(
-    primary: &SrtTrackData<'_>,
-    paired_tracks: &[&SrtTrackData<'_>],
+    primary: &SubTrackData<'_>,
+    paired_tracks: &[SubTrackData<'_>],
     selected: &audio::SelectedAudio,
     plan: PlacePlan,
     layout: &mkv::Layout,
     lead_ms: i64,
 ) -> Option<RetimeFix> {
-    if primary.blocks.len() != plan.cues.len() {
+    if primary.cue_blocks.len() != plan.cues.len() || primary.cue_styles.len() != plan.cues.len() {
         return None;
     }
     let mut cues = Vec::with_capacity(plan.cues.len());
     for (ci, cue) in plan.cues.into_iter().enumerate() {
-        let block = &primary.blocks[ci];
-        let raw = clean_srt_raw(block)?;
+        let block_idx = primary.cue_blocks[ci];
+        let block = primary.blocks.get(block_idx)?;
+        let raw = clean_cue_raw(primary.kind, block)?;
         let before_ns = shift::scope_times(
             block,
             layout.timestamp_scale,
@@ -331,7 +597,8 @@ fn build_retime_fix(
             cue.text_preview
         };
         cues.push(RetimeCue {
-            block: ci,
+            block: block_idx,
+            style: primary.cue_styles[ci].clone(),
             raw,
             before_ns,
             after_ns: (after_start_ns, after_end_ns),
@@ -348,7 +615,7 @@ fn build_retime_fix(
 
     let mut paired = Vec::with_capacity(paired_tracks.len());
     for sub in paired_tracks {
-        if sub.blocks.len() != sub.cues.len() {
+        if sub.cue_blocks.len() != sub.cues.len() || sub.cue_styles.len() != sub.cues.len() {
             return None;
         }
         let twins = pair::map_subset_twins(&primary.cues, &sub.cues);
@@ -357,12 +624,14 @@ fn build_retime_fix(
         }
         let mut paired_cues = Vec::with_capacity(sub.cues.len());
         for (ci, (cue, twin)) in sub.cues.iter().zip(twins).enumerate() {
-            let block = &sub.blocks[ci];
-            let raw = clean_srt_raw(block)?;
+            let block_idx = sub.cue_blocks[ci];
+            let block = sub.blocks.get(block_idx)?;
+            let raw = clean_cue_raw(sub.kind, block)?;
             let before_ns =
                 shift::scope_times(block, layout.timestamp_scale, sub.track.default_duration)?;
             paired_cues.push(PairedCue {
-                block: ci,
+                block: block_idx,
+                style: sub.cue_styles[ci].clone(),
                 raw,
                 before_ns,
                 old_start_ms: cue.start_ms,
@@ -374,12 +643,18 @@ fn build_retime_fix(
         paired.push(PairedRetimeTrack {
             track: sub.track.id,
             name: sub.name.clone(),
+            block_count: sub.blocks.len(),
+            untouched_blocks: sub.untouched_blocks,
             cues: paired_cues,
         });
     }
 
     Some(RetimeFix {
         track: primary.track.id,
+        kind: RetimeTrackKind::from(primary.kind),
+        block_count: primary.blocks.len(),
+        phase_ms: primary.phase_ms,
+        untouched_blocks: primary.untouched_blocks,
         audio_track: selected.track_id,
         audio_name: selected.name.clone(),
         audio_language: selected.language.clone(),
@@ -472,12 +747,12 @@ pub fn check_file(
     cancel: &AtomicBool,
 ) -> Result<Option<FileCheck>, String> {
     let mut track_notes = Vec::new();
-    let srt_data = collect_srt_data(reader, layout, langs, &mut track_notes);
+    let sub_data = collect_sub_data(reader, layout, langs, &mut track_notes);
     let Some(analyzed) = run_groups(
         path,
         reader,
         layout,
-        &srt_data,
+        sub_data,
         ffmpeg,
         provider,
         cfg,
@@ -492,10 +767,18 @@ pub fn check_file(
     let mut notes: Vec<String> = track_notes
         .into_iter()
         .map(|note| match note {
-            TrackNote::NonSrt {
+            TrackNote::UnsupportedFormat {
                 track_id,
                 track_name,
-            } => format!("skipped ASR retime on track {track_id} {track_name}: non-SRT track"),
+            } => format!(
+                "skipped ASR retime on track {track_id} {track_name}: unsupported subtitle format"
+            ),
+            TrackNote::NoDialogue {
+                track_id,
+                track_name,
+            } => format!(
+                "skipped ASR retime on track {track_id} {track_name}: no retimable dialogue; signs/songs only"
+            ),
             TrackNote::NoMatchingAudio {
                 track_id,
                 track_name,
@@ -520,7 +803,7 @@ pub fn check_file(
         match outcome {
             PlaceOutcome::Retimed(plan) => {
                 if let Some(fix) =
-                    build_retime_fix(primary, &paired, &selected, plan, layout, cfg.lead_ms)
+                    build_retime_fix(&primary, &paired, &selected, plan, layout, cfg.lead_ms)
                 {
                     findings.push(build_finding(path, &selected, fix));
                 } else {
@@ -547,7 +830,7 @@ pub fn check_file(
     Ok(Some((findings, notes)))
 }
 
-/// Analyze eligible SRT subtitle tracks in `path` against matching-language audio via `provider`.
+/// Analyze eligible subtitle tracks in `path` against matching-language audio via `provider`.
 pub fn analyze_file(
     path: &Path,
     langs: &[String],
@@ -557,10 +840,10 @@ pub fn analyze_file(
 ) -> Result<FileRetimeReport, String> {
     let (r, layout) = mkv::open(path).map_err(|e| e.to_string())?;
     let mut notes = Vec::new();
-    let srt_data = collect_srt_data(&r, &layout, langs, &mut notes);
+    let sub_data = collect_sub_data(&r, &layout, langs, &mut notes);
     let cancel = AtomicBool::new(false);
     let analyzed = run_groups(
-        path, &r, &layout, &srt_data, ffmpeg, provider, cfg, &cancel, &mut notes,
+        path, &r, &layout, sub_data, ffmpeg, provider, cfg, &cancel, &mut notes,
     )?
     .expect("uncancelled analyze_file");
 
@@ -568,11 +851,13 @@ pub fn analyze_file(
         .into_iter()
         .map(|item| TrackRetimeReport {
             track_id: item.primary.track.id,
-            track_name: item.primary.name.clone(),
+            track_name: item.primary.name,
+            kind: item.primary.kind,
+            untouched_blocks: item.primary.untouched_blocks,
             paired_tracks: item
                 .paired
-                .iter()
-                .map(|sub| (sub.track.id, sub.name.clone()))
+                .into_iter()
+                .map(|sub| (sub.track.id, sub.name))
                 .collect(),
             audio_track_id: item.selected.track_id,
             audio_name: item.selected.name,
@@ -663,6 +948,38 @@ fn render_paired(out: &mut String, indent: &str, paired_tracks: &[(usize, String
     }
 }
 
+fn render_flagged_cues(out: &mut String, indent: &str, kind: Kind, plan: &PlacePlan) {
+    let fmt_ts = match kind {
+        Kind::Srt => text::timestamp_ms,
+        Kind::Ass | Kind::Ssa => text::timestamp,
+    };
+    for &ci in &plan.flagged_order {
+        let Some(cue) = plan.cues.get(ci) else {
+            continue;
+        };
+        let reason = if cue.flags.is_empty() {
+            placement_class_label(cue.class).to_owned()
+        } else {
+            cue.flags
+                .iter()
+                .map(|&f| cue_flag_label(f))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "{indent}cue #{}  {}–{} → {}–{} ({:+} ms) [{reason}]: {}",
+            cue.index + 1,
+            fmt_ts(cue.old_start_ms),
+            fmt_ts(cue.old_end_ms),
+            fmt_ts(cue.new_start_ms),
+            fmt_ts(cue.new_end_ms),
+            cue.move_ms,
+            cue.text_preview,
+        );
+    }
+}
+
 fn render_track(
     out: &mut String,
     t: &TrackRetimeReport,
@@ -671,6 +988,11 @@ fn render_track(
     indent: &str,
     verbose: bool,
 ) {
+    let untouched = if t.untouched_blocks > 0 {
+        format!(" ({} non-dialogue untouched)", t.untouched_blocks)
+    } else {
+        String::new()
+    };
     match &t.outcome {
         PlaceOutcome::Retimed(plan) => {
             let s = &plan.summary;
@@ -688,7 +1010,7 @@ fn render_track(
             render_paired(out, indent, &t.paired_tracks);
             let _ = writeln!(
                 out,
-                "{indent}moves: median {} ms / p90 {} ms / max {} ms ({} cues: {} VAD-confirmed, {} word-only, {} gap-filled, {} shifted, {} sound; {} flagged)",
+                "{indent}moves: median {} ms / p90 {} ms / max {} ms ({} cues: {} VAD-confirmed, {} word-only, {} gap-filled, {} shifted, {} sound; {} flagged){untouched}",
                 s.median_move_ms,
                 s.p90_move_ms,
                 s.max_move_ms,
@@ -701,31 +1023,7 @@ fn render_track(
                 s.flagged,
             );
             if verbose {
-                for &ci in &plan.flagged_order {
-                    let Some(cue) = plan.cues.get(ci) else {
-                        continue;
-                    };
-                    let reason = if cue.flags.is_empty() {
-                        placement_class_label(cue.class).to_owned()
-                    } else {
-                        cue.flags
-                            .iter()
-                            .map(|&f| cue_flag_label(f))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    let _ = writeln!(
-                        out,
-                        "{indent}cue #{}  {}–{} → {}–{} ({:+} ms) [{reason}]: {}",
-                        cue.index + 1,
-                        text::timestamp_ms(cue.old_start_ms),
-                        text::timestamp_ms(cue.old_end_ms),
-                        text::timestamp_ms(cue.new_start_ms),
-                        text::timestamp_ms(cue.new_end_ms),
-                        cue.move_ms,
-                        cue.text_preview,
-                    );
-                }
+                render_flagged_cues(out, indent, t.kind, plan);
             }
         }
         PlaceOutcome::AlreadyAligned(s) => {
@@ -743,7 +1041,7 @@ fn render_track(
             render_paired(out, indent, &t.paired_tracks);
             let _ = writeln!(
                 out,
-                "{indent}moves: median {} ms / p90 {} ms / max {} ms ({} cues)",
+                "{indent}moves: median {} ms / p90 {} ms / max {} ms ({} cues){untouched}",
                 s.median_move_ms, s.p90_move_ms, s.max_move_ms, s.total_cues,
             );
         }
@@ -775,11 +1073,18 @@ fn render_track(
 
 fn render_note(out: &mut String, note: &TrackNote, id_width: usize, name_width: usize) {
     let line = match note {
-        TrackNote::NonSrt {
+        TrackNote::UnsupportedFormat {
             track_id,
             track_name,
         } => format!(
-            "  track {track_id:<id_width$}  {track_name:<name_width$}  {:<16} (non-SRT track)",
+            "  track {track_id:<id_width$}  {track_name:<name_width$}  {:<16} (unsupported subtitle format)",
+            "skipped"
+        ),
+        TrackNote::NoDialogue {
+            track_id,
+            track_name,
+        } => format!(
+            "  track {track_id:<id_width$}  {track_name:<name_width$}  {:<16} (no retimable dialogue; signs/songs only)",
             "skipped"
         ),
         TrackNote::NoMatchingAudio {
@@ -938,12 +1243,39 @@ mod tests {
         laced: bool,
     }
 
+    struct RawCueDef<'a> {
+        track_number: u64,
+        start_ms: i64,
+        duration_ms: Option<u64>,
+        payload: &'a str,
+        laced: bool,
+    }
+
     fn build_synthetic_mkv(tracks: &[TrackDef<'_>], cues: &[CueDef<'_>]) -> Vec<u8> {
+        let raw_cues: Vec<RawCueDef<'_>> = cues
+            .iter()
+            .map(|c| RawCueDef {
+                track_number: c.track_number,
+                start_ms: c.start_ms,
+                duration_ms: Some(c.duration_ms),
+                payload: c.payload,
+                laced: c.laced,
+            })
+            .collect();
+        build_synthetic_mkv_with_app(None, tracks, &raw_cues)
+    }
+
+    fn build_synthetic_mkv_with_app(
+        writing_app: Option<&str>,
+        tracks: &[TrackDef<'_>],
+        cues: &[RawCueDef<'_>],
+    ) -> Vec<u8> {
         let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
-        let info = el(
-            &[0x15, 0x49, 0xA9, 0x66],
-            &el(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
-        );
+        let mut info_body = el(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes());
+        if let Some(app) = writing_app {
+            info_body.extend_from_slice(&el(&[0x57, 0x41], app.as_bytes()));
+        }
+        let info = el(&[0x15, 0x49, 0xA9, 0x66], &info_body);
 
         let mut tracks_body = Vec::new();
         for t in tracks {
@@ -972,8 +1304,11 @@ mod tests {
             block_body.push(if c.laced { 0x02 } else { 0x00 });
             block_body.extend_from_slice(c.payload.as_bytes());
             let block = el(&[0xA1], &block_body);
-            let dur = el(&[0x9B], &c.duration_ms.to_be_bytes());
-            let group = el(&[0xA0], &[block, dur].concat());
+            let mut group_body = block;
+            if let Some(duration_ms) = c.duration_ms {
+                group_body.extend_from_slice(&el(&[0x9B], &duration_ms.to_be_bytes()));
+            }
+            let group = el(&[0xA0], &group_body);
             cluster_body.extend_from_slice(&group);
             clusters.extend_from_slice(&el(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body));
         }
@@ -1222,21 +1557,21 @@ mod tests {
     }
 
     #[test]
-    fn analyze_file_skips_non_srt_and_unmatched_audio_languages() {
+    fn analyze_file_skips_unsupported_formats_and_unmatched_audio_languages() {
         let dir = tempfile::tempdir().unwrap();
         let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
         eng_audio.default = true;
-        let mut eng_ass = track_def(
+        let mut eng_pgs = track_def(
             2,
             crate::mkv::TRACK_TYPE_SUBTITLE,
-            "S_TEXT/ASS",
+            "S_HDMV/PGS",
             "eng",
-            "English ASS",
+            "English PGS",
         );
-        eng_ass.default = true;
+        eng_pgs.default = true;
         let tracks = [
             eng_audio,
-            eng_ass,
+            eng_pgs,
             track_def(
                 3,
                 crate::mkv::TRACK_TYPE_SUBTITLE,
@@ -1255,7 +1590,7 @@ mod tests {
         let mut broken = cue_def(4, 1_000, 1_000, "Hola");
         broken.laced = true;
         let cues = [
-            cue_def(2, 1_000, 1_000, "0,0,Default,,0,0,0,,ASS dialogue"),
+            cue_def(2, 1_000, 1_000, "pgs-packet"),
             cue_def(3, 1_000, 1_000, "Bonjour tout le monde"),
             broken,
         ];
@@ -1290,9 +1625,9 @@ mod tests {
         assert_eq!(
             report.notes,
             vec![
-                TrackNote::NonSrt {
+                TrackNote::UnsupportedFormat {
                     track_id: 1,
-                    track_name: "English ASS".to_owned(),
+                    track_name: "English PGS".to_owned(),
                 },
                 TrackNote::NoMatchingAudio {
                     track_id: 2,
@@ -1317,9 +1652,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             eng_only.notes,
-            vec![TrackNote::NonSrt {
+            vec![TrackNote::UnsupportedFormat {
                 track_id: 1,
-                track_name: "English ASS".to_owned(),
+                track_name: "English PGS".to_owned(),
             }]
         );
     }
@@ -1399,6 +1734,8 @@ mod tests {
         let track = |track_id: usize, track_name: &str, paired_tracks, outcome| TrackRetimeReport {
             track_id,
             track_name: track_name.to_owned(),
+            kind: Kind::Srt,
+            untouched_blocks: 0,
             paired_tracks,
             audio_track_id: 0,
             audio_name: "English".to_owned(),
@@ -1442,8 +1779,12 @@ mod tests {
                 ),
             ],
             notes: vec![
-                TrackNote::NonSrt {
+                TrackNote::UnsupportedFormat {
                     track_id: 5,
+                    track_name: "Signs PGS".to_owned(),
+                },
+                TrackNote::NoDialogue {
+                    track_id: 9,
                     track_name: "Signs ASS".to_owned(),
                 },
                 TrackNote::NoMatchingAudio {
@@ -1493,7 +1834,11 @@ mod tests {
         assert!(concise.contains("no VAD"), "{concise}");
         assert!(concise.contains("48% word match"), "{concise}");
         assert!(concise.contains("100% word match, 10 matched"), "{concise}");
-        assert!(concise.contains("non-SRT"), "{concise}");
+        assert!(concise.contains("unsupported subtitle format"), "{concise}");
+        assert!(
+            concise.contains("no retimable dialogue; signs/songs only"),
+            "{concise}"
+        );
         assert!(concise.contains("no matching audio"), "{concise}");
         assert!(concise.contains("cannot read: laced block"), "{concise}");
         assert!(!concise.contains("Wait for me!"), "{concise}");
@@ -1512,6 +1857,41 @@ mod tests {
         assert!(
             verbose.contains("[VAD-confirmed]: Fallback class"),
             "{verbose}"
+        );
+
+        let aligned_ass = FileRetimeReport {
+            truncated: None,
+            tracks: vec![TrackRetimeReport {
+                track_id: 1,
+                track_name: "Aligned ASS".to_owned(),
+                kind: Kind::Ass,
+                untouched_blocks: 4,
+                paired_tracks: Vec::new(),
+                audio_track_id: 0,
+                audio_name: "English".to_owned(),
+                outcome: PlaceOutcome::AlreadyAligned(PlaceSummary {
+                    total_cues: 12,
+                    total_words: 60,
+                    matched_words: 58,
+                    word_match_pct: 97,
+                    has_vad: false,
+                    median_move_ms: 12,
+                    p90_move_ms: 35,
+                    max_move_ms: 60,
+                    vad_confirmed: 0,
+                    word_only: 12,
+                    gap_filled: 0,
+                    shifted: 0,
+                    sound: 0,
+                    flagged: 0,
+                }),
+            }],
+            notes: Vec::new(),
+        };
+        let aligned_out = render("aligned.mkv", &aligned_ass, false);
+        assert!(
+            aligned_out.contains("(12 cues) (4 non-dialogue untouched)"),
+            "{aligned_out}"
         );
     }
 
@@ -1722,5 +2102,966 @@ mod tests {
         .unwrap();
         assert_eq!(res, None);
         assert_eq!(cancel_provider.call_count(), 0);
+    }
+
+    fn build_mixed_ass_mkv(dir: &Path, dialogue: &[(i64, i64, &str)]) -> std::path::PathBuf {
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let mut eng_ass = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "English ASS",
+        );
+        eng_ass.default = true;
+
+        let payloads: Vec<String> = dialogue
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, text))| format!("{},0,Default,,0,0,0,,{text}", i + 2))
+            .collect();
+
+        // Block 0: Lavf duration=None Sign (untouched)
+        // Block 1: Lavf duration=None Default cue (kept, flagged UnanchoredDialogue/ShortDuration)
+        // Blocks 2..=7: matched dialogue shifted +400 ms on % 10 == 3 phase
+        // Block 8: \pos sign at 2003 ms (untouched, interleaved before block 3)
+        // Block 9: OP1 lyric at 18003 ms (untouched)
+        let mut raw_cues = vec![
+            RawCueDef {
+                track_number: 2,
+                start_ms: 303,
+                duration_ms: None,
+                payload: "0,0,SignTop,,0,0,0,,Episode Title",
+                laced: false,
+            },
+            RawCueDef {
+                track_number: 2,
+                start_ms: 503,
+                duration_ms: None,
+                payload: "1,0,Default,,0,0,0,,{\\i1}Wait!",
+                laced: false,
+            },
+        ];
+        for (idx, &(s, e, _)) in dialogue.iter().enumerate() {
+            raw_cues.push(RawCueDef {
+                track_number: 2,
+                start_ms: s,
+                duration_ms: Some(u64::try_from(e - s).unwrap()),
+                payload: &payloads[idx],
+                laced: false,
+            });
+        }
+        raw_cues.push(RawCueDef {
+            track_number: 2,
+            start_ms: 2_003,
+            duration_ms: Some(1_500),
+            payload: "8,0,Default,,0,0,0,,{\\pos(320,240)}Store Sign",
+            laced: false,
+        });
+        raw_cues.push(RawCueDef {
+            track_number: 2,
+            start_ms: 18_003,
+            duration_ms: Some(2_000),
+            payload: "9,0,OP1,,0,0,0,,Opening lyric line",
+            laced: false,
+        });
+
+        let mkv_path = dir.join("mixed-ass.mkv");
+        std::fs::write(
+            &mkv_path,
+            build_synthetic_mkv_with_app(Some("Lavf61.7.100"), &[eng_audio, eng_ass], &raw_cues),
+        )
+        .unwrap();
+        mkv_path
+    }
+
+    #[test]
+    fn analyze_and_check_file_retime_mixed_ass_track_with_signs_early_phase_and_lavf_zeroes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dialogue = [
+            (1_003_i64, 2_503_i64, "alpha bravo charlie delta"),
+            (4_003, 5_503, "echo foxtrot golf hotel"),
+            (7_003, 8_503, "india juliet kilo lima"),
+            (10_003, 11_503, "mike november oscar papa"),
+            (13_003, 14_503, "quebec romeo sierra tango"),
+            (16_003, 17_503, "uniform victor whiskey xray"),
+        ];
+        let mkv_path = build_mixed_ass_mkv(dir.path(), &dialogue);
+
+        let provider = CountingProvider::new(make_asr_shift(&dialogue, 400));
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let report = analyze_file(
+            &mkv_path,
+            &[],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(provider.call_count(), 1);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(report.tracks.len(), 1);
+        let tr = &report.tracks[0];
+        assert_eq!(tr.kind, Kind::Ass);
+        assert_eq!(tr.untouched_blocks, 3);
+        let PlaceOutcome::Retimed(plan) = &tr.outcome else {
+            panic!("expected Retimed, got {:?}", tr.outcome);
+        };
+        assert_eq!(plan.cues.len(), 7);
+        for cue in &plan.cues {
+            assert_eq!(
+                cue.new_start_ms % 10,
+                3,
+                "cue {} start {}",
+                cue.index,
+                cue.new_start_ms
+            );
+            assert_eq!(
+                cue.new_end_ms % 10,
+                3,
+                "cue {} end {}",
+                cue.index,
+                cue.new_end_ms
+            );
+        }
+
+        let verbose = render("mixed-ass.mkv", &report, true);
+        assert!(verbose.contains("(3 non-dialogue untouched)"), "{verbose}");
+        assert!(
+            verbose.contains("cue #1  0:00:00.50–0:00:00.50 → 0:00:00.90–0:00:00.91"),
+            "{verbose}"
+        );
+        assert!(verbose.contains("Wait!"), "{verbose}");
+        assert!(!verbose.contains("{\\i1}"), "{verbose}");
+
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (findings, notes) = check_file(
+            &mkv_path,
+            &r,
+            &layout,
+            &["eng".into()],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("uncancelled");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(findings.len(), 1);
+        let fix = findings[0].retime.as_deref().expect("retime fix");
+        assert_eq!(fix.kind, RetimeTrackKind::Ass);
+        assert_eq!(fix.phase_ms, 3);
+        assert_eq!(fix.block_count, 10);
+        assert_eq!(fix.untouched_blocks, 3);
+        assert_eq!(fix.cues.len(), 7);
+        assert_eq!(fix.cues[0].block, 1);
+        assert_eq!(fix.cues[0].style, "Default");
+        assert_eq!(fix.cues[0].raw, "0,Default,,0,0,0,,{\\i1}Wait!");
+        assert!(!fix.cues[0].raw.starts_with("1,"), "{}", fix.cues[0].raw);
+        assert_eq!(fix.cues[0].before_ns, (503_000_000, 503_000_000));
+        assert_eq!(fix.cues[1].block, 2);
+        assert_eq!(fix.cues[1].before_ns, (1_003_000_000, 2_503_000_000));
+    }
+
+    #[test]
+    fn signs_only_ass_track_emits_no_dialogue_without_running_asr() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let mut signs_ass = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "Signs & Songs",
+        );
+        signs_ass.default = true;
+        let cues = [
+            cue_def(
+                2,
+                1_000,
+                1_500,
+                "0,0,Default,,0,0,0,,{\\pos(320,240)}Title Sign",
+            ),
+            cue_def(2, 3_000, 2_000, "1,0,OP,,0,0,0,,Opening lyric line"),
+            cue_def(2, 6_000, 2_000, "2,0,OP1,,0,0,0,,Second lyric line"),
+        ];
+
+        let mkv_path = dir.path().join("signs-only.mkv");
+        std::fs::write(
+            &mkv_path,
+            build_synthetic_mkv(&[eng_audio, signs_ass], &cues),
+        )
+        .unwrap();
+
+        let provider = CountingProvider::new(AsrOutput {
+            words: Vec::new(),
+            speech: Vec::new(),
+        });
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let report = analyze_file(
+            &mkv_path,
+            &[],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(provider.call_count(), 0);
+        assert_eq!(report.tracks, []);
+        assert_eq!(
+            report.notes,
+            vec![TrackNote::NoDialogue {
+                track_id: 1,
+                track_name: "Signs & Songs".to_owned(),
+            }]
+        );
+        let rendered = render("signs-only.mkv", &report, false);
+        assert!(rendered.contains("skipped"), "{rendered}");
+        assert!(
+            rendered.contains("(no retimable dialogue; signs/songs only)"),
+            "{rendered}"
+        );
+
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (findings, notes) = check_file(
+            &mkv_path,
+            &r,
+            &layout,
+            &["eng".into()],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("uncancelled");
+        assert_eq!(provider.call_count(), 0);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(
+            notes,
+            vec![
+                "skipped ASR retime on track 1 Signs & Songs: no retimable dialogue; signs/songs only"
+            ]
+        );
+    }
+
+    fn assert_ass_and_srt_do_not_pair(dir: &Path, ffmpeg: &OsStr, dialogue: &[(i64, i64, &str)]) {
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let mut ass_sdh = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "English ASS SDH",
+        );
+        ass_sdh.hearing_impaired = true;
+        let mut srt_plain = track_def(
+            3,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/UTF8",
+            "eng",
+            "English SRT Plain",
+        );
+        srt_plain.default = true;
+
+        let ass_payloads: Vec<String> = dialogue
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, text))| format!("{i},0,Default,,0,0,0,,{text}"))
+            .collect();
+        let mut cues = Vec::new();
+        for (i, &(s, e, text)) in dialogue.iter().enumerate() {
+            let dur = u64::try_from(e - s).unwrap();
+            cues.push(cue_def(2, s, dur, &ass_payloads[i]));
+            cues.push(cue_def(3, s, dur, text));
+        }
+        let mkv_path = dir.join("ass-and-srt.mkv");
+        std::fs::write(
+            &mkv_path,
+            build_synthetic_mkv(&[eng_audio, ass_sdh, srt_plain], &cues),
+        )
+        .unwrap();
+
+        let provider = CountingProvider::new(make_asr_shift(dialogue, 400));
+        let report =
+            analyze_file(&mkv_path, &[], ffmpeg, &provider, &PlaceConfig::default()).unwrap();
+        assert_eq!(provider.call_count(), 1);
+        assert_eq!(report.tracks.len(), 2);
+        assert_eq!(report.tracks[0].kind, Kind::Ass);
+        assert_eq!(report.tracks[0].paired_tracks, []);
+        assert_eq!(report.tracks[1].kind, Kind::Srt);
+        assert_eq!(report.tracks[1].paired_tracks, []);
+    }
+
+    fn assert_different_phases_do_not_pair(dir: &Path, ffmpeg: &OsStr) {
+        let mixed_phase_cues = [
+            // 6 cues with % 10 == 3, 4 cues with % 10 == 0 -> track B (10 cues) has phase_ms = 3
+            (1_003_i64, 2_503_i64, "alpha bravo charlie delta"),
+            (4_003, 5_503, "echo foxtrot golf hotel"),
+            (7_003, 8_503, "india juliet kilo lima"),
+            (10_003, 11_503, "mike november oscar papa"),
+            (13_003, 14_503, "quebec romeo sierra tango"),
+            (16_003, 17_503, "uniform victor whiskey xray"),
+            (19_000, 20_500, "alpha bravo charlie delta"),
+            (22_000, 23_500, "echo foxtrot golf hotel"),
+            (25_000, 26_500, "india juliet kilo lima"),
+            (28_000, 29_500, "mike november oscar papa"),
+            // 4 extra % 10 == 0 cues on track A (14 cues: 8 at % 10 == 0, 6 at % 10 == 3 -> phase_ms = 0)
+            (31_000, 32_500, "quebec romeo sierra tango"),
+            (34_000, 35_500, "uniform victor whiskey xray"),
+            (37_000, 38_500, "alpha bravo charlie delta"),
+            (40_000, 41_500, "echo foxtrot golf hotel"),
+        ];
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let mut ass_p0 = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS Phase 0",
+        );
+        ass_p0.hearing_impaired = true;
+        let ass_p3 = track_def(
+            3,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS Phase 3",
+        );
+
+        let payloads: Vec<String> = mixed_phase_cues
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, text))| format!("{i},0,Default,,0,0,0,,{text}"))
+            .collect();
+        let mut cues = Vec::new();
+        for (i, &(s, e, _)) in mixed_phase_cues.iter().enumerate() {
+            let dur = u64::try_from(e - s).unwrap();
+            cues.push(cue_def(2, s, dur, &payloads[i]));
+            if i < 10 {
+                cues.push(cue_def(3, s, dur, &payloads[i]));
+            }
+        }
+        let mkv_path = dir.join("ass-phases.mkv");
+        std::fs::write(
+            &mkv_path,
+            build_synthetic_mkv(&[eng_audio, ass_p0, ass_p3], &cues),
+        )
+        .unwrap();
+
+        let provider = CountingProvider::new(make_asr_shift(&mixed_phase_cues, 400));
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (findings, notes) = check_file(
+            &mkv_path,
+            &r,
+            &layout,
+            &["eng".into()],
+            ffmpeg,
+            &provider,
+            &PlaceConfig::default(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("uncancelled");
+        assert_eq!(provider.call_count(), 1);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(findings.len(), 2);
+        let fix0 = findings[0].retime.as_deref().unwrap();
+        let fix1 = findings[1].retime.as_deref().unwrap();
+        assert_eq!(fix0.phase_ms, 0);
+        assert_eq!(fix1.phase_ms, 3);
+        assert_eq!(fix0.paired, []);
+        assert_eq!(fix1.paired, []);
+    }
+
+    fn build_stage3_sdh_plain_mkv(
+        path: &Path,
+        dialogue: &[(i64, i64, &str)],
+        plain_entries: Vec<(i64, u64, String)>,
+    ) {
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let mut ass_sdh = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS SDH",
+        );
+        ass_sdh.hearing_impaired = true;
+        let ass_plain = track_def(
+            3,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS Plain",
+        );
+
+        let mut sdh_entries: Vec<(i64, u64, String)> = dialogue
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e, text))| {
+                (
+                    s,
+                    u64::try_from(e - s).unwrap(),
+                    format!("{i},0,Default,,0,0,0,,{text}"),
+                )
+            })
+            .collect();
+        let mut plain = plain_entries;
+        for i in 0..5 {
+            let s = 20_000 + i * 2_000;
+            let line = format!("{},0,Chalkboard,,0,0,0,,chalkboard diagram label", 10 + i);
+            sdh_entries.push((s, 1_000, line.clone()));
+            plain.push((s, 1_000, line));
+        }
+        sdh_entries.push((
+            32_000,
+            1_000,
+            "20,0,Default,,0,0,0,,[door slams]".to_owned(),
+        ));
+
+        let mut cues = Vec::new();
+        for (s, dur, p) in &sdh_entries {
+            cues.push(cue_def(2, *s, *dur, p));
+        }
+        for (s, dur, p) in &plain {
+            cues.push(cue_def(3, *s, *dur, p));
+        }
+        std::fs::write(
+            path,
+            build_synthetic_mkv(&[eng_audio, ass_sdh, ass_plain], &cues),
+        )
+        .unwrap();
+    }
+
+    fn assert_stage3_unpairs_broken_subset(
+        dir: &Path,
+        ffmpeg: &OsStr,
+        dialogue: &[(i64, i64, &str)],
+    ) {
+        let mut plain_entries: Vec<(i64, u64, String)> = dialogue[..4]
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e, text))| {
+                (
+                    s,
+                    u64::try_from(e - s).unwrap(),
+                    format!("{i},0,Default,,0,0,0,,{text}"),
+                )
+            })
+            .collect();
+        // 5th Plain cue is shifted 500 ms from SDH's 13_000 cue (still matches ASR at 13_550).
+        plain_entries.push((
+            13_500,
+            1_500,
+            format!("4,0,Default,,0,0,0,,{}", dialogue[4].2),
+        ));
+
+        let mkv_path = dir.join("stage3-unpair.mkv");
+        build_stage3_sdh_plain_mkv(&mkv_path, dialogue, plain_entries);
+
+        let provider = CountingProvider::new(make_asr_shift(dialogue, 400));
+        let report =
+            analyze_file(&mkv_path, &[], ffmpeg, &provider, &PlaceConfig::default()).unwrap();
+        assert_eq!(provider.call_count(), 1);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(report.tracks.len(), 2);
+        assert_eq!(report.tracks[0].track_id, 1);
+        assert_eq!(report.tracks[0].paired_tracks, []);
+        assert_eq!(report.tracks[0].untouched_blocks, 5);
+        assert_eq!(report.tracks[1].track_id, 2);
+        assert_eq!(report.tracks[1].paired_tracks, []);
+        assert_eq!(report.tracks[1].untouched_blocks, 5);
+
+        let check_provider = CountingProvider::new(make_asr_shift(dialogue, 400));
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (findings, notes) = check_file(
+            &mkv_path,
+            &r,
+            &layout,
+            &["eng".into()],
+            ffmpeg,
+            &check_provider,
+            &PlaceConfig::default(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("uncancelled");
+        assert_eq!(check_provider.call_count(), 1);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(findings.len(), 2);
+        let sdh_fix = findings[0].retime.as_deref().unwrap();
+        assert_eq!(sdh_fix.block_count, 12);
+        assert_eq!(sdh_fix.untouched_blocks, 5);
+        assert_eq!(sdh_fix.cues.len(), 7);
+        assert_eq!(sdh_fix.paired, []);
+        let plain_fix = findings[1].retime.as_deref().unwrap();
+        assert_eq!(plain_fix.block_count, 10);
+        assert_eq!(plain_fix.untouched_blocks, 5);
+        assert_eq!(plain_fix.cues.len(), 5);
+        assert_eq!(plain_fix.paired, []);
+    }
+
+    fn assert_stage3_keeps_valid_subset(dir: &Path, ffmpeg: &OsStr, dialogue: &[(i64, i64, &str)]) {
+        let plain_entries: Vec<(i64, u64, String)> = dialogue
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e, text))| {
+                (
+                    s,
+                    u64::try_from(e - s).unwrap(),
+                    format!("{i},0,Default,,0,0,0,,{text}"),
+                )
+            })
+            .collect();
+        let mkv_path = dir.join("stage3-stay-paired.mkv");
+        build_stage3_sdh_plain_mkv(&mkv_path, dialogue, plain_entries);
+
+        let provider = CountingProvider::new(make_asr_shift(dialogue, 400));
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (findings, notes) = check_file(
+            &mkv_path,
+            &r,
+            &layout,
+            &["eng".into()],
+            ffmpeg,
+            &provider,
+            &PlaceConfig::default(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("uncancelled");
+        assert_eq!(provider.call_count(), 1);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(findings.len(), 1);
+        let fix = findings[0].retime.as_deref().unwrap();
+        assert_eq!(fix.block_count, 12);
+        assert_eq!(fix.untouched_blocks, 5);
+        assert_eq!(fix.cues.len(), 7);
+        assert_eq!(fix.paired.len(), 1);
+        assert_eq!(fix.paired[0].block_count, 11);
+        assert_eq!(fix.paired[0].untouched_blocks, 5);
+        assert_eq!(fix.paired[0].cues.len(), 6);
+    }
+
+    #[test]
+    fn pairing_groups_by_kind_and_phase_and_unpairs_when_stage3_breaks_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let dialogue = [
+            (1_000_i64, 2_500_i64, "alpha bravo charlie delta"),
+            (4_000, 5_500, "echo foxtrot golf hotel"),
+            (7_000, 8_500, "india juliet kilo lima"),
+            (10_000, 11_500, "mike november oscar papa"),
+            (13_000, 14_500, "quebec romeo sierra tango"),
+            (16_000, 17_500, "uniform victor whiskey xray"),
+        ];
+
+        assert_ass_and_srt_do_not_pair(dir.path(), ffmpeg.as_os_str(), &dialogue);
+        assert_different_phases_do_not_pair(dir.path(), ffmpeg.as_os_str());
+        assert_stage3_unpairs_broken_subset(dir.path(), ffmpeg.as_os_str(), &dialogue);
+        assert_stage3_keeps_valid_subset(dir.path(), ffmpeg.as_os_str(), &dialogue);
+    }
+
+    fn dialogue_entries(
+        dialogue: &[(i64, i64, &str)],
+        style: &str,
+        start_id: usize,
+    ) -> Vec<(i64, u64, String)> {
+        dialogue
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e, text))| {
+                (
+                    s,
+                    u64::try_from(e - s).unwrap(),
+                    format!("{},0,{style},,0,0,0,,{text}", start_id + i),
+                )
+            })
+            .collect()
+    }
+
+    fn write_ass_pair_mkv(
+        path: &Path,
+        audio: TrackDef<'_>,
+        pri: TrackDef<'_>,
+        sub: TrackDef<'_>,
+        pri_entries: &[(i64, u64, String)],
+        sub_entries: &[(i64, u64, String)],
+    ) {
+        let mut cues = Vec::with_capacity(pri_entries.len() + sub_entries.len());
+        for (s, dur, p) in pri_entries {
+            cues.push(cue_def(pri.number, *s, *dur, p));
+        }
+        for (s, dur, p) in sub_entries {
+            cues.push(cue_def(sub.number, *s, *dur, p));
+        }
+        std::fs::write(path, build_synthetic_mkv(&[audio, pri, sub], &cues)).unwrap();
+    }
+
+    #[test]
+    fn stage3_runs_on_unpaired_subset_carrying_its_own_secondary_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let dialogue = [
+            (1_000_i64, 2_500_i64, "alpha bravo charlie delta"),
+            (4_000, 5_500, "echo foxtrot golf hotel"),
+            (7_000, 8_500, "india juliet kilo lima"),
+            (10_000, 11_500, "mike november oscar papa"),
+            (13_000, 14_500, "quebec romeo sierra tango"),
+            (16_000, 17_500, "uniform victor whiskey xray"),
+            (19_000, 20_500, "yankee zulu amber coral"),
+            (22_000, 23_500, "delta epsilon zeta eta"),
+        ];
+
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let mut ass_sdh = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS SDH",
+        );
+        ass_sdh.hearing_impaired = true;
+        let ass_plain = track_def(
+            3,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS Plain",
+        );
+
+        let mut sdh_entries = dialogue_entries(&dialogue, "Default", 0);
+        for i in 0..4 {
+            sdh_entries.push((
+                52_000 + i * 2_000,
+                1_000,
+                format!("{},0,Default,,0,0,0,,[sigh]", 20 + i),
+            ));
+        }
+
+        let mut plain_entries = dialogue_entries(&dialogue[..6], "Default", 0);
+        // Shifted 500 ms so it breaks subset time matching once Chalkboard is dropped from primary.
+        plain_entries.push((
+            dialogue[6].0 + 500,
+            1_500,
+            format!("6,0,Default,,0,0,0,,{}", dialogue[6].2),
+        ));
+
+        // 5 matching-time cues in `SubPoster` (absent from primary) vs `Chalkboard` in primary:
+        // before Stage 3, 11/12 plain cues match primary timestamps; after primary drops Chalkboard,
+        // plain unpairs (6/12) and Stage 3 must drop `SubPoster` during independent placement.
+        for i in 0..5 {
+            let s = 30_000 + i * 2_000;
+            sdh_entries.push((
+                s,
+                1_000,
+                format!("{},0,Chalkboard,,0,0,0,,chalkboard diagram label", 10 + i),
+            ));
+            plain_entries.push((
+                s,
+                1_000,
+                format!("{},0,SubPoster,,0,0,0,,wall poster text", 10 + i),
+            ));
+        }
+
+        let mkv_path = dir.path().join("stage3-unpaired-sub-style.mkv");
+        write_ass_pair_mkv(
+            &mkv_path,
+            eng_audio,
+            ass_sdh,
+            ass_plain,
+            &sdh_entries,
+            &plain_entries,
+        );
+
+        let provider = CountingProvider::new(make_asr_shift(&dialogue, 400));
+        let report = analyze_file(
+            &mkv_path,
+            &[],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(provider.call_count(), 1);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(report.tracks.len(), 2);
+        assert_eq!(report.tracks[0].paired_tracks, []);
+        assert_eq!(report.tracks[0].untouched_blocks, 5);
+        assert_eq!(report.tracks[1].paired_tracks, []);
+        assert_eq!(report.tracks[1].untouched_blocks, 5);
+        let PlaceOutcome::Retimed(sub_plan) = &report.tracks[1].outcome else {
+            panic!(
+                "expected Retimed on unpaired subset, got {:?}",
+                report.tracks[1].outcome
+            );
+        };
+        assert_eq!(sub_plan.cues.len(), 7);
+    }
+
+    fn assert_stage3_unpairs_cardinality_inversion(
+        dir: &Path,
+        ffmpeg: &OsStr,
+        dialogue: &[(i64, i64, &str)],
+        eng_audio: TrackDef<'_>,
+    ) {
+        let mut ass_sdh = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS SDH",
+        );
+        ass_sdh.hearing_impaired = true;
+        let ass_plain = track_def(
+            3,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS Plain",
+        );
+
+        let mut sdh_entries = dialogue_entries(dialogue, "Default", 0);
+        for i in 0..6 {
+            sdh_entries.push((
+                200_000 + i * 2_000,
+                1_000,
+                format!("{},0,Chalkboard,,0,0,0,,chalkboard diagram label", 100 + i),
+            ));
+        }
+
+        let mut plain_entries = dialogue_entries(dialogue, "Default", 0);
+        for i in 0..5 {
+            plain_entries.push((
+                250_000 + i * 2_000,
+                1_000,
+                format!("{},0,SubPoster,,0,0,0,,wall poster text", 100 + i),
+            ));
+        }
+
+        let mkv_path = dir.join("stage3-shrink-cardinality.mkv");
+        write_ass_pair_mkv(
+            &mkv_path,
+            eng_audio,
+            ass_sdh,
+            ass_plain,
+            &sdh_entries,
+            &plain_entries,
+        );
+
+        let provider = CountingProvider::new(make_asr_shift(dialogue, 400));
+        let report =
+            analyze_file(&mkv_path, &[], ffmpeg, &provider, &PlaceConfig::default()).unwrap();
+        assert_eq!(provider.call_count(), 1);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(report.tracks.len(), 2);
+        assert_eq!(report.tracks[0].paired_tracks, []);
+        assert_eq!(report.tracks[0].untouched_blocks, 6);
+        assert_eq!(report.tracks[1].paired_tracks, []);
+        assert_eq!(report.tracks[1].untouched_blocks, 5);
+        let PlaceOutcome::Retimed(sub_plan) = &report.tracks[1].outcome else {
+            panic!(
+                "expected Retimed on unpaired subset, got {:?}",
+                report.tracks[1].outcome
+            );
+        };
+        assert_eq!(sub_plan.cues.len(), 45);
+    }
+
+    fn assert_stage3_unpairs_equal_sdh_reversal(
+        dir: &Path,
+        ffmpeg: &OsStr,
+        short_dialogue: &[(i64, i64, &str)],
+        eng_audio: TrackDef<'_>,
+    ) {
+        let mut plain_primary = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS Plain",
+        );
+        plain_primary.default = true;
+        let mut sdh_subset = track_def(
+            3,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/ASS",
+            "eng",
+            "ASS SDH",
+        );
+        sdh_subset.hearing_impaired = true;
+
+        let mut pri_entries = dialogue_entries(short_dialogue, "Default", 0);
+        let sub_entries = pri_entries.clone();
+        for i in 0..5 {
+            pri_entries.push((
+                50_000 + i * 2_000,
+                1_000,
+                format!("{},0,Chalkboard,,0,0,0,,chalkboard diagram label", 20 + i),
+            ));
+        }
+
+        let eq_mkv = dir.join("stage3-equal-sdh-reversal.mkv");
+        write_ass_pair_mkv(
+            &eq_mkv,
+            eng_audio,
+            plain_primary,
+            sdh_subset,
+            &pri_entries,
+            &sub_entries,
+        );
+        let eq_provider = CountingProvider::new(make_asr_shift(short_dialogue, 400));
+        let eq_report =
+            analyze_file(&eq_mkv, &[], ffmpeg, &eq_provider, &PlaceConfig::default()).unwrap();
+        assert_eq!(eq_report.tracks.len(), 2);
+        assert_eq!(eq_report.tracks[0].paired_tracks, []);
+        assert_eq!(eq_report.tracks[1].paired_tracks, []);
+    }
+
+    #[test]
+    fn stage3_unpairs_when_primary_shrinks_below_subset_len_and_runs_stage3_on_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let mut owned_lines = Vec::with_capacity(45);
+        for i in 0..45_usize {
+            let a = char::from(b'a' + u8::try_from(i / 26).unwrap());
+            let b = char::from(b'a' + u8::try_from(i % 26).unwrap());
+            owned_lines.push((
+                1_000 + i64::try_from(i).unwrap() * 3_000,
+                2_500 + i64::try_from(i).unwrap() * 3_000,
+                format!("cue{a}{b} bravo charlie delta"),
+            ));
+        }
+        let dialogue: Vec<(i64, i64, &str)> = owned_lines
+            .iter()
+            .map(|(s, e, text)| (*s, *e, text.as_str()))
+            .collect();
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+
+        assert_stage3_unpairs_cardinality_inversion(
+            dir.path(),
+            ffmpeg.as_os_str(),
+            &dialogue,
+            eng_audio,
+        );
+        assert_stage3_unpairs_equal_sdh_reversal(
+            dir.path(),
+            ffmpeg.as_os_str(),
+            &dialogue[..10],
+            eng_audio,
+        );
+    }
+
+    #[test]
+    fn analyze_and_check_file_retime_ssa_track_uses_centiseconds_and_ssa_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let dialogue = [
+            (1_000_i64, 2_500_i64, "alpha bravo charlie delta"),
+            (4_000, 5_500, "echo foxtrot golf hotel"),
+            (7_000, 8_500, "india juliet kilo lima"),
+            (10_000, 11_500, "mike november oscar papa"),
+            (13_000, 14_500, "quebec romeo sierra tango"),
+            (16_000, 17_500, "uniform victor whiskey xray"),
+        ];
+
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let mut eng_ssa = track_def(
+            2,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/SSA",
+            "eng",
+            "English SSA",
+        );
+        eng_ssa.default = true;
+
+        let mut entries = vec![(
+            500_i64,
+            100_u64,
+            "0,0,Default,,0,0,0,,{\\i1}Wait!".to_owned(),
+        )];
+        entries.extend(dialogue_entries(&dialogue, "Default", 1));
+        entries.push((
+            18_000,
+            2_000,
+            "7,0,OP1,,0,0,0,,Opening lyric line".to_owned(),
+        ));
+        let cues: Vec<_> = entries
+            .iter()
+            .map(|(s, dur, payload)| cue_def(2, *s, *dur, payload))
+            .collect();
+
+        let mkv_path = dir.path().join("sample-ssa.mkv");
+        std::fs::write(&mkv_path, build_synthetic_mkv(&[eng_audio, eng_ssa], &cues)).unwrap();
+
+        let provider = CountingProvider::new(make_asr_shift(&dialogue, 400));
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let report = analyze_file(
+            &mkv_path,
+            &[],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+        )
+        .unwrap();
+
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(report.tracks.len(), 1);
+        let tr = &report.tracks[0];
+        assert_eq!(tr.kind, Kind::Ssa);
+        assert_eq!(tr.untouched_blocks, 1);
+        let PlaceOutcome::Retimed(plan) = &tr.outcome else {
+            panic!("expected Retimed, got {:?}", tr.outcome);
+        };
+        assert_eq!(plan.cues.len(), 7);
+        assert!(
+            plan.cues
+                .iter()
+                .all(|cue| cue.new_start_ms % 10 == 0 && cue.new_end_ms % 10 == 0)
+        );
+
+        let verbose = render("sample-ssa.mkv", &report, true);
+        assert!(
+            verbose.contains("cue #1  0:00:00.50–0:00:00.60 → 0:00:00.90–0:00:01.00"),
+            "{verbose}"
+        );
+        assert!(!verbose.contains("0:00:00.500"), "{verbose}");
+
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (findings, notes) = check_file(
+            &mkv_path,
+            &r,
+            &layout,
+            &["eng".into()],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("uncancelled");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(findings.len(), 1);
+        let fix = findings[0].retime.as_deref().expect("retime fix");
+        assert_eq!(fix.kind, RetimeTrackKind::Ssa);
+        assert_eq!(fix.untouched_blocks, 1);
+        assert_eq!(fix.cues.len(), 7);
     }
 }

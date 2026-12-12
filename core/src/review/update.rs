@@ -2002,7 +2002,9 @@ fn toggle_retime_skip(m: &mut Review, cue_index: usize, now: Timestamp) -> Vec<E
     next_skipped.sort_unstable();
     next_skipped.dedup();
     let placed = retime.placed_cues();
-    if let Err(conflict) = crate::asr::place::resolve_with_skips(&placed, &next_skipped) {
+    if let Err(conflict) =
+        crate::asr::place::resolve_with_skips_on_grid(&placed, &next_skipped, retime.grid())
+    {
         m.status = Some(Status::Refused(Refusal::RetimeSkipConflict {
             reason: conflict.reason,
         }));
@@ -10288,7 +10290,7 @@ mod tests {
     #[test]
     fn accept_reject_and_clear_preserve_retime_skipped() {
         use crate::asr::place::{PlaceSummary, PlacementClass};
-        use crate::store::{RetimeCue, RetimeFix};
+        use crate::store::{RetimeCue, RetimeFix, RetimeTrackKind};
 
         let make_asr = |id: u64, file: &str| crate::store::Finding {
             id,
@@ -10304,6 +10306,10 @@ mod tests {
             timing: None,
             retime: Some(Box::new(RetimeFix {
                 track: 6,
+                kind: RetimeTrackKind::Srt,
+                block_count: 1,
+                phase_ms: 0,
+                untouched_blocks: 0,
                 audio_track: 1,
                 audio_name: "English".into(),
                 audio_language: "eng".into(),
@@ -10326,6 +10332,7 @@ mod tests {
                 },
                 cues: vec![RetimeCue {
                     block: 0,
+                    style: String::new(),
                     raw: "Hello.".into(),
                     before_ns: (1_000_000_000, 2_000_000_000),
                     after_ns: (1_400_000_000, 2_400_000_000),
@@ -10794,7 +10801,7 @@ mod tests {
 
     fn retime_review_fixture() -> Review {
         use crate::asr::place::{CueFlag, PlaceSummary, PlacementClass};
-        use crate::store::{RetimeCue, RetimeFix};
+        use crate::store::{RetimeCue, RetimeFix, RetimeTrackKind};
 
         let retime_finding = crate::store::Finding {
             id: 1,
@@ -10810,6 +10817,10 @@ mod tests {
             timing: None,
             retime: Some(Box::new(RetimeFix {
                 track: 5,
+                kind: RetimeTrackKind::Srt,
+                block_count: 3,
+                phase_ms: 0,
+                untouched_blocks: 0,
                 audio_track: 1,
                 audio_name: "English".into(),
                 audio_language: "eng".into(),
@@ -10833,6 +10844,7 @@ mod tests {
                 cues: vec![
                     RetimeCue {
                         block: 0,
+                        style: String::new(),
                         raw: "First.".into(),
                         before_ns: (1_000_000_000, 2_000_000_000),
                         after_ns: (1_400_000_000, 2_400_000_000),
@@ -10847,6 +10859,7 @@ mod tests {
                     },
                     RetimeCue {
                         block: 1,
+                        style: String::new(),
                         raw: "Second.".into(),
                         before_ns: (3_000_000_000, 4_000_000_000),
                         after_ns: (4_500_000_000, 5_500_000_000),
@@ -10861,6 +10874,7 @@ mod tests {
                     },
                     RetimeCue {
                         block: 2,
+                        style: String::new(),
                         raw: "Third.".into(),
                         before_ns: (4_200_000_000, 5_000_000_000),
                         after_ns: (6_000_000_000, 6_800_000_000),
@@ -10965,6 +10979,88 @@ mod tests {
         // Out-of-range cue index refuses with SelectionStays.
         assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 99 }), []);
         assert_eq!(m.status, Some(Status::Refused(Refusal::SelectionStays)));
+    }
+
+    #[test]
+    fn toggle_retime_skip_ass_grid_allows_overlap_and_refuses_inversion() {
+        use crate::asr::place::{CueFlag, PlaceSummary, PlacementClass};
+        use crate::store::{RetimeCue, RetimeFix, RetimeTrackKind};
+
+        let ass_cue =
+            |block: usize, old: (i64, i64), new: (i64, i64), flagged: bool, text: &str| RetimeCue {
+                block,
+                style: "Default".into(),
+                raw: format!("0,Default,,0,0,0,,{text}"),
+                before_ns: (old.0 * 1_000_000, old.1 * 1_000_000),
+                after_ns: (new.0 * 1_000_000, new.1 * 1_000_000),
+                old_start_ms: old.0,
+                old_end_ms: old.1,
+                new_start_ms: new.0,
+                new_end_ms: new.1,
+                class: if flagged {
+                    PlacementClass::WordOnly
+                } else {
+                    PlacementClass::VadConfirmed
+                },
+                flags: if flagged {
+                    vec![CueFlag::LowConfWordOnly]
+                } else {
+                    Vec::new()
+                },
+                move_ms: new.0 - old.0,
+                text_preview: if flagged { text.into() } else { String::new() },
+            };
+
+        let mut m = retime_review_fixture();
+        m.run.findings[0].retime = Some(Box::new(RetimeFix {
+            track: 5,
+            kind: RetimeTrackKind::Ass,
+            block_count: 10,
+            phase_ms: 0,
+            untouched_blocks: 6,
+            audio_track: 1,
+            audio_name: "English".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: 4,
+                total_words: 8,
+                matched_words: 8,
+                word_match_pct: 100,
+                has_vad: true,
+                median_move_ms: 150,
+                p90_move_ms: 200,
+                max_move_ms: 200,
+                vad_confirmed: 2,
+                word_only: 2,
+                gap_filled: 0,
+                shifted: 0,
+                sound: 0,
+                flagged: 2,
+            },
+            cues: vec![
+                ass_cue(0, (1_000, 3_000), (1_100, 3_100), false, "Speaker A"),
+                ass_cue(1, (1_100, 3_100), (1_200, 3_200), true, "Speaker B"),
+                ass_cue(2, (5_000, 7_000), (5_200, 7_200), false, "Speaker C"),
+                ass_cue(3, (5_100, 7_100), (5_300, 7_300), true, "Speaker D"),
+            ],
+            flagged_order: vec![1, 3],
+            paired: vec![],
+        }));
+
+        // Skipping originally-overlapping cue 1 places it at 1100 == cue 0's 1100 -> allowed on ASS grid.
+        let effects = act(&mut m, Action::ToggleRetimeSkip { cue_index: 1 });
+        assert_eq!(effects.len(), 1);
+        written(&mut m, effects);
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
+
+        // Skipping cue 3 places it at 5100 < cue 2's 5200 (start-order inversion) -> refused.
+        assert_eq!(act(&mut m, Action::ToggleRetimeSkip { cue_index: 3 }), []);
+        assert!(matches!(
+            m.status,
+            Some(Status::Refused(Refusal::RetimeSkipConflict { .. }))
+        ));
+        assert_eq!(m.run.decisions[&1].retime_skipped, vec![1]);
     }
 
     #[test]

@@ -18580,6 +18580,7 @@ Window {
             .shifted = 1,
             .sound = 0,
             .skipped_count = 0,
+            .untouched_blocks = 0,
             .locked = false,
             .flagged =
                 {

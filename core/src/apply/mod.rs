@@ -33,9 +33,9 @@ use crate::scan::file_stamp;
 use crate::store::{self, Applied, AssLayout, Finding, Run, Store, Swapped};
 use crate::subs::{self, Kind};
 use crate::text::{timestamp, timestamp_ms};
-use patch::{Fix, Outcome, RetimeMap};
+use patch::{Fix, Outcome, RetimeMap, TrackRetimeMap};
 use remux::Replacement;
-use retime::{RetimeEntry, RetimePairs};
+use retime::RetimeEntry;
 use shift::{Grid, Lines, Shifts};
 use verify::Languages;
 
@@ -571,27 +571,62 @@ fn stored(
 pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String> {
     let path = Path::new(&finding.file);
     let before = SourceStamp::read(path).map_err(|e| e.to_string())?;
-    let ids: BTreeSet<_> = finding.occurrences.iter().map(|o| o.track).collect();
+    let mut ids: BTreeSet<_> = finding.occurrences.iter().map(|o| o.track).collect();
+    let retimes: Vec<_> = retime::fixes(run)
+        .into_iter()
+        .chain(retime::applied_only(run))
+        .filter(|entry| {
+            entry.finding.file == finding.file && entry.track_ids().any(|tid| ids.contains(&tid))
+        })
+        .collect();
+    for entry in &retimes {
+        ids.extend(entry.track_ids());
+    }
     let timing: Vec<_> = shift::fixes(run)
         .into_iter()
         .filter(|f| f.file == finding.file && ids.contains(&timing_fix(f).track))
         .collect();
+    let timing_tracks: BTreeSet<usize> = timing.iter().map(|f| timing_fix(f).track).collect();
     let fix = Fix {
         finding,
         text: patch::wording(finding, run.decisions.get(&finding.id)),
         layout: None,
     };
+    let mut file_fixes: Vec<Fix> = patch::fixes(run)
+        .into_iter()
+        .filter(|f| f.finding.file == finding.file)
+        .collect();
+    if !file_fixes.iter().any(|f| f.finding.id == finding.id) {
+        file_fixes.push(fix.clone());
+    }
     let (source, headers) = Source::open(path, Some(before), &ids, &guarded_tracks(&timing))?;
     let chosen = chosen(&source.layout, &source.refused, headers, &ids)?;
     let mut views = source.views(&chosen);
     let mut known = Vec::new();
-    prepare_timing(
-        &timing,
-        std::slice::from_ref(&fix),
-        &mut views,
-        &source,
-        &mut known,
-    )?;
+    prepare_timing(&timing, &file_fixes, &mut views, &source, &mut known)?;
+    let mut retime_maps = BTreeMap::new();
+    for entry in &retimes {
+        if entry
+            .track_ids()
+            .any(|tid| timing_tracks.contains(&tid) || retime_maps.contains_key(&tid))
+        {
+            continue;
+        }
+        let p = retime::plan(entry, &views, &file_fixes, false);
+        if matches!(p.outcome, Outcome::AlreadyApplied) {
+            retime_maps.extend(p.applied_maps);
+        }
+    }
+    for view in &mut views {
+        if !timing_tracks.contains(&view.id)
+            && let Some(map) = retime_maps.get(&view.id)
+        {
+            view.timing = patch::Timing::Retimed(RetimeMap {
+                pairs: &map.pairs,
+                moved_blocks: &map.moved_blocks,
+            });
+        }
+    }
     let offered = patch::offer_layout(&views, finding, &fix.text);
     source.check_stamp(path, Some(before))?;
     offered
@@ -1199,7 +1234,7 @@ impl Job<'_> {
         views: &mut [patch::Track<'v>],
         source: &Source,
         known: &'v mut Vec<(i128, i128)>,
-        retime_maps: &'v mut BTreeMap<usize, RetimePairs>,
+        retime_maps: &'v mut BTreeMap<usize, TrackRetimeMap>,
     ) -> Result<(patch::Plan, Option<Grid<'v>>), String> {
         let timing_tracks: BTreeSet<usize> =
             self.timing.iter().map(|f| timing_fix(f).track).collect();
@@ -1248,10 +1283,13 @@ impl Job<'_> {
             &retime_track_counts,
             retime_maps,
         );
-        let retime_maps: &'v BTreeMap<usize, RetimePairs> = retime_maps;
+        let retime_maps: &'v BTreeMap<usize, TrackRetimeMap> = retime_maps;
         for view in views.iter_mut() {
-            if let Some(pairs) = retime_maps.get(&view.id) {
-                view.timing = patch::Timing::Retimed(RetimeMap { pairs });
+            if let Some(map) = retime_maps.get(&view.id) {
+                view.timing = patch::Timing::Retimed(RetimeMap {
+                    pairs: &map.pairs,
+                    moved_blocks: &map.moved_blocks,
+                });
             }
         }
 
@@ -1324,7 +1362,7 @@ impl Job<'_> {
         source: &Source,
         timing_tracks: &BTreeSet<usize>,
         retime_track_counts: &BTreeMap<usize, usize>,
-        retime_maps: &mut BTreeMap<usize, RetimePairs>,
+        retime_maps: &mut BTreeMap<usize, TrackRetimeMap>,
     ) -> Vec<retime::Plan> {
         let mut planned = Vec::with_capacity(self.retimes.len());
         for entry in self.retimes {
@@ -1347,7 +1385,7 @@ impl Job<'_> {
                     applied_maps: BTreeMap::new(),
                 }
             } else {
-                retime::plan(entry, views, self.fixes)
+                retime::plan(entry, views, self.fixes, self.karaoke)
             };
 
             if matches!(p.outcome, Outcome::Retimed { .. }) {
@@ -1392,7 +1430,7 @@ impl Job<'_> {
             {
                 continue;
             }
-            let p = retime::plan(entry, views, self.fixes);
+            let p = retime::plan(entry, views, self.fixes, self.karaoke);
             if matches!(p.outcome, Outcome::AlreadyApplied) {
                 retime_maps.extend(p.applied_maps);
             }
@@ -1863,21 +1901,28 @@ impl Job<'_> {
                 && matches!(outcome, Outcome::Retimed { .. })
                 && let Ok(resolved) = entry.fix.resolve(entry.skipped)
             {
+                let kind: Kind = entry.fix.kind.into();
                 let mut shown = 0usize;
                 for (cue, &(ns, ne)) in entry.fix.cues.iter().zip(&resolved.primary) {
                     if (ns, ne) == (cue.old_start_ms, cue.old_end_ms) {
                         continue;
                     }
                     if shown < 5 {
+                        let preview = match kind {
+                            Kind::Srt => crate::text::collapse(line_text(Kind::Srt, &cue.raw)),
+                            Kind::Ass | Kind::Ssa => {
+                                crate::text::cleaned(line_text(kind, &cue.raw), kind).text
+                            }
+                        };
                         writeln!(
                             out,
                             "    track {}: {} – {} → {} – {}  {}",
                             entry.fix.track,
-                            time(Kind::Srt, cue.old_start_ms),
-                            time(Kind::Srt, cue.old_end_ms),
-                            time(Kind::Srt, ns),
-                            time(Kind::Srt, ne),
-                            crate::text::collapse(line_text(Kind::Srt, &cue.raw))
+                            time(kind, cue.old_start_ms),
+                            time(kind, cue.old_end_ms),
+                            time(kind, ns),
+                            time(kind, ne),
+                            preview
                         )?;
                     }
                     shown += 1;
@@ -3167,15 +3212,18 @@ mod tests {
         paired_track: Option<usize>,
     ) -> Finding {
         use crate::asr::place::{PlaceSummary, PlacementClass};
-        use crate::store::{PairedCue, PairedRetimeTrack, RetimeCue, RetimeFix};
+        use crate::store::{PairedCue, PairedRetimeTrack, RetimeCue, RetimeFix, RetimeTrackKind};
 
         let paired = paired_track
             .map(|tid| {
                 vec![PairedRetimeTrack {
                     track: tid,
                     name: "English".into(),
+                    block_count: 1,
+                    untouched_blocks: 0,
                     cues: vec![PairedCue {
                         block: 0,
+                        style: String::new(),
                         raw: "Hello there".into(),
                         old_start_ms: 1_000,
                         old_end_ms: 2_500,
@@ -3201,12 +3249,17 @@ mod tests {
             timing: None,
             retime: Some(Box::new(RetimeFix {
                 track: primary_track,
+                kind: RetimeTrackKind::Srt,
+                block_count: 1,
+                phase_ms: 0,
+                untouched_blocks: 0,
                 audio_track: 1,
                 audio_name: "English".into(),
                 audio_language: "eng".into(),
                 lead_ms: 150,
                 cues: vec![RetimeCue {
                     block: 0,
+                    style: String::new(),
                     raw: "Hello there".into(),
                     old_start_ms: 1_000,
                     old_end_ms: 2_500,
@@ -3484,5 +3537,820 @@ mod tests {
             panic!("expected Done event: {dry_events:?}");
         };
         assert!(command.is_none(), "{command:?}");
+    }
+
+    fn mux_ass_mkv(dir: &Path, name: &str, ass_body: &str, sync_ms: i64) -> PathBuf {
+        let ass_path = dir.join(format!("{name}.ass"));
+        let mkv_path = dir.join(format!("{name}.mkv"));
+        std::fs::write(&ass_path, ass_body).unwrap();
+        let mut cmd = std::process::Command::new("mkvmerge");
+        cmd.args([
+            "--quiet",
+            "--deterministic",
+            "2026",
+            "--timestamp-scale",
+            "1000000",
+            "-o",
+        ])
+        .arg(&mkv_path)
+        .args(["--language", "0:eng", "--track-name", "0:English"]);
+        if sync_ms != 0 {
+            cmd.args(["--sync", &format!("0:{sync_ms}")]);
+        }
+        cmd.arg(&ass_path);
+        let status = cmd.status().unwrap();
+        assert!(
+            status.success(),
+            "mkvmerge failed for {}",
+            ass_path.display()
+        );
+        mkv_path
+    }
+
+    fn read_ass_blocks(mkv_path: &Path, track_id: usize) -> Vec<Block> {
+        let (r, layout) = mkv::open(mkv_path).unwrap();
+        let track = layout.tracks.iter().find(|t| t.id == track_id).unwrap();
+        blocks::read_tracks(&r, &layout, &[track.number], true)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .blocks
+    }
+
+    fn ass_retime_finding_from_blocks(
+        file: &Path,
+        track_id: usize,
+        phase_ms: i64,
+        blocks: &[Block],
+        moves: &[(usize, i64, i64)],
+    ) -> Finding {
+        use crate::asr::place::{PlaceSummary, PlacementClass};
+        use crate::store::{RetimeCue, RetimeFix, RetimeTrackKind};
+
+        let mut cues = Vec::with_capacity(moves.len());
+        for &(block_idx, new_start_ms, new_end_ms) in moves {
+            let block = &blocks[block_idx];
+            let payload = subs::c_string(&block.payload);
+            let raw = crate::text::raw(Kind::Ass, &payload).replace('\r', "");
+            let ev = crate::text::event(track_id, Kind::Ass, block, 1_000_000, None).unwrap();
+            let before_ns = shift::scope_times(block, 1_000_000, None).unwrap();
+            cues.push(RetimeCue {
+                block: block_idx,
+                style: ev.style,
+                raw,
+                before_ns,
+                after_ns: (new_start_ms * 1_000_000, new_end_ms * 1_000_000),
+                old_start_ms: ev.start_ms,
+                old_end_ms: ev.end_ms,
+                new_start_ms,
+                new_end_ms,
+                class: PlacementClass::VadConfirmed,
+                flags: vec![],
+                move_ms: new_start_ms - ev.start_ms,
+                text_preview: String::new(),
+            });
+        }
+        let occurrences = vec![crate::text::Occurrence {
+            track: track_id,
+            start_ms: cues[0].old_start_ms,
+            end_ms: cues[0].old_end_ms,
+        }];
+        let total = cues.len();
+        Finding {
+            id: 0,
+            file: file.to_string_lossy().into_owned(),
+            style: String::new(),
+            original: "ASR retime".into(),
+            suggestion: format!("retime {total} cues"),
+            reason: "100% word match".into(),
+            source: "asr".into(),
+            occurrences,
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(RetimeFix {
+                track: track_id,
+                kind: RetimeTrackKind::Ass,
+                block_count: blocks.len(),
+                phase_ms,
+                untouched_blocks: blocks.len() - total,
+                audio_track: 0,
+                audio_name: "English".into(),
+                audio_language: "eng".into(),
+                lead_ms: 150,
+                summary: PlaceSummary {
+                    total_cues: total,
+                    total_words: total * 2,
+                    matched_words: total * 2,
+                    word_match_pct: 100,
+                    has_vad: true,
+                    median_move_ms: 400,
+                    p90_move_ms: 400,
+                    max_move_ms: 400,
+                    vad_confirmed: total,
+                    word_only: 0,
+                    gap_filled: 0,
+                    shifted: 0,
+                    sound: 0,
+                    flagged: 0,
+                },
+                cues,
+                flagged_order: vec![],
+                paired: vec![],
+            })),
+        }
+    }
+
+    fn save_and_decide_run(
+        db_dir: &Path,
+        mkv_path: &Path,
+        findings: Vec<Finding>,
+        accept_indices: &[usize],
+    ) -> (Store, store::ScanRow, Vec<Finding>, Run) {
+        let mut store = Store::open_at(&db_dir.join("subcheck.db")).unwrap();
+        let langs = vec!["eng".to_string()];
+        let scan = store
+            .begin_scan(
+                &store::RunHeader {
+                    started: Timestamp::now(),
+                    backend: "test".into(),
+                    command: vec![],
+                    prompt_version: 1,
+                    version: "0".into(),
+                    langs: langs.clone(),
+                    asr_backend: None,
+                },
+                &[mkv_path.to_path_buf()],
+            )
+            .unwrap();
+        let (size, mtime) = file_stamp(mkv_path).unwrap();
+        let path_str = mkv_path.to_string_lossy().into_owned();
+        let attempt = store::Attempt {
+            scan: scan.id,
+            path: &path_str,
+            size,
+            mtime,
+            tracks: &[],
+            truncated: None,
+            at: Timestamp::now(),
+        };
+        let saved = store
+            .save(
+                &attempt,
+                vec![store::Made {
+                    with: store::CheckedWith::new("test", &langs, 1),
+                    lines: findings.len(),
+                    findings,
+                }],
+            )
+            .unwrap();
+        let decisions: Vec<_> = accept_indices
+            .iter()
+            .map(|&idx| store::Decision {
+                finding: saved.findings[idx].id,
+                state: store::State::Accepted,
+                edited: None,
+                layout: None,
+                retime_skipped: Vec::new(),
+                at: Timestamp::now(),
+            })
+            .collect();
+        if !decisions.is_empty() {
+            store.decide(&decisions).unwrap();
+        }
+        let run = store.run_view(&scan).unwrap();
+        (store, scan, saved.findings, run)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apply_ass_retime_round_trip_with_signs_overlaps_permutation_and_already_applied() {
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ass_script = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: OP,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.50,Default,A,0,0,0,,{\\i1}First line{\\i0}
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\pos(100,50)}Sign text
+Dialogue: 0,0:00:06.00,0:00:07.50,OP,,0,0,0,,Opening lyric
+Dialogue: 0,0:00:08.00,0:00:09.80,Default,A,0,0,0,,Speaker one
+Dialogue: 0,0:00:08.10,0:00:10.00,Default,B,0,0,0,,Speaker two
+";
+        let mkv = mux_ass_mkv(dir.path(), "mixed", ass_script, 0);
+        let initial_blocks = read_ass_blocks(&mkv, 0);
+        assert_eq!(initial_blocks.len(), 5);
+
+        // Move dialogue cue 0 (1_000..2_500) across the untouched sign (3_000..4_000) to 4_200..5_700,
+        // and shift simultaneous overlapping speakers 3 and 4 forward by +400 ms keeping overlap.
+        let retime_finding = ass_retime_finding_from_blocks(
+            &mkv,
+            0,
+            0,
+            &initial_blocks,
+            &[(0, 4_200, 5_700), (3, 8_400, 10_200), (4, 8_500, 10_400)],
+        );
+        let (mut store, scan, _, run) =
+            save_and_decide_run(dir.path(), &mkv, vec![retime_finding], &[0]);
+
+        let mut dry_out = Vec::new();
+        let dry_summary = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::DryRun,
+            false,
+            OsStr::new("mkvmerge"),
+            &mut dry_out,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            dry_summary,
+            ApplyEnd::Done(Summary {
+                fixed: 1,
+                ..Summary::default()
+            })
+        );
+        let dry_text = String::from_utf8(dry_out).unwrap();
+        assert!(
+            dry_text.contains("0:00:01.00 – 0:00:02.50 → 0:00:04.20 – 0:00:05.70  First line"),
+            "{dry_text}"
+        );
+
+        let mut apply_out = Vec::new();
+        let applied_summary = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: true,
+                full: true,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut apply_out,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            applied_summary,
+            ApplyEnd::Done(Summary {
+                fixed: 1,
+                remuxed: 1,
+                ..Summary::default()
+            })
+        );
+
+        let remuxed_blocks = read_ass_blocks(&mkv, 0);
+        let events: Vec<_> = remuxed_blocks
+            .iter()
+            .map(|b| crate::text::event(0, Kind::Ass, b, 1_000_000, None).unwrap())
+            .collect();
+        // Block order is now Sign (3.00), First line (4.20), OP (6.00), Speaker one (8.40), Speaker two (8.50).
+        let summary_rows: Vec<_> = events
+            .iter()
+            .map(|e| (e.style.as_str(), e.text.as_str(), e.start_ms, e.end_ms))
+            .collect();
+        assert_eq!(
+            summary_rows,
+            vec![
+                ("Default", "Sign text", 3_000, 4_000),
+                ("Default", "First line", 4_200, 5_700),
+                ("OP", "Opening lyric", 6_000, 7_500),
+                ("Default", "Speaker one", 8_400, 10_200),
+                ("Default", "Speaker two", 8_500, 10_400),
+            ]
+        );
+
+        // Second apply detects AlreadyApplied despite ReadOrder renumbering and block permutation.
+        let run2 = store.run_view(&scan).unwrap();
+        let mut second_out = Vec::new();
+        let second_summary = run_until(
+            &run2,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: false,
+                full: false,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut second_out,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            second_summary,
+            ApplyEnd::Done(Summary {
+                already: 1,
+                ..Summary::default()
+            })
+        );
+    }
+
+    #[test]
+    fn apply_ass_retime_preserves_early_sync_phase() {
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ass_script = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Line one
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\pos(100,50)}Sign
+Dialogue: 0,0:00:05.00,0:00:06.50,Default,,0,0,0,,Line two
+";
+        let mkv = mux_ass_mkv(dir.path(), "early3", ass_script, 3);
+        let initial_blocks = read_ass_blocks(&mkv, 0);
+        assert_eq!(initial_blocks[0].timestamp, 1_003);
+
+        let retime_finding = ass_retime_finding_from_blocks(
+            &mkv,
+            0,
+            3,
+            &initial_blocks,
+            &[(0, 1_403, 2_903), (2, 5_403, 6_903)],
+        );
+        let (mut store, scan, _, run) =
+            save_and_decide_run(dir.path(), &mkv, vec![retime_finding], &[0]);
+
+        let mut out = Vec::new();
+        let summary = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: true,
+                full: true,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            summary,
+            ApplyEnd::Done(Summary {
+                fixed: 1,
+                remuxed: 1,
+                ..Summary::default()
+            })
+        );
+        let out_text = String::from_utf8(out).unwrap();
+        assert!(out_text.contains("--sync 0:3"), "{out_text}");
+
+        let remuxed = read_ass_blocks(&mkv, 0);
+        let times: Vec<_> = remuxed
+            .iter()
+            .map(|b| {
+                (
+                    b.timestamp,
+                    b.timestamp + i64::try_from(b.duration.unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(times, [(1_403, 2_903), (3_003, 4_003), (5_403, 6_903)]);
+
+        let run2 = store.run_view(&scan).unwrap();
+        let mut out2 = Vec::new();
+        let summary2 = run_until(
+            &run2,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: false,
+                full: false,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out2,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            summary2,
+            ApplyEnd::Done(Summary {
+                already: 1,
+                ..Summary::default()
+            })
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apply_ass_retime_composes_with_text_layout_untouched_sign_and_preview_layout() {
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        let ass_script = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\pos(100,50)}Teh sign
+Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\i1}Teh cat{\\i0}.
+Dialogue: 0,0:00:03.00,0:00:04.50,Default,,0,0,0,,{\\be2}Grape\\Nfruit\\Nwater
+";
+        let make_findings = |mkv: &Path, initial_blocks: &[Block]| {
+            let sign_fix = Finding {
+                id: 0,
+                file: mkv.to_string_lossy().into_owned(),
+                style: "Default".into(),
+                original: "Teh sign".into(),
+                suggestion: "The sign".into(),
+                reason: "typo".into(),
+                source: "llm".into(),
+                occurrences: vec![crate::text::Occurrence {
+                    track: 0,
+                    start_ms: 1_000,
+                    end_ms: 2_500,
+                }],
+                before: vec![],
+                after: vec![],
+                timing: None,
+                retime: None,
+            };
+            let cat_fix = Finding {
+                id: 0,
+                file: mkv.to_string_lossy().into_owned(),
+                style: "Default".into(),
+                original: "Teh cat.".into(),
+                suggestion: "The cat.".into(),
+                reason: "typo".into(),
+                source: "llm".into(),
+                occurrences: vec![crate::text::Occurrence {
+                    track: 0,
+                    start_ms: 1_000,
+                    end_ms: 2_500,
+                }],
+                before: vec![],
+                after: vec![],
+                timing: None,
+                retime: None,
+            };
+            let layout_fix = Finding {
+                id: 0,
+                file: mkv.to_string_lossy().into_owned(),
+                style: "Default".into(),
+                original: "Grape fruit water".into(),
+                suggestion: "Grapefruit".into(),
+                reason: "typo".into(),
+                source: "llm".into(),
+                occurrences: vec![crate::text::Occurrence {
+                    track: 0,
+                    start_ms: 3_000,
+                    end_ms: 4_500,
+                }],
+                before: vec![],
+                after: vec![],
+                timing: None,
+                retime: None,
+            };
+            // Retime dialogue blocks 1 and 2, leaving sign block 0 untouched at (1_000, 2_500).
+            let retime = ass_retime_finding_from_blocks(
+                mkv,
+                0,
+                0,
+                initial_blocks,
+                &[(1, 5_000, 6_500), (2, 7_000, 8_500)],
+            );
+            vec![sign_fix, cat_fix, layout_fix, retime]
+        };
+
+        // (a) Combined one-pass apply of text + ass_layout + untouched sign + ASR retime.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mkv = mux_ass_mkv(dir.path(), "one_pass", ass_script, 0);
+            let initial_blocks = read_ass_blocks(&mkv, 0);
+            let findings = make_findings(&mkv, &initial_blocks);
+            let (mut store, scan, saved, run) =
+                save_and_decide_run(dir.path(), &mkv, findings, &[0, 1, 2, 3]);
+            let approved = preview_layout(&run, &saved[2]).unwrap();
+            store
+                .decide(&[store::Decision {
+                    finding: saved[2].id,
+                    state: store::State::Accepted,
+                    edited: None,
+                    layout: Some(approved),
+                    retime_skipped: Vec::new(),
+                    at: Timestamp::now(),
+                }])
+                .unwrap();
+            let run = store.run_view(&scan).unwrap();
+            let mut out = Vec::new();
+            let summary = run_until(
+                &run,
+                &mut store,
+                dir.path(),
+                &Mode::Apply {
+                    backup: true,
+                    full: true,
+                },
+                false,
+                OsStr::new("mkvmerge"),
+                &mut out,
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(
+                summary,
+                ApplyEnd::Done(Summary {
+                    fixed: 4,
+                    remuxed: 1,
+                    ..Summary::default()
+                })
+            );
+            let events: Vec<_> = read_ass_blocks(&mkv, 0)
+                .into_iter()
+                .map(|b| crate::text::event(0, Kind::Ass, &b, 1_000_000, None).unwrap())
+                .collect();
+            let got: Vec<_> = events
+                .iter()
+                .map(|e| (e.start_ms, e.end_ms, e.raw.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (1_000, 2_500, r"0,Default,,0,0,0,,{\pos(100,50)}The sign"),
+                    (5_000, 6_500, r"0,Default,,0,0,0,,{\i1}The cat{\i0}."),
+                    (7_000, 8_500, r"0,Default,,0,0,0,,{\be2}Grape-\Nfruit"),
+                ]
+            );
+            let run2 = store.run_view(&scan).unwrap();
+            let mut out2 = Vec::new();
+            assert_eq!(
+                run_until(
+                    &run2,
+                    &mut store,
+                    dir.path(),
+                    &Mode::Apply {
+                        backup: false,
+                        full: false
+                    },
+                    false,
+                    OsStr::new("mkvmerge"),
+                    &mut out2,
+                    &|_| {},
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+                ApplyEnd::Done(Summary {
+                    already: 4,
+                    ..Summary::default()
+                })
+            );
+        }
+
+        // (b) Separate pass order 1: text + ass_layout first, then ASR retime second.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mkv = mux_ass_mkv(dir.path(), "text_first", ass_script, 0);
+            let initial_blocks = read_ass_blocks(&mkv, 0);
+            let findings = make_findings(&mkv, &initial_blocks);
+            let (mut store, scan, saved, run) =
+                save_and_decide_run(dir.path(), &mkv, findings, &[0, 1, 2]);
+            let approved = preview_layout(&run, &saved[2]).unwrap();
+            store
+                .decide(&[store::Decision {
+                    finding: saved[2].id,
+                    state: store::State::Accepted,
+                    edited: None,
+                    layout: Some(approved),
+                    retime_skipped: Vec::new(),
+                    at: Timestamp::now(),
+                }])
+                .unwrap();
+            let run = store.run_view(&scan).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(
+                run_until(
+                    &run,
+                    &mut store,
+                    dir.path(),
+                    &Mode::Apply {
+                        backup: true,
+                        full: false
+                    },
+                    false,
+                    OsStr::new("mkvmerge"),
+                    &mut out,
+                    &|_| {},
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+                ApplyEnd::Done(Summary {
+                    fixed: 3,
+                    remuxed: 1,
+                    ..Summary::default()
+                })
+            );
+
+            // Accept ASR retime in pass 2.
+            store
+                .decide(&[store::Decision {
+                    finding: saved[3].id,
+                    state: store::State::Accepted,
+                    edited: None,
+                    layout: None,
+                    retime_skipped: Vec::new(),
+                    at: Timestamp::now(),
+                }])
+                .unwrap();
+            let run2 = store.run_view(&scan).unwrap();
+            let mut out2 = Vec::new();
+            assert_eq!(
+                run_until(
+                    &run2,
+                    &mut store,
+                    dir.path(),
+                    &Mode::Apply {
+                        backup: false,
+                        full: true
+                    },
+                    false,
+                    OsStr::new("mkvmerge"),
+                    &mut out2,
+                    &|_| {},
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+                ApplyEnd::Done(Summary {
+                    fixed: 1,
+                    already: 3,
+                    remuxed: 1,
+                    ..Summary::default()
+                })
+            );
+        }
+
+        // (c) Separate pass order 2: ASR retime first, then preview_layout + text + ass_layout + untouched sign text second.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mkv = mux_ass_mkv(dir.path(), "retime_first", ass_script, 0);
+            let initial_blocks = read_ass_blocks(&mkv, 0);
+            let findings = make_findings(&mkv, &initial_blocks);
+            let (mut store, scan, saved, run) =
+                save_and_decide_run(dir.path(), &mkv, findings, &[3]);
+            let mut out = Vec::new();
+            assert_eq!(
+                run_until(
+                    &run,
+                    &mut store,
+                    dir.path(),
+                    &Mode::Apply {
+                        backup: true,
+                        full: false
+                    },
+                    false,
+                    OsStr::new("mkvmerge"),
+                    &mut out,
+                    &|_| {},
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+                ApplyEnd::Done(Summary {
+                    fixed: 1,
+                    remuxed: 1,
+                    ..Summary::default()
+                })
+            );
+
+            // preview_layout must succeed after ASR retime (both while Accepted and via applied_only).
+            let run_after_retime = store.run_view(&scan).unwrap();
+            let approved = preview_layout(&run_after_retime, &saved[2]).unwrap();
+            assert_eq!(approved.result_rows, ["Grape-", "fruit"]);
+
+            store
+                .decide(&[store::Decision {
+                    finding: saved[3].id,
+                    state: store::State::Rejected,
+                    edited: None,
+                    layout: None,
+                    retime_skipped: Vec::new(),
+                    at: Timestamp::now(),
+                }])
+                .unwrap();
+            let run_applied_only = store.run_view(&scan).unwrap();
+            assert_eq!(
+                preview_layout(&run_applied_only, &saved[2]).unwrap(),
+                approved
+            );
+
+            // Re-accept retime + accept sign/dialogue wording/layout fixes and apply in pass 2.
+            let at = Timestamp::now();
+            store
+                .decide(&[
+                    store::Decision {
+                        finding: saved[0].id,
+                        state: store::State::Accepted,
+                        edited: None,
+                        layout: None,
+                        retime_skipped: Vec::new(),
+                        at,
+                    },
+                    store::Decision {
+                        finding: saved[1].id,
+                        state: store::State::Accepted,
+                        edited: None,
+                        layout: None,
+                        retime_skipped: Vec::new(),
+                        at,
+                    },
+                    store::Decision {
+                        finding: saved[2].id,
+                        state: store::State::Accepted,
+                        edited: None,
+                        layout: Some(approved),
+                        retime_skipped: Vec::new(),
+                        at,
+                    },
+                    store::Decision {
+                        finding: saved[3].id,
+                        state: store::State::Accepted,
+                        edited: None,
+                        layout: None,
+                        retime_skipped: Vec::new(),
+                        at,
+                    },
+                ])
+                .unwrap();
+            let run2 = store.run_view(&scan).unwrap();
+            let mut out2 = Vec::new();
+            assert_eq!(
+                run_until(
+                    &run2,
+                    &mut store,
+                    dir.path(),
+                    &Mode::Apply {
+                        backup: false,
+                        full: true
+                    },
+                    false,
+                    OsStr::new("mkvmerge"),
+                    &mut out2,
+                    &|_| {},
+                    &AtomicBool::new(false),
+                )
+                .unwrap(),
+                ApplyEnd::Done(Summary {
+                    fixed: 3,
+                    already: 1,
+                    remuxed: 1,
+                    ..Summary::default()
+                })
+            );
+            let events: Vec<_> = read_ass_blocks(&mkv, 0)
+                .into_iter()
+                .map(|b| crate::text::event(0, Kind::Ass, &b, 1_000_000, None).unwrap())
+                .collect();
+            let got: Vec<_> = events
+                .iter()
+                .map(|e| (e.start_ms, e.end_ms, e.raw.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (1_000, 2_500, r"0,Default,,0,0,0,,{\pos(100,50)}The sign"),
+                    (5_000, 6_500, r"0,Default,,0,0,0,,{\i1}The cat{\i0}."),
+                    (7_000, 8_500, r"0,Default,,0,0,0,,{\be2}Grape-\Nfruit"),
+                ]
+            );
+        }
     }
 }

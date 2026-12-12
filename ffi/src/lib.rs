@@ -1278,6 +1278,7 @@ pub struct RetimeDetail {
     pub shifted: u64,
     pub sound: u64,
     pub skipped_count: u64,
+    pub untouched_blocks: u64,
     pub locked: bool,
     pub flagged: Vec<FlaggedCue>,
     pub opens: Option<RetimeMoment>,
@@ -2860,6 +2861,7 @@ impl From<detail::RetimeDetail> for RetimeDetail {
             shifted,
             sound,
             skipped_count,
+            untouched_blocks,
             locked,
             flagged,
             opens,
@@ -2882,6 +2884,7 @@ impl From<detail::RetimeDetail> for RetimeDetail {
             shifted: wide(shifted),
             sound: wide(sound),
             skipped_count: wide(skipped_count),
+            untouched_blocks: wide(untouched_blocks),
             locked,
             flagged: flagged.into_iter().map(FlaggedCue::from).collect(),
             opens: opens.map(RetimeMoment::from),
@@ -6759,6 +6762,7 @@ mod tests {
             shifted: 12,
             sound: 7,
             skipped_count: 2,
+            untouched_blocks: 14,
             locked: true,
             flagged: vec![
                 detail::FlaggedCue {
@@ -6813,6 +6817,7 @@ mod tests {
                     shifted: 12,
                     sound: 7,
                     skipped_count: 2,
+                    untouched_blocks: 14,
                     locked: true,
                     flagged: vec![
                         FlaggedCue {

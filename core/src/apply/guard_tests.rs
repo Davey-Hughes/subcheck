@@ -1349,3 +1349,240 @@ fn guarded_review_refuses_a_replaced_source_before_returning_a_no_swap_mark() {
     });
     assert!(matches!(result, Err(why) if why.contains("file changed during apply")));
 }
+
+fn sample_paired_ass_retime_finding(path: &Path, middle_raw: &str) -> Finding {
+    use crate::asr::place::{PlaceSummary, PlacementClass};
+    use crate::store::{PairedCue, PairedRetimeTrack, RetimeCue, RetimeFix, RetimeTrackKind};
+
+    Finding {
+        id: 0,
+        file: path.to_string_lossy().into_owned(),
+        style: String::new(),
+        original: "ASR retime".into(),
+        suggestion: "retime 1 cues (+ 1 paired track)".into(),
+        reason: "100% word match".into(),
+        source: "asr".into(),
+        occurrences: vec![crate::text::Occurrence {
+            track: 0,
+            start_ms: 1_000,
+            end_ms: 1_160,
+        }],
+        before: vec![],
+        after: vec![],
+        timing: None,
+        retime: Some(Box::new(RetimeFix {
+            track: 0,
+            kind: RetimeTrackKind::Ass,
+            block_count: 3,
+            phase_ms: 0,
+            untouched_blocks: 2,
+            audio_track: 0,
+            audio_name: "English".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: 1,
+                total_words: 3,
+                matched_words: 3,
+                word_match_pct: 100,
+                has_vad: true,
+                median_move_ms: 500,
+                p90_move_ms: 500,
+                max_move_ms: 500,
+                vad_confirmed: 1,
+                word_only: 0,
+                gap_filled: 0,
+                shifted: 0,
+                sound: 0,
+                flagged: 0,
+            },
+            cues: vec![RetimeCue {
+                block: 1,
+                style: "Default".into(),
+                raw: middle_raw.to_owned(),
+                before_ns: (1_000_000_000, 1_160_000_000),
+                after_ns: (1_500_000_000, 1_660_000_000),
+                old_start_ms: 1_000,
+                old_end_ms: 1_160,
+                new_start_ms: 1_500,
+                new_end_ms: 1_660,
+                class: PlacementClass::VadConfirmed,
+                flags: vec![],
+                move_ms: 500,
+                text_preview: String::new(),
+            }],
+            flagged_order: vec![],
+            paired: vec![PairedRetimeTrack {
+                track: 2,
+                name: "Track 2".into(),
+                block_count: 3,
+                untouched_blocks: 2,
+                cues: vec![PairedCue {
+                    block: 1,
+                    style: "Default".into(),
+                    raw: middle_raw.to_owned(),
+                    before_ns: (1_000_000_000, 1_160_000_000),
+                    old_start_ms: 1_000,
+                    old_end_ms: 1_160,
+                    superset_index: 0,
+                    exact_time: true,
+                }],
+            }],
+        })),
+    }
+}
+
+fn write_paired_ass_conflict_mkv(path: &Path) -> [String; 3] {
+    let ass_track = |number: u64| {
+        master(
+            mkv::TRACK_ENTRY,
+            &[
+                uint(mkv::TRACK_NUMBER, number),
+                uint(mkv::TRACK_UID, number),
+                uint(mkv::TRACK_TYPE, mkv::TRACK_TYPE_SUBTITLE),
+                element(mkv::CODEC_ID, b"S_TEXT/ASS"),
+                element(
+                    mkv::CODEC_PRIVATE,
+                    b"[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n",
+                ),
+            ],
+        )
+    };
+    let tracks = vec![
+        ass_track(1),
+        track(2, mkv::TRACK_TYPE_VIDEO, b"V_VP8", Some(40_000_000)),
+        ass_track(3),
+    ];
+
+    let raw = ["Prefix.", r"{\pos(120,70)}Grape\Nfruit \Nwater", "Suffix."]
+        .map(|text| format!("0,Default,,0,0,0,,{text}"));
+    let payloads = std::array::from_fn::<_, 3, _>(|i| format!("{i},{}", raw[i]));
+    let mut rows = events(false);
+    // Middle event is already at its post-retime position (1_500..1_660) on both tracks.
+    rows[1].start = 1_500;
+    for (row, payload) in rows.iter_mut().zip(&payloads) {
+        row.text = payload.as_bytes();
+    }
+    let mut all_rows = rows;
+    let sub_rows: Vec<_> = all_rows
+        .iter()
+        .map(|row| Subtitle {
+            number: 3,
+            start: row.start,
+            duration: row.duration,
+            text: row.text,
+            flags: row.flags,
+            cued: row.cued,
+        })
+        .collect();
+    all_rows.extend(sub_rows);
+    write_fixture(path, &all_rows, 1_000_000, 0, &tracks, false);
+    raw
+}
+
+#[test]
+fn preview_layout_on_paired_subset_sees_conflicting_timing_on_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paired-conflict.mkv");
+    let raw = write_paired_ass_conflict_mkv(&path);
+
+    let retime_finding = sample_paired_ass_retime_finding(&path, &raw[1]);
+    let mut timing_on_primary = finding(&path, 40_000_000);
+    let fix = timing_on_primary.timing.as_mut().unwrap();
+    for (row, raw_line) in fix.scope.as_mut().unwrap().events.iter_mut().zip(&raw) {
+        row.raw.clone_from(raw_line);
+    }
+    let middle = &mut fix.stretches[1];
+    let anchor = middle.first.as_mut().unwrap();
+    anchor.raw.clone_from(&raw[1]);
+    middle.last = Some(anchor.clone());
+
+    let typo_on_paired = Finding {
+        id: 0,
+        file: path.to_string_lossy().into_owned(),
+        style: "Default".into(),
+        original: "Grape fruit water".into(),
+        suggestion: "Grapefruit".into(),
+        reason: "typo".into(),
+        source: "llm".into(),
+        occurrences: vec![crate::text::Occurrence {
+            track: 2,
+            start_ms: 1_000,
+            end_ms: 1_160,
+        }],
+        before: vec![],
+        after: vec![],
+        timing: None,
+        retime: None,
+    };
+
+    let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+    let langs = vec!["eng".to_string()];
+    let scan = store
+        .begin_scan(
+            &store::RunHeader {
+                started: Timestamp::now(),
+                backend: "test".into(),
+                command: vec![],
+                prompt_version: 1,
+                version: "0".into(),
+                langs: langs.clone(),
+                asr_backend: None,
+            },
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+    let (size, mtime) = file_stamp(&path).unwrap();
+    let path_str = path.to_string_lossy().into_owned();
+    let attempt = store::Attempt {
+        scan: scan.id,
+        path: &path_str,
+        size,
+        mtime,
+        tracks: &[],
+        truncated: None,
+        at: Timestamp::now(),
+    };
+    let saved = store
+        .save(
+            &attempt,
+            vec![store::Made {
+                with: store::CheckedWith::new("test", &langs, 1),
+                lines: 3,
+                findings: vec![retime_finding, timing_on_primary, typo_on_paired],
+            }],
+        )
+        .unwrap();
+    let at = Timestamp::now();
+    store
+        .decide(&[store::Decision {
+            finding: saved.findings[0].id,
+            state: store::State::Accepted,
+            edited: None,
+            layout: None,
+            retime_skipped: Vec::new(),
+            at,
+        }])
+        .unwrap();
+    let run_without_timing = store.run_view(&scan).unwrap();
+    let no_conflict = preview_layout(&run_without_timing, &saved.findings[2]).unwrap();
+    assert_eq!(no_conflict.result_rows, ["Grape-", "fruit"]);
+
+    // Accepting the conflicting Timing fix on primary track 0 must disable retime_maps
+    // for paired subset track 2 during preview_layout, matching apply::plan.
+    store
+        .decide(&[store::Decision {
+            finding: saved.findings[1].id,
+            state: store::State::Accepted,
+            edited: None,
+            layout: None,
+            retime_skipped: Vec::new(),
+            at,
+        }])
+        .unwrap();
+    let run_with_timing = store.run_view(&scan).unwrap();
+    assert!(
+        preview_layout(&run_with_timing, &saved.findings[2]).is_err(),
+        "preview_layout must see primary track timing conflict"
+    );
+}

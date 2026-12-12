@@ -1716,13 +1716,14 @@ pub(crate) mod tests {
         flagged_order: Vec<usize>,
     ) -> subcheck_core::store::Finding {
         use subcheck_core::asr::place::{CueFlag, PlaceSummary, PlacementClass};
-        use subcheck_core::store::{Finding, RetimeCue, RetimeFix};
+        use subcheck_core::store::{Finding, RetimeCue, RetimeFix, RetimeTrackKind};
 
         let cues: Vec<RetimeCue> = (0..cue_count)
             .map(|i| {
                 let start = i64::try_from(i).unwrap() * 2_000 + 1_000;
                 RetimeCue {
                     block: i,
+                    style: String::new(),
                     raw: format!("Dialogue line {i}"),
                     before_ns: (start * 1_000_000, (start + 1_000) * 1_000_000),
                     after_ns: ((start + 500) * 1_000_000, (start + 1_500) * 1_000_000),
@@ -1751,6 +1752,10 @@ pub(crate) mod tests {
             timing: None,
             retime: Some(Box::new(RetimeFix {
                 track: 5,
+                kind: RetimeTrackKind::Srt,
+                block_count: cue_count,
+                phase_ms: 0,
+                untouched_blocks: 0,
                 audio_track: 1,
                 audio_name: "English Dub".into(),
                 audio_language: "eng".into(),

@@ -2132,7 +2132,7 @@ pub(super) mod tests {
 
     fn sample_asr_finding(new_start_ms: i64) -> Finding {
         use crate::asr::place::{PlaceSummary, PlacementClass};
-        use crate::store::{RetimeCue, RetimeFix};
+        use crate::store::{RetimeCue, RetimeFix, RetimeTrackKind};
 
         Finding {
             id: 0,
@@ -2148,6 +2148,10 @@ pub(super) mod tests {
             timing: None,
             retime: Some(Box::new(RetimeFix {
                 track: 6,
+                kind: RetimeTrackKind::Srt,
+                block_count: 2,
+                phase_ms: 0,
+                untouched_blocks: 0,
                 audio_track: 1,
                 audio_name: "English".into(),
                 audio_language: "eng".into(),
@@ -2171,6 +2175,7 @@ pub(super) mod tests {
                 cues: vec![
                     RetimeCue {
                         block: 0,
+                        style: String::new(),
                         raw: "Line one.".into(),
                         before_ns: (1_000_000_000, 2_000_000_000),
                         after_ns: (new_start_ms * 1_000_000, (new_start_ms + 1_000) * 1_000_000),
@@ -2185,6 +2190,7 @@ pub(super) mod tests {
                     },
                     RetimeCue {
                         block: 1,
+                        style: String::new(),
                         raw: "Line two.".into(),
                         before_ns: (4_000_000_000, 5_000_000_000),
                         after_ns: (4_400_000_000, 5_400_000_000),

@@ -56,7 +56,7 @@ pub enum Outcome {
     /// A timing fix: this many events move by whole frames, and those in `cut` start at 0 because
     /// the shift moves their start before the frame at 0.
     Shifted { events: usize, cut: Vec<LineRef> },
-    /// An ASR retime fix: per-cue millisecond retime on an SRT track and any paired subset tracks.
+    /// An ASR retime fix: per-cue retime on an SRT, ASS, or SSA track and any paired subset tracks.
     Retimed {
         events: usize,
         skipped: usize,
@@ -90,14 +90,27 @@ pub struct Track<'a> {
     pub writable: Result<Early, Unwritable>,
 }
 
-/// One scanned-to-retimed cue span mapping: `((old_start_ms, old_end_ms), (new_start_ms, new_end_ms))`.
-pub type RetimePair = ((i64, i64), (i64, i64));
+/// One scanned-to-retimed cue mapping: scanned span, exact post-retime block index, and style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetimePair {
+    pub old: (i64, i64),
+    pub block: usize,
+    pub style: String,
+}
 
-/// Exact mapping from scanned `(old_start_ms, old_end_ms)` to resolved post-retime
-/// `(new_start_ms, new_end_ms)` for a track retimed by `subcheck`.
+/// Post-retime occurrence lookup data for one track whose ASR retime is already applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackRetimeMap {
+    pub pairs: Vec<RetimePair>,
+    pub moved_blocks: BTreeSet<usize>,
+}
+
+/// Exact mapping from scanned `(old_start_ms, old_end_ms, style)` to resolved post-retime
+/// block slots, plus the set of retimed block indices excluded from untouched fallback lookup.
 #[derive(Debug, Clone, Copy)]
 pub struct RetimeMap<'a> {
     pub pairs: &'a [RetimePair],
+    pub moved_blocks: &'a BTreeSet<usize>,
 }
 
 /// Where a track's typos are, by its timing fix.
@@ -520,13 +533,19 @@ fn occurrence<'e>(
     if let Timing::Retimed(map) = track.timing {
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
-        for &(old, (start, end)) in map.pairs {
-            if old == recorded {
-                for item in at(start, end) {
-                    if seen.insert(item.0) {
-                        found.push(item);
-                    }
-                }
+        for p in map.pairs {
+            if p.old == recorded
+                && p.style == f.style
+                && let Some(Some(ev)) = events.get(p.block)
+                && ev.style == f.style
+                && seen.insert(p.block)
+            {
+                found.push((p.block, ev));
+            }
+        }
+        for (idx, ev) in at(recorded.0, recorded.1) {
+            if !map.moved_blocks.contains(&idx) && seen.insert(idx) {
+                found.push((idx, ev));
             }
         }
         return Ok(found);
@@ -3088,10 +3107,18 @@ mod tests {
     #[test]
     fn timing_retimed_translates_scanned_occurrence_to_exact_post_retime_slot() {
         // Move exceeds ±5 s external fallback window to prove Timing::Retimed locates it exactly.
-        let pairs = [((10_000, 12_000), (22_400, 24_100))];
+        let pairs = [RetimePair {
+            old: (10_000, 12_000),
+            block: 0,
+            style: String::new(),
+        }];
+        let moved_blocks = BTreeSet::from([0]);
         let blocks = [srt_block(22_400, 24_100, "Teh cat.")];
         let t = Track {
-            timing: Timing::Retimed(RetimeMap { pairs: &pairs }),
+            timing: Timing::Retimed(RetimeMap {
+                pairs: &pairs,
+                moved_blocks: &moved_blocks,
+            }),
             ..srt_track(1, &blocks)
         };
         let f = srt_finding(1, "Teh cat.", &[(1, 10_000, 12_000)]);
@@ -3106,7 +3133,10 @@ mod tests {
 
         let already_blocks = [srt_block(22_400, 24_100, "The cat.")];
         let already_track = Track {
-            timing: Timing::Retimed(RetimeMap { pairs: &pairs }),
+            timing: Timing::Retimed(RetimeMap {
+                pairs: &pairs,
+                moved_blocks: &moved_blocks,
+            }),
             ..srt_track(1, &already_blocks)
         };
         let p2 = plan(&[already_track], &[fix], false);
@@ -3115,14 +3145,96 @@ mod tests {
     }
 
     #[test]
+    fn timing_retimed_resolves_untouched_same_style_sign_without_matching_drifted_dialogue() {
+        let ass_span = |start_ms: i64, end_ms: i64, text: &str| Block {
+            duration: Some(u64::try_from(end_ms - start_ms).unwrap()),
+            ..block(start_ms, 0, "Default", text)
+        };
+        let blocks = [
+            // Untouched Default sign that remained at (10_000, 12_000).
+            ass_span(10_000, 12_000, r"{\pos(100,50)}Teh Sign"),
+            // Another retimed Default dialogue cue that drifted onto (10_000, 12_000).
+            ass_span(10_000, 12_000, "Teh Sign"),
+            // Retimed Default dialogue cue that originally sat at (10_000, 12_000).
+            ass_span(22_400, 24_100, "Teh line"),
+        ];
+        let pairs = [
+            RetimePair {
+                old: (6_000, 8_000),
+                block: 1,
+                style: "Default".into(),
+            },
+            RetimePair {
+                old: (10_000, 12_000),
+                block: 2,
+                style: "Default".into(),
+            },
+        ];
+        let moved_blocks = BTreeSet::from([1, 2]);
+        let t = Track {
+            timing: Timing::Retimed(RetimeMap {
+                pairs: &pairs,
+                moved_blocks: &moved_blocks,
+            }),
+            ..track(1, &blocks)
+        };
+        let mut sign_finding = finding(1, "Default", "Teh Sign", &[(1, 10_000)]);
+        sign_finding.occurrences[0].end_ms = 12_000;
+        let mut dialogue_finding = finding(2, "Default", "Teh line", &[(1, 10_000)]);
+        dialogue_finding.occurrences[0].end_ms = 12_000;
+        let mut wrong_style = finding(3, "Alt", "Teh line", &[(1, 10_000)]);
+        wrong_style.occurrences[0].end_ms = 12_000;
+
+        let fixes = [
+            Fix {
+                finding: &sign_finding,
+                text: "The Sign".into(),
+                layout: None,
+            },
+            Fix {
+                finding: &dialogue_finding,
+                text: "The line".into(),
+                layout: None,
+            },
+            Fix {
+                finding: &wrong_style,
+                text: "Other line".into(),
+                layout: None,
+            },
+        ];
+        let p = plan(&[t], &fixes, false);
+        assert_eq!(
+            p.outcomes,
+            [
+                (1, Outcome::Patched),
+                (2, Outcome::Patched),
+                (3, Outcome::NotFound),
+            ]
+        );
+        assert_eq!(
+            p.edits[&1].changed.keys().copied().collect::<Vec<_>>(),
+            [0, 2]
+        );
+        assert_eq!(
+            payload(&p, 1, 0),
+            r"0,0,Default,,0,0,0,,{\pos(100,50)}The Sign"
+        );
+        assert_eq!(payload(&p, 1, 2), "0,0,Default,,0,0,0,,The line");
+    }
+
+    #[test]
     fn fixes_excludes_retime_findings_and_layout_slots_refuses_retime() {
         use crate::asr::place::{PlaceSummary, PlacementClass};
-        use crate::store::{RetimeCue, RetimeFix};
+        use crate::store::{RetimeCue, RetimeFix, RetimeTrackKind};
 
         let mut f = srt_finding(1, "drift", &[(1, 1_000, 2_000)]);
         f.source = "asr".into();
         f.retime = Some(Box::new(RetimeFix {
             track: 1,
+            kind: RetimeTrackKind::Srt,
+            block_count: 1,
+            phase_ms: 0,
+            untouched_blocks: 0,
             audio_track: 0,
             audio_name: "English".into(),
             audio_language: "eng".into(),
@@ -3145,6 +3257,7 @@ mod tests {
             },
             cues: vec![RetimeCue {
                 block: 0,
+                style: String::new(),
                 raw: "Hello.".into(),
                 before_ns: (1_000_000_000, 2_000_000_000),
                 after_ns: (1_400_000_000, 2_400_000_000),

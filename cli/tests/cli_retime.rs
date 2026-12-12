@@ -366,3 +366,138 @@ fn retime_warns_on_truncated_mkv() {
     );
     assert!(stderr.contains(&expected), "{stderr}");
 }
+
+fn build_ass_retime_fixture(dir: &Path, matched_cues: &[(i64, i64, &str)]) -> (PathBuf, String) {
+    let fmt_ass = |ms: i64| -> String {
+        format!(
+            "{}:{:02}:{:02}.{:02}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1_000 % 60,
+            ms % 1_000 / 10
+        )
+    };
+
+    let mut events = String::new();
+    events.push_str("Dialogue: 0,0:00:00.50,0:00:00.90,Default,,0,0,0,,{\\an8\\i1}Hold on!\n");
+    for &(s, e, text) in matched_cues {
+        let _ = writeln!(
+            events,
+            "Dialogue: 0,{},{},Default,,0,0,0,,{}",
+            fmt_ass(s),
+            fmt_ass(e),
+            text
+        );
+    }
+    events
+        .push_str("Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,{\\pos(320,240)}Store Sign\n");
+    events.push_str("Dialogue: 0,0:00:18.00,0:00:19.50,Default,,0,0,0,,{\\k50}La {\\k50}la\n");
+
+    let ass_path = dir.join("subs.ass");
+    std::fs::write(
+        &ass_path,
+        format!(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+             Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, \
+             BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, \
+             BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,\
+             100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\n\
+             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             {events}"
+        ),
+    )
+    .unwrap();
+
+    let audio_path = dir.join("audio.flac");
+    let ffmpeg_status = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono",
+            "-t",
+            "20",
+            "-c:a",
+            "flac",
+        ])
+        .arg(&audio_path)
+        .status()
+        .unwrap();
+    assert!(ffmpeg_status.success(), "creating silent FLAC failed");
+
+    let mkv_path = dir.join("episode-ass.mkv");
+    let mkvmerge_status = Command::new("mkvmerge")
+        .args([
+            "--quiet",
+            "--deterministic",
+            "2026",
+            "--timestamp-scale",
+            "1000000",
+            "-o",
+        ])
+        .arg(&mkv_path)
+        .args(["--language", "0:eng", "--track-name", "0:English"])
+        .arg(&audio_path)
+        .args(["--language", "0:eng", "--track-name", "0:English ASS"])
+        .arg(&ass_path)
+        .status()
+        .unwrap();
+    assert!(mkvmerge_status.success(), "muxing test ASS MKV failed");
+
+    (mkv_path, asr_json_for_cues(matched_cues))
+}
+
+#[test]
+fn retime_ass_filters_signs_and_karaoke_and_reports_centiseconds() {
+    if !have_mkvmerge() || !have_ffmpeg() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let matched_cues = [
+        (1_000_i64, 2_500_i64, "alpha bravo charlie delta"),
+        (4_000, 5_500, "echo foxtrot golf hotel"),
+        (7_000, 8_500, "india juliet kilo lima"),
+        (10_000, 11_500, "mike november oscar papa"),
+        (13_000, 14_500, "quebec romeo sierra tango"),
+        (16_000, 17_500, "uniform victor whiskey xray"),
+    ];
+    let (mkv_path, json_payload) = build_ass_retime_fixture(dir.path(), &matched_cues);
+
+    let asr_script = script(
+        dir.path(),
+        "fake-asr-ass.sh",
+        &format!("printf '%s\\n' '{json_payload}'\n"),
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[asr]\ncommand = \"'{}' \\\"$@\\\"\"\n",
+            asr_script.display()
+        ),
+    )
+    .unwrap();
+
+    let out = subcheck(&cfg, &["retime", "-v", mkv_path.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("7 cues:"), "{stdout}");
+    assert!(stdout.contains("(2 non-dialogue untouched)"), "{stdout}");
+    assert!(
+        stdout.contains("cue #1  0:00:00.50–0:00:00.90 → 0:00:"),
+        "expected ASS centisecond timestamps on cue #1:\n{stdout}"
+    );
+    assert!(stdout.contains("Hold on!"), "{stdout}");
+    assert!(!stdout.contains("{\\an8\\i1}"), "{stdout}");
+    assert!(!stdout.contains("Store Sign"), "{stdout}");
+}

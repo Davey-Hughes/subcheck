@@ -130,6 +130,7 @@ pub struct RetimeDetail {
     pub shifted: usize,
     pub sound: usize,
     pub skipped_count: usize,
+    pub untouched_blocks: usize,
     pub locked: bool,
     pub flagged: Vec<FlaggedCue>,
     pub opens: Option<RetimeMoment>,
@@ -331,7 +332,7 @@ impl Review {
             .collect();
         let locked = self.run.applied.contains(&f.id);
         let placed = r.placed_cues();
-        let resolved = place::resolve_with_skips(&placed, skipped).ok();
+        let resolved = place::resolve_with_skips_on_grid(&placed, skipped, r.grid()).ok();
         let flagged = r
             .flagged_order
             .iter()
@@ -362,7 +363,7 @@ impl Review {
                 let skip_conflict = if locked {
                     None
                 } else {
-                    place::skip_conflict(&placed, skipped, ci).map(|c| c.reason)
+                    place::skip_conflict_on_grid(&placed, skipped, ci, r.grid()).map(|c| c.reason)
                 };
                 Some(FlaggedCue {
                     cue_index: ci,
@@ -397,6 +398,7 @@ impl Review {
             shifted: s.shifted,
             sound: s.sound,
             skipped_count: skip_set.len(),
+            untouched_blocks: r.untouched_blocks,
             locked,
             flagged,
             opens: retime_default_moment(&self.run, f),
@@ -690,6 +692,7 @@ mod tests {
     ) -> crate::store::RetimeCue {
         crate::store::RetimeCue {
             block,
+            style: String::new(),
             raw: text.into(),
             before_ns: (old.0 * 1_000_000, old.1 * 1_000_000),
             after_ns: (new.0 * 1_000_000, new.1 * 1_000_000),
@@ -712,10 +715,16 @@ mod tests {
         use std::collections::HashMap;
 
         use crate::asr::place::{CueFlag, PlaceSummary};
-        use crate::store::{Finding, PairedCue, PairedRetimeTrack, RetimeFix, Run};
+        use crate::store::{
+            Finding, PairedCue, PairedRetimeTrack, RetimeFix, RetimeTrackKind, Run,
+        };
 
         let fix = RetimeFix {
             track: 5,
+            kind: RetimeTrackKind::Srt,
+            block_count: 3,
+            phase_ms: 0,
+            untouched_blocks: 0,
             audio_track: 1,
             audio_name: "English Dub".into(),
             audio_language: "eng".into(),
@@ -766,8 +775,11 @@ mod tests {
             paired: vec![PairedRetimeTrack {
                 track: 6,
                 name: "English Plain".into(),
+                block_count: 1,
+                untouched_blocks: 0,
                 cues: vec![PairedCue {
                     block: 0,
+                    style: String::new(),
                     raw: "First line.".into(),
                     before_ns: (1_000_000_000, 2_000_000_000),
                     old_start_ms: 1_000,
@@ -833,7 +845,10 @@ mod tests {
             ),
             (1, 1, 0, 1, 0)
         );
-        assert_eq!((r.skipped_count, r.locked), (0, false));
+        assert_eq!(
+            (r.skipped_count, r.untouched_blocks, r.locked),
+            (0, 0, false)
+        );
         assert_eq!(
             r.opens,
             Some(RetimeMoment {
@@ -890,5 +905,114 @@ mod tests {
                 sid: Some(1),
             })
         );
+    }
+
+    #[test]
+    fn ass_retime_detail_propagates_untouched_blocks_and_uses_ass_grid_for_skip_conflict() {
+        use std::collections::HashMap;
+
+        use crate::asr::place::{CueFlag, PlaceSummary};
+        use crate::store::{Finding, RetimeFix, RetimeTrackKind, Run};
+
+        let mut cue0 = make_retime_cue(
+            0,
+            (1_000, 3_000),
+            (1_100, 3_100),
+            PlacementClass::VadConfirmed,
+            vec![],
+            "Speaker A",
+        );
+        cue0.style = "Default".into();
+        let mut cue1 = make_retime_cue(
+            1,
+            (1_100, 3_100),
+            (1_200, 3_200),
+            PlacementClass::WordOnly,
+            vec![CueFlag::LowConfWordOnly],
+            "Speaker B",
+        );
+        cue1.style = "Default".into();
+        let mut cue2 = make_retime_cue(
+            2,
+            (5_000, 7_000),
+            (5_200, 7_200),
+            PlacementClass::VadConfirmed,
+            vec![],
+            "Speaker C",
+        );
+        cue2.style = "Default".into();
+        let mut cue3 = make_retime_cue(
+            3,
+            (5_100, 7_100),
+            (5_300, 7_300),
+            PlacementClass::WordOnly,
+            vec![CueFlag::LowConfWordOnly],
+            "Speaker D",
+        );
+        cue3.style = "Default".into();
+
+        let fix = RetimeFix {
+            track: 5,
+            kind: RetimeTrackKind::Ass,
+            block_count: 18,
+            phase_ms: 0,
+            untouched_blocks: 14,
+            audio_track: 1,
+            audio_name: "English Dub".into(),
+            audio_language: "eng".into(),
+            lead_ms: 150,
+            summary: PlaceSummary {
+                total_cues: 4,
+                total_words: 8,
+                matched_words: 8,
+                word_match_pct: 100,
+                has_vad: true,
+                median_move_ms: 150,
+                p90_move_ms: 200,
+                max_move_ms: 200,
+                vad_confirmed: 2,
+                word_only: 2,
+                gap_filled: 0,
+                shifted: 0,
+                sound: 0,
+                flagged: 2,
+            },
+            cues: vec![cue0, cue1, cue2, cue3],
+            flagged_order: vec![1, 3],
+            paired: vec![],
+        };
+        let finding = Finding {
+            id: 1,
+            file: path(1),
+            style: String::new(),
+            original: "ASR retime: median 150 ms".into(),
+            suggestion: "retime 4 cues".into(),
+            reason: "100% word match".into(),
+            source: "asr".into(),
+            occurrences: vec![],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: Some(Box::new(fix)),
+        };
+        let m = Review::new(
+            Run {
+                files: vec![file(1)],
+                findings: vec![finding],
+                ..Run::default()
+            },
+            HashMap::new(),
+        );
+        let Kind::Retime(r) = m.detail().unwrap().kind else {
+            panic!("expected Kind::Retime");
+        };
+        assert_eq!(r.untouched_blocks, 14);
+        assert_eq!(r.flagged.len(), 2);
+        // Originally overlapping ASS cue skipped onto same start (1100 == 1100) has no conflict.
+        assert_eq!(r.flagged[0].cue_index, 1);
+        assert_eq!(r.flagged[0].skip_conflict, None);
+        // Originally overlapping ASS cue whose skip inverts start order (5100 < 5200) still conflicts.
+        assert_eq!(r.flagged[1].cue_index, 3);
+        assert!(r.flagged[1].skip_conflict.is_some());
     }
 }

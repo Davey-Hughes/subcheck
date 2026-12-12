@@ -37,8 +37,8 @@ Proofread the text subtitles embedded in MKV files with an LLM, then review the 
 - `subcheck audio` reports whether audio tracks holding the same sound in different formats (a
   TrueHD and its AC-3, a FLAC and an AAC of it) line up, with the `mkvmerge --sync` that fixes a
   steady lag. Needs ffmpeg; nothing recorded.
-- `subcheck retime` previews ASR per-line retiming on dub-transcript SRT tracks against
-  matching-language audio using Whisper DTW word timestamps and Silero VAD
+- `subcheck retime` previews ASR per-line retiming on dub-transcript SRT and ASS/SSA tracks
+  against matching-language audio using Whisper DTW word timestamps and Silero VAD
   ([ASR retiming](#asr-retiming)). Needs `[asr]` in the [settings file](#llm-settings) and ffmpeg;
   nothing recorded.
 
@@ -1205,34 +1205,48 @@ a window cannot be read; `--ffmpeg` names the program.
 ## ASR retiming
 
 `subcheck retime <files or directories>` previews per-line ASR retiming on dub-transcript SRT
-(`S_TEXT/UTF8`) tracks without changing files or writing to the database. It decodes the matching
-language audio track to 16 kHz mono via ffmpeg, aligns subtitle words to ASR word timestamps, snaps
-dialogue starts to VAD speech onsets, and prints per-track placement statistics. Non-SRT tracks
-(ASS, SSA, image tracks) are skipped with a note; `--lang` narrows which subtitle languages are
-inspected, `--ffmpeg` overrides `[asr].ffmpeg`, and `-v` lists each flagged cue with old and new
-times and its reason.
+(`S_TEXT/UTF8`) and ASS/SSA (`S_TEXT/ASS`, `S_TEXT/SSA`) tracks without changing files or writing
+to the database. It decodes the matching language audio track to 16 kHz mono via ffmpeg, aligns
+subtitle words to ASR word timestamps, snaps dialogue starts to VAD speech onsets, and prints
+per-track placement statistics. Unsupported subtitle formats (such as image tracks or WebVTT) and
+ASS/SSA tracks with no retimable dialogue are skipped with a note; `--lang` narrows which subtitle
+languages are inspected, `--ffmpeg` overrides `[asr].ffmpeg`, and `-v` lists each flagged cue with
+old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reason.
 
+- **ASS/SSA dialogue isolation:** Drawings (`\p1`+), positioned or moving typesetting (`\pos`,
+  `\move`, `\org`), karaoke (`\k`/`\K`/`\kf`/`\ko` and single-token fragment karaoke styles),
+  non-dialogue styles (signs, titles, captions, OP/ED lyrics, songs, credits, eyecatches, banners,
+  notes), and secondary styles with ≥ 5 cues and < 25% ASR word match when a primary dialogue style
+  qualifies are left completely untouched at their original timestamps (reported as
+  `N non-dialogue untouched` when non-zero). Override tags on kept dialogue are stripped from cue
+  text previews.
+- **Centisecond grid, phase, and overlap preservation:** ASS/SSA cues snap onto the 10 ms
+  centisecond grid plus any track-wide sub-centisecond `--sync 0:N` phase (`1–9 ms`) with 0 ms
+  back-to-back handovers, and simultaneous overlapping speakers keep overlapping durations rather
+  than being clamped apart.
 - **Qualification:** Tracks need at least 80% word match (configurable via `min_match_percent`) and
   at least 20 matched words against same-language audio (skipping commentary and audio-description
   tracks, preferring default), so translations against foreign-language audio are skipped cleanly.
-- **Track pairing:** Same-language SRT tracks sharing at least 90% of cues at matching times (an
-  SDH superset and its plain subset, say) are grouped together; placement runs once on the superset
-  and derives subset times from it, while each distinct audio stream is decoded and transcribed at
-  most once per file.
+- **Track pairing:** Same-language tracks of the same format (and matching ASS/SSA phase) sharing at
+  least 90% of filtered dialogue cues at matching times (an SDH superset and its plain subset, say)
+  are grouped together; placement runs once on the superset and derives subset times from it, while
+  each distinct audio stream is decoded and transcribed at most once per file even across formats.
 - **Scan and apply:** `subcheck scan` runs ASR retiming alongside LLM proofreading when `[asr]` has
   `enabled = true` (default when `[asr]` is configured). Use `--asr` to enable it when
   `enabled = false`, `--no-asr` to skip it, `--asr-only` to run ASR and timing without an LLM, and
   `--ffmpeg` to override `[asr].ffmpeg`. In the Qt window's Check a Folder… dialog, the same
   options appear as **Run ASR subtitle retiming** and **ASR + timing only (skip LLM)** whenever
   `[asr]` is configured. Accepted ASR findings are applied by `subcheck apply` atomically across
-  primary and paired subset tracks, compose with accepted wording fixes in any order, and refuse to
-  apply alongside an accepted frame-shift timing fix on the same track.
-- **Review:** Retime findings show word-match rate, move statistics, confidence breakdown, and
-  flagged cues for spot-checking. In the terminal TUI, `{` and `}` step through flagged cues, `o`
-  opens the focused flagged cue in mpv, and `s` toggles skipping that cue; in the Qt window, each
-  flagged cue has a **Play** button and a **Skip** checkbox. Skips that would break cue ordering
-  are refused, and skips lock once the retime has been applied (restore `.orig` or recheck to
-  change them).
+  primary and paired subset tracks, compose with accepted wording and line-break fixes (including
+  text fixes on untouched sign lines) in any order, and refuse to apply alongside an accepted
+  frame-shift timing fix on the same track.
+- **Review:** Retime findings show word-match rate, move statistics, confidence breakdown (plus any
+  untouched non-dialogue count), and flagged cues for spot-checking. In the terminal TUI, `{` and
+  `}` step through flagged cues, `o` opens the focused flagged cue in mpv, and `s` toggles skipping
+  that cue; in the Qt window, each flagged cue has a **Play** button and a **Skip** checkbox. Skips
+  that would break cue ordering (allowing equal starts on originally-overlapping ASS/SSA cues while
+  still refusing start-order inversions) are refused, and skips lock once the retime has been
+  applied (restore `.orig` or recheck to change them).
 - **Off by default:** Zero Python, no downloads at run time, and completely inactive when `[asr]`
   is absent from `config.toml` (`subcheck` behaves identically to before; `subcheck retime`,
   `--asr`, and `--asr-only` error naming `config.toml`).

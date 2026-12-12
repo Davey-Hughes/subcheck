@@ -529,13 +529,14 @@ mod tests {
         use std::collections::HashMap;
         use subcheck_core::asr::place::{CueFlag, PlaceSummary, PlacementClass};
         use subcheck_core::review::model::tests_support::{file, path};
-        use subcheck_core::store::{Finding, RetimeCue, RetimeFix, Run};
+        use subcheck_core::store::{Finding, RetimeCue, RetimeFix, RetimeTrackKind, Run};
 
         let cues: Vec<RetimeCue> = (0..8)
             .map(|i| {
                 let start = i64::try_from(i).unwrap() * 2_000 + 1_000;
                 RetimeCue {
                     block: i,
+                    style: String::new(),
                     raw: format!("Line {i}"),
                     before_ns: (start * 1_000_000, (start + 1_000) * 1_000_000),
                     after_ns: ((start + 500) * 1_000_000, (start + 1_500) * 1_000_000),
@@ -556,6 +557,10 @@ mod tests {
             .collect();
         let fix = RetimeFix {
             track: 5,
+            kind: RetimeTrackKind::Srt,
+            block_count: cues.len(),
+            phase_ms: 0,
+            untouched_blocks: 0,
             audio_track: 1,
             audio_name: "English Dub".into(),
             audio_language: "eng".into(),

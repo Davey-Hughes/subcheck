@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::settings::Settings;
 
 pub mod align;
+pub mod ass;
 pub mod audio;
 pub mod command;
 pub mod pair;
@@ -50,7 +51,7 @@ pub fn resolve_mode(settings: &Settings, toggle: AsrToggle) -> Result<AsrMode, S
 }
 
 /// Version of the ASR placement rules; bumped whenever alignment or placement semantics change.
-pub const ASR_RULES_VERSION: u32 = 1;
+pub const ASR_RULES_VERSION: u32 = 2;
 
 /// One recognized word from an ASR transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

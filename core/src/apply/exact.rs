@@ -177,12 +177,14 @@ fn writable_with_default(
 /// of `blocks` start, where that is not none: the one offset every line could share, which the
 /// others break. An SRT track, which holds milliseconds, has none.
 fn remainder(track: &patch::Track, blocks: &[Block], default: Option<i128>) -> Option<Early> {
-    let precision = shift::precision(track.kind);
+    remainder_of(track.kind, blocks, track.scale, default)
+}
+
+fn remainder_of(kind: Kind, blocks: &[Block], scale: u64, default: Option<i128>) -> Option<Early> {
+    let precision = shift::precision(kind);
     let mut starts = [0_usize; 10];
     for b in blocks {
-        let past = verify::expected(b, track.scale, default)
-            .0
-            .rem_euclid(precision);
+        let past = verify::expected(b, scale, default).0.rem_euclid(precision);
         if past % MS == 0 {
             starts[usize::try_from(past / MS).expect("under 10")] += 1;
         }
@@ -190,6 +192,17 @@ fn remainder(track: &patch::Track, blocks: &[Block], default: Option<i128>) -> O
     (1..10_u8)
         .find(|&ms| starts[usize::from(ms)] * 2 > blocks.len())
         .map(|ms| Early { ms: i64::from(ms) })
+}
+
+/// Majority whole-millisecond sub-centisecond start offset across `blocks` (0 for SRT or ties).
+pub(crate) fn track_early_ms(
+    kind: Kind,
+    blocks: &[Block],
+    scale: u64,
+    default_duration: Option<u64>,
+) -> i64 {
+    let default = verify::as_remuxed(default_duration, remux::SCALE);
+    remainder_of(kind, blocks, scale, default).map_or(0, |early| early.ms)
 }
 
 /// Whether mkvmerge rewrites `track`'s lines that are not UTF-8 in a remux: any `S_TEXT` subtitle
@@ -743,5 +756,19 @@ mod tests {
             writable(&t, &moved, Ok(())).map_err(|e| e.to_string()),
             Err("track 1's .ass file cannot keep its times (0:00:00.960 is not 7 ms past the centisecond, as most lines' starts are)".into())
         );
+    }
+
+    #[test]
+    fn track_early_ms_detects_majority_ass_offset_and_zero_for_srt() {
+        let at3 = [
+            block(1003, Some(1500)),
+            block(2503, Some(1000)),
+            block(4000, Some(1000)),
+        ];
+        assert_eq!(track_early_ms(Kind::Ass, &at3, 1_000_000, None), 3);
+        assert_eq!(track_early_ms(Kind::Ssa, &at3, 1_000_000, None), 3);
+        assert_eq!(track_early_ms(Kind::Srt, &at3, 1_000_000, None), 0);
+        let tied = [block(1003, Some(1000)), block(2000, Some(1000))];
+        assert_eq!(track_early_ms(Kind::Ass, &tied, 1_000_000, None), 0);
     }
 }

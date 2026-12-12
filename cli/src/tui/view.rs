@@ -799,8 +799,13 @@ fn retime_summary_lines(r: &RetimeDetail) -> Vec<Line<'static>> {
     } else {
         String::new()
     };
+    let untouched = if r.untouched_blocks > 0 {
+        format!(" · {} non-dialogue untouched", r.untouched_blocks)
+    } else {
+        String::new()
+    };
     lines.push(Line::from(format!(
-        "cues: {} VAD-confirmed, {} word-only, {} gap-filled, {} shifted, {} sound{skipped}",
+        "cues: {} VAD-confirmed, {} word-only, {} gap-filled, {} shifted, {} sound{skipped}{untouched}",
         r.vad_confirmed, r.word_only, r.gap_filled, r.shifted, r.sound
     )));
     if r.locked {
@@ -2939,6 +2944,7 @@ mod tests {
     ) -> subcheck_core::store::RetimeCue {
         subcheck_core::store::RetimeCue {
             block,
+            style: String::new(),
             raw: text.into(),
             before_ns: (old.0 * 1_000_000, old.1 * 1_000_000),
             after_ns: (new.0 * 1_000_000, new.1 * 1_000_000),
@@ -2957,10 +2963,16 @@ mod tests {
         use std::collections::HashMap;
         use subcheck_core::asr::place::{CueFlag, PlaceSummary, PlacementClass};
         use subcheck_core::review::model::tests_support::{file, path};
-        use subcheck_core::store::{Finding, PairedCue, PairedRetimeTrack, RetimeFix, Run};
+        use subcheck_core::store::{
+            Finding, PairedCue, PairedRetimeTrack, RetimeFix, RetimeTrackKind, Run,
+        };
 
         let fix_ep = |median: i64, flagged_order: Vec<usize>| RetimeFix {
             track: 5,
+            kind: RetimeTrackKind::Srt,
+            block_count: 3,
+            phase_ms: 0,
+            untouched_blocks: 0,
             audio_track: 1,
             audio_name: "English Dub".into(),
             audio_language: "eng".into(),
@@ -3011,8 +3023,11 @@ mod tests {
             paired: vec![PairedRetimeTrack {
                 track: 6,
                 name: "English Plain".into(),
+                block_count: 1,
+                untouched_blocks: 0,
                 cues: vec![PairedCue {
                     block: 0,
+                    style: String::new(),
                     raw: "First line.".into(),
                     before_ns: (1_000_000_000, 2_000_000_000),
                     old_start_ms: 1_000,
@@ -3091,6 +3106,30 @@ mod tests {
             text.iter().any(|l| l.starts_with("  cue #2")),
             "index 0 should not carry focus marker:\n{joined}"
         );
+        assert!(
+            !joined.contains("non-dialogue untouched"),
+            "zero untouched blocks should omit suffix:\n{joined}"
+        );
+        assert!(
+            text.iter().any(
+                |l| l == "cues: 1 VAD-confirmed, 1 word-only, 0 gap-filled, 1 shifted, 0 sound"
+            ),
+            "unexpected cues line for untouched_blocks == 0:\n{joined}"
+        );
+
+        m.run.findings[0].retime.as_mut().unwrap().untouched_blocks = 14;
+        let ass_lines: Vec<String> = detail_lines_at(&m, '⠋', 1)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            ass_lines.iter().any(|l| {
+                l == "cues: 1 VAD-confirmed, 1 word-only, 0 gap-filled, 1 shifted, 0 sound · 14 non-dialogue untouched"
+            }),
+            "expected 14 non-dialogue untouched on cues line:\n{}",
+            ass_lines.join("\n")
+        );
+        m.run.findings[0].retime.as_mut().unwrap().untouched_blocks = 0;
 
         // Skipping cue 1 shows `[skipped]`, and marking applied shows the locked warning.
         m.run.decisions.insert(

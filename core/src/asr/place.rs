@@ -14,6 +14,56 @@ const CHAIN_SOURCE_GAP_MS: i64 = 5;
 const ALREADY_ALIGNED_MEDIAN_MS: i64 = 50;
 const ALREADY_ALIGNED_P90_MS: i64 = 150;
 const TEXT_PREVIEW_CHARS: usize = 60;
+const OVERLAP_TOLERANCE_MS: i64 = 250;
+const SIMULTANEOUS_START_MS: i64 = 300;
+
+/// Timestamp quantization and overlap policy for a subtitle track format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackGrid {
+    /// Timestamp quantization step in ms: 1 for SRT, 10 for ASS/SSA.
+    pub step_ms: i64,
+    /// Sub-step phase offset in ms: 0 for SRT, 0..=9 (`exact::Early`) for ASS/SSA.
+    pub phase_ms: i64,
+    /// Gap between back-to-back sequential cues: 1 ms for SRT, 0 ms for ASS/SSA.
+    pub handover_gap_ms: i64,
+    /// Preserve original overlaps between adjacent cues instead of clamping them apart.
+    pub preserve_overlaps: bool,
+}
+
+impl TrackGrid {
+    pub const SRT: Self = Self {
+        step_ms: 1,
+        phase_ms: 0,
+        handover_gap_ms: 1,
+        preserve_overlaps: false,
+    };
+
+    /// Grid for ASS/SSA tracks (10 ms centiseconds with optional `exact::Early` phase).
+    pub fn ass(phase_ms: i64) -> Self {
+        Self {
+            step_ms: 10,
+            phase_ms: phase_ms.rem_euclid(10),
+            handover_gap_ms: 0,
+            preserve_overlaps: true,
+        }
+    }
+
+    /// Snap `ms` onto the nearest grid point at or above `phase_ms` (or `0` for SRT).
+    pub fn snap(self, ms: i64) -> i64 {
+        if self.step_ms <= 1 {
+            return ms.max(0);
+        }
+        let offset = ms - self.phase_ms;
+        let snapped =
+            (offset + self.step_ms / 2).div_euclid(self.step_ms) * self.step_ms + self.phase_ms;
+        snapped.max(self.phase_ms)
+    }
+}
+
+/// Whether two originally adjacent cues overlapped or started nearly simultaneously.
+pub(crate) fn originally_overlapped(prev_start: i64, prev_end: i64, curr_start: i64) -> bool {
+    prev_end > curr_start + OVERLAP_TOLERANCE_MS || curr_start - prev_start < SIMULTANEOUS_START_MS
+}
 
 /// Placement method used for an individual subtitle cue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -623,27 +673,46 @@ fn shift_remaining(cues: &[CueInput], states: &mut [CueState]) {
     }
 }
 
-fn source_track_chains(cues: &[CueInput]) -> bool {
-    let total_gaps = cues.len().saturating_sub(1);
+fn source_track_chains(cues: &[CueInput], preserve_overlaps: bool) -> bool {
+    let mut total_gaps = 0_usize;
+    let mut chained = 0_usize;
+    for w in cues.windows(2) {
+        if preserve_overlaps && originally_overlapped(w[0].start_ms, w[0].end_ms, w[1].start_ms) {
+            continue;
+        }
+        total_gaps += 1;
+        if w[1].start_ms - w[0].end_ms <= CHAIN_SOURCE_GAP_MS {
+            chained += 1;
+        }
+    }
     if total_gaps == 0 {
         return false;
     }
-    let chained = cues
-        .windows(2)
-        .filter(|w| w[1].start_ms - w[0].end_ms <= CHAIN_SOURCE_GAP_MS)
-        .count();
     chained.saturating_mul(10) >= total_gaps.saturating_mul(3)
 }
 
-fn finalize_timings(cues: &[CueInput], states: &[CueState], cfg: &PlaceConfig) -> Vec<(i64, i64)> {
+fn finalize_timings(
+    cues: &[CueInput],
+    states: &[CueState],
+    cfg: &PlaceConfig,
+    grid: TrackGrid,
+) -> Vec<(i64, i64)> {
     let mut starts: Vec<i64> = states
         .iter()
         .enumerate()
-        .map(|(ci, st)| st.new_start_ms.unwrap_or(cues[ci].start_ms).max(0))
+        .map(|(ci, st)| grid.snap(st.new_start_ms.unwrap_or(cues[ci].start_ms)))
         .collect();
 
+    let step = grid.step_ms.max(1);
+    let min_step = ((cfg.min_step_ms + step - 1) / step) * step;
     for i in 1..starts.len() {
-        starts[i] = starts[i].max(starts[i - 1] + cfg.min_step_ms);
+        if grid.preserve_overlaps
+            && originally_overlapped(cues[i - 1].start_ms, cues[i - 1].end_ms, cues[i].start_ms)
+        {
+            starts[i] = starts[i].max(starts[i - 1]);
+        } else {
+            starts[i] = starts[i].max(starts[i - 1] + min_step);
+        }
     }
 
     let mut ends: Vec<i64> = cues
@@ -652,7 +721,7 @@ fn finalize_timings(cues: &[CueInput], states: &[CueState], cfg: &PlaceConfig) -
         .map(|(ci, cue)| {
             let start = starts[ci];
             let state = &states[ci];
-            if let Some(we) = state.we_ms
+            let raw_end = if let Some(we) = state.we_ms
                 && !matches!(state.class, PlacementClass::Shifted | PlacementClass::Sound)
             {
                 let vis = i64::try_from(visible_chars(&cue.text)).unwrap_or(i64::MAX);
@@ -661,15 +730,22 @@ fn finalize_timings(cues: &[CueInput], states: &[CueState], cfg: &PlaceConfig) -
                 (we + cfg.tail_ms).max(start + min_dur)
             } else {
                 start + (cue.end_ms - cue.start_ms).max(1)
-            }
+            };
+            grid.snap(raw_end).max(start + step)
         })
         .collect();
 
-    let chains = source_track_chains(cues);
+    let chains = source_track_chains(cues, grid.preserve_overlaps);
     for i in 0..ends.len().saturating_sub(1) {
+        if grid.preserve_overlaps
+            && originally_overlapped(cues[i].start_ms, cues[i].end_ms, cues[i + 1].start_ms)
+        {
+            continue;
+        }
         let next_start = starts[i + 1];
-        if ends[i] > next_start - 1 || (chains && next_start - ends[i] < cfg.chain_gap_ms) {
-            ends[i] = (next_start - 1).max(starts[i] + 1);
+        let limit = next_start - grid.handover_gap_ms;
+        if ends[i] > limit || (chains && next_start - ends[i] < cfg.chain_gap_ms) {
+            ends[i] = limit.max(starts[i] + step);
         }
     }
 
@@ -730,8 +806,15 @@ const fn flag_tier(flag: CueFlag) -> u8 {
     }
 }
 
-fn make_text_preview(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+fn make_text_preview(text: &str, strip_ass: bool) -> String {
+    let owned;
+    let source = if strip_ass {
+        owned = crate::text::cleaned(text, crate::subs::Kind::Ass).text;
+        owned.as_str()
+    } else {
+        text
+    };
+    let collapsed = source.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= TEXT_PREVIEW_CHARS {
         return collapsed;
     }
@@ -745,6 +828,7 @@ fn build_placed_cues(
     states: &[CueState],
     times: &[(i64, i64)],
     cfg: &PlaceConfig,
+    strip_ass: bool,
 ) -> (Vec<PlacedCue>, Vec<usize>) {
     let mut placed = Vec::with_capacity(cues.len());
     let mut flagged_order = Vec::new();
@@ -765,7 +849,7 @@ fn build_placed_cues(
             class: states[ci].class,
             flags,
             move_ms,
-            text_preview: make_text_preview(&cue.text),
+            text_preview: make_text_preview(&cue.text, strip_ass),
         });
     }
 
@@ -832,8 +916,44 @@ fn build_summary(
     }
 }
 
+/// Count `(total_words, matched_words)` per cue index for ASS secondary-style filtering.
+pub(crate) fn align_cue_word_counts(
+    cues: &[CueInput],
+    asr: &AsrOutput,
+    cfg: &PlaceConfig,
+) -> Vec<(usize, usize)> {
+    let flat = flatten_inputs(cues, asr);
+    let cue_starts: Vec<i64> = cues.iter().map(|c| c.start_ms).collect();
+    let matched = align_words(
+        &flat.sub_words,
+        &flat.asr_words,
+        &flat.owner,
+        &cue_starts,
+        &flat.asr_times,
+        cfg,
+    );
+    let mut counts = vec![(0_usize, 0_usize); cues.len()];
+    for (sub_idx, &ci) in flat.owner.iter().enumerate() {
+        counts[ci].0 += 1;
+        if matched.contains_key(&sub_idx) {
+            counts[ci].1 += 1;
+        }
+    }
+    counts
+}
+
 /// Align subtitle cues to ASR word timestamps and VAD speech onsets and compute new cue times.
 pub fn place_track(cues: &[CueInput], asr: &AsrOutput, cfg: &PlaceConfig) -> PlaceOutcome {
+    place_track_with_grid(cues, asr, cfg, TrackGrid::SRT)
+}
+
+/// Align subtitle cues to ASR word timestamps and VAD speech onsets using the track's timestamp grid.
+pub fn place_track_with_grid(
+    cues: &[CueInput],
+    asr: &AsrOutput,
+    cfg: &PlaceConfig,
+    grid: TrackGrid,
+) -> PlaceOutcome {
     let flat = flatten_inputs(cues, asr);
     let cue_starts: Vec<i64> = cues.iter().map(|c| c.start_ms).collect();
     let matched = align_words(
@@ -869,8 +989,8 @@ pub fn place_track(cues: &[CueInput], asr: &AsrOutput, cfg: &PlaceConfig) -> Pla
     fill_gaps(cues, &mut states, &prev_speech_ends, &vad_onsets, cfg);
     shift_remaining(cues, &mut states);
 
-    let times = finalize_timings(cues, &states, cfg);
-    let (placed, flagged_order) = build_placed_cues(cues, &states, &times, cfg);
+    let times = finalize_timings(cues, &states, cfg, grid);
+    let (placed, flagged_order) = build_placed_cues(cues, &states, &times, cfg, grid.step_ms > 1);
     let summary = build_summary(
         &placed,
         flagged_order.len(),
@@ -904,7 +1024,9 @@ fn skip_conflict_pair(skip_set: &BTreeSet<usize>, left: usize, right: usize) -> 
 fn resolve_with_skip_set(
     cues: &[PlacedCue],
     skip_set: &BTreeSet<usize>,
+    grid: TrackGrid,
 ) -> Result<Vec<(i64, i64)>, SkipConflict> {
+    let step = grid.step_ms.max(1);
     let mut times: Vec<(i64, i64)> = cues
         .iter()
         .enumerate()
@@ -918,7 +1040,18 @@ fn resolve_with_skip_set(
         .collect();
 
     for i in 1..times.len() {
-        if times[i].0 <= times[i - 1].0 {
+        let overlapped = grid.preserve_overlaps
+            && originally_overlapped(
+                cues[i - 1].old_start_ms,
+                cues[i - 1].old_end_ms,
+                cues[i].old_start_ms,
+            );
+        let crosses = if overlapped {
+            times[i].0 < times[i - 1].0
+        } else {
+            times[i].0 <= times[i - 1].0
+        };
+        if crosses {
             let (cue_index, neighbour_index) = skip_conflict_pair(skip_set, i - 1, i);
             return Err(SkipConflict {
                 cue_index,
@@ -935,16 +1068,27 @@ fn resolve_with_skip_set(
     }
 
     for i in 0..times.len().saturating_sub(1) {
-        if times[i].1 >= times[i + 1].0 {
-            times[i].1 = times[i + 1].0 - 1;
-            if times[i].1 <= times[i].0 {
+        if grid.preserve_overlaps
+            && originally_overlapped(
+                cues[i].old_start_ms,
+                cues[i].old_end_ms,
+                cues[i + 1].old_start_ms,
+            )
+        {
+            continue;
+        }
+        let limit = times[i + 1].0 - grid.handover_gap_ms;
+        if times[i].1 > limit {
+            times[i].1 = limit;
+            if times[i].1 < times[i].0 + step {
                 let (cue_index, neighbour_index) = skip_conflict_pair(skip_set, i, i + 1);
                 return Err(SkipConflict {
                     cue_index,
                     neighbour_index,
                     reason: format!(
-                        "cue #{} leaves less than 1 ms between cue #{} and cue #{}",
+                        "cue #{} leaves less than {} ms between cue #{} and cue #{}",
                         cue_index + 1,
+                        step,
                         i + 1,
                         i + 2
                     ),
@@ -965,8 +1109,17 @@ pub fn resolve_with_skips(
     cues: &[PlacedCue],
     skipped: &[usize],
 ) -> Result<Vec<(i64, i64)>, SkipConflict> {
+    resolve_with_skips_on_grid(cues, skipped, TrackGrid::SRT)
+}
+
+/// Resolve final `(start_ms, end_ms)` timings on `grid` when `skipped` cue indices revert to original times.
+pub fn resolve_with_skips_on_grid(
+    cues: &[PlacedCue],
+    skipped: &[usize],
+    grid: TrackGrid,
+) -> Result<Vec<(i64, i64)>, SkipConflict> {
     let skip_set = valid_skip_set(skipped, cues.len());
-    resolve_with_skip_set(cues, &skip_set)
+    resolve_with_skip_set(cues, &skip_set, grid)
 }
 
 /// Check whether toggling `candidate` in `skipped` causes an ordering or duration conflict.
@@ -975,6 +1128,16 @@ pub fn skip_conflict(
     skipped: &[usize],
     candidate: usize,
 ) -> Option<SkipConflict> {
+    skip_conflict_on_grid(cues, skipped, candidate, TrackGrid::SRT)
+}
+
+/// Check whether toggling `candidate` in `skipped` causes an ordering or duration conflict on `grid`.
+pub fn skip_conflict_on_grid(
+    cues: &[PlacedCue],
+    skipped: &[usize],
+    candidate: usize,
+    grid: TrackGrid,
+) -> Option<SkipConflict> {
     if candidate >= cues.len() {
         return None;
     }
@@ -982,7 +1145,7 @@ pub fn skip_conflict(
     if !next.remove(&candidate) {
         next.insert(candidate);
     }
-    resolve_with_skip_set(cues, &next).err()
+    resolve_with_skip_set(cues, &next, grid).err()
 }
 
 #[cfg(test)]
@@ -1836,5 +1999,172 @@ mod tests {
         assert_eq!(plan.cues[0].new_start_ms, 11_000);
         assert_eq!(plan.cues[gap_idx].class, PlacementClass::GapFilled);
         assert_eq!(plan.cues[gap_idx].new_start_ms, 26_000);
+    }
+
+    #[test]
+    fn track_grid_ass_snaps_to_centiseconds_and_preserves_phase_including_near_zero() {
+        assert_eq!(TrackGrid::ass(0).snap(1234), 1230);
+        assert_eq!(TrackGrid::ass(0).snap(1235), 1240);
+        assert_eq!(TrackGrid::ass(0).snap(-50), 0);
+        assert_eq!(TrackGrid::ass(3).snap(1238), 1243);
+        assert_eq!(TrackGrid::ass(3).snap(1237), 1233);
+        assert_eq!(TrackGrid::ass(3).snap(-200), 3);
+        assert_eq!(TrackGrid::ass(3).snap(0), 3);
+        assert_eq!(TrackGrid::SRT.snap(1234), 1234);
+    }
+
+    #[test]
+    fn place_track_with_grid_ass_snaps_handovers_with_zero_gap_and_strips_preview_tags() {
+        let mut t = TestTrack::default();
+        t.push_handover((1_003, 2_003), 2_153, 80, Some(2_153), "m0a m0b m0c m0d");
+        t.push_handover((2_003, 3_203), 3_153, 80, Some(3_153), "m1a m1b m1c m1d");
+        t.push_handover((6_003, 7_003), 7_153, 100, Some(7_153), "m2a m2b m2c m2d");
+        t.push_handover((7_003, 8_203), 8_253, 100, Some(8_253), "m3a m3b m3c m3d");
+        t.push_handover(
+            (11_003, 12_003),
+            12_153,
+            90,
+            Some(12_153),
+            "m4a m4b m4c m4d",
+        );
+        let tagged_idx = t.push_cue(14_003, 15_003, r"{\an8\i1}Hold\Non!");
+
+        let outcome = place_track_with_grid(
+            &t.cues,
+            &AsrOutput {
+                words: t.words,
+                speech: t.speech,
+            },
+            &PlaceConfig::default(),
+            TrackGrid::ass(3),
+        );
+        let PlaceOutcome::Retimed(plan) = outcome else {
+            panic!("expected Retimed, got {outcome:?}");
+        };
+
+        for c in &plan.cues {
+            assert_eq!(
+                c.new_start_ms % 10,
+                3,
+                "cue {} start {}",
+                c.index,
+                c.new_start_ms
+            );
+            assert_eq!(c.new_end_ms % 10, 3, "cue {} end {}", c.index, c.new_end_ms);
+        }
+        assert_eq!(plan.cues[0].new_end_ms, plan.cues[1].new_start_ms);
+        assert_eq!(plan.cues[2].new_end_ms, plan.cues[3].new_start_ms);
+        assert!(plan.flagged_order.contains(&tagged_idx));
+        assert_eq!(plan.cues[tagged_idx].text_preview, "Hold on!");
+    }
+
+    #[test]
+    fn place_track_with_grid_preserves_simultaneous_overlaps_and_ignores_them_in_chains() {
+        let mut t = TestTrack::default();
+        // Pair 1: overlapping end (1000..3000) vs (1100..3100) -> simultaneous start (diff 100 < 300)
+        t.push_vad(1_000, 2_150, "ov0a ov0b ov0c ov0d");
+        t.cues.last_mut().unwrap().end_ms = 3_000;
+        t.push_vad(1_100, 2_250, "ov1a ov1b ov1c ov1d");
+        t.cues.last_mut().unwrap().end_ms = 3_100;
+        // Pair 2: simultaneous start within 200 ms (< 300 ms)
+        t.push_vad(5_000, 6_150, "ov2a ov2b ov2c ov2d");
+        t.cues.last_mut().unwrap().end_ms = 5_100;
+        t.push_vad(5_200, 6_250, "ov3a ov3b ov3c ov3d");
+        t.cues.last_mut().unwrap().end_ms = 7_200;
+        // Normal non-chained cues afterwards; cue 4 ends ~11420 while cue 5 starts at 11800 (gap 380 < 500 chain_gap_ms).
+        // If overlaps counted towards source_track_chains, 2/5 = 40% >= 30% would force cue 4's end to 11800.
+        t.push_vad(9_000, 10_150, "n4a n4b n4c n4d");
+        t.cues.last_mut().unwrap().end_ms = 10_000;
+        t.push_vad(10_600, 11_950, "n5a n5b n5c n5d");
+        t.cues.last_mut().unwrap().end_ms = 12_000;
+
+        let outcome = place_track_with_grid(
+            &t.cues,
+            &AsrOutput {
+                words: t.words,
+                speech: t.speech,
+            },
+            &PlaceConfig::default(),
+            TrackGrid::ass(0),
+        );
+        let PlaceOutcome::Retimed(plan) = outcome else {
+            panic!("expected Retimed, got {outcome:?}");
+        };
+
+        // Overlapping pairs keep overlapping durations instead of being crushed to 0.3s step.
+        assert!(
+            plan.cues[0].new_end_ms > plan.cues[1].new_start_ms,
+            "expected cue 0 end ({}) > cue 1 start ({})",
+            plan.cues[0].new_end_ms,
+            plan.cues[1].new_start_ms
+        );
+        assert!(
+            plan.cues[2].new_end_ms > plan.cues[3].new_start_ms,
+            "expected cue 2 end ({}) > cue 3 start ({})",
+            plan.cues[2].new_end_ms,
+            plan.cues[3].new_start_ms
+        );
+        // Normal cues were not chain-closed to 0 ms gap.
+        assert!(
+            plan.cues[4].new_end_ms < plan.cues[5].new_start_ms,
+            "expected non-chained gap between cue 4 end ({}) and cue 5 start ({})",
+            plan.cues[4].new_end_ms,
+            plan.cues[5].new_start_ms
+        );
+    }
+
+    #[test]
+    fn resolve_with_skips_on_grid_allows_original_overlap_but_refuses_inversion_and_short_ass_gap()
+    {
+        let ass_grid = TrackGrid::ass(0);
+
+        // Originally overlapping pair (1000..3000 and 1100..3100).
+        // Skipping cue 1 leaves cue 1 at 1100 while cue 0 moved to 1100 (equal start allowed) -> Ok.
+        let same_start = vec![
+            placed_cue(0, 1_000, 3_000, 1_100, 3_100),
+            placed_cue(1, 1_100, 3_100, 1_200, 3_200),
+        ];
+        let resolved = resolve_with_skips_on_grid(&same_start, &[1], ass_grid)
+            .expect("equal start on originally overlapping pair should resolve");
+        assert_eq!(resolved, vec![(1_100, 3_100), (1_100, 3_100)]);
+        assert_eq!(skip_conflict_on_grid(&same_start, &[], 1, ass_grid), None);
+
+        // Inversion on originally overlapping pair (cue 0 at 1200, skipped cue 1 at 1100) -> Err.
+        let inverted = vec![
+            placed_cue(0, 1_000, 3_000, 1_200, 3_200),
+            placed_cue(1, 1_100, 3_100, 1_300, 3_300),
+        ];
+        let inv_err = resolve_with_skips_on_grid(&inverted, &[1], ass_grid).unwrap_err();
+        assert_eq!(inv_err.cue_index, 1);
+        assert_eq!(inv_err.neighbour_index, 0);
+        assert!(skip_conflict_on_grid(&inverted, &[], 1, ass_grid).is_some());
+
+        // Non-overlapping skip leaving < 10 ms on ASS grid -> Err with "less than 10 ms".
+        let short_gap = vec![
+            placed_cue(0, 1_000, 2_000, 2_000, 2_500),
+            placed_cue(1, 2_005, 3_000, 3_000, 4_000),
+        ];
+        let short_err = resolve_with_skips_on_grid(&short_gap, &[1], ass_grid).unwrap_err();
+        assert!(
+            short_err.reason.contains("less than 10 ms"),
+            "unexpected reason: {}",
+            short_err.reason
+        );
+        assert!(skip_conflict_on_grid(&short_gap, &[], 1, ass_grid).is_some());
+    }
+
+    #[test]
+    fn align_cue_word_counts_tallies_total_and_matched_words_per_cue() {
+        let cues = vec![
+            cue(0, 1_000, 2_000, "hello world"),
+            cue(1, 3_000, 4_000, "completely unmatched sign"),
+            cue(2, 5_000, 6_000, ""),
+        ];
+        let asr = AsrOutput {
+            words: asr_words_for_phrase(1_100, 250, 200, 0.95, "hello world"),
+            speech: Vec::new(),
+        };
+        let counts = align_cue_word_counts(&cues, &asr, &PlaceConfig::default());
+        assert_eq!(counts, vec![(2, 2), (3, 0), (0, 0)]);
     }
 }
