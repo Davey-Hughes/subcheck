@@ -257,6 +257,65 @@ pub enum Failed {
     Wait(io::Error),
 }
 
+struct ScopePid<'a> {
+    scope: &'a CancelScope,
+    pid: Pid,
+}
+
+impl Drop for ScopePid<'_> {
+    fn drop(&mut self) {
+        let mut pids = self
+            .scope
+            .pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = pids.iter().rposition(|&p| p == self.pid) {
+            pids.swap_remove(pos);
+        }
+    }
+}
+
+/// Per-run cancellation scope tracking only process groups started within it.
+#[derive(Debug, Default)]
+pub struct CancelScope {
+    cancelled: AtomicBool,
+    pids: Mutex<Vec<Pid>>,
+}
+
+impl CancelScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
+        for &pid in &*pids {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+
+    fn register(&self, pid: Pid) -> ScopePid<'_> {
+        let mut pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
+        pids.push(pid);
+        // Re-check after pushing under the mutex so a concurrent cancel() cannot miss this pid.
+        let raced = self.cancelled.load(Ordering::SeqCst);
+        drop(pids);
+        if raced {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+        ScopePid { scope: self, pid }
+    }
+}
+
 /// Run `cmd` to its end with an empty stdin and its stdout and stderr captured, in a process
 /// group of its own, registered so that a signal that ends subcheck ends it too.
 pub fn output(cmd: &mut Command) -> Result<Output, Failed> {
@@ -267,6 +326,30 @@ pub fn output(cmd: &mut Command) -> Result<Output, Failed> {
     )
     .map_err(Failed::Start)?;
     child.wait_with_output().map_err(Failed::Wait)
+}
+
+/// Run `cmd` inside `scope`, returning `Ok(None)` if `scope` cancels before or during execution.
+pub fn output_in(cmd: &mut Command, scope: &CancelScope) -> Result<Option<Output>, Failed> {
+    if scope.is_cancelled() {
+        return Ok(None);
+    }
+    let (child, _running) = match spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    ) {
+        Ok(started) => started,
+        Err(_) if scope.is_cancelled() => return Ok(None),
+        Err(e) => return Err(Failed::Start(e)),
+    };
+    let pid = Pid::from_child(&child);
+    let scope_guard = scope.register(pid);
+    let out = child.wait_with_output();
+    drop(scope_guard);
+    if scope.is_cancelled() {
+        return Ok(None);
+    }
+    out.map(Some).map_err(Failed::Wait)
 }
 
 /// Kill the process group `child` leads, as [`spawn`] started it.
@@ -1322,5 +1405,95 @@ mod tests {
         assert!(registered());
         drop(removing);
         assert!(!registered());
+    }
+
+    #[test]
+    fn cancel_scope_kills_in_flight_child_without_ending_global_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let scoped_ready = dir.path().join("scoped.ready");
+        let other_ready = dir.path().join("other.ready");
+        let scope = std::sync::Arc::new(CancelScope::new());
+
+        let scope_bg = std::sync::Arc::clone(&scope);
+        let scoped_ready_bg = scoped_ready.clone();
+        let (tx1, rx1) = mpsc::channel();
+        let t1 = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "printf ok > \"$1\"; sleep 30", "sh"])
+                .arg(&scoped_ready_bg);
+            let res = output_in(&mut cmd, &scope_bg);
+            let _ = tx1.send((res, Instant::now()));
+        });
+
+        let other_ready_bg = other_ready.clone();
+        let (tx2, rx2) = mpsc::channel();
+        let t2 = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "printf ok > \"$1\"; sleep 0.15; printf independent",
+                "sh",
+            ])
+            .arg(&other_ready_bg);
+            let _ = tx2.send(output(&mut cmd));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!scoped_ready.exists() || !other_ready.exists()) && Instant::now() < deadline {
+            assert!(
+                rx1.try_recv().is_err(),
+                "scoped output_in returned before child signalled ready"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(scoped_ready.exists(), "scoped child never started");
+        assert!(other_ready.exists(), "independent child never started");
+
+        let cancel_at = Instant::now();
+        scope.cancel();
+        assert!(scope.is_cancelled());
+        assert!(scope.flag().load(Ordering::Acquire));
+
+        let (res1, finished_at) = rx1
+            .recv_timeout(Duration::from_millis(500))
+            .expect("output_in should finish within 500 ms of cancel");
+        assert!(
+            matches!(res1, Ok(None)),
+            "expected Ok(None) after cancel, got {res1:?}"
+        );
+        assert!(
+            finished_at.saturating_duration_since(cancel_at) <= Duration::from_millis(500),
+            "elapsed: {:?}",
+            finished_at.saturating_duration_since(cancel_at)
+        );
+        assert!(!ended(), "CancelScope must not set global group::ended()");
+
+        let res2 = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("independent group::output should finish")
+            .unwrap();
+        assert!(res2.status.success(), "{res2:?}");
+        assert_eq!(res2.stdout, b"independent");
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_scope_pre_cancelled_skips_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let scope = CancelScope::new();
+        scope.cancel();
+        assert!(scope.is_cancelled());
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "touch \"$1\"; exit 1", "sh"]).arg(&marker);
+        let res = output_in(&mut cmd, &scope);
+        assert!(matches!(res, Ok(None)), "{res:?}");
+        assert!(
+            !marker.exists(),
+            "pre-cancelled scope must not spawn command"
+        );
     }
 }

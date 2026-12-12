@@ -1,10 +1,12 @@
-// End-to-end tests for TimingReportBridge and ExtractBridge against real fixture MKVs,
-// including NAS-stall-safe close/teardown, generation-guarded track inspection, selection
-// reconciliation on filter toggle, and QML module type registration.
+// End-to-end tests for TimingReportBridge, AudioReportBridge, RetimeReportBridge, and ExtractBridge
+// against real fixture and generated MKVs, including NAS-stall-safe close/teardown, preflight,
+// mid-subprocess cancellation, selection reconciliation on filter toggle, and QML registration.
+#include "audio_report_bridge.h"
 #include "extract_bridge.h"
 #include "offscreen_main.h"
+#include "retime_report_bridge.h"
 #include "timing_report_bridge.h"
-#include "timing_report_model.h"
+#include "tool_report_model.h"
 
 #include <QClipboard>
 #include <QDir>
@@ -12,21 +14,28 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QProcess>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QtEndian>
 #include <QtQml/QQmlExtensionPlugin>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <fcntl.h>
 #include <memory>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 Q_IMPORT_QML_PLUGIN(SubcheckPlugin)
 
@@ -61,6 +70,219 @@ void unblockFifo(const QString &fifoPath) {
     if (fd >= 0) {
         ::close(fd);
     }
+}
+
+class ScopedEnv {
+public:
+    ScopedEnv(const char *name, const QByteArray &value)
+        : name_(name), had_(qEnvironmentVariableIsSet(name)), prev_(qgetenv(name)) {
+        qputenv(name_, value);
+    }
+    ~ScopedEnv() {
+        if (had_) {
+            qputenv(name_, prev_);
+        } else {
+            qunsetenv(name_);
+        }
+    }
+    ScopedEnv(const ScopedEnv &) = delete;
+    ScopedEnv &operator=(const ScopedEnv &) = delete;
+
+private:
+    const char *name_;
+    bool had_;
+    QByteArray prev_;
+};
+
+bool writeFileBytes(const QString &path, const QByteArray &bytes) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return file.write(bytes) == bytes.size();
+}
+
+bool writeExecutableScript(const QString &path, const QByteArray &body) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    if (file.write(body) != body.size()) {
+        return false;
+    }
+    return file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                               QFileDevice::ExeOwner);
+}
+
+bool runExternal(const QString &program, const QStringList &args) {
+    QProcess proc;
+    proc.start(program, args);
+    if (!proc.waitForFinished(30000)) {
+        qWarning() << program << args << "timed out";
+        return false;
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        qWarning() << program << args << "failed:" << proc.readAllStandardError();
+        return false;
+    }
+    return true;
+}
+
+std::vector<float> burstSamples(uint64_t seed, double seconds, uint32_t rate, double shiftSeconds) {
+    uint64_t state = (seed * UINT64_C(0x9E3779B97F4A7C15)) | 1ULL;
+    const auto next = [&state]() -> double {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return static_cast<double>(state >> 11) / static_cast<double>(1ULL << 53);
+    };
+    const double rateF = static_cast<double>(rate);
+    const size_t len = static_cast<size_t>(seconds * rateF);
+    std::vector<float> out(len, 0.0F);
+    constexpr double kTau = 6.28318530717958647692;
+    const size_t bursts = static_cast<size_t>(seconds * 6.0);
+    for (size_t b = 0; b < bursts; ++b) {
+        const double centre = 0.2 + next() * (seconds - 0.4) + shiftSeconds;
+        const double freq = 300.0 + next() * 2700.0;
+        const double width = 0.002 + next() * 0.003;
+        const double phase = next() * kTau;
+        const size_t from =
+            static_cast<size_t>(std::max(0.0, std::floor((centre - 5.0 * width) * rateF)));
+        const size_t to =
+            std::min(len, static_cast<size_t>(std::ceil((centre + 5.0 * width) * rateF)));
+        for (size_t i = from; i < to; ++i) {
+            const double t = static_cast<double>(i) / rateF - centre;
+            const double env = std::exp(-0.5 * (t / width) * (t / width));
+            out[i] += static_cast<float>(0.3 * env * std::sin(kTau * freq * t + phase));
+        }
+    }
+    return out;
+}
+
+bool writeMonoPcmWav(const QString &path, const std::vector<float> &samples,
+                     uint32_t sampleRate = 48000) {
+    const uint32_t dataBytes = static_cast<uint32_t>(samples.size() * sizeof(int16_t));
+    QByteArray wav;
+    wav.resize(44 + static_cast<qsizetype>(dataBytes));
+    uchar *p = reinterpret_cast<uchar *>(wav.data());
+    std::memcpy(p, "RIFF", 4);
+    qToLittleEndian<uint32_t>(36U + dataBytes, p + 4);
+    std::memcpy(p + 8, "WAVEfmt ", 8);
+    qToLittleEndian<uint32_t>(16U, p + 16);
+    qToLittleEndian<uint16_t>(1U, p + 20);
+    qToLittleEndian<uint16_t>(1U, p + 22);
+    qToLittleEndian<uint32_t>(sampleRate, p + 24);
+    qToLittleEndian<uint32_t>(sampleRate * 2U, p + 28);
+    qToLittleEndian<uint16_t>(2U, p + 32);
+    qToLittleEndian<uint16_t>(16U, p + 34);
+    std::memcpy(p + 36, "data", 4);
+    qToLittleEndian<uint32_t>(dataBytes, p + 40);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const double scaled = std::clamp(static_cast<double>(samples[i]), -1.0, 1.0) * 32767.0;
+        qToLittleEndian<int16_t>(static_cast<int16_t>(std::llround(scaled)),
+                                 p + 44 + static_cast<ptrdiff_t>(i * 2));
+    }
+    return writeFileBytes(path, wav);
+}
+
+QString formatAssTimestamp(int64_t ms) {
+    return QStringLiteral("%1:%2:%3.%4")
+        .arg(ms / 3600000)
+        .arg((ms / 60000) % 60, 2, 10, QChar('0'))
+        .arg((ms / 1000) % 60, 2, 10, QChar('0'))
+        .arg((ms % 1000) / 10, 2, 10, QChar('0'));
+}
+
+QString formatSrtTimestamp(int64_t ms) {
+    return QStringLiteral("%1:%2:%3,%4")
+        .arg(ms / 3600000, 2, 10, QChar('0'))
+        .arg((ms / 60000) % 60, 2, 10, QChar('0'))
+        .arg((ms / 1000) % 60, 2, 10, QChar('0'))
+        .arg(ms % 1000, 3, 10, QChar('0'));
+}
+
+struct CueSpec {
+    int64_t startMs;
+    int64_t endMs;
+    QString text;
+};
+
+QByteArray buildAsrJsonForCues(const std::vector<CueSpec> &cues) {
+    QStringList words;
+    QStringList speech;
+    for (const CueSpec &cue : cues) {
+        const int64_t onset = cue.startMs + 550;
+        speech << QStringLiteral("[%1, %2]").arg(onset).arg(onset + 1000);
+        const QStringList tokens = cue.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        for (int wi = 0; wi < tokens.size(); ++wi) {
+            const int64_t ws = onset + static_cast<int64_t>(wi) * 220;
+            words << QStringLiteral("[%1, %2, \"%3\", 0.95]").arg(ws).arg(ws + 190).arg(tokens[wi]);
+        }
+    }
+    return QStringLiteral("{\"words\": [%1], \"speech\": [%2]}")
+        .arg(words.join(QStringLiteral(", ")), speech.join(QStringLiteral(", ")))
+        .toUtf8();
+}
+
+QByteArray ebmlEl(const QByteArray &id, const QByteArray &data) {
+    QByteArray out = id;
+    const qsizetype len = data.size();
+    if (len < 0x7F) {
+        out.append(static_cast<char>(0x80 | len));
+    } else {
+        const uint16_t v = static_cast<uint16_t>(0x4000U | static_cast<uint16_t>(len));
+        out.append(static_cast<char>(v >> 8));
+        out.append(static_cast<char>(v & 0xFF));
+    }
+    out.append(data);
+    return out;
+}
+
+QByteArray u64Be(uint64_t value) {
+    QByteArray out(8, '\0');
+    qToBigEndian<uint64_t>(value, out.data());
+    return out;
+}
+
+QByteArray u32Be(uint32_t value) {
+    QByteArray out(4, '\0');
+    qToBigEndian<uint32_t>(value, out.data());
+    return out;
+}
+
+bool buildMinimalSrtMkv(const QString &path) {
+    const QByteArray ebml = ebmlEl(QByteArray::fromHex("1A45DFA3"), {});
+    const QByteArray info = ebmlEl(QByteArray::fromHex("1549A966"),
+                                   ebmlEl(QByteArray::fromHex("2AD7B1"), u32Be(1000000)));
+
+    QByteArray audioEntry;
+    audioEntry += ebmlEl(QByteArray::fromHex("D7"), QByteArray(1, '\x01'));
+    audioEntry += ebmlEl(QByteArray::fromHex("73C5"), u64Be(100));
+    audioEntry += ebmlEl(QByteArray::fromHex("83"), QByteArray(1, '\x02'));
+    audioEntry += ebmlEl(QByteArray::fromHex("86"), QByteArrayLiteral("A_FLAC"));
+    audioEntry += ebmlEl(QByteArray::fromHex("22B59C"), QByteArrayLiteral("eng"));
+    audioEntry += ebmlEl(QByteArray::fromHex("88"), QByteArray(1, '\x01'));
+
+    QByteArray subEntry;
+    subEntry += ebmlEl(QByteArray::fromHex("D7"), QByteArray(1, '\x02'));
+    subEntry += ebmlEl(QByteArray::fromHex("73C5"), u64Be(200));
+    subEntry += ebmlEl(QByteArray::fromHex("83"), QByteArray(1, '\x11'));
+    subEntry += ebmlEl(QByteArray::fromHex("86"), QByteArrayLiteral("S_TEXT/UTF8"));
+    subEntry += ebmlEl(QByteArray::fromHex("22B59C"), QByteArrayLiteral("eng"));
+    subEntry += ebmlEl(QByteArray::fromHex("88"), QByteArray(1, '\x01'));
+
+    const QByteArray tracksBody =
+        ebmlEl(QByteArray::fromHex("AE"), audioEntry) + ebmlEl(QByteArray::fromHex("AE"), subEntry);
+    const QByteArray tracks = ebmlEl(QByteArray::fromHex("1654AE6B"), tracksBody);
+
+    QByteArray blockBody = QByteArray::fromHex("82000000") + QByteArrayLiteral("Hello world");
+    const QByteArray groupBody = ebmlEl(QByteArray::fromHex("A1"), blockBody) +
+                                 ebmlEl(QByteArray::fromHex("9B"), u64Be(1000));
+    const QByteArray clusterBody = ebmlEl(QByteArray::fromHex("E7"), u64Be(1000)) +
+                                   ebmlEl(QByteArray::fromHex("A0"), groupBody);
+    const QByteArray cluster = ebmlEl(QByteArray::fromHex("1F43B675"), clusterBody);
+    const QByteArray seg = ebmlEl(QByteArray::fromHex("18538067"), info + tracks + cluster);
+    return writeFileBytes(path, ebml + seg);
 }
 
 } // namespace
@@ -174,7 +396,7 @@ private slots:
 
         // Header/out-of-range selectRow calls do not leave selection on a header; selectRow(-1)
         // clears selection cleanly.
-        TimingReportFilterModel *rows = bridge.rows();
+        ToolReportFilterModel *rows = bridge.rows();
         QVERIFY(rows != nullptr);
         QCOMPARE(bridge.selectedRow(), rows->firstSelectableRow());
         bridge.selectRow(0);
@@ -225,7 +447,7 @@ private slots:
         QCOMPARE(issuesSpy.count(), 1);
         QVERIFY(bridge.issuesOnly());
         QCOMPARE(bridge.selectedRow(), rows->firstSelectableRow());
-        QVERIFY(!rows->data(rows->index(bridge.selectedRow(), 0), TimingReportModel::IsHeaderRole)
+        QVERIFY(!rows->data(rows->index(bridge.selectedRow(), 0), ToolReportModel::IsHeaderRole)
                      .toBool());
         QCOMPARE(bridge.selectedDetail().value("trackId").toInt(), 2);
         QCOMPARE(bridge.selectedDetail().value("verdictKind").toString(), "shifted");
@@ -616,6 +838,667 @@ private slots:
         unblockFifo(fifoPath);
     }
 
+    void audioReportBridgeRunsFiltersExportsAndCancels() {
+        if (QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_FFMPEG").isEmpty()) {
+                QFAIL("ffmpeg not found, and SUBCHECK_NEED_FFMPEG is set");
+            }
+            QSKIP("ffmpeg is not on PATH");
+        }
+        if (QStandardPaths::findExecutable(QStringLiteral("mkvmerge")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_MKVMERGE").isEmpty()) {
+                QFAIL("mkvmerge not found, and SUBCHECK_NEED_MKVMERGE is set");
+            }
+            QSKIP("mkvmerge is not on PATH");
+        }
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        constexpr uint32_t kRate = 48000;
+        constexpr double kDurationSec = 1.5;
+        const std::vector<float> mainSig = burstSamples(1, kDurationSec, kRate, 0.0);
+        const std::vector<float> extraNoise = burstSamples(2, kDurationSec, kRate, 0.0);
+        const std::vector<float> shiftedSig = burstSamples(1, kDurationSec, kRate, 0.050);
+        std::vector<float> refSamples(mainSig.size());
+        std::vector<float> offSamples(shiftedSig.size());
+        const std::vector<float> silentSamples(mainSig.size(), 0.0F);
+        for (size_t i = 0; i < refSamples.size(); ++i) {
+            refSamples[i] = 0.65F * mainSig[i] + 0.65F * extraNoise[i];
+            offSamples[i] = 0.85F * shiftedSig[i];
+        }
+
+        const QString refWav = dir.filePath("ref.wav");
+        const QString offWav = dir.filePath("off.wav");
+        const QString silentWav = dir.filePath("silent.wav");
+        const QString refFlac = dir.filePath("ref.flac");
+        const QString offFlac = dir.filePath("off.flac");
+        const QString silentFlac = dir.filePath("silent.flac");
+        QVERIFY(writeMonoPcmWav(refWav, refSamples, kRate));
+        QVERIFY(writeMonoPcmWav(offWav, offSamples, kRate));
+        QVERIFY(writeMonoPcmWav(silentWav, silentSamples, kRate));
+        QVERIFY(runExternal("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-i", refWav, "-c:a",
+                                       "flac", refFlac}));
+        QVERIFY(runExternal("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-i", offWav, "-c:a",
+                                       "flac", offFlac}));
+        QVERIFY(runExternal("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-i", silentWav,
+                                       "-c:a", "flac", silentFlac}));
+
+        const QString multiMkv = dir.filePath("multi-audio.mkv");
+        QVERIFY(runExternal("mkvmerge", {"--quiet",        "--deterministic",
+                                         "2026",           "--timestamp-scale",
+                                         "1000000",        "-o",
+                                         multiMkv,         "--language",
+                                         "0:eng",          "--track-name",
+                                         "0:Main",         refFlac,
+                                         "--language",     "0:eng",
+                                         "--track-name",   "0:Delayed",
+                                         offFlac,          "--language",
+                                         "0:eng",          "--track-name",
+                                         "0:Delayed Copy", offFlac}));
+
+        const QString alignedMkv = dir.filePath("aligned-audio.mkv");
+        QVERIFY(runExternal("mkvmerge", {"--quiet", "--deterministic", "2026", "--timestamp-scale",
+                                         "1000000", "-o", alignedMkv, "--language", "0:eng",
+                                         "--track-name", "0:Main", refFlac, "--language", "0:eng",
+                                         "--track-name", "0:Aligned Copy", refFlac}));
+
+        const QString quietMkv = dir.filePath("quiet-audio.mkv");
+        QVERIFY(runExternal("mkvmerge", {"--quiet", "--deterministic", "2026", "--timestamp-scale",
+                                         "1000000", "-o", quietMkv, "--language", "0:eng",
+                                         "--track-name", "0:Main", refFlac, "--language", "0:eng",
+                                         "--track-name", "0:Silence", silentFlac}));
+
+        const QString singleMkv = dir.filePath("single-audio.mkv");
+        QVERIFY(runExternal("mkvmerge", {"--quiet", "--deterministic", "2026", "--timestamp-scale",
+                                         "1000000", "-o", singleMkv, "--language", "0:eng",
+                                         "--track-name", "0:Solo", refFlac}));
+
+        const QString corruptMkv = dir.filePath("corrupt-audio.mkv");
+        QVERIFY(writeFileBytes(corruptMkv, "not a Matroska file"));
+
+        const QString emptyMkv = fixturePath("empty.mkv");
+        const QString audioFixture = fixturePath("audio.mkv");
+        const QString missingMkv = dir.filePath("missing-audio.mkv");
+
+        AudioReportBridge bridge;
+        QSignalSpy runningSpy(&bridge, &AudioReportBridge::runningChanged);
+        bridge.setTargets({multiMkv, alignedMkv, quietMkv, singleMkv, emptyMkv, audioFixture,
+                           corruptMkv, missingMkv});
+        bridge.start();
+        QVERIFY(bridge.running());
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running(); }, 15000));
+        QCOMPARE(runningSpy.count(), 2);
+
+        QCOMPARE(bridge.fileCount(), 7);
+        QCOMPARE(bridge.doneCount(), 7);
+        QCOMPARE(bridge.totalCount(), 7);
+        QCOMPARE(bridge.errorCount(), 2);
+        QCOMPARE(bridge.referenceCount(), 3);
+        QCOMPARE(bridge.inSyncCount(), 1);
+        QCOMPARE(bridge.offCount(), 2);
+        QCOMPARE(bridge.followsOffCount(), 1);
+        QCOMPARE(bridge.driftsCount(), 1);
+        QCOMPARE(bridge.aloneCount(), 1);
+        QCOMPARE(bridge.tooQuietCount(), 2);
+        QCOMPARE(bridge.syncCommandCount(), 3);
+        QVERIFY(bridge.summaryText().contains("7 files"));
+        QVERIFY(bridge.summaryText().contains("2 off"));
+        QVERIFY(bridge.summaryText().contains("1 follows"));
+        QVERIFY(bridge.summaryText().contains("1 drifts"));
+        QVERIFY(bridge.summaryText().contains("2 too quiet"));
+        QVERIFY(bridge.summaryText().contains("1 in sync"));
+        QVERIFY(bridge.summaryText().contains("2 errors"));
+
+        ToolReportFilterModel *rows = bridge.rows();
+        QVERIFY(rows != nullptr);
+
+        const auto findRowByLabelAndTrack = [&](const QString &label, int trackId,
+                                                bool emptyRow = false) -> int {
+            for (int r = 0; r < rows->rowCount(); ++r) {
+                const QModelIndex idx = rows->index(r, 0);
+                if (idx.data(ToolReportModel::IsHeaderRole).toBool()) {
+                    continue;
+                }
+                if (idx.data(ToolReportModel::LabelRole).toString() != label) {
+                    continue;
+                }
+                if (emptyRow && idx.data(ToolReportModel::IsEmptyFileRole).toBool()) {
+                    return r;
+                }
+                if (!emptyRow && idx.data(ToolReportModel::TrackIdRole).toInt() == trackId) {
+                    return r;
+                }
+            }
+            return -1;
+        };
+
+        // Check 1-track and 0-track empty badges/details.
+        const int singleRow = findRowByLabelAndTrack("single-audio.mkv", -1, true);
+        QVERIFY(singleRow >= 0);
+        const QModelIndex singleIdx = rows->index(singleRow, 0);
+        QCOMPARE(singleIdx.data(ToolReportModel::EmptyBadgeRole).toString(),
+                 QStringLiteral("1 track"));
+        QCOMPARE(singleIdx.data(ToolReportModel::EmptyLabelRole).toString(),
+                 QStringLiteral("1 audio track"));
+        QCOMPARE(singleIdx.data(ToolReportModel::DetailRole).toString(),
+                 QStringLiteral("one audio track, nothing to compare"));
+
+        const int emptyRow = findRowByLabelAndTrack("empty.mkv", -1, true);
+        QVERIFY(emptyRow >= 0);
+        const QModelIndex emptyIdx = rows->index(emptyRow, 0);
+        QCOMPARE(emptyIdx.data(ToolReportModel::EmptyBadgeRole).toString(),
+                 QStringLiteral("0 tracks"));
+        QCOMPARE(emptyIdx.data(ToolReportModel::EmptyLabelRole).toString(),
+                 QStringLiteral("no audio tracks"));
+
+        // Opposite pairWindows headings for Track 0 (Ref) vs Track 1 (Off) keep the same raw
+        // lagMs, alongside Track 2 FollowsOff + Advice::With.
+        const int refRow = findRowByLabelAndTrack("multi-audio.mkv", 0);
+        QVERIFY(refRow >= 0);
+        bridge.selectRow(refRow);
+        const QVariantMap refDetail = bridge.selectedDetail();
+        QCOMPARE(refDetail.value("verdictKind").toString(), QStringLiteral("reference"));
+        QCOMPARE(refDetail.value("referenceTrackId").toInt(), -1);
+        const QVariantList refPairs = refDetail.value("pairWindows").toList();
+        QCOMPARE(refPairs.size(), 2);
+        const QVariantMap refPair0 = refPairs[0].toMap();
+        QCOMPARE(refPair0.value("trackA").toInt(), 0);
+        QCOMPARE(refPair0.value("trackB").toInt(), 1);
+        QCOMPARE(refPair0.value("heading").toString(),
+                 QStringLiteral("Track 1 (Delayed) against this track"));
+        const QString refLag =
+            refPair0.value("windows").toList()[0].toMap().value("lagMs").toString();
+        QCOMPARE(refLag, QStringLiteral("+50.00 ms"));
+
+        const int offRow = findRowByLabelAndTrack("multi-audio.mkv", 1);
+        QVERIFY(offRow >= 0);
+        bridge.selectRow(offRow);
+        const QVariantMap offDetail = bridge.selectedDetail();
+        QCOMPARE(offDetail.value("verdictKind").toString(), QStringLiteral("off"));
+        QCOMPARE(offDetail.value("referenceTrackId").toInt(), 0);
+        QCOMPARE(offDetail.value("syncCommand").toString(),
+                 QStringLiteral("mkvmerge --sync 1:-50"));
+        const QVariantList offPairs = offDetail.value("pairWindows").toList();
+        QCOMPARE(offPairs.size(), 2);
+        const QVariantMap offPair0 = offPairs[0].toMap();
+        QCOMPARE(offPair0.value("trackA").toInt(), 0);
+        QCOMPARE(offPair0.value("trackB").toInt(), 1);
+        QCOMPARE(offPair0.value("heading").toString(), QStringLiteral("Against Track 0 (Main)"));
+        QCOMPARE(offPair0.value("windows").toList()[0].toMap().value("lagMs").toString(), refLag);
+
+        const int followsRow = findRowByLabelAndTrack("multi-audio.mkv", 2);
+        QVERIFY(followsRow >= 0);
+        bridge.selectRow(followsRow);
+        const QVariantMap followsDetail = bridge.selectedDetail();
+        QCOMPARE(followsDetail.value("verdictKind").toString(), QStringLiteral("followsOff"));
+        QCOMPARE(followsDetail.value("isIssue").toBool(), true);
+        QCOMPARE(followsDetail.value("referenceTrackId").toInt(), 1);
+        QCOMPARE(followsDetail.value("syncCommand").toString(),
+                 QStringLiteral("mkvmerge --sync 2:-50"));
+        QCOMPARE(followsDetail.value("adviceNote").toString(),
+                 QStringLiteral("the same move as track 1's"));
+
+        const int quietRow = findRowByLabelAndTrack("quiet-audio.mkv", 0);
+        QVERIFY(quietRow >= 0);
+        bridge.selectRow(quietRow);
+        const QVariantMap quietDetail = bridge.selectedDetail();
+        QCOMPARE(quietDetail.value("verdictKind").toString(), QStringLiteral("tooQuiet"));
+        const QVariantMap quietWin0 = quietDetail.value("pairWindows")
+                                          .toList()[0]
+                                          .toMap()
+                                          .value("windows")
+                                          .toList()[0]
+                                          .toMap();
+        QCOMPARE(quietWin0.value("status").toString(), QStringLiteral("quiet"));
+        QCOMPARE(quietWin0.value("lagMs").toString(), QString());
+        QCOMPARE(quietWin0.value("score").toString(), QString());
+
+        // issuesOnly hides 1-track, 0-track, InSync, Reference, and Alone while keeping FollowsOff,
+        // TooQuiet, and file errors.
+        bridge.setIssuesOnly(true);
+        QVERIFY(findRowByLabelAndTrack("single-audio.mkv", -1, true) < 0);
+        QVERIFY(findRowByLabelAndTrack("empty.mkv", -1, true) < 0);
+        QVERIFY(findRowByLabelAndTrack("aligned-audio.mkv", 1) < 0);
+        QVERIFY(findRowByLabelAndTrack("multi-audio.mkv", 0) < 0);
+        QVERIFY(findRowByLabelAndTrack("audio.mkv", 3) < 0);
+        QVERIFY(findRowByLabelAndTrack("multi-audio.mkv", 1) >= 0);
+        QVERIFY(findRowByLabelAndTrack("multi-audio.mkv", 2) >= 0);
+        QVERIFY(findRowByLabelAndTrack("audio.mkv", 2) >= 0);
+        QVERIFY(findRowByLabelAndTrack("quiet-audio.mkv", 0) >= 0);
+        QVERIFY(findRowByLabelAndTrack("corrupt-audio.mkv", -1) >= 0);
+
+        // copyAllSyncCommands includes both Track 1 and Track 2 from multi-audio.mkv.
+        bridge.copyAllSyncCommands();
+        const QString allSync = QGuiApplication::clipboard()->text();
+        QVERIFY2(
+            allSync.contains("# multi-audio.mkv\nmkvmerge --sync 1:-50\nmkvmerge --sync 2:-50"),
+            qPrintable(allSync));
+        QVERIFY2(allSync.contains("# audio.mkv\nmkvmerge --sync 1:-27"), qPrintable(allSync));
+
+        // Compare copyFullReport() and saveReport() byte-for-byte against ToolRun's
+        // rendered_text / rendered_verbose_text on the fast temp MKVs.
+        AudioReportBridge exportBridge;
+        exportBridge.setTargets({multiMkv, alignedMkv, quietMkv, singleMkv, emptyMkv});
+        exportBridge.start();
+        QVERIFY(QTest::qWaitFor([&] { return !exportBridge.running(); }, 15000));
+
+        QString expectedText;
+        QString expectedVerbose;
+        {
+            std::shared_ptr<subcheck_ffi::ToolRun> refRun = subcheck_ffi::ToolRun::start(
+                subcheck_ffi::ToolRequest(subcheck_ffi::ToolRequest::kAudio{
+                    {multiMkv.toStdString(), alignedMkv.toStdString(), quietMkv.toStdString(),
+                     singleMkv.toStdString(), emptyMkv.toStdString()}}));
+            while (std::optional<subcheck_ffi::ToolEvent> ev = refRun->next_event()) {
+                if (const auto *fileEv =
+                        std::get_if<subcheck_ffi::ToolEvent::kAudioFile>(&ev->get_variant())) {
+                    expectedText += QString::fromStdString(fileEv->report.rendered_text);
+                    expectedVerbose += QString::fromStdString(fileEv->report.rendered_verbose_text);
+                }
+            }
+        }
+        exportBridge.copyFullReport();
+        QCOMPARE(QGuiApplication::clipboard()->text(), expectedText);
+
+        const QString savedPath = dir.filePath("audio-report.txt");
+        QVERIFY(exportBridge.saveReport(QUrl::fromLocalFile(savedPath)));
+        QCOMPARE(QString::fromUtf8(readAllBytes(savedPath)), expectedVerbose);
+
+        // Mid-run closeRun() cleanly cancels without waiting for remaining files.
+        QStringList manyAudio;
+        for (int i = 0; i < 40; ++i) {
+            const QString link =
+                dir.filePath(QStringLiteral("aud_%1.mkv").arg(i, 2, 10, QChar('0')));
+            QVERIFY(QFile::link(multiMkv, link));
+            manyAudio << link;
+        }
+        auto cancelBridge = std::make_unique<AudioReportBridge>();
+        cancelBridge->setTargets(manyAudio);
+        cancelBridge->start();
+        QVERIFY(QTest::qWaitFor([&] { return cancelBridge->doneCount() >= 1; }, 10000));
+        QVERIFY(cancelBridge->running());
+        QElapsedTimer closeTimer;
+        closeTimer.start();
+        cancelBridge->closeRun();
+        QVERIFY(!cancelBridge->running());
+        QVERIFY(!cancelBridge->cancelling());
+        cancelBridge.reset();
+        QVERIFY2(closeTimer.elapsed() < 500,
+                 qPrintable(QStringLiteral("Audio closeRun took %1 ms").arg(closeTimer.elapsed())));
+    }
+
+    void retimeReportBridgePreflightRunsFiltersExportsAndCancels() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        const QString cfgPath = dir.filePath("config.toml");
+        QVERIFY(writeFileBytes(cfgPath, "[llm.local]\ncommand = \"true\"\n"));
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        // 1. Unconfigured [asr] blocks start() and exposes config.toml + [asr] in blockedReason.
+        RetimeReportBridge bridge;
+        QVERIFY(!bridge.preflightReady());
+        QVERIFY2(bridge.blockedReason().contains("config.toml"),
+                 qPrintable(bridge.blockedReason()));
+        QVERIFY2(bridge.blockedReason().contains("[asr]"), qPrintable(bridge.blockedReason()));
+        QVERIFY(bridge.backendLabel().isEmpty());
+
+        bridge.setTargets({fixturePath("srt.mkv")});
+        bridge.start();
+        QVERIFY(!bridge.running());
+        QCOMPARE(bridge.fileCount(), 0);
+
+        // 2. Slow stub command cancel and /tmp/subcheck-asr-* temp directory cleanup.
+        const QString fakeFfmpeg = dir.filePath("fake-ffmpeg.sh");
+        QVERIFY(writeExecutableScript(fakeFfmpeg, "#!/bin/sh\n"
+                                                  "if [ \"$1\" = -version ]; then exit 0; fi\n"
+                                                  "printf '\\000\\000\\000\\000'\n"));
+        const QString markerPath = dir.filePath("tempwav.dir");
+        const QString tmpMarkerPath = dir.filePath("tempwav.dir.tmp");
+        const QString slowAsr = dir.filePath("slow-asr.sh");
+        QVERIFY(writeExecutableScript(
+            slowAsr, QStringLiteral("#!/bin/sh\n"
+                                    "dirname \"$SUBCHECK_ASR_AUDIO\" > '%1' && mv '%1' '%2'\n"
+                                    "sleep 30\n")
+                         .arg(tmpMarkerPath, markerPath)
+                         .toUtf8()));
+
+        QVERIFY(writeFileBytes(
+            cfgPath, QStringLiteral("[asr]\ncommand = \"'%1' \\\"$@\\\"\"\nffmpeg = \"%2\"\n")
+                         .arg(slowAsr, fakeFfmpeg)
+                         .toUtf8()));
+
+        QSignalSpy preflightSpy(&bridge, &RetimeReportBridge::preflightChanged);
+        bridge.refreshPreflight();
+        QCOMPARE(preflightSpy.count(), 1);
+        QVERIFY(bridge.preflightReady());
+        QCOMPARE(bridge.blockedReason(), QString());
+        QVERIFY(!bridge.backendLabel().isEmpty());
+        bridge.refreshPreflight();
+        QCOMPARE(preflightSpy.count(), 1);
+
+        const QString minimalSrtMkv = dir.filePath("minimal-srt.mkv");
+        QVERIFY(buildMinimalSrtMkv(minimalSrtMkv));
+
+        bridge.setTargets({minimalSrtMkv});
+        bridge.start();
+        QVERIFY(bridge.running());
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running() || QFileInfo::exists(markerPath); },
+                                5000));
+        QVERIFY2(QFileInfo::exists(markerPath), qPrintable(bridge.statusText()));
+        const QString tempWavDir = QString::fromUtf8(readAllBytes(markerPath)).trimmed();
+        QVERIFY2(QFileInfo(tempWavDir).fileName().startsWith("subcheck-asr-"),
+                 qPrintable(tempWavDir));
+        QVERIFY(QDir(tempWavDir).exists());
+
+        QElapsedTimer cancelTimer;
+        cancelTimer.start();
+        bridge.cancel();
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running(); }, 5000));
+        QVERIFY2(cancelTimer.elapsed() < 1000,
+                 qPrintable(QStringLiteral("Retime cancel took %1 ms").arg(cancelTimer.elapsed())));
+        QVERIFY(!bridge.cancelling());
+        QVERIFY(bridge.statusText().startsWith("Cancelled"));
+        QVERIFY2(!QDir(tempWavDir).exists(),
+                 qPrintable(QStringLiteral("temp WAV dir left behind: %1").arg(tempWavDir)));
+
+        // 3. Full RetimeReportBridge run with real ffmpeg + mkvmerge fixtures.
+        if (QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_FFMPEG").isEmpty()) {
+                QFAIL("ffmpeg not found, and SUBCHECK_NEED_FFMPEG is set");
+            }
+            QSKIP("ffmpeg is not on PATH");
+        }
+        if (QStandardPaths::findExecutable(QStringLiteral("mkvmerge")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_MKVMERGE").isEmpty()) {
+                QFAIL("mkvmerge not found, and SUBCHECK_NEED_MKVMERGE is set");
+            }
+            QSKIP("mkvmerge is not on PATH");
+        }
+
+        const std::vector<CueSpec> matchedCues = {
+            {1000, 2500, QStringLiteral("alpha bravo charlie delta")},
+            {4000, 5500, QStringLiteral("echo foxtrot golf hotel")},
+            {7000, 8500, QStringLiteral("india juliet kilo lima")},
+            {10000, 11500, QStringLiteral("mike november oscar papa")},
+            {13000, 14500, QStringLiteral("quebec romeo sierra tango")},
+            {16000, 17500, QStringLiteral("uniform victor whiskey xray")},
+        };
+        const QByteArray asrJson = buildAsrJsonForCues(matchedCues);
+
+        const auto assDocument = [](const QString &events) -> QByteArray {
+            return QStringLiteral(
+                       "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n"
+                       "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                       "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+                       "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+                       "MarginL, MarginR, MarginV, Encoding\n"
+                       "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+                       "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\n"
+                       "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+                       "Effect, Text\n%1")
+                .arg(events)
+                .toUtf8();
+        };
+
+        QString matchedEvents;
+        for (const CueSpec &cue : matchedCues) {
+            matchedEvents +=
+                QStringLiteral("Dialogue: 0,%1,%2,Default,,0,0,0,,%3\n")
+                    .arg(formatAssTimestamp(cue.startMs), formatAssTimestamp(cue.endMs), cue.text);
+        }
+        QString assEvents = QStringLiteral(
+            "Dialogue: 0,0:00:00.50,0:00:00.90,Default,,0,0,0,,{\\an8\\i1}Hold on!\n");
+        assEvents += matchedEvents;
+        assEvents += QStringLiteral(
+            "Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,{\\pos(320,240)}Store Sign\n");
+        assEvents += QStringLiteral(
+            "Dialogue: 0,0:00:18.00,0:00:19.50,Default,,0,0,0,,{\\k50}La {\\k50}la\n");
+
+        const QString assPath = dir.filePath("subs.ass");
+        const QString subsetAssPath = dir.filePath("subs-subset.ass");
+        QVERIFY(writeFileBytes(assPath, assDocument(assEvents)));
+        QVERIFY(writeFileBytes(subsetAssPath, assDocument(matchedEvents)));
+
+        QString alignedSrt;
+        for (size_t i = 0; i < matchedCues.size(); ++i) {
+            const CueSpec &cue = matchedCues[i];
+            alignedSrt += QStringLiteral("%1\n%2 --> %3\n%4\n\n")
+                              .arg(i + 1)
+                              .arg(formatSrtTimestamp(cue.startMs + 400),
+                                   formatSrtTimestamp(cue.endMs + 400), cue.text);
+        }
+        const QString alignedSrtPath = dir.filePath("aligned.srt");
+        QVERIFY(writeFileBytes(alignedSrtPath, alignedSrt.toUtf8()));
+
+        const QString silentFlac = dir.filePath("silent.flac");
+        QVERIFY(runExternal("ffmpeg",
+                            {"-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                             "anullsrc=r=16000:cl=mono", "-t", "20", "-c:a", "flac", silentFlac}));
+
+        const QString retimeAssMkv = dir.filePath("retime-ass.mkv");
+        QVERIFY(runExternal("mkvmerge", {"--quiet",
+                                         "--deterministic",
+                                         "2026",
+                                         "--timestamp-scale",
+                                         "1000000",
+                                         "-o",
+                                         retimeAssMkv,
+                                         "--language",
+                                         "0:eng",
+                                         "--track-name",
+                                         "0:English",
+                                         silentFlac,
+                                         "--language",
+                                         "0:eng",
+                                         "--track-name",
+                                         "0:English ASS",
+                                         assPath,
+                                         "--language",
+                                         "0:eng",
+                                         "--track-name",
+                                         "0:English Subset",
+                                         subsetAssPath}));
+
+        const QString retimeAlignedMkv = dir.filePath("retime-aligned.mkv");
+        QVERIFY(
+            runExternal("mkvmerge", {"--quiet", "--deterministic", "2026", "--timestamp-scale",
+                                     "1000000", "-o", retimeAlignedMkv, "--language", "0:eng",
+                                     "--track-name", "0:English", silentFlac, "--language", "0:eng",
+                                     "--track-name", "0:Aligned SRT", alignedSrtPath}));
+
+        const QString skippedSrtPath = dir.filePath("skipped.srt");
+        QVERIFY(writeFileBytes(skippedSrtPath,
+                               "1\n00:00:01,000 --> 00:00:02,000\nCompletely unrelated line\n\n"));
+        const QString skippedMkv = dir.filePath("skipped.mkv");
+        QVERIFY(runExternal(
+            "mkvmerge", {"--quiet", "--deterministic", "2026", "--timestamp-scale", "1000000", "-o",
+                         skippedMkv, "--language", "0:eng", "--track-name", "0:English", silentFlac,
+                         "--language", "0:eng", "--track-name", "0:Skipped SRT", skippedSrtPath}));
+
+        const QString corruptMkv = dir.filePath("corrupt-retime.mkv");
+        QVERIFY(writeFileBytes(corruptMkv, "not a valid Matroska file"));
+
+        const QString badTrackMkv = dir.filePath("badtrack-retime.mkv");
+        {
+            QByteArray bytes = readAllBytes(fixturePath("timing.mkv"));
+            const QByteArray header = QByteArray::fromHex("A0B0A1AA82");
+            const qsizetype idx = bytes.indexOf(header);
+            QVERIFY(idx >= 0);
+            bytes[idx + 4] = '\0';
+            QVERIFY(writeFileBytes(badTrackMkv, bytes));
+        }
+
+        const QString realAsr = dir.filePath("real-asr.sh");
+        QVERIFY(writeExecutableScript(realAsr, QStringLiteral("#!/bin/sh\nprintf '%s\\n' '%1'\n")
+                                                   .arg(QString::fromUtf8(asrJson))
+                                                   .toUtf8()));
+        QVERIFY(writeFileBytes(
+            cfgPath,
+            QStringLiteral("[asr]\ncommand = \"'%1' \\\"$@\\\"\"\n").arg(realAsr).toUtf8()));
+        bridge.refreshPreflight();
+        QVERIFY(bridge.preflightReady());
+
+        const QString srtMkv = fixturePath("srt.mkv");
+        const QString emptyMkv = fixturePath("empty.mkv");
+        const QString pgsMkv = fixturePath("apply-lavf-pgs-dts.mkv");
+        const QString audioMkv = fixturePath("audio.mkv");
+
+        QSignalSpy langsSpy(&bridge, &RetimeReportBridge::langsTextChanged);
+        bridge.setLangsText("eng");
+        QCOMPARE(langsSpy.count(), 1);
+        bridge.setLangsText("eng");
+        QCOMPARE(langsSpy.count(), 1);
+        QCOMPARE(bridge.langsText(), QStringLiteral("eng"));
+        bridge.setLangsText("");
+        QCOMPARE(langsSpy.count(), 2);
+
+        bridge.setTargets({retimeAssMkv, retimeAlignedMkv, skippedMkv, srtMkv, emptyMkv, pgsMkv,
+                           audioMkv, badTrackMkv, corruptMkv});
+        bridge.start();
+        QVERIFY(bridge.running());
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running(); }, 15000));
+
+        QCOMPARE(bridge.fileCount(), 9);
+        QCOMPARE(bridge.errorCount(), 2);
+        QCOMPARE(bridge.retimedCount(), 1);
+        QCOMPARE(bridge.alignedCount(), 1);
+        QCOMPARE(bridge.skippedCount(), 1);
+        QVERIFY(bridge.flaggedCueCount() >= 1);
+        QCOMPARE(bridge.syncCommandCount(), 0);
+        QVERIFY(bridge.summaryText().contains("9 files"));
+        QVERIFY(bridge.summaryText().contains("1 retimed"));
+        QVERIFY(bridge.summaryText().contains("1 aligned"));
+        QVERIFY(bridge.summaryText().contains("1 skipped"));
+        QVERIFY(bridge.summaryText().contains("2 errors"));
+
+        ToolReportFilterModel *rows = bridge.rows();
+        const auto findRetimeRow = [&](const QString &label, int trackId,
+                                       bool emptyRow = false) -> int {
+            for (int r = 0; r < rows->rowCount(); ++r) {
+                const QModelIndex idx = rows->index(r, 0);
+                if (idx.data(ToolReportModel::IsHeaderRole).toBool()) {
+                    continue;
+                }
+                if (idx.data(ToolReportModel::LabelRole).toString() != label) {
+                    continue;
+                }
+                if (emptyRow && idx.data(ToolReportModel::IsEmptyFileRole).toBool()) {
+                    return r;
+                }
+                if (!emptyRow && idx.data(ToolReportModel::TrackIdRole).toInt() == trackId) {
+                    return r;
+                }
+            }
+            return -1;
+        };
+
+        const int retimedRow = findRetimeRow("retime-ass.mkv", 1);
+        QVERIFY(retimedRow >= 0);
+        bridge.selectRow(retimedRow);
+        const QVariantMap retimed = bridge.selectedDetail();
+        QCOMPARE(retimed.value("verdictKind").toString(), QStringLiteral("retimed"));
+        QCOMPARE(retimed.value("isIssue").toBool(), true);
+        QCOMPARE(retimed.value("audioTrackId").toInt(), 0);
+        QCOMPARE(retimed.value("audioName").toString(), QStringLiteral("English"));
+        QCOMPARE(retimed.value("wordMatchPct").toInt(), 92);
+        QCOMPARE(retimed.value("matchedWords").toLongLong(), 24);
+        QCOMPARE(retimed.value("totalWords").toLongLong(), 26);
+        QCOMPARE(retimed.value("hasVad").toBool(), true);
+        QCOMPARE(retimed.value("totalCues").toLongLong(), 7);
+        QCOMPARE(retimed.value("untouchedBlocks").toLongLong(), 2);
+        QCOMPARE(retimed.value("medianMoveMs").toLongLong(), 400);
+        QVERIFY(retimed.value("p90MoveMs").isValid());
+        QVERIFY(retimed.value("maxMoveMs").isValid());
+        QVERIFY(retimed.value("vadConfirmed").toLongLong() >= 0);
+        QVERIFY(retimed.value("wordOnly").toLongLong() >= 0);
+        QVERIFY(retimed.value("gapFilled").toLongLong() >= 0);
+        QVERIFY(retimed.value("shifted").toLongLong() >= 0);
+        QVERIFY(retimed.value("sound").toLongLong() >= 0);
+        const QVariantList paired = retimed.value("pairedTracks").toList();
+        QCOMPARE(paired.size(), 1);
+        QCOMPARE(paired[0].toMap().value("trackId").toInt(), 2);
+        QCOMPARE(paired[0].toMap().value("trackName").toString(), QStringLiteral("English Subset"));
+        const QVariantList flagged = retimed.value("flaggedCues").toList();
+        QVERIFY(!flagged.isEmpty());
+        QCOMPARE(retimed.value("flaggedCount").toLongLong(), flagged.size());
+        const QVariantMap cue0 = flagged[0].toMap();
+        QCOMPARE(cue0.value("cueNumber").toInt(), 1);
+        QVERIFY(!cue0.value("oldRange").toString().isEmpty());
+        QVERIFY(!cue0.value("newRange").toString().isEmpty());
+        QVERIFY(!cue0.value("reason").toString().isEmpty());
+        QCOMPARE(cue0.value("textPreview").toString(), QStringLiteral("Hold on!"));
+
+        // Check empty, alreadyAligned, unsupportedFormat, noDialogue, noMatchingAudio, skipped.
+        const int emptyAudioRow = findRetimeRow("audio.mkv", -1, true);
+        QVERIFY(emptyAudioRow >= 0);
+        QCOMPARE(rows->index(emptyAudioRow, 0).data(ToolReportModel::EmptyBadgeRole).toString(),
+                 QStringLiteral("0 tracks"));
+        QCOMPARE(rows->index(emptyAudioRow, 0).data(ToolReportModel::EmptyLabelRole).toString(),
+                 QStringLiteral("no subtitle tracks"));
+        QCOMPARE(rows->index(emptyAudioRow, 0).data(ToolReportModel::DetailRole).toString(),
+                 QStringLiteral("no subtitle tracks to check"));
+
+        const int alignedRow = findRetimeRow("retime-aligned.mkv", 1);
+        QVERIFY(alignedRow >= 0);
+        QCOMPARE(rows->index(alignedRow, 0).data(ToolReportModel::VerdictKindRole).toString(),
+                 QStringLiteral("alreadyAligned"));
+
+        const int noMatchRow = findRetimeRow("srt.mkv", 0);
+        QVERIFY(noMatchRow >= 0);
+        QCOMPARE(rows->index(noMatchRow, 0).data(ToolReportModel::VerdictKindRole).toString(),
+                 QStringLiteral("noMatchingAudio"));
+
+        const int noDialogueRow = findRetimeRow("empty.mkv", 1);
+        QVERIFY(noDialogueRow >= 0);
+        QCOMPARE(rows->index(noDialogueRow, 0).data(ToolReportModel::VerdictKindRole).toString(),
+                 QStringLiteral("noDialogue"));
+
+        const int pgsRow = findRetimeRow("apply-lavf-pgs-dts.mkv", 1);
+        QVERIFY(pgsRow >= 0);
+        QCOMPARE(rows->index(pgsRow, 0).data(ToolReportModel::VerdictKindRole).toString(),
+                 QStringLiteral("unsupportedFormat"));
+
+        const int skippedRow = findRetimeRow("skipped.mkv", 1);
+        QVERIFY(skippedRow >= 0);
+        bridge.selectRow(skippedRow);
+        QCOMPARE(bridge.selectedDetail().value("verdictKind").toString(),
+                 QStringLiteral("skipped"));
+        QVERIFY(!bridge.selectedDetail().value("skipReason").toString().isEmpty());
+
+        const int readErrRow = findRetimeRow("badtrack-retime.mkv", 1);
+        QVERIFY(readErrRow >= 0);
+        QCOMPARE(rows->index(readErrRow, 0).data(ToolReportModel::VerdictKindRole).toString(),
+                 QStringLiteral("readError"));
+
+        bridge.setIssuesOnly(true);
+        QVERIFY(findRetimeRow("retime-ass.mkv", 1) >= 0);
+        QVERIFY(findRetimeRow("skipped.mkv", 1) >= 0);
+        QVERIFY(findRetimeRow("badtrack-retime.mkv", 1) >= 0);
+        QVERIFY(findRetimeRow("corrupt-retime.mkv", -1) >= 0);
+        QVERIFY(findRetimeRow("retime-aligned.mkv", 1) < 0);
+        QVERIFY(findRetimeRow("srt.mkv", 0) < 0);
+        QVERIFY(findRetimeRow("empty.mkv", 1) < 0);
+        QVERIFY(findRetimeRow("apply-lavf-pgs-dts.mkv", 1) < 0);
+        QVERIFY(findRetimeRow("apply-lavf-pgs-dts.mkv", 2) < 0);
+        QVERIFY(findRetimeRow("audio.mkv", -1, true) < 0);
+
+        bridge.copyFullReport();
+        const QString copiedReport = QGuiApplication::clipboard()->text();
+        QVERIFY(copiedReport.contains("retime-ass.mkv"));
+        QVERIFY(copiedReport.contains("no subtitle tracks to check"));
+        QVERIFY(!copiedReport.contains("cue #1"));
+
+        const QString savedPath = dir.filePath("retime-report.txt");
+        QVERIFY(bridge.saveReport(QUrl::fromLocalFile(savedPath)));
+        const QString savedReport = QString::fromUtf8(readAllBytes(savedPath));
+        QVERIFY(savedReport.contains("retime-ass.mkv"));
+        QVERIFY(savedReport.contains("moves: median 400 ms"));
+        QVERIFY(savedReport.contains("cue #1"));
+        QVERIFY(savedReport.contains("Hold on!"));
+    }
+
     void qmlTypesAreRegisteredInSubcheckModule() {
         QQmlEngine engine;
         QQmlComponent component(&engine);
@@ -625,11 +1508,15 @@ private slots:
                 import Subcheck
 
                 Item {
-                    property TimingReportFilterModel filterModel: timingBridge.rows
+                    property ToolReportFilterModel filterModel: timingBridge.rows
                     property TimingReportBridge timing: timingBridge
+                    property AudioReportBridge audio: audioBridge
+                    property RetimeReportBridge retime: retimeBridge
                     property ExtractBridge extractor: extractBridge
 
                     TimingReportBridge { id: timingBridge }
+                    AudioReportBridge { id: audioBridge }
+                    RetimeReportBridge { id: retimeBridge }
                     ExtractBridge { id: extractBridge }
                 }
             )qml",
@@ -637,8 +1524,10 @@ private slots:
         QVERIFY2(component.isReady(), qPrintable(component.errorString()));
         std::unique_ptr<QObject> obj(component.create());
         QVERIFY(obj != nullptr);
-        QVERIFY(obj->property("filterModel").value<TimingReportFilterModel *>() != nullptr);
+        QVERIFY(obj->property("filterModel").value<ToolReportFilterModel *>() != nullptr);
         QVERIFY(obj->property("timing").value<TimingReportBridge *>() != nullptr);
+        QVERIFY(obj->property("audio").value<AudioReportBridge *>() != nullptr);
+        QVERIFY(obj->property("retime").value<RetimeReportBridge *>() != nullptr);
         QVERIFY(obj->property("extractor").value<ExtractBridge *>() != nullptr);
     }
 };

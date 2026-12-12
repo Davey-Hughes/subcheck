@@ -142,6 +142,13 @@ pub enum ToolRequest {
         paths: Vec<String>,
         langs: Vec<String>,
     },
+    Audio {
+        paths: Vec<String>,
+    },
+    Retime {
+        paths: Vec<String>,
+        langs: Vec<String>,
+    },
 }
 
 /// Events emitted in order by [`ToolRun::next_event`] ([`tools::ToolEvent`]).
@@ -157,6 +164,16 @@ pub enum ToolEvent {
         done: u64,
         total: u64,
         report: TimingFileReport,
+    },
+    AudioFile {
+        done: u64,
+        total: u64,
+        report: AudioFileReport,
+    },
+    RetimeFile {
+        done: u64,
+        total: u64,
+        report: RetimeFileReport,
     },
     Finished {
         cancelled: bool,
@@ -223,6 +240,153 @@ pub struct TimingFileReport {
     pub cuts_summary: Option<String>,
     pub error: Option<String>,
     pub tracks: Vec<TimingTrackReport>,
+    pub rendered_text: String,
+    pub rendered_verbose_text: String,
+}
+
+/// Effective audio sync verdict category ([`tools::audio::AudioVerdictKind`]).
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioVerdictKind {
+    Reference,
+    InSync,
+    FollowsOff,
+    Off,
+    Drifts,
+    Matched,
+    Alone,
+    TooQuiet,
+}
+
+/// One decoded window's lag and correlation score inside an [`AudioPairWindows`] table
+/// ([`tools::audio::AudioWindowLag`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct AudioWindowLag {
+    pub time: String,
+    pub lag_ms: Option<String>,
+    pub score: Option<String>,
+    pub status: String,
+}
+
+/// Per-window correlation lags between `track_a` and `track_b` with directional heading
+/// ([`tools::audio::AudioPairWindows`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct AudioPairWindows {
+    pub track_a: u64,
+    pub track_b: u64,
+    pub heading: String,
+    pub windows: Vec<AudioWindowLag>,
+}
+
+/// Structured audio sync report for one audio track ([`tools::audio::TrackAudioItem`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackReport {
+    pub track_id: u64,
+    pub track_name: String,
+    pub verdict_kind: AudioVerdictKind,
+    pub verdict_label: String,
+    pub is_issue: bool,
+    pub reference_track_id: Option<u64>,
+    pub sync_command: Option<String>,
+    pub alt_sync_command: Option<String>,
+    pub advice_note: Option<String>,
+    pub unclear_windows: Vec<String>,
+    pub language_note: Option<String>,
+    pub pair_windows: Vec<AudioPairWindows>,
+}
+
+/// Structured audio sync report for one MKV file ([`tools::audio::FileAudioReport`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct AudioFileReport {
+    pub path: String,
+    pub label: String,
+    pub truncated_warning: Option<String>,
+    pub error: Option<String>,
+    pub empty_reason: Option<String>,
+    pub tracks: Vec<AudioTrackReport>,
+    pub rendered_text: String,
+    pub rendered_verbose_text: String,
+}
+
+/// Preflight status for `[asr]` configuration before starting an ASR retime preview
+/// ([`tools::retime::RetimePreflight`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct RetimePreflight {
+    pub ready: bool,
+    pub backend_label: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Effective ASR retime verdict category ([`tools::retime::RetimeVerdictKind`]).
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetimeVerdictKind {
+    Retimed,
+    AlreadyAligned,
+    Skipped,
+    UnsupportedFormat,
+    NoDialogue,
+    NoMatchingAudio,
+    ReadError,
+}
+
+/// A subset subtitle track paired to a primary track during ASR retiming
+/// ([`tools::retime::RetimePairedTrack`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct RetimePairedTrack {
+    pub track_id: u64,
+    pub track_name: String,
+}
+
+/// One flagged cue entry for inspector display ([`tools::retime::RetimeCueItem`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct RetimeCueItem {
+    pub cue_number: u64,
+    pub old_range: String,
+    pub new_range: String,
+    pub move_ms: i64,
+    pub reason: String,
+    pub text_preview: String,
+}
+
+/// Structured ASR retime preview report for one subtitle track
+/// ([`tools::retime::TrackRetimeItem`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct RetimeTrackReport {
+    pub track_id: u64,
+    pub track_name: String,
+    pub verdict_kind: RetimeVerdictKind,
+    pub verdict_label: String,
+    pub is_issue: bool,
+    pub detail: Option<String>,
+    pub paired_tracks: Vec<RetimePairedTrack>,
+    pub audio_track_id: Option<u64>,
+    pub audio_name: Option<String>,
+    pub word_match_pct: Option<u8>,
+    pub matched_words: Option<u64>,
+    pub total_words: Option<u64>,
+    pub has_vad: Option<bool>,
+    pub total_cues: Option<u64>,
+    pub untouched_blocks: u64,
+    pub median_move_ms: Option<i64>,
+    pub p90_move_ms: Option<i64>,
+    pub max_move_ms: Option<i64>,
+    pub vad_confirmed: Option<u64>,
+    pub word_only: Option<u64>,
+    pub gap_filled: Option<u64>,
+    pub shifted: Option<u64>,
+    pub sound: Option<u64>,
+    pub flagged_count: u64,
+    pub skip_reason: Option<String>,
+    pub flagged_cues: Vec<RetimeCueItem>,
+}
+
+/// Structured ASR retime preview report for one MKV file ([`tools::retime::FileRetimeReport`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct RetimeFileReport {
+    pub path: String,
+    pub label: String,
+    pub truncated_warning: Option<String>,
+    pub error: Option<String>,
+    pub tracks: Vec<RetimeTrackReport>,
     pub rendered_text: String,
     pub rendered_verbose_text: String,
 }
@@ -314,6 +478,20 @@ pub fn format_timing_sync_commands(files: Vec<TimingFileReport>) -> String {
     let core_files: Vec<tools::timing::FileTimingReport> =
         files.into_iter().map(Into::into).collect();
     tools::timing::format_all_sync_commands(&core_files)
+}
+
+/// Format all audio `mkvmerge --sync` fixes grouped by `# <label>`.
+#[uniffi::export]
+pub fn format_audio_sync_commands(files: Vec<AudioFileReport>) -> String {
+    let core_files: Vec<tools::audio::FileAudioReport> =
+        files.into_iter().map(Into::into).collect();
+    tools::audio::format_all_sync_commands(&core_files)
+}
+
+/// Check whether `config.toml` has a valid `[asr]` configuration without spawning subprocesses.
+#[uniffi::export]
+pub fn retime_preflight() -> RetimePreflight {
+    RetimePreflight::from(tools::retime::preflight())
 }
 
 /// Which mode an apply run is in ([`apply::ApplyKind`]).
@@ -3263,6 +3441,13 @@ impl From<ToolRequest> for tools::ToolRequest {
                 paths: paths.into_iter().map(PathBuf::from).collect(),
                 langs,
             },
+            ToolRequest::Audio { paths } => tools::ToolRequest::Audio {
+                paths: paths.into_iter().map(PathBuf::from).collect(),
+            },
+            ToolRequest::Retime { paths, langs } => tools::ToolRequest::Retime {
+                paths: paths.into_iter().map(PathBuf::from).collect(),
+                langs,
+            },
         }
     }
 }
@@ -3271,6 +3456,19 @@ impl From<tools::ToolRequest> for ToolRequest {
     fn from(request: tools::ToolRequest) -> ToolRequest {
         match request {
             tools::ToolRequest::Timing { paths, langs } => ToolRequest::Timing {
+                paths: paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                langs,
+            },
+            tools::ToolRequest::Audio { paths } => ToolRequest::Audio {
+                paths: paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            },
+            tools::ToolRequest::Retime { paths, langs } => ToolRequest::Retime {
                 paths: paths
                     .into_iter()
                     .map(|p| p.to_string_lossy().into_owned())
@@ -3517,6 +3715,24 @@ impl From<tools::ToolEvent> for ToolEvent {
                 total: wide(total),
                 report: report.into(),
             },
+            tools::ToolEvent::AudioFile {
+                done,
+                total,
+                report,
+            } => ToolEvent::AudioFile {
+                done: wide(done),
+                total: wide(total),
+                report: report.into(),
+            },
+            tools::ToolEvent::RetimeFile {
+                done,
+                total,
+                report,
+            } => ToolEvent::RetimeFile {
+                done: wide(done),
+                total: wide(total),
+                report: report.into(),
+            },
             tools::ToolEvent::Finished { cancelled, failed } => ToolEvent::Finished {
                 cancelled,
                 failed: wide(failed),
@@ -3546,10 +3762,564 @@ impl From<ToolEvent> for tools::ToolEvent {
                 total: narrow(total),
                 report: report.into(),
             },
+            ToolEvent::AudioFile {
+                done,
+                total,
+                report,
+            } => tools::ToolEvent::AudioFile {
+                done: narrow(done),
+                total: narrow(total),
+                report: report.into(),
+            },
+            ToolEvent::RetimeFile {
+                done,
+                total,
+                report,
+            } => tools::ToolEvent::RetimeFile {
+                done: narrow(done),
+                total: narrow(total),
+                report: report.into(),
+            },
             ToolEvent::Finished { cancelled, failed } => tools::ToolEvent::Finished {
                 cancelled,
                 failed: narrow(failed),
             },
+        }
+    }
+}
+
+impl From<tools::audio::AudioVerdictKind> for AudioVerdictKind {
+    fn from(kind: tools::audio::AudioVerdictKind) -> AudioVerdictKind {
+        match kind {
+            tools::audio::AudioVerdictKind::Reference => AudioVerdictKind::Reference,
+            tools::audio::AudioVerdictKind::InSync => AudioVerdictKind::InSync,
+            tools::audio::AudioVerdictKind::FollowsOff => AudioVerdictKind::FollowsOff,
+            tools::audio::AudioVerdictKind::Off => AudioVerdictKind::Off,
+            tools::audio::AudioVerdictKind::Drifts => AudioVerdictKind::Drifts,
+            tools::audio::AudioVerdictKind::Matched => AudioVerdictKind::Matched,
+            tools::audio::AudioVerdictKind::Alone => AudioVerdictKind::Alone,
+            tools::audio::AudioVerdictKind::TooQuiet => AudioVerdictKind::TooQuiet,
+        }
+    }
+}
+
+impl From<AudioVerdictKind> for tools::audio::AudioVerdictKind {
+    fn from(kind: AudioVerdictKind) -> tools::audio::AudioVerdictKind {
+        match kind {
+            AudioVerdictKind::Reference => tools::audio::AudioVerdictKind::Reference,
+            AudioVerdictKind::InSync => tools::audio::AudioVerdictKind::InSync,
+            AudioVerdictKind::FollowsOff => tools::audio::AudioVerdictKind::FollowsOff,
+            AudioVerdictKind::Off => tools::audio::AudioVerdictKind::Off,
+            AudioVerdictKind::Drifts => tools::audio::AudioVerdictKind::Drifts,
+            AudioVerdictKind::Matched => tools::audio::AudioVerdictKind::Matched,
+            AudioVerdictKind::Alone => tools::audio::AudioVerdictKind::Alone,
+            AudioVerdictKind::TooQuiet => tools::audio::AudioVerdictKind::TooQuiet,
+        }
+    }
+}
+
+impl From<tools::audio::AudioWindowLag> for AudioWindowLag {
+    fn from(lag: tools::audio::AudioWindowLag) -> AudioWindowLag {
+        let tools::audio::AudioWindowLag {
+            time,
+            lag_ms,
+            score,
+            status,
+        } = lag;
+        AudioWindowLag {
+            time,
+            lag_ms,
+            score,
+            status,
+        }
+    }
+}
+
+impl From<AudioWindowLag> for tools::audio::AudioWindowLag {
+    fn from(lag: AudioWindowLag) -> tools::audio::AudioWindowLag {
+        let AudioWindowLag {
+            time,
+            lag_ms,
+            score,
+            status,
+        } = lag;
+        tools::audio::AudioWindowLag {
+            time,
+            lag_ms,
+            score,
+            status,
+        }
+    }
+}
+
+impl From<tools::audio::AudioPairWindows> for AudioPairWindows {
+    fn from(pair: tools::audio::AudioPairWindows) -> AudioPairWindows {
+        let tools::audio::AudioPairWindows {
+            track_a,
+            track_b,
+            heading,
+            windows,
+        } = pair;
+        AudioPairWindows {
+            track_a: wide(track_a),
+            track_b: wide(track_b),
+            heading,
+            windows: windows.into_iter().map(AudioWindowLag::from).collect(),
+        }
+    }
+}
+
+impl From<AudioPairWindows> for tools::audio::AudioPairWindows {
+    fn from(pair: AudioPairWindows) -> tools::audio::AudioPairWindows {
+        let AudioPairWindows {
+            track_a,
+            track_b,
+            heading,
+            windows,
+        } = pair;
+        tools::audio::AudioPairWindows {
+            track_a: narrow(track_a),
+            track_b: narrow(track_b),
+            heading,
+            windows: windows
+                .into_iter()
+                .map(tools::audio::AudioWindowLag::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<tools::audio::TrackAudioItem> for AudioTrackReport {
+    fn from(item: tools::audio::TrackAudioItem) -> AudioTrackReport {
+        let tools::audio::TrackAudioItem {
+            track_id,
+            track_name,
+            verdict_kind,
+            verdict_label,
+            is_issue,
+            reference_track_id,
+            sync_command,
+            alt_sync_command,
+            advice_note,
+            unclear_windows,
+            language_note,
+            pair_windows,
+        } = item;
+        AudioTrackReport {
+            track_id: wide(track_id),
+            track_name,
+            verdict_kind: verdict_kind.into(),
+            verdict_label,
+            is_issue,
+            reference_track_id: reference_track_id.map(wide),
+            sync_command,
+            alt_sync_command,
+            advice_note,
+            unclear_windows,
+            language_note,
+            pair_windows: pair_windows
+                .into_iter()
+                .map(AudioPairWindows::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<AudioTrackReport> for tools::audio::TrackAudioItem {
+    fn from(report: AudioTrackReport) -> tools::audio::TrackAudioItem {
+        let AudioTrackReport {
+            track_id,
+            track_name,
+            verdict_kind,
+            verdict_label,
+            is_issue,
+            reference_track_id,
+            sync_command,
+            alt_sync_command,
+            advice_note,
+            unclear_windows,
+            language_note,
+            pair_windows,
+        } = report;
+        tools::audio::TrackAudioItem {
+            track_id: narrow(track_id),
+            track_name,
+            verdict_kind: verdict_kind.into(),
+            verdict_label,
+            is_issue,
+            reference_track_id: reference_track_id.map(narrow),
+            sync_command,
+            alt_sync_command,
+            advice_note,
+            unclear_windows,
+            language_note,
+            pair_windows: pair_windows
+                .into_iter()
+                .map(tools::audio::AudioPairWindows::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<tools::audio::FileAudioReport> for AudioFileReport {
+    fn from(report: tools::audio::FileAudioReport) -> AudioFileReport {
+        let tools::audio::FileAudioReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            empty_reason,
+            tracks,
+            rendered_text,
+            rendered_verbose_text,
+        } = report;
+        AudioFileReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            empty_reason,
+            tracks: tracks.into_iter().map(AudioTrackReport::from).collect(),
+            rendered_text,
+            rendered_verbose_text,
+        }
+    }
+}
+
+impl From<AudioFileReport> for tools::audio::FileAudioReport {
+    fn from(report: AudioFileReport) -> tools::audio::FileAudioReport {
+        let AudioFileReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            empty_reason,
+            tracks,
+            rendered_text,
+            rendered_verbose_text,
+        } = report;
+        tools::audio::FileAudioReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            empty_reason,
+            tracks: tracks
+                .into_iter()
+                .map(tools::audio::TrackAudioItem::from)
+                .collect(),
+            rendered_text,
+            rendered_verbose_text,
+        }
+    }
+}
+
+impl From<tools::retime::RetimePreflight> for RetimePreflight {
+    fn from(preflight: tools::retime::RetimePreflight) -> RetimePreflight {
+        let tools::retime::RetimePreflight {
+            ready,
+            backend_label,
+            error,
+        } = preflight;
+        RetimePreflight {
+            ready,
+            backend_label,
+            error,
+        }
+    }
+}
+
+impl From<RetimePreflight> for tools::retime::RetimePreflight {
+    fn from(preflight: RetimePreflight) -> tools::retime::RetimePreflight {
+        let RetimePreflight {
+            ready,
+            backend_label,
+            error,
+        } = preflight;
+        tools::retime::RetimePreflight {
+            ready,
+            backend_label,
+            error,
+        }
+    }
+}
+
+impl From<tools::retime::RetimeVerdictKind> for RetimeVerdictKind {
+    fn from(kind: tools::retime::RetimeVerdictKind) -> RetimeVerdictKind {
+        match kind {
+            tools::retime::RetimeVerdictKind::Retimed => RetimeVerdictKind::Retimed,
+            tools::retime::RetimeVerdictKind::AlreadyAligned => RetimeVerdictKind::AlreadyAligned,
+            tools::retime::RetimeVerdictKind::Skipped => RetimeVerdictKind::Skipped,
+            tools::retime::RetimeVerdictKind::UnsupportedFormat => {
+                RetimeVerdictKind::UnsupportedFormat
+            }
+            tools::retime::RetimeVerdictKind::NoDialogue => RetimeVerdictKind::NoDialogue,
+            tools::retime::RetimeVerdictKind::NoMatchingAudio => RetimeVerdictKind::NoMatchingAudio,
+            tools::retime::RetimeVerdictKind::ReadError => RetimeVerdictKind::ReadError,
+        }
+    }
+}
+
+impl From<RetimeVerdictKind> for tools::retime::RetimeVerdictKind {
+    fn from(kind: RetimeVerdictKind) -> tools::retime::RetimeVerdictKind {
+        match kind {
+            RetimeVerdictKind::Retimed => tools::retime::RetimeVerdictKind::Retimed,
+            RetimeVerdictKind::AlreadyAligned => tools::retime::RetimeVerdictKind::AlreadyAligned,
+            RetimeVerdictKind::Skipped => tools::retime::RetimeVerdictKind::Skipped,
+            RetimeVerdictKind::UnsupportedFormat => {
+                tools::retime::RetimeVerdictKind::UnsupportedFormat
+            }
+            RetimeVerdictKind::NoDialogue => tools::retime::RetimeVerdictKind::NoDialogue,
+            RetimeVerdictKind::NoMatchingAudio => tools::retime::RetimeVerdictKind::NoMatchingAudio,
+            RetimeVerdictKind::ReadError => tools::retime::RetimeVerdictKind::ReadError,
+        }
+    }
+}
+
+impl From<tools::retime::RetimePairedTrack> for RetimePairedTrack {
+    fn from(track: tools::retime::RetimePairedTrack) -> RetimePairedTrack {
+        let tools::retime::RetimePairedTrack {
+            track_id,
+            track_name,
+        } = track;
+        RetimePairedTrack {
+            track_id: wide(track_id),
+            track_name,
+        }
+    }
+}
+
+impl From<RetimePairedTrack> for tools::retime::RetimePairedTrack {
+    fn from(track: RetimePairedTrack) -> tools::retime::RetimePairedTrack {
+        let RetimePairedTrack {
+            track_id,
+            track_name,
+        } = track;
+        tools::retime::RetimePairedTrack {
+            track_id: narrow(track_id),
+            track_name,
+        }
+    }
+}
+
+impl From<tools::retime::RetimeCueItem> for RetimeCueItem {
+    fn from(item: tools::retime::RetimeCueItem) -> RetimeCueItem {
+        let tools::retime::RetimeCueItem {
+            cue_number,
+            old_range,
+            new_range,
+            move_ms,
+            reason,
+            text_preview,
+        } = item;
+        RetimeCueItem {
+            cue_number: wide(cue_number),
+            old_range,
+            new_range,
+            move_ms,
+            reason,
+            text_preview,
+        }
+    }
+}
+
+impl From<RetimeCueItem> for tools::retime::RetimeCueItem {
+    fn from(item: RetimeCueItem) -> tools::retime::RetimeCueItem {
+        let RetimeCueItem {
+            cue_number,
+            old_range,
+            new_range,
+            move_ms,
+            reason,
+            text_preview,
+        } = item;
+        tools::retime::RetimeCueItem {
+            cue_number: narrow(cue_number),
+            old_range,
+            new_range,
+            move_ms,
+            reason,
+            text_preview,
+        }
+    }
+}
+
+impl From<tools::retime::TrackRetimeItem> for RetimeTrackReport {
+    fn from(item: tools::retime::TrackRetimeItem) -> RetimeTrackReport {
+        let tools::retime::TrackRetimeItem {
+            track_id,
+            track_name,
+            verdict_kind,
+            verdict_label,
+            is_issue,
+            detail,
+            paired_tracks,
+            audio_track_id,
+            audio_name,
+            word_match_pct,
+            matched_words,
+            total_words,
+            has_vad,
+            total_cues,
+            untouched_blocks,
+            median_move_ms,
+            p90_move_ms,
+            max_move_ms,
+            vad_confirmed,
+            word_only,
+            gap_filled,
+            shifted,
+            sound,
+            flagged_count,
+            skip_reason,
+            flagged_cues,
+        } = item;
+        RetimeTrackReport {
+            track_id: wide(track_id),
+            track_name,
+            verdict_kind: verdict_kind.into(),
+            verdict_label,
+            is_issue,
+            detail,
+            paired_tracks: paired_tracks
+                .into_iter()
+                .map(RetimePairedTrack::from)
+                .collect(),
+            audio_track_id: audio_track_id.map(wide),
+            audio_name,
+            word_match_pct,
+            matched_words: matched_words.map(wide),
+            total_words: total_words.map(wide),
+            has_vad,
+            total_cues: total_cues.map(wide),
+            untouched_blocks: wide(untouched_blocks),
+            median_move_ms,
+            p90_move_ms,
+            max_move_ms,
+            vad_confirmed: vad_confirmed.map(wide),
+            word_only: word_only.map(wide),
+            gap_filled: gap_filled.map(wide),
+            shifted: shifted.map(wide),
+            sound: sound.map(wide),
+            flagged_count: wide(flagged_count),
+            skip_reason,
+            flagged_cues: flagged_cues.into_iter().map(RetimeCueItem::from).collect(),
+        }
+    }
+}
+
+impl From<RetimeTrackReport> for tools::retime::TrackRetimeItem {
+    fn from(report: RetimeTrackReport) -> tools::retime::TrackRetimeItem {
+        let RetimeTrackReport {
+            track_id,
+            track_name,
+            verdict_kind,
+            verdict_label,
+            is_issue,
+            detail,
+            paired_tracks,
+            audio_track_id,
+            audio_name,
+            word_match_pct,
+            matched_words,
+            total_words,
+            has_vad,
+            total_cues,
+            untouched_blocks,
+            median_move_ms,
+            p90_move_ms,
+            max_move_ms,
+            vad_confirmed,
+            word_only,
+            gap_filled,
+            shifted,
+            sound,
+            flagged_count,
+            skip_reason,
+            flagged_cues,
+        } = report;
+        tools::retime::TrackRetimeItem {
+            track_id: narrow(track_id),
+            track_name,
+            verdict_kind: verdict_kind.into(),
+            verdict_label,
+            is_issue,
+            detail,
+            paired_tracks: paired_tracks
+                .into_iter()
+                .map(tools::retime::RetimePairedTrack::from)
+                .collect(),
+            audio_track_id: audio_track_id.map(narrow),
+            audio_name,
+            word_match_pct,
+            matched_words: matched_words.map(narrow),
+            total_words: total_words.map(narrow),
+            has_vad,
+            total_cues: total_cues.map(narrow),
+            untouched_blocks: narrow(untouched_blocks),
+            median_move_ms,
+            p90_move_ms,
+            max_move_ms,
+            vad_confirmed: vad_confirmed.map(narrow),
+            word_only: word_only.map(narrow),
+            gap_filled: gap_filled.map(narrow),
+            shifted: shifted.map(narrow),
+            sound: sound.map(narrow),
+            flagged_count: narrow(flagged_count),
+            skip_reason,
+            flagged_cues: flagged_cues
+                .into_iter()
+                .map(tools::retime::RetimeCueItem::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<tools::retime::FileRetimeReport> for RetimeFileReport {
+    fn from(report: tools::retime::FileRetimeReport) -> RetimeFileReport {
+        let tools::retime::FileRetimeReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            tracks,
+            rendered_text,
+            rendered_verbose_text,
+        } = report;
+        RetimeFileReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            tracks: tracks.into_iter().map(RetimeTrackReport::from).collect(),
+            rendered_text,
+            rendered_verbose_text,
+        }
+    }
+}
+
+impl From<RetimeFileReport> for tools::retime::FileRetimeReport {
+    fn from(report: RetimeFileReport) -> tools::retime::FileRetimeReport {
+        let RetimeFileReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            tracks,
+            rendered_text,
+            rendered_verbose_text,
+        } = report;
+        tools::retime::FileRetimeReport {
+            path,
+            label,
+            truncated_warning,
+            error,
+            tracks: tracks
+                .into_iter()
+                .map(tools::retime::TrackRetimeItem::from)
+                .collect(),
+            rendered_text,
+            rendered_verbose_text,
         }
     }
 }
@@ -7474,5 +8244,750 @@ mod tests {
             format_timing_sync_commands(files),
             "# E01.mkv\nmkvmerge --sync 2:-42"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // exhaustive round-trip assertions for all audio tool types
+    fn audio_tool_types_convert_round_trip_across_ffi() {
+        use subcheck_core::tools;
+
+        for (core, ffi) in [
+            (
+                tools::audio::AudioVerdictKind::Reference,
+                AudioVerdictKind::Reference,
+            ),
+            (
+                tools::audio::AudioVerdictKind::InSync,
+                AudioVerdictKind::InSync,
+            ),
+            (
+                tools::audio::AudioVerdictKind::FollowsOff,
+                AudioVerdictKind::FollowsOff,
+            ),
+            (tools::audio::AudioVerdictKind::Off, AudioVerdictKind::Off),
+            (
+                tools::audio::AudioVerdictKind::Drifts,
+                AudioVerdictKind::Drifts,
+            ),
+            (
+                tools::audio::AudioVerdictKind::Matched,
+                AudioVerdictKind::Matched,
+            ),
+            (
+                tools::audio::AudioVerdictKind::Alone,
+                AudioVerdictKind::Alone,
+            ),
+            (
+                tools::audio::AudioVerdictKind::TooQuiet,
+                AudioVerdictKind::TooQuiet,
+            ),
+        ] {
+            assert_eq!(AudioVerdictKind::from(core), ffi);
+            assert_eq!(tools::audio::AudioVerdictKind::from(ffi), core);
+        }
+
+        let core_lag_match = tools::audio::AudioWindowLag {
+            time: "0:30".into(),
+            lag_ms: Some("+26.70 ms".into()),
+            score: Some("0.96".into()),
+            status: "match".into(),
+        };
+        let ffi_lag_match = AudioWindowLag {
+            time: "0:30".into(),
+            lag_ms: Some("+26.70 ms".into()),
+            score: Some("0.96".into()),
+            status: "match".into(),
+        };
+        let core_lag_quiet = tools::audio::AudioWindowLag {
+            time: "0:40".into(),
+            lag_ms: None,
+            score: None,
+            status: "quiet".into(),
+        };
+        let ffi_lag_quiet = AudioWindowLag {
+            time: "0:40".into(),
+            lag_ms: None,
+            score: None,
+            status: "quiet".into(),
+        };
+        assert_eq!(AudioWindowLag::from(core_lag_match.clone()), ffi_lag_match);
+        assert_eq!(
+            tools::audio::AudioWindowLag::from(ffi_lag_match.clone()),
+            core_lag_match
+        );
+        assert_eq!(AudioWindowLag::from(core_lag_quiet.clone()), ffi_lag_quiet);
+        assert_eq!(
+            tools::audio::AudioWindowLag::from(ffi_lag_quiet.clone()),
+            core_lag_quiet
+        );
+
+        let core_pair = tools::audio::AudioPairWindows {
+            track_a: 1,
+            track_b: 3,
+            heading: "Against Track 1 (TrueHD)".into(),
+            windows: vec![core_lag_match, core_lag_quiet],
+        };
+        let ffi_pair = AudioPairWindows {
+            track_a: 1,
+            track_b: 3,
+            heading: "Against Track 1 (TrueHD)".into(),
+            windows: vec![ffi_lag_match, ffi_lag_quiet],
+        };
+        assert_eq!(AudioPairWindows::from(core_pair.clone()), ffi_pair);
+        assert_eq!(
+            tools::audio::AudioPairWindows::from(ffi_pair.clone()),
+            core_pair
+        );
+
+        let core_track = tools::audio::TrackAudioItem {
+            track_id: 3,
+            track_name: "AC-3 Commentary".into(),
+            verdict_kind: tools::audio::AudioVerdictKind::FollowsOff,
+            verdict_label: "+27 ms vs track 1".into(),
+            is_issue: true,
+            reference_track_id: Some(1),
+            sync_command: Some("mkvmerge --sync 3:-27".into()),
+            alt_sync_command: Some("mkvmerge --sync 1:27".into()),
+            advice_note: Some("the same move as track 2's".into()),
+            unclear_windows: vec!["0:50 (score 0.20)".into()],
+            language_note: Some("tagged jpn, track 1 eng".into()),
+            pair_windows: vec![core_pair],
+        };
+        let ffi_track = AudioTrackReport {
+            track_id: 3,
+            track_name: "AC-3 Commentary".into(),
+            verdict_kind: AudioVerdictKind::FollowsOff,
+            verdict_label: "+27 ms vs track 1".into(),
+            is_issue: true,
+            reference_track_id: Some(1),
+            sync_command: Some("mkvmerge --sync 3:-27".into()),
+            alt_sync_command: Some("mkvmerge --sync 1:27".into()),
+            advice_note: Some("the same move as track 2's".into()),
+            unclear_windows: vec!["0:50 (score 0.20)".into()],
+            language_note: Some("tagged jpn, track 1 eng".into()),
+            pair_windows: vec![ffi_pair],
+        };
+        assert_eq!(AudioTrackReport::from(core_track.clone()), ffi_track);
+        assert_eq!(
+            tools::audio::TrackAudioItem::from(ffi_track.clone()),
+            core_track
+        );
+
+        let core_file = tools::audio::FileAudioReport {
+            path: "/m/Show/E01.mkv".into(),
+            label: "E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            error: Some("decode failed".into()),
+            empty_reason: Some("no audio tracks".into()),
+            tracks: vec![core_track],
+            rendered_text: "plain audio".into(),
+            rendered_verbose_text: "verbose audio".into(),
+        };
+        let ffi_file = AudioFileReport {
+            path: "/m/Show/E01.mkv".into(),
+            label: "E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            error: Some("decode failed".into()),
+            empty_reason: Some("no audio tracks".into()),
+            tracks: vec![ffi_track],
+            rendered_text: "plain audio".into(),
+            rendered_verbose_text: "verbose audio".into(),
+        };
+        assert_eq!(AudioFileReport::from(core_file.clone()), ffi_file);
+        assert_eq!(
+            tools::audio::FileAudioReport::from(ffi_file.clone()),
+            core_file
+        );
+
+        let req_ffi = ToolRequest::Audio {
+            paths: vec!["/m/Show".into(), "/m/E02.mkv".into()],
+        };
+        let req_core = tools::ToolRequest::Audio {
+            paths: vec![PathBuf::from("/m/Show"), PathBuf::from("/m/E02.mkv")],
+        };
+        assert_eq!(tools::ToolRequest::from(req_ffi.clone()), req_core);
+        assert_eq!(ToolRequest::from(req_core), req_ffi);
+
+        let core_ev = tools::ToolEvent::AudioFile {
+            done: 2,
+            total: 5,
+            report: core_file,
+        };
+        let ffi_ev = ToolEvent::AudioFile {
+            done: 2,
+            total: 5,
+            report: ffi_file,
+        };
+        assert_eq!(ToolEvent::from(core_ev.clone()), ffi_ev);
+        assert_eq!(tools::ToolEvent::from(ffi_ev), core_ev);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // exhaustive round-trip assertions for all retime tool types
+    fn retime_tool_types_convert_round_trip_across_ffi() {
+        use subcheck_core::tools;
+
+        for (core, ffi) in [
+            (
+                tools::retime::RetimePreflight {
+                    ready: true,
+                    backend_label: Some("cmd:fake".into()),
+                    error: None,
+                },
+                RetimePreflight {
+                    ready: true,
+                    backend_label: Some("cmd:fake".into()),
+                    error: None,
+                },
+            ),
+            (
+                tools::retime::RetimePreflight {
+                    ready: false,
+                    backend_label: None,
+                    error: Some("missing [asr]".into()),
+                },
+                RetimePreflight {
+                    ready: false,
+                    backend_label: None,
+                    error: Some("missing [asr]".into()),
+                },
+            ),
+        ] {
+            assert_eq!(RetimePreflight::from(core.clone()), ffi);
+            assert_eq!(tools::retime::RetimePreflight::from(ffi), core);
+        }
+
+        for (core, ffi) in [
+            (
+                tools::retime::RetimeVerdictKind::Retimed,
+                RetimeVerdictKind::Retimed,
+            ),
+            (
+                tools::retime::RetimeVerdictKind::AlreadyAligned,
+                RetimeVerdictKind::AlreadyAligned,
+            ),
+            (
+                tools::retime::RetimeVerdictKind::Skipped,
+                RetimeVerdictKind::Skipped,
+            ),
+            (
+                tools::retime::RetimeVerdictKind::UnsupportedFormat,
+                RetimeVerdictKind::UnsupportedFormat,
+            ),
+            (
+                tools::retime::RetimeVerdictKind::NoDialogue,
+                RetimeVerdictKind::NoDialogue,
+            ),
+            (
+                tools::retime::RetimeVerdictKind::NoMatchingAudio,
+                RetimeVerdictKind::NoMatchingAudio,
+            ),
+            (
+                tools::retime::RetimeVerdictKind::ReadError,
+                RetimeVerdictKind::ReadError,
+            ),
+        ] {
+            assert_eq!(RetimeVerdictKind::from(core), ffi);
+            assert_eq!(tools::retime::RetimeVerdictKind::from(ffi), core);
+        }
+
+        let core_paired = tools::retime::RetimePairedTrack {
+            track_id: 2,
+            track_name: "English Signs".into(),
+        };
+        let ffi_paired = RetimePairedTrack {
+            track_id: 2,
+            track_name: "English Signs".into(),
+        };
+        assert_eq!(RetimePairedTrack::from(core_paired.clone()), ffi_paired);
+        assert_eq!(
+            tools::retime::RetimePairedTrack::from(ffi_paired.clone()),
+            core_paired
+        );
+
+        let core_cue = tools::retime::RetimeCueItem {
+            cue_number: 6,
+            old_range: "0:00:12.00–0:00:13.50".into(),
+            new_range: "0:00:11.60–0:00:13.10".into(),
+            move_ms: -400,
+            reason: "shifted (unanchored)".into(),
+            text_preview: "Wait for me!".into(),
+        };
+        let ffi_cue = RetimeCueItem {
+            cue_number: 6,
+            old_range: "0:00:12.00–0:00:13.50".into(),
+            new_range: "0:00:11.60–0:00:13.10".into(),
+            move_ms: -400,
+            reason: "shifted (unanchored)".into(),
+            text_preview: "Wait for me!".into(),
+        };
+        assert_eq!(RetimeCueItem::from(core_cue.clone()), ffi_cue);
+        assert_eq!(
+            tools::retime::RetimeCueItem::from(ffi_cue.clone()),
+            core_cue
+        );
+
+        let core_retimed = tools::retime::TrackRetimeItem {
+            track_id: 3,
+            track_name: "English Full".into(),
+            verdict_kind: tools::retime::RetimeVerdictKind::Retimed,
+            verdict_label: "retimed".into(),
+            is_issue: true,
+            detail: Some("96% word match, VAD · median -400 ms · 1 flagged".into()),
+            paired_tracks: vec![core_paired],
+            audio_track_id: Some(0),
+            audio_name: Some("English Audio".into()),
+            word_match_pct: Some(96),
+            matched_words: Some(48),
+            total_words: Some(50),
+            has_vad: Some(true),
+            total_cues: Some(10),
+            untouched_blocks: 4,
+            median_move_ms: Some(-400),
+            p90_move_ms: Some(420),
+            max_move_ms: Some(450),
+            vad_confirmed: Some(7),
+            word_only: Some(1),
+            gap_filled: Some(2),
+            shifted: Some(3),
+            sound: Some(4),
+            flagged_count: 1,
+            skip_reason: Some("retained for round-trip check".into()),
+            flagged_cues: vec![core_cue],
+        };
+        let ffi_retimed = RetimeTrackReport {
+            track_id: 3,
+            track_name: "English Full".into(),
+            verdict_kind: RetimeVerdictKind::Retimed,
+            verdict_label: "retimed".into(),
+            is_issue: true,
+            detail: Some("96% word match, VAD · median -400 ms · 1 flagged".into()),
+            paired_tracks: vec![ffi_paired],
+            audio_track_id: Some(0),
+            audio_name: Some("English Audio".into()),
+            word_match_pct: Some(96),
+            matched_words: Some(48),
+            total_words: Some(50),
+            has_vad: Some(true),
+            total_cues: Some(10),
+            untouched_blocks: 4,
+            median_move_ms: Some(-400),
+            p90_move_ms: Some(420),
+            max_move_ms: Some(450),
+            vad_confirmed: Some(7),
+            word_only: Some(1),
+            gap_filled: Some(2),
+            shifted: Some(3),
+            sound: Some(4),
+            flagged_count: 1,
+            skip_reason: Some("retained for round-trip check".into()),
+            flagged_cues: vec![ffi_cue],
+        };
+        assert_eq!(RetimeTrackReport::from(core_retimed.clone()), ffi_retimed);
+        assert_eq!(
+            tools::retime::TrackRetimeItem::from(ffi_retimed.clone()),
+            core_retimed
+        );
+
+        let core_skipped = tools::retime::TrackRetimeItem {
+            track_id: 4,
+            track_name: "Dub mismatch".into(),
+            verdict_kind: tools::retime::RetimeVerdictKind::Skipped,
+            verdict_label: "skipped".into(),
+            is_issue: true,
+            detail: None,
+            paired_tracks: Vec::new(),
+            audio_track_id: None,
+            audio_name: None,
+            word_match_pct: None,
+            matched_words: None,
+            total_words: None,
+            has_vad: None,
+            total_cues: None,
+            untouched_blocks: 0,
+            median_move_ms: None,
+            p90_move_ms: None,
+            max_move_ms: None,
+            vad_confirmed: None,
+            word_only: None,
+            gap_filled: None,
+            shifted: None,
+            sound: None,
+            flagged_count: 0,
+            skip_reason: Some("48% word match".into()),
+            flagged_cues: Vec::new(),
+        };
+        let ffi_skipped = RetimeTrackReport {
+            track_id: 4,
+            track_name: "Dub mismatch".into(),
+            verdict_kind: RetimeVerdictKind::Skipped,
+            verdict_label: "skipped".into(),
+            is_issue: true,
+            detail: None,
+            paired_tracks: Vec::new(),
+            audio_track_id: None,
+            audio_name: None,
+            word_match_pct: None,
+            matched_words: None,
+            total_words: None,
+            has_vad: None,
+            total_cues: None,
+            untouched_blocks: 0,
+            median_move_ms: None,
+            p90_move_ms: None,
+            max_move_ms: None,
+            vad_confirmed: None,
+            word_only: None,
+            gap_filled: None,
+            shifted: None,
+            sound: None,
+            flagged_count: 0,
+            skip_reason: Some("48% word match".into()),
+            flagged_cues: Vec::new(),
+        };
+        assert_eq!(RetimeTrackReport::from(core_skipped.clone()), ffi_skipped);
+        assert_eq!(
+            tools::retime::TrackRetimeItem::from(ffi_skipped.clone()),
+            core_skipped
+        );
+
+        let core_file = tools::retime::FileRetimeReport {
+            path: "/m/Show/E01.mkv".into(),
+            label: "E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            error: Some("read failed".into()),
+            tracks: vec![core_retimed, core_skipped],
+            rendered_text: "plain retime".into(),
+            rendered_verbose_text: "verbose retime".into(),
+        };
+        let ffi_file = RetimeFileReport {
+            path: "/m/Show/E01.mkv".into(),
+            label: "E01.mkv".into(),
+            truncated_warning: Some("truncated".into()),
+            error: Some("read failed".into()),
+            tracks: vec![ffi_retimed, ffi_skipped],
+            rendered_text: "plain retime".into(),
+            rendered_verbose_text: "verbose retime".into(),
+        };
+        assert_eq!(RetimeFileReport::from(core_file.clone()), ffi_file);
+        assert_eq!(
+            tools::retime::FileRetimeReport::from(ffi_file.clone()),
+            core_file
+        );
+
+        let req_ffi = ToolRequest::Retime {
+            paths: vec!["/m/Show".into(), "/m/E02.mkv".into()],
+            langs: vec!["eng".into(), "jpn".into()],
+        };
+        let req_core = tools::ToolRequest::Retime {
+            paths: vec![PathBuf::from("/m/Show"), PathBuf::from("/m/E02.mkv")],
+            langs: vec!["eng".into(), "jpn".into()],
+        };
+        assert_eq!(tools::ToolRequest::from(req_ffi.clone()), req_core);
+        assert_eq!(ToolRequest::from(req_core), req_ffi);
+
+        let core_ev = tools::ToolEvent::RetimeFile {
+            done: 1,
+            total: 4,
+            report: core_file,
+        };
+        let ffi_ev = ToolEvent::RetimeFile {
+            done: 1,
+            total: 4,
+            report: ffi_file,
+        };
+        assert_eq!(ToolEvent::from(core_ev.clone()), ffi_ev);
+        assert_eq!(tools::ToolEvent::from(ffi_ev), core_ev);
+    }
+
+    #[test]
+    fn audio_free_functions_work_across_ffi() {
+        assert_eq!(format_audio_sync_commands(Vec::new()), "");
+
+        let empty_track = AudioTrackReport {
+            track_id: 1,
+            track_name: "Main".into(),
+            verdict_kind: AudioVerdictKind::Reference,
+            verdict_label: "reference".into(),
+            is_issue: false,
+            reference_track_id: None,
+            sync_command: None,
+            alt_sync_command: None,
+            advice_note: None,
+            unclear_windows: Vec::new(),
+            language_note: None,
+            pair_windows: Vec::new(),
+        };
+        let off_track = AudioTrackReport {
+            track_id: 2,
+            track_name: "AC-3".into(),
+            verdict_kind: AudioVerdictKind::Off,
+            verdict_label: "+27 ms vs track 1".into(),
+            is_issue: true,
+            reference_track_id: Some(1),
+            sync_command: Some("mkvmerge --sync 2:-27".into()),
+            alt_sync_command: Some("mkvmerge --sync 1:27".into()),
+            advice_note: Some("or --sync 1:27 if track 1 is the one off".into()),
+            unclear_windows: Vec::new(),
+            language_note: None,
+            pair_windows: Vec::new(),
+        };
+        let files = vec![
+            AudioFileReport {
+                path: "/m/E01.mkv".into(),
+                label: "E01.mkv".into(),
+                truncated_warning: None,
+                error: None,
+                empty_reason: None,
+                tracks: vec![empty_track],
+                rendered_text: String::new(),
+                rendered_verbose_text: String::new(),
+            },
+            AudioFileReport {
+                path: "/m/E02.mkv".into(),
+                label: "E02.mkv".into(),
+                truncated_warning: None,
+                error: None,
+                empty_reason: None,
+                tracks: vec![off_track],
+                rendered_text: String::new(),
+                rendered_verbose_text: String::new(),
+            },
+        ];
+        assert_eq!(
+            format_audio_sync_commands(files),
+            "# E02.mkv\nmkvmerge --sync 2:-27"
+        );
+    }
+
+    const AUDIO_RETIME_CHILD: &str = "tests::child_runs_audio_and_retime_across_ffi";
+
+    fn assert_tool_setup_error(request: ToolRequest, expected_fragment: &str) {
+        let run = ToolRun::start(request);
+        let Some(ToolEvent::Started {
+            total,
+            warnings,
+            errors,
+        }) = run.next_event()
+        else {
+            panic!("expected Started");
+        };
+        assert_eq!(total, 0);
+        assert_eq!(warnings, [] as [String; 0]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains(expected_fragment), "{errors:?}");
+        assert_eq!(
+            run.next_event(),
+            Some(ToolEvent::Finished {
+                cancelled: false,
+                failed: 1,
+            })
+        );
+        assert_eq!(run.next_event(), None);
+    }
+
+    fn assert_unconfigured_tools(empty_mkv: String) {
+        let pre = retime_preflight();
+        assert!(!pre.ready, "{pre:?}");
+        assert_eq!(pre.backend_label, None);
+        let err = pre.error.expect("expected preflight error");
+        assert!(err.contains("[asr]"), "{err}");
+
+        assert_tool_setup_error(
+            ToolRequest::Retime {
+                paths: vec![empty_mkv.clone()],
+                langs: Vec::new(),
+            },
+            "[asr]",
+        );
+        assert_tool_setup_error(
+            ToolRequest::Audio {
+                paths: vec![empty_mkv],
+            },
+            "--ffmpeg",
+        );
+    }
+
+    fn assert_configured_tools(empty_mkv: String) {
+        let pre = retime_preflight();
+        assert_eq!(
+            pre,
+            RetimePreflight {
+                ready: true,
+                backend_label: Some("cmd:true".into()),
+                error: None,
+            }
+        );
+
+        let audio_run = ToolRun::start(ToolRequest::Audio {
+            paths: vec![empty_mkv.clone()],
+        });
+        assert_eq!(
+            audio_run.next_event(),
+            Some(ToolEvent::Started {
+                total: 1,
+                warnings: Vec::new(),
+                errors: Vec::new(),
+            })
+        );
+        let Some(ToolEvent::AudioFile {
+            done,
+            total,
+            report: audio_report,
+        }) = audio_run.next_event()
+        else {
+            panic!("expected AudioFile");
+        };
+        assert_eq!((done, total), (1, 1));
+        assert_eq!(audio_report.label, "empty.mkv");
+        assert_eq!(audio_report.error, None);
+        assert_eq!(
+            audio_report.empty_reason.as_deref(),
+            Some("no audio tracks")
+        );
+        assert_eq!(audio_report.tracks, [] as [AudioTrackReport; 0]);
+        assert_eq!(
+            audio_run.next_event(),
+            Some(ToolEvent::Finished {
+                cancelled: false,
+                failed: 0,
+            })
+        );
+        assert_eq!(audio_run.next_event(), None);
+
+        let retime_run = ToolRun::start(ToolRequest::Retime {
+            paths: vec![empty_mkv],
+            langs: Vec::new(),
+        });
+        assert_eq!(
+            retime_run.next_event(),
+            Some(ToolEvent::Started {
+                total: 1,
+                warnings: Vec::new(),
+                errors: Vec::new(),
+            })
+        );
+        let Some(ToolEvent::RetimeFile {
+            done,
+            total,
+            report: retime_report,
+        }) = retime_run.next_event()
+        else {
+            panic!("expected RetimeFile");
+        };
+        assert_eq!((done, total), (1, 1));
+        assert_eq!(retime_report.label, "empty.mkv");
+        assert_eq!(retime_report.error, None);
+        assert_eq!(retime_report.tracks.len(), 1);
+        assert_eq!(retime_report.tracks[0].track_id, 1);
+        assert_eq!(
+            retime_report.tracks[0].verdict_kind,
+            RetimeVerdictKind::NoDialogue
+        );
+        assert!(!retime_report.tracks[0].is_issue);
+        assert_eq!(
+            retime_run.next_event(),
+            Some(ToolEvent::Finished {
+                cancelled: false,
+                failed: 0,
+            })
+        );
+        assert_eq!(retime_run.next_event(), None);
+    }
+
+    #[test]
+    #[ignore = "the child of the audio/retime FFI env test"]
+    fn child_runs_audio_and_retime_across_ffi() {
+        let Some(mode) = std::env::var_os("SUBCHECK_FFI_TOOLS_MODE") else {
+            return;
+        };
+        let empty_mkv = subcheck_core::test_support::fixture("empty.mkv")
+            .to_string_lossy()
+            .into_owned();
+        match mode.to_string_lossy().as_ref() {
+            "unconfigured" => assert_unconfigured_tools(empty_mkv),
+            "configured" => assert_configured_tools(empty_mkv),
+            "invalid" => {
+                let pre = retime_preflight();
+                assert!(!pre.ready, "{pre:?}");
+                assert_eq!(pre.backend_label, None);
+                assert!(pre.error.is_some());
+            }
+            other => panic!("unexpected mode {other}"),
+        }
+        let ran = std::env::var_os("SUBCHECK_FFI_TOOLS_RAN").unwrap();
+        std::fs::write(ran, "").unwrap();
+    }
+
+    #[test]
+    fn audio_and_retime_tool_runs_and_preflight_work_across_ffi() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_ffmpeg = subcheck_core::test_support::script(&fake_bin, "ffmpeg", "exit 0\n");
+        let empty_bin = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+
+        let missing_cfg = dir.path().join("missing.toml");
+        let invalid_cfg = dir.path().join("invalid.toml");
+        std::fs::write(&invalid_cfg, "[asr\n").unwrap();
+        let valid_cfg = dir.path().join("valid.toml");
+        std::fs::write(
+            &valid_cfg,
+            format!(
+                "[asr]\ncommand = \"true\"\nffmpeg = \"{}\"\n",
+                fake_ffmpeg.display()
+            ),
+        )
+        .unwrap();
+
+        for (mode, cfg, path_env) in [
+            ("unconfigured", &missing_cfg, &empty_bin),
+            ("invalid", &invalid_cfg, &empty_bin),
+            ("configured", &valid_cfg, &fake_bin),
+        ] {
+            let ran = dir.path().join(format!("ran-{mode}"));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", AUDIO_RETIME_CHILD, "--ignored", "--nocapture"])
+                .env("SUBCHECK_CONFIG", cfg)
+                .env("PATH", path_env)
+                .env("SUBCHECK_FFI_TOOLS_MODE", mode)
+                .env("SUBCHECK_FFI_TOOLS_RAN", &ran)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode} failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(ran.exists(), "{mode} child did not run");
+        }
+
+        if subcheck_core::test_support::have_ffmpeg() {
+            let empty_mkv = subcheck_core::test_support::fixture("empty.mkv")
+                .to_string_lossy()
+                .into_owned();
+            let run = ToolRun::start(ToolRequest::Audio {
+                paths: vec![empty_mkv],
+            });
+            assert!(matches!(
+                run.next_event(),
+                Some(ToolEvent::Started { total: 1, .. })
+            ));
+            let Some(ToolEvent::AudioFile { report, .. }) = run.next_event() else {
+                panic!("expected AudioFile");
+            };
+            assert_eq!(report.empty_reason.as_deref(), Some("no audio tracks"));
+            assert_eq!(
+                run.next_event(),
+                Some(ToolEvent::Finished {
+                    cancelled: false,
+                    failed: 0,
+                })
+            );
+            assert_eq!(run.next_event(), None);
+        }
     }
 }

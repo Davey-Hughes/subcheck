@@ -117,7 +117,11 @@ ApplicationWindow {
             window.settings.prepareVideo(videoWindow);
         }
     }
-    Component.onDestruction: timingWindow.closeTool()
+    Component.onDestruction: {
+        timingWindow.closeTool();
+        audioWindow.closeTool();
+        retimeWindow.closeTool();
+    }
 
     // Takes the video's window out of the details panel, a window of its own beside this one. Its
     // transient parent is set again, to this window, so that this window's shortcuts and menu
@@ -695,6 +699,19 @@ ApplicationWindow {
                 text: qsTr("Check &Timing…")
                 onTriggered: timingWindow.openTool()
             }
+            Action {
+                objectName: "checkAudioAction"
+                enabled: window.keysToReview && window.bridge.fatal === ""
+                text: qsTr("Check &Audio Sync…")
+                onTriggered: audioWindow.openTool()
+            }
+            Action {
+                objectName: "previewRetimeAction"
+                enabled: window.keysToReview && window.bridge.fatal === ""
+                text: qsTr("Preview ASR &Retime…")
+                onTriggered: retimeWindow.openTool()
+            }
+            MenuSeparator {}
             Action {
                 objectName: "extractSubtitleAction"
                 enabled: window.keysToReview && !window.bridge.editing
@@ -1314,6 +1331,8 @@ ApplicationWindow {
         function onFatalChanged() {
             if (window.bridge.fatal !== "") {
                 timingWindow.closeTool();
+                audioWindow.closeTool();
+                retimeWindow.closeTool();
                 videoWindow.visible = false;
                 // Out, this window takes the keys the pop-out had, so that Esc reaches the error's
                 // dialog: not every window manager gives a hidden window's keys to the window it
@@ -1325,6 +1344,8 @@ ApplicationWindow {
         }
         function onFinished() {
             timingWindow.closeTool();
+            audioWindow.closeTool();
+            retimeWindow.closeTool();
         }
         // An edit opened while the video is out, by E typed in the pop-out say, gives this window
         // the keys, so that the edit's field has them: left with the pop-out, whose keys are this
@@ -1881,6 +1902,24 @@ ApplicationWindow {
         id: timingWindow
 
         objectName: "timingWindow"
+        sessionBridge: window.bridge
+        settings: window.settings
+        parentWindow: window
+    }
+
+    AudioReportWindow {
+        id: audioWindow
+
+        objectName: "audioWindow"
+        sessionBridge: window.bridge
+        settings: window.settings
+        parentWindow: window
+    }
+
+    RetimeReportWindow {
+        id: retimeWindow
+
+        objectName: "retimeWindow"
         sessionBridge: window.bridge
         settings: window.settings
         parentWindow: window

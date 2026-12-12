@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::asr::audio::DecodedAudio;
-use crate::asr::command::{CommandProvider, TempWav, run_vad_command};
+use crate::asr::command::{CommandProvider, TempWav, run_vad_command_in};
 use crate::asr::server::ServerProvider;
 #[cfg(feature = "asr")]
 use crate::asr::whisper::{WhisperProvider, default_threads, ensure_regular_file, run_silero_vad};
 use crate::asr::{AsrOutput, SpeechSegment};
+use crate::group;
 use crate::settings::{AsrBackend, AsrSettings};
 
 /// Transcription backend producing MKV-aligned word timestamps and optional speech intervals.
@@ -16,6 +17,17 @@ pub trait AsrProvider: Send + Sync {
     fn ready(&self) -> Result<(), String>;
     fn transcribe(&self, audio: &DecodedAudio, language: Option<&str>)
     -> Result<AsrOutput, String>;
+    fn transcribe_in(
+        &self,
+        audio: &DecodedAudio,
+        language: Option<&str>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<AsrOutput>, String> {
+        if scope.is_some_and(group::CancelScope::is_cancelled) {
+            return Ok(None);
+        }
+        self.transcribe(audio, language).map(Some)
+    }
 }
 
 /// Optional standalone voice-activity detector paired with an ASR backend.
@@ -87,12 +99,26 @@ impl VadBackend {
         audio: &DecodedAudio,
         wav_path: Option<&Path>,
     ) -> Result<Vec<SpeechSegment>, String> {
+        self.detect_in(audio, wav_path, None)
+            .map(|opt| opt.expect("uncancelled VAD detection"))
+    }
+
+    /// Cancellable variant of [`Self::detect`], returning `Ok(None)` when `scope` cancels.
+    pub fn detect_in(
+        &self,
+        audio: &DecodedAudio,
+        wav_path: Option<&Path>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<Vec<SpeechSegment>>, String> {
+        if scope.is_some_and(group::CancelScope::is_cancelled) {
+            return Ok(None);
+        }
         match self {
-            Self::None => Ok(Vec::new()),
+            Self::None => Ok(Some(Vec::new())),
             Self::Silero { model, threads } => {
                 #[cfg(feature = "asr")]
                 {
-                    run_silero_vad(model, &audio.samples, audio.offset_ms, *threads)
+                    run_silero_vad(model, &audio.samples, audio.offset_ms, *threads).map(Some)
                 }
                 #[cfg(not(feature = "asr"))]
                 {
@@ -102,10 +128,10 @@ impl VadBackend {
             }
             Self::Command(command) => {
                 if let Some(path) = wav_path {
-                    return run_vad_command(command, path, audio.offset_ms);
+                    return run_vad_command_in(command, path, audio.offset_ms, scope);
                 }
                 let wav = TempWav::create(&audio.samples)?;
-                run_vad_command(command, wav.path(), audio.offset_ms)
+                run_vad_command_in(command, wav.path(), audio.offset_ms, scope)
             }
         }
     }
@@ -127,6 +153,15 @@ impl AsrProvider for WhisperProvider {
         language: Option<&str>,
     ) -> Result<AsrOutput, String> {
         WhisperProvider::transcribe(self, audio, language)
+    }
+
+    fn transcribe_in(
+        &self,
+        audio: &DecodedAudio,
+        language: Option<&str>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<AsrOutput>, String> {
+        WhisperProvider::transcribe_in(self, audio, language, scope)
     }
 }
 
@@ -274,6 +309,13 @@ mod tests {
             offset_ms: 0,
         };
         assert_eq!(VadBackend::None.detect(&empty, None), Ok(Vec::new()));
+
+        let cancelled = group::CancelScope::new();
+        cancelled.cancel();
+        assert_eq!(
+            VadBackend::Command("false".into()).detect_in(&empty, None, Some(&cancelled)),
+            Ok(None)
+        );
 
         #[cfg(feature = "asr")]
         {

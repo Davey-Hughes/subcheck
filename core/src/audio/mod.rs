@@ -537,7 +537,7 @@ pub fn render(
 }
 
 /// What a track's line says of it.
-fn verdict(said: &Said) -> String {
+pub(crate) fn verdict(said: &Said) -> String {
     match said {
         Said::Reference => "reference".to_string(),
         Said::Alone => "no other track holds this audio".to_string(),
@@ -643,7 +643,7 @@ fn details(
 }
 
 /// `ms` to `places` decimals with its sign, and no `-0.0` for a lag a hair below none.
-fn signed(ms: f64, places: usize) -> String {
+pub(crate) fn signed(ms: f64, places: usize) -> String {
     let s = format!("{ms:+.places$}");
     if s.trim_start_matches(['-', '+'])
         .chars()
@@ -656,7 +656,7 @@ fn signed(ms: f64, places: usize) -> String {
 }
 
 /// `m:ss`, or `h:mm:ss` from an hour.
-fn clock(ns: u64) -> String {
+pub(crate) fn clock(ns: u64) -> String {
     let s = ns / 1_000_000_000;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)

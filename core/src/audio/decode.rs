@@ -29,24 +29,42 @@ pub fn window(
     start_ns: u64,
     len_ns: u64,
 ) -> Result<Vec<f32>, String> {
-    let out = group::output(
-        Command::new(ffmpeg)
-            .args(["-nostdin", "-v", "error", "-ss"])
-            .arg(seconds(start_ns))
-            .arg("-i")
-            .arg(file)
-            .arg("-map")
-            .arg(format!("0:a:{index}"))
-            .arg("-t")
-            .arg(seconds(len_ns))
-            .arg("-af")
-            .arg(filter())
-            .args(["-f", "f32le", "-"]),
-    )
+    window_in(ffmpeg, file, index, start_ns, len_ns, None)
+        .map(|opt| opt.expect("uncancelled window decode"))
+}
+
+/// Cancellable variant of [`window`], returning `Ok(None)` when `scope` cancels.
+pub fn window_in(
+    ffmpeg: &OsStr,
+    file: &Path,
+    index: usize,
+    start_ns: u64,
+    len_ns: u64,
+    scope: Option<&group::CancelScope>,
+) -> Result<Option<Vec<f32>>, String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error", "-ss"])
+        .arg(seconds(start_ns))
+        .arg("-i")
+        .arg(file)
+        .arg("-map")
+        .arg(format!("0:a:{index}"))
+        .arg("-t")
+        .arg(seconds(len_ns))
+        .arg("-af")
+        .arg(filter())
+        .args(["-f", "f32le", "-"]);
+    let out = match scope {
+        Some(scope) => group::output_in(&mut cmd, scope),
+        None => group::output(&mut cmd).map(Some),
+    }
     .map_err(|e| match e {
         group::Failed::Start(e) => starting(ffmpeg, &e),
         group::Failed::Wait(e) => format!("waiting for ffmpeg: {e}"),
     })?;
+    let Some(out) = out else {
+        return Ok(None);
+    };
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let last = said.lines().rev().map(str::trim).find(|l| !l.is_empty());
@@ -56,13 +74,14 @@ pub fn window(
             last.unwrap_or("it said nothing")
         ));
     }
-    Ok(out
-        .stdout
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
+    Ok(Some(
+        out.stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect(),
+    ))
 }
 
 /// Whether `ffmpeg` runs at all: asked once, before the first file.

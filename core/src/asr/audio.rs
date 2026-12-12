@@ -238,24 +238,41 @@ pub fn decode_16k_mono(
     audio_index: usize,
     origin_ms: i64,
 ) -> Result<DecodedAudio, String> {
+    decode_16k_mono_in(ffmpeg, file, audio_index, origin_ms, None)
+        .map(|opt| opt.expect("uncancelled 16k mono decode"))
+}
+
+/// Cancellable variant of [`decode_16k_mono`], returning `Ok(None)` when `scope` cancels.
+pub fn decode_16k_mono_in(
+    ffmpeg: &OsStr,
+    file: &Path,
+    audio_index: usize,
+    origin_ms: i64,
+    scope: Option<&group::CancelScope>,
+) -> Result<Option<DecodedAudio>, String> {
     let first_pts = origin_ms.saturating_mul(i64::from(SAMPLE_RATE) / 1_000);
     let filter = format!(
         "aresample={SAMPLE_RATE}:async=1:min_hard_comp=0.001:first_pts={first_pts},aformat=sample_fmts=flt:channel_layouts=mono"
     );
-    let out = group::output(
-        Command::new(ffmpeg)
-            .args(["-nostdin", "-v", "error", "-copyts", "-i"])
-            .arg(file)
-            .arg("-map")
-            .arg(format!("0:a:{audio_index}"))
-            .arg("-af")
-            .arg(&filter)
-            .args(["-f", "f32le", "-"]),
-    )
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error", "-copyts", "-i"])
+        .arg(file)
+        .arg("-map")
+        .arg(format!("0:a:{audio_index}"))
+        .arg("-af")
+        .arg(&filter)
+        .args(["-f", "f32le", "-"]);
+    let out = match scope {
+        Some(scope) => group::output_in(&mut cmd, scope),
+        None => group::output(&mut cmd).map(Some),
+    }
     .map_err(|e| match e {
         group::Failed::Start(e) => starting(ffmpeg, &e),
         group::Failed::Wait(e) => format!("waiting for ffmpeg: {e}"),
     })?;
+    let Some(out) = out else {
+        return Ok(None);
+    };
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let last = said.lines().rev().map(str::trim).find(|l| !l.is_empty());
@@ -272,10 +289,10 @@ pub fn decode_16k_mono(
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    Ok(DecodedAudio {
+    Ok(Some(DecodedAudio {
         samples,
         offset_ms: origin_ms,
-    })
+    }))
 }
 
 /// Encode 16 kHz mono float samples as a 44-byte RIFF/WAVE header + clamped 16-bit PCM.

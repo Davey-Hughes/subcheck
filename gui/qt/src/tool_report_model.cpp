@@ -1,6 +1,4 @@
-#include "timing_report_model.h"
-
-#include "words.h"
+#include "tool_report_model.h"
 
 #include <QHash>
 #include <QVariant>
@@ -9,104 +7,104 @@
 #include <cstdlib>
 #include <utility>
 
-using subcheck_ffi::TimingFileReport;
-using subcheck_ffi::TimingTrackReport;
-using subcheck_ffi::TimingVerdictKind;
-
 namespace {
 
-QString statusDetailForRow(TimingReportModel::Row::Kind kind, const TimingFileReport &file) {
-    if (kind == TimingReportModel::Row::Kind::FileError) {
-        return file.error ? text(*file.error) : QString();
+QString statusDetailForRow(ToolReportModel::Row::Kind kind, const ToolFileEntry &file) {
+    if (kind == ToolReportModel::Row::Kind::FileError) {
+        return file.errorText;
     }
-    if (kind == TimingReportModel::Row::Kind::EmptyFile) {
-        return QStringLiteral("no text subtitle tracks to check");
+    if (kind == ToolReportModel::Row::Kind::EmptyFile) {
+        return file.emptyDetail;
     }
     return {};
 }
 
 } // namespace
 
-int TimingReportModel::rowCount(const QModelIndex &parent) const {
+int ToolReportModel::rowCount(const QModelIndex &parent) const {
     return parent.isValid() ? 0 : static_cast<int>(rows_.size());
 }
 
-QVariant TimingReportModel::data(const QModelIndex &index, int role) const {
+QVariant ToolReportModel::data(const QModelIndex &index, int role) const {
     if (!index.isValid() ||
         !checkIndex(index, CheckIndexOption::IndexIsValid | CheckIndexOption::ParentIsInvalid)) {
         return {};
     }
     const Row &row = rows_[static_cast<size_t>(index.row())];
-    const TimingFileReport &file = files_[static_cast<size_t>(row.fileIndex)];
-    const TimingTrackReport *track = (row.kind == Row::Kind::Track && row.trackIndex >= 0 &&
-                                      static_cast<size_t>(row.trackIndex) < file.tracks.size())
-                                         ? &file.tracks[static_cast<size_t>(row.trackIndex)]
-                                         : nullptr;
+    const ToolFileEntry &file = files_[static_cast<size_t>(row.fileIndex)];
+    const ToolTrackEntry *track = (row.kind == Row::Kind::Track && row.trackIndex >= 0 &&
+                                   static_cast<size_t>(row.trackIndex) < file.tracks.size())
+                                      ? &file.tracks[static_cast<size_t>(row.trackIndex)]
+                                      : nullptr;
 
     switch (role) {
     case Qt::DisplayRole:
         if (row.kind == Row::Kind::Header) {
-            return text(file.label);
+            return file.label;
         }
-        return track ? text(track->track_name) : statusDetailForRow(row.kind, file);
+        return track ? track->trackName : statusDetailForRow(row.kind, file);
     case IsHeaderRole:
         return row.kind == Row::Kind::Header;
     case IsErrorRole:
         return row.kind == Row::Kind::FileError ||
-               (row.kind == Row::Kind::Header && file.error.has_value());
+               (row.kind == Row::Kind::Header && !file.errorText.isEmpty());
     case IsEmptyFileRole:
         return row.kind == Row::Kind::EmptyFile ||
-               (row.kind == Row::Kind::Header && !file.error.has_value() && file.tracks.empty());
+               (row.kind == Row::Kind::Header && file.errorText.isEmpty() && file.tracks.empty());
     case FileIndexRole:
         return row.fileIndex;
     case TrackIndexRole:
         return row.trackIndex;
     case LabelRole:
-        return text(file.label);
+        return file.label;
     case PathRole:
-        return text(file.path);
+        return file.path;
     case TruncatedWarningRole:
-        return file.truncated_warning ? text(*file.truncated_warning) : QString();
+        return file.truncatedWarning;
     case ErrorTextRole:
-        return file.error ? text(*file.error) : QString();
+        return file.errorText;
     case TrackIdRole:
-        return track ? static_cast<int>(track->track_id) : -1;
+        return track ? track->trackId : -1;
     case TrackNameRole:
-        return track ? text(track->track_name) : QString();
+        return track ? track->trackName : QString();
     case VerdictKindRole:
-        return track ? verdictKindString(track->verdict_kind) : QString();
+        return track ? track->verdictKind : QString();
     case VerdictLabelRole:
         if (track) {
-            return text(track->verdict_label);
+            return track->verdictLabel;
         }
         if (row.kind == Row::Kind::FileError) {
             return QStringLiteral("error");
         }
         if (row.kind == Row::Kind::EmptyFile) {
-            return QStringLiteral("no text tracks");
+            return file.emptyLabel;
         }
         return QString();
     case IsIssueRole:
-        return track ? track->is_issue : false;
+        return track ? track->isIssue : false;
     case HasSyncCommandRole:
-        return track && track->sync_command.has_value();
+        return track && !track->syncCommand.isEmpty();
     case SyncCommandRole:
-        return (track && track->sync_command) ? text(*track->sync_command) : QString();
+        return track ? track->syncCommand : QString();
     case DetailRole:
         if (track) {
-            return track->detail ? text(*track->detail) : QString();
+            return track->detail;
         }
         return statusDetailForRow(row.kind, file);
     case TrackCountRole:
         return static_cast<int>(file.tracks.size());
     case IssueCountRole:
         return issueCounts_[static_cast<size_t>(row.fileIndex)];
+    case EmptyBadgeRole:
+        return file.emptyBadge;
+    case EmptyLabelRole:
+        return file.emptyLabel;
     default:
         return {};
     }
 }
 
-QHash<int, QByteArray> TimingReportModel::roleNames() const {
+QHash<int, QByteArray> ToolReportModel::roleNames() const {
     return {
         {IsHeaderRole, "isHeader"},
         {IsErrorRole, "isError"},
@@ -127,10 +125,12 @@ QHash<int, QByteArray> TimingReportModel::roleNames() const {
         {DetailRole, "detail"},
         {TrackCountRole, "trackCount"},
         {IssueCountRole, "issueCount"},
+        {EmptyBadgeRole, "emptyBadge"},
+        {EmptyLabelRole, "emptyLabel"},
     };
 }
 
-void TimingReportModel::clear() {
+void ToolReportModel::clear() {
     if (files_.empty() && rows_.empty()) {
         return;
     }
@@ -141,24 +141,24 @@ void TimingReportModel::clear() {
     endResetModel();
 }
 
-void TimingReportModel::appendFile(TimingFileReport report) {
+void ToolReportModel::appendFile(ToolFileEntry entry) {
     const int fileIndex = static_cast<int>(files_.size());
     int issues = 0;
-    for (const TimingTrackReport &track : report.tracks) {
-        if (track.is_issue) {
+    for (const ToolTrackEntry &track : entry.tracks) {
+        if (track.isIssue) {
             ++issues;
         }
     }
 
     std::vector<Row> added;
     added.push_back(Row{Row::Kind::Header, fileIndex, -1});
-    if (report.error.has_value()) {
+    if (!entry.errorText.isEmpty()) {
         added.push_back(Row{Row::Kind::FileError, fileIndex, -1});
-    } else if (report.tracks.empty()) {
+    } else if (entry.tracks.empty()) {
         added.push_back(Row{Row::Kind::EmptyFile, fileIndex, -1});
     } else {
-        added.reserve(1 + report.tracks.size());
-        for (size_t i = 0; i < report.tracks.size(); ++i) {
+        added.reserve(1 + entry.tracks.size());
+        for (size_t i = 0; i < entry.tracks.size(); ++i) {
             added.push_back(Row{Row::Kind::Track, fileIndex, static_cast<int>(i)});
         }
     }
@@ -168,59 +168,37 @@ void TimingReportModel::appendFile(TimingFileReport report) {
     const int first = static_cast<int>(rows_.size());
     const int last = first + static_cast<int>(added.size()) - 1;
     beginInsertRows({}, first, last);
-    files_.push_back(std::move(report));
+    files_.push_back(std::move(entry));
     issueCounts_.push_back(issues);
     rows_.insert(rows_.end(), added.begin(), added.end());
     endInsertRows();
 }
 
-int TimingReportModel::fileCount() const { return static_cast<int>(files_.size()); }
+int ToolReportModel::fileCount() const { return static_cast<int>(files_.size()); }
 
-const std::vector<TimingFileReport> &TimingReportModel::files() const { return files_; }
+const std::vector<ToolFileEntry> &ToolReportModel::files() const { return files_; }
 
-const TimingFileReport *TimingReportModel::fileAt(int fileIndex) const {
+const ToolFileEntry *ToolReportModel::fileAt(int fileIndex) const {
     if (fileIndex < 0 || static_cast<size_t>(fileIndex) >= files_.size()) {
         return nullptr;
     }
     return &files_[static_cast<size_t>(fileIndex)];
 }
 
-const TimingReportModel::Row *TimingReportModel::rowAt(int row) const {
+const ToolReportModel::Row *ToolReportModel::rowAt(int row) const {
     if (row < 0 || static_cast<size_t>(row) >= rows_.size()) {
         return nullptr;
     }
     return &rows_[static_cast<size_t>(row)];
 }
 
-QString TimingReportModel::verdictKindString(TimingVerdictKind kind) {
-    switch (kind) {
-    case TimingVerdictKind::kInSync:
-        return QStringLiteral("inSync");
-    case TimingVerdictKind::kShifted:
-        return QStringLiteral("shifted");
-    case TimingVerdictKind::kPartial:
-        return QStringLiteral("partial");
-    case TimingVerdictKind::kConflict:
-        return QStringLiteral("conflict");
-    case TimingVerdictKind::kTooFew:
-        return QStringLiteral("tooFew");
-    case TimingVerdictKind::kUnclear:
-        return QStringLiteral("unclear");
-    case TimingVerdictKind::kUnsupported:
-        return QStringLiteral("unsupported");
-    case TimingVerdictKind::kReadError:
-        return QStringLiteral("readError");
-    }
-    return {};
-}
-
-TimingReportFilterModel::TimingReportFilterModel(QObject *parent) : QSortFilterProxyModel(parent) {
+ToolReportFilterModel::ToolReportFilterModel(QObject *parent) : QSortFilterProxyModel(parent) {
     setDynamicSortFilter(true);
 }
 
-bool TimingReportFilterModel::issuesOnly() const { return issuesOnly_; }
+bool ToolReportFilterModel::issuesOnly() const { return issuesOnly_; }
 
-void TimingReportFilterModel::setIssuesOnly(bool on) {
+void ToolReportFilterModel::setIssuesOnly(bool on) {
     if (on == issuesOnly_) {
         return;
     }
@@ -230,7 +208,7 @@ void TimingReportFilterModel::setIssuesOnly(bool on) {
     emit issuesOnlyChanged();
 }
 
-int TimingReportFilterModel::firstSelectableRow() const {
+int ToolReportFilterModel::firstSelectableRow() const {
     const int count = rowCount();
     for (int r = 0; r < count; ++r) {
         if (!isHeaderRow(r)) {
@@ -240,7 +218,7 @@ int TimingReportFilterModel::firstSelectableRow() const {
     return -1;
 }
 
-int TimingReportFilterModel::lastSelectableRow() const {
+int ToolReportFilterModel::lastSelectableRow() const {
     for (int r = rowCount() - 1; r >= 0; --r) {
         if (!isHeaderRow(r)) {
             return r;
@@ -249,7 +227,7 @@ int TimingReportFilterModel::lastSelectableRow() const {
     return -1;
 }
 
-int TimingReportFilterModel::stepSelectableRow(int current, int delta) const {
+int ToolReportFilterModel::stepSelectableRow(int current, int delta) const {
     const int count = rowCount();
     if (count == 0) {
         return -1;
@@ -284,26 +262,25 @@ int TimingReportFilterModel::stepSelectableRow(int current, int delta) const {
     return isHeaderRow(pos) ? firstSelectableRow() : pos;
 }
 
-int TimingReportFilterModel::proxyRowFor(int fileIndex, int trackIndex, bool isError,
-                                         bool isEmptyFile) const {
+int ToolReportFilterModel::proxyRowFor(int fileIndex, int trackIndex, bool isError,
+                                       bool isEmptyFile) const {
     const int count = rowCount();
     for (int r = 0; r < count; ++r) {
         const QModelIndex idx = index(r, 0);
-        if (idx.data(TimingReportModel::IsHeaderRole).toBool()) {
+        if (idx.data(ToolReportModel::IsHeaderRole).toBool()) {
             continue;
         }
-        if (idx.data(TimingReportModel::FileIndexRole).toInt() == fileIndex &&
-            idx.data(TimingReportModel::TrackIndexRole).toInt() == trackIndex &&
-            idx.data(TimingReportModel::IsErrorRole).toBool() == isError &&
-            idx.data(TimingReportModel::IsEmptyFileRole).toBool() == isEmptyFile) {
+        if (idx.data(ToolReportModel::FileIndexRole).toInt() == fileIndex &&
+            idx.data(ToolReportModel::TrackIndexRole).toInt() == trackIndex &&
+            idx.data(ToolReportModel::IsErrorRole).toBool() == isError &&
+            idx.data(ToolReportModel::IsEmptyFileRole).toBool() == isEmptyFile) {
             return r;
         }
     }
     return -1;
 }
 
-bool TimingReportFilterModel::filterAcceptsRow(int sourceRow,
-                                               const QModelIndex &sourceParent) const {
+bool ToolReportFilterModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const {
     if (!issuesOnly_) {
         return true;
     }
@@ -315,26 +292,26 @@ bool TimingReportFilterModel::filterAcceptsRow(int sourceRow,
     if (!idx.isValid()) {
         return false;
     }
-    if (!idx.data(TimingReportModel::IsHeaderRole).toBool()) {
-        return idx.data(TimingReportModel::IsIssueRole).toBool() ||
-               idx.data(TimingReportModel::IsErrorRole).toBool();
+    if (!idx.data(ToolReportModel::IsHeaderRole).toBool()) {
+        return idx.data(ToolReportModel::IsIssueRole).toBool() ||
+               idx.data(ToolReportModel::IsErrorRole).toBool();
     }
-    const int fileIndex = idx.data(TimingReportModel::FileIndexRole).toInt();
+    const int fileIndex = idx.data(ToolReportModel::FileIndexRole).toInt();
     const int count = src->rowCount(sourceParent);
     for (int r = sourceRow + 1; r < count; ++r) {
         const QModelIndex child = src->index(r, 0, sourceParent);
-        if (child.data(TimingReportModel::FileIndexRole).toInt() != fileIndex) {
+        if (child.data(ToolReportModel::FileIndexRole).toInt() != fileIndex) {
             break;
         }
-        if (!child.data(TimingReportModel::IsHeaderRole).toBool() &&
-            (child.data(TimingReportModel::IsIssueRole).toBool() ||
-             child.data(TimingReportModel::IsErrorRole).toBool())) {
+        if (!child.data(ToolReportModel::IsHeaderRole).toBool() &&
+            (child.data(ToolReportModel::IsIssueRole).toBool() ||
+             child.data(ToolReportModel::IsErrorRole).toBool())) {
             return true;
         }
     }
     return false;
 }
 
-bool TimingReportFilterModel::isHeaderRow(int proxyRow) const {
-    return index(proxyRow, 0).data(TimingReportModel::IsHeaderRole).toBool();
+bool ToolReportFilterModel::isHeaderRow(int proxyRow) const {
+    return index(proxyRow, 0).data(ToolReportModel::IsHeaderRole).toBool();
 }

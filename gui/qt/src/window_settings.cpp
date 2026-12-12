@@ -51,6 +51,18 @@ const QString lastExtractDirKey = QStringLiteral("tools/lastExtractDir");
 const QString reportListWidthKey = QStringLiteral("tools/reportListWidth");
 const QString reportSizeKey = QStringLiteral("tools/reportSize");
 const QString reportPlaceKey = QStringLiteral("tools/reportPlace");
+
+QString normalizedReportKey(const QString &toolKey) {
+    return toolKey.isEmpty() ? QStringLiteral("timing") : toolKey;
+}
+
+std::pair<QString, QString> reportKeysFor(const QString &normalizedKey) {
+    if (normalizedKey == QLatin1String("timing")) {
+        return {reportSizeKey, reportPlaceKey};
+    }
+    return {QStringLiteral("tools/%1ReportSize").arg(normalizedKey),
+            QStringLiteral("tools/%1ReportPlace").arg(normalizedKey)};
+}
 const QString rowStyleKey = QStringLiteral("rows/style");
 const QString defaultRowStyle = QStringLiteral("twoLines");
 const QSize defaultSize(1280, 800);
@@ -135,26 +147,10 @@ WindowSettings::Watch::Watch(QString size, QString place, QString maximized)
 
 WindowSettings::WindowSettings(std::unique_ptr<QSettings> store, const QString &platform,
                                std::chrono::milliseconds settle, QObject *parent)
-    : QObject(parent), store(std::move(store)), placed(places(platform)),
-      mainWatch(sizeKey, placeKey, maximizedKey), videoWatch(videoSizeKey, videoPlaceKey, {}),
-      reportWatch(reportSizeKey, reportPlaceKey, {}) {
-    for (Watch *each : {&mainWatch, &videoWatch, &reportWatch}) {
-        each->settled.setSingleShot(true);
-        each->settled.setInterval(settle);
-        // A window manager can report the frame's margins after the window's last move, and a
-        // change of margins emits nothing, so the frame's place is read once more as the window
-        // settles. Only while it shows, as a window of its own: a closed window has no margins, and
-        // would report its contents' corner. Only this window's word is kept: another's can be
-        // halfway through a maximize.
-        connect(&each->settled, &QTimer::timeout, this, [this, each] {
-            QQuickWindow *const shown = each->window;
-            if (placed && each->said && shown && shown->isVisible() && !shown->parent()) {
-                each->said->place = shown->framePosition();
-            }
-            keepSaid(*each);
-            this->store->sync();
-        });
-    }
+    : QObject(parent), store(std::move(store)), placed(places(platform)), settle_(settle),
+      mainWatch(sizeKey, placeKey, maximizedKey), videoWatch(videoSizeKey, videoPlaceKey, {}) {
+    initWatch(mainWatch);
+    initWatch(videoWatch);
     useColours(coloursNamed(this->store->value(paletteKey).toString()));
     // An unset size is the platform's as it is now, so a change of the desktop's font moves it;
     // with no one to say so the window would keep the old size until a restart. The application's
@@ -297,16 +293,55 @@ void WindowSettings::showAux(Watch &targetWatch, QQuickWindow *target, QSize def
     }
 }
 
+void WindowSettings::initWatch(Watch &watch) {
+    watch.settled.setSingleShot(true);
+    watch.settled.setInterval(settle_);
+    // A window manager can report the frame's margins after the window's last move, and a
+    // change of margins emits nothing, so the frame's place is read once more as the window
+    // settles. Only while it shows, as a window of its own: a closed window has no margins, and
+    // would report its contents' corner. Only this window's word is kept: another's can be
+    // halfway through a maximize.
+    connect(&watch.settled, &QTimer::timeout, this, [this, &watch] {
+        QQuickWindow *const shown = watch.window;
+        if (placed && watch.said && shown && shown->isVisible() && !shown->parent()) {
+            watch.said->place = shown->framePosition();
+        }
+        keepSaid(watch);
+        this->store->sync();
+    });
+}
+
+WindowSettings::Watch &WindowSettings::reportWatchFor(const QString &toolKey) {
+    const QString key = normalizedReportKey(toolKey);
+    std::unique_ptr<Watch> &slot = reportWatches_[key];
+    if (!slot) {
+        auto [size, place] = reportKeysFor(key);
+        slot = std::make_unique<Watch>(std::move(size), std::move(place), QString{});
+        initWatch(*slot);
+    }
+    return *slot;
+}
+
+WindowSettings::Watch *WindowSettings::findReportWatch(const QString &toolKey) const {
+    const auto it = reportWatches_.find(normalizedReportKey(toolKey));
+    return it == reportWatches_.end() ? nullptr : it->second.get();
+}
+
 void WindowSettings::showVideo(QQuickWindow *video, QQuickWindow *main) {
     showAux(videoWatch, video, defaultVideoSize, main);
 }
 
-void WindowSettings::showReportWindow(QQuickWindow *report, QQuickWindow *main) {
-    if (!report || (reportWatch.window == report && report->isVisible())) {
+void WindowSettings::showReportWindow(QQuickWindow *report, QQuickWindow *main,
+                                      const QString &toolKey) {
+    if (!report) {
         return;
     }
-    keepSaid(reportWatch);
-    showAux(reportWatch, report, defaultReportSize, main);
+    Watch &targetWatch = reportWatchFor(toolKey);
+    if (targetWatch.window == report && report->isVisible()) {
+        return;
+    }
+    keepSaid(targetWatch);
+    showAux(targetWatch, report, defaultReportSize, main);
 }
 
 void WindowSettings::prepareVideo(QQuickWindow *video) {
@@ -346,7 +381,9 @@ void WindowSettings::keepSaid(Watch &watch) {
 void WindowSettings::keep() {
     keepSaid(mainWatch);
     keepSaid(videoWatch);
-    keepSaid(reportWatch);
+    for (const auto &entry : reportWatches_) {
+        keepSaid(*entry.second);
+    }
     // Now, not as the store would, at the event loop's next pass or as it is destroyed: the
     // window's hard end (main.cpp) ends the process straight after this, which runs neither.
     store->sync();
@@ -354,7 +391,11 @@ void WindowSettings::keep() {
 
 void WindowSettings::keepVideo() { keepSaid(videoWatch); }
 
-void WindowSettings::keepReportWindow() { keepSaid(reportWatch); }
+void WindowSettings::keepReportWindow(const QString &toolKey) {
+    if (Watch *existing = findReportWatch(toolKey)) {
+        keepSaid(*existing);
+    }
+}
 
 int WindowSettings::sidebarWidth() const {
     return store->value(sidebarKey, defaultSidebar).toInt();

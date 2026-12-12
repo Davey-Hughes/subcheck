@@ -7,6 +7,8 @@ use crate::asr::AsrWord;
 use crate::asr::audio::DecodedAudio;
 #[cfg(feature = "asr")]
 use crate::asr::{AsrOutput, SpeechSegment};
+#[cfg(feature = "asr")]
+use crate::group;
 use crate::settings::KNOWN_DTW_PRESETS;
 #[cfg(feature = "asr")]
 use crate::settings::WhisperAsrEntry;
@@ -392,6 +394,22 @@ fn transcribe_with_context(
 }
 
 #[cfg(feature = "asr")]
+fn silero_vad_in(
+    vad_model: Option<&Path>,
+    audio: &DecodedAudio,
+    threads: usize,
+    scope: Option<&group::CancelScope>,
+) -> Result<Option<Vec<SpeechSegment>>, String> {
+    if scope.is_some_and(group::CancelScope::is_cancelled) {
+        return Ok(None);
+    }
+    match vad_model {
+        Some(path) => run_silero_vad(path, &audio.samples, audio.offset_ms, threads).map(Some),
+        None => Ok(Some(Vec::new())),
+    }
+}
+
+#[cfg(feature = "asr")]
 impl WhisperProvider {
     /// Construct a [`WhisperProvider`] without loading GGML weights until [`Self::transcribe`].
     pub fn new(entry: WhisperAsrEntry, label: String) -> Result<Self, String> {
@@ -434,6 +452,20 @@ impl WhisperProvider {
         audio: &DecodedAudio,
         language: Option<&str>,
     ) -> Result<AsrOutput, String> {
+        self.transcribe_in(audio, language, None)
+            .map(|opt| opt.expect("uncancelled whisper ASR"))
+    }
+
+    /// Cancellable variant of [`Self::transcribe`], returning `Ok(None)` when `scope` cancels.
+    pub fn transcribe_in(
+        &self,
+        audio: &DecodedAudio,
+        language: Option<&str>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<AsrOutput>, String> {
+        if scope.is_some_and(group::CancelScope::is_cancelled) {
+            return Ok(None);
+        }
         let lang = language.map(str::trim).filter(|s| !s.is_empty());
         if lang.is_some_and(|l| l.contains('\0')) {
             return Err(format!(
@@ -448,6 +480,9 @@ impl WhisperProvider {
             .ctx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if scope.is_some_and(group::CancelScope::is_cancelled) {
+            return Ok(None);
+        }
         if guard.is_none() {
             ensure_regular_file(&self.entry.model, "whisper model")?;
             let mut cparams = whisper_rs::WhisperContextParameters::new();
@@ -478,14 +513,13 @@ impl WhisperProvider {
         };
         drop(guard);
 
-        let speech = match &self.entry.vad_model {
-            Some(vad_model) => {
-                run_silero_vad(vad_model, &audio.samples, audio.offset_ms, self.threads)?
-            }
-            None => Vec::new(),
+        let Some(speech) =
+            silero_vad_in(self.entry.vad_model.as_deref(), audio, self.threads, scope)?
+        else {
+            return Ok(None);
         };
 
-        Ok(AsrOutput { words, speech })
+        Ok(Some(AsrOutput { words, speech }))
     }
 }
 
@@ -842,5 +876,58 @@ mod tests {
         assert!(err.contains("gpu_device"), "{err}");
         let err = resolve_gpu_config(true, Some(true), Some(u32::MAX)).unwrap_err();
         assert!(err.contains("gpu_device"), "{err}");
+    }
+
+    #[cfg(feature = "asr")]
+    #[test]
+    fn whisper_provider_transcribe_in_skips_vad_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("ggml-tiny.en.bin");
+        let missing_vad = dir.path().join("missing-vad.bin");
+        std::fs::write(&model, b"").unwrap();
+
+        let provider = WhisperProvider::new(
+            WhisperAsrEntry {
+                model,
+                vad_model: Some(missing_vad.clone()),
+                threads: Some(1),
+                dtw_preset: None,
+                use_gpu: None,
+                gpu_device: None,
+            },
+            "whisper:test".to_owned(),
+        )
+        .unwrap();
+        let audio = DecodedAudio {
+            samples: vec![0.0; 1600],
+            offset_ms: 0,
+        };
+        let cancelled = group::CancelScope::new();
+        cancelled.cancel();
+
+        assert_eq!(
+            provider
+                .transcribe_in(&audio, Some("en"), Some(&cancelled))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::asr::provider::AsrProvider::transcribe_in(
+                &provider,
+                &audio,
+                Some("en"),
+                Some(&cancelled),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            silero_vad_in(Some(&missing_vad), &audio, 1, Some(&cancelled)).unwrap(),
+            None
+        );
+        assert_eq!(
+            silero_vad_in(None, &audio, 1, None).unwrap(),
+            Some(Vec::new())
+        );
     }
 }

@@ -13,6 +13,7 @@ use crate::asr::place::{CueFlag, PlaceOutcome, PlacePlan, PlacementClass, TrackG
 use crate::asr::provider::AsrProvider;
 use crate::asr::{AsrOutput, CueInput, PlaceConfig, audio, pair, place};
 use crate::blocks::{self, Block};
+use crate::group;
 use crate::mkv::{self, TRACK_TYPE_SUBTITLE, Track};
 use crate::scan::wanted_language;
 use crate::store::{Finding, PairedCue, PairedRetimeTrack, RetimeCue, RetimeFix, RetimeTrackKind};
@@ -479,6 +480,7 @@ fn run_groups<'a>(
     provider: &dyn AsrProvider,
     cfg: &PlaceConfig,
     cancel: &AtomicBool,
+    scope: Option<&group::CancelScope>,
     notes: &mut Vec<TrackNote>,
 ) -> Result<Option<Vec<AnalyzedTrack<'a>>>, String> {
     let groups = build_pair_groups(&sub_data);
@@ -487,6 +489,9 @@ fn run_groups<'a>(
     let mut analyzed = Vec::new();
 
     for group in groups {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut primary = slots[group.primary]
             .take()
             .expect("each track index appears in one group");
@@ -518,12 +523,24 @@ fn run_groups<'a>(
                     return Ok(None);
                 }
                 let origin_ms = audio::first_audio_origin_ms(r, layout, selected.track_number);
-                let decoded =
-                    audio::decode_16k_mono(ffmpeg, path, selected.audio_index, origin_ms)?;
+                let Some(decoded) = audio::decode_16k_mono_in(
+                    ffmpeg,
+                    path,
+                    selected.audio_index,
+                    origin_ms,
+                    scope,
+                )?
+                else {
+                    return Ok(None);
+                };
                 if cancel.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                let output = provider.transcribe(&decoded, selected.iso639_1.as_deref())?;
+                let Some(output) =
+                    provider.transcribe_in(&decoded, selected.iso639_1.as_deref(), scope)?
+                else {
+                    return Ok(None);
+                };
                 entry.insert(output)
             }
         };
@@ -757,6 +774,7 @@ pub fn check_file(
         provider,
         cfg,
         cancel,
+        None,
         &mut track_notes,
     )?
     else {
@@ -838,14 +856,44 @@ pub fn analyze_file(
     provider: &dyn AsrProvider,
     cfg: &PlaceConfig,
 ) -> Result<FileRetimeReport, String> {
+    let scope = group::CancelScope::new();
+    analyze_file_until(path, langs, ffmpeg, provider, cfg, &scope)
+        .map(|opt| opt.expect("uncancelled analyze_file"))
+}
+
+/// Cancellable variant of [`analyze_file`], returning `Ok(None)` when `scope` cancels.
+pub fn analyze_file_until(
+    path: &Path,
+    langs: &[String],
+    ffmpeg: &OsStr,
+    provider: &dyn AsrProvider,
+    cfg: &PlaceConfig,
+    scope: &group::CancelScope,
+) -> Result<Option<FileRetimeReport>, String> {
+    if scope.is_cancelled() {
+        return Ok(None);
+    }
     let (r, layout) = mkv::open(path).map_err(|e| e.to_string())?;
+    if scope.is_cancelled() {
+        return Ok(None);
+    }
     let mut notes = Vec::new();
     let sub_data = collect_sub_data(&r, &layout, langs, &mut notes);
-    let cancel = AtomicBool::new(false);
-    let analyzed = run_groups(
-        path, &r, &layout, sub_data, ffmpeg, provider, cfg, &cancel, &mut notes,
+    let Some(analyzed) = run_groups(
+        path,
+        &r,
+        &layout,
+        sub_data,
+        ffmpeg,
+        provider,
+        cfg,
+        scope.flag(),
+        Some(scope),
+        &mut notes,
     )?
-    .expect("uncancelled analyze_file");
+    else {
+        return Ok(None);
+    };
 
     let tracks = analyzed
         .into_iter()
@@ -864,11 +912,11 @@ pub fn analyze_file(
             outcome: item.outcome,
         })
         .collect();
-    Ok(FileRetimeReport {
+    Ok(Some(FileRetimeReport {
         truncated: layout.truncated,
         tracks,
         notes,
-    })
+    }))
 }
 
 enum RenderRow<'a> {
@@ -897,7 +945,7 @@ fn push_trimmed_line(out: &mut String, line: &str) {
     out.push('\n');
 }
 
-const fn vad_label(has_vad: bool) -> &'static str {
+pub(crate) const fn vad_label(has_vad: bool) -> &'static str {
     if has_vad { "VAD" } else { "no VAD" }
 }
 

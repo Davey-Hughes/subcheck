@@ -1538,6 +1538,96 @@ private slots:
             QCOMPARE(in(dir)->value("tools/reportPlace").toPoint(), QPoint(150, 110) - frame);
         }
     }
+
+    void multipleToolReportWindowsPersistGeometryIndependently() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        {
+            WindowSettings settings(in(dir), "offscreen", std::chrono::hours(1));
+            QQuickWindow main;
+            settings.show(&main);
+
+            QQuickWindow timingWin;
+            QQuickWindow audioWin;
+            QQuickWindow retimeWin;
+            settings.showReportWindow(&timingWin, &main, QStringLiteral("timing"));
+            settings.showReportWindow(&audioWin, &main, QStringLiteral("audio"));
+            settings.showReportWindow(&retimeWin, &main, QStringLiteral("retime"));
+
+            QCOMPARE(timingWin.size(), QSize(960, 620));
+            QCOMPARE(audioWin.size(), QSize(960, 620));
+            QCOMPARE(retimeWin.size(), QSize(960, 620));
+
+            QVERIFY(move(timingWin, QSize(800, 500), QPoint(100, 80)));
+            QVERIFY(move(audioWin, QSize(860, 540), QPoint(220, 140)));
+            QVERIFY(move(retimeWin, QSize(920, 580), QPoint(340, 200)));
+
+            // keepReportWindow("audio") flushes only audio's watch without touching timing or
+            // retime.
+            settings.keepReportWindow(QStringLiteral("audio"));
+            {
+                const auto kept = in(dir);
+                QCOMPARE(kept->value("tools/audioReportSize").toSize(), QSize(860, 540));
+                QCOMPARE(kept->value("tools/audioReportPlace").toPoint(), QPoint(220, 140) - frame);
+                QVERIFY(!kept->contains("tools/reportSize"));
+                QVERIFY(!kept->contains("tools/retimeReportSize"));
+            }
+
+            // Calling keep() flushes every open report window independently.
+            QVERIFY(move(audioWin, QSize(870, 550), QPoint(230, 150)));
+            settings.keep();
+            QFile file(dir.filePath("subcheck-qt.conf"));
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QByteArray text = file.readAll();
+            QVERIFY2(text.contains("reportSize=@Size(800 500)"), text.constData());
+            QVERIFY2(text.contains("audioReportSize=@Size(870 550)"), text.constData());
+            QVERIFY2(text.contains("retimeReportSize=@Size(920 580)"), text.constData());
+        }
+
+        // Reopening restores each tool's independent geometry; default toolKey stays "timing".
+        {
+            WindowSettings reopened(in(dir), "offscreen");
+            QQuickWindow main;
+            reopened.show(&main);
+
+            QQuickWindow timingWin;
+            QQuickWindow audioWin;
+            QQuickWindow retimeWin;
+            reopened.showReportWindow(&timingWin, &main);
+            reopened.showReportWindow(&audioWin, &main, QStringLiteral("audio"));
+            reopened.showReportWindow(&retimeWin, &main, QStringLiteral("retime"));
+
+            QCOMPARE(timingWin.size(), QSize(800, 500));
+            QCOMPARE(timingWin.position(), QPoint(100, 80));
+            QCOMPARE(audioWin.size(), QSize(870, 550));
+            QCOMPARE(audioWin.position(), QPoint(230, 150));
+            QCOMPARE(retimeWin.size(), QSize(920, 580));
+            QCOMPARE(retimeWin.position(), QPoint(340, 200));
+        }
+
+        // Wayland persists per-tool sizes without writing or applying frame positions.
+        QTemporaryDir waylandDir;
+        QVERIFY(waylandDir.isValid());
+        {
+            WindowSettings settings(in(waylandDir), "wayland", std::chrono::milliseconds(1));
+            QQuickWindow main;
+            settings.show(&main);
+
+            QQuickWindow audioWin;
+            QQuickWindow retimeWin;
+            audioWin.setPosition(11, 12);
+            retimeWin.setPosition(21, 22);
+            settings.showReportWindow(&audioWin, &main, QStringLiteral("audio"));
+            settings.showReportWindow(&retimeWin, &main, QStringLiteral("retime"));
+
+            QVERIFY(move(audioWin, QSize(780, 490), QPoint(140, 150)));
+            QVERIFY(move(retimeWin, QSize(840, 530), QPoint(240, 250)));
+            QTRY_COMPARE(in(waylandDir)->value("tools/audioReportSize").toSize(), QSize(780, 490));
+            QTRY_COMPARE(in(waylandDir)->value("tools/retimeReportSize").toSize(), QSize(840, 530));
+        }
+        QVERIFY(!in(waylandDir)->contains("tools/audioReportPlace"));
+        QVERIFY(!in(waylandDir)->contains("tools/retimeReportPlace"));
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(WindowSettingsTest)

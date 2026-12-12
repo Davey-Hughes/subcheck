@@ -1,7 +1,9 @@
 //! Standalone diagnostic and utility tools shared by the CLI and GUI: MKV discovery and
 //! labelling, timing checks, and subtitle extraction.
 
+pub mod audio;
 pub mod extract;
+pub mod retime;
 pub mod timing;
 
 use std::collections::VecDeque;
@@ -10,7 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use crate::{scan, store};
+use crate::asr::PlaceConfig;
+use crate::asr::provider::AsrProvider;
+use crate::{group, scan, store};
+#[cfg(test)]
+use std::ffi::OsString;
 
 /// One discovered MKV file and its disambiguated display label.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +111,13 @@ pub enum ToolRequest {
         paths: Vec<PathBuf>,
         langs: Vec<String>,
     },
+    Audio {
+        paths: Vec<PathBuf>,
+    },
+    Retime {
+        paths: Vec<PathBuf>,
+        langs: Vec<String>,
+    },
 }
 
 /// Events emitted in order by [`ToolRun::next_event`].
@@ -121,6 +134,16 @@ pub enum ToolEvent {
         total: usize,
         report: timing::FileTimingReport,
     },
+    AudioFile {
+        done: usize,
+        total: usize,
+        report: audio::FileAudioReport,
+    },
+    RetimeFile {
+        done: usize,
+        total: usize,
+        report: retime::FileRetimeReport,
+    },
     Finished {
         cancelled: bool,
         failed: usize,
@@ -136,17 +159,43 @@ struct EventQueue {
 /// Cancellable streaming runner for read-only tool jobs.
 pub struct ToolRun {
     state: Arc<(Mutex<EventQueue>, Condvar)>,
-    cancel: Arc<AtomicBool>,
+    scope: Arc<group::CancelScope>,
 }
 
 impl ToolRun {
     /// Start executing `req` on a detached background worker thread.
     pub fn start(req: ToolRequest) -> Self {
-        Self::start_with(move |cancel, state| run_request(&req, &cancel, &state))
+        Self::start_with(move |scope, state| run_request(&req, &scope, &state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_audio_with_ffmpeg(paths: Vec<PathBuf>, ffmpeg: OsString) -> Self {
+        Self::start_with(move |scope, state| run_audio(&paths, &ffmpeg, &scope, &state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_retime_with(
+        paths: Vec<PathBuf>,
+        langs: Vec<String>,
+        ffmpeg: OsString,
+        provider: Box<dyn AsrProvider>,
+        cfg: PlaceConfig,
+    ) -> Self {
+        Self::start_with(move |scope, state| {
+            run_retime_with(
+                &paths,
+                &langs,
+                &ffmpeg,
+                provider.as_ref(),
+                &cfg,
+                &scope,
+                &state,
+            );
+        })
     }
 
     fn start_with(
-        worker: impl FnOnce(Arc<AtomicBool>, Arc<(Mutex<EventQueue>, Condvar)>) + Send + 'static,
+        worker: impl FnOnce(Arc<group::CancelScope>, Arc<(Mutex<EventQueue>, Condvar)>) + Send + 'static,
     ) -> Self {
         let state = Arc::new((
             Mutex::new(EventQueue {
@@ -156,9 +205,9 @@ impl ToolRun {
             }),
             Condvar::new(),
         ));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let scope = Arc::new(group::CancelScope::new());
         let worker_state = Arc::clone(&state);
-        let worker_cancel = Arc::clone(&cancel);
+        let worker_scope = Arc::clone(&scope);
 
         // Detached on purpose: MKV reads on a stalled mount cannot be interrupted mid-syscall,
         // so close() / Drop must never join the worker thread.
@@ -167,7 +216,7 @@ impl ToolRun {
             .spawn(move || {
                 let state_for_panic = Arc::clone(&worker_state);
                 let panicked = panic::catch_unwind(AssertUnwindSafe(move || {
-                    worker(worker_cancel, worker_state);
+                    worker(worker_scope, worker_state);
                 }))
                 .is_err();
                 if panicked {
@@ -201,7 +250,7 @@ impl ToolRun {
             finish_queue(&state);
         }
 
-        Self { state, cancel }
+        Self { state, scope }
     }
 
     /// Block until the next event is ready, returning `None` once finished or closed.
@@ -222,14 +271,14 @@ impl ToolRun {
         }
     }
 
-    /// Request cooperative cancellation before remaining files are processed.
+    /// Request cancellation before remaining files or in-flight subprocesses finish.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.scope.cancel();
     }
 
     /// Cancel and unblock any waiting `next_event()` immediately without joining the worker.
     pub fn close(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.scope.cancel();
         let (lock, cv) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         guard.closed = true;
@@ -254,19 +303,45 @@ fn finish_queue(state: &(Mutex<EventQueue>, Condvar)) {
     cv.notify_all();
 }
 
-fn run_request(req: &ToolRequest, cancel: &AtomicBool, state: &(Mutex<EventQueue>, Condvar)) {
+fn run_request(
+    req: &ToolRequest,
+    scope: &group::CancelScope,
+    state: &(Mutex<EventQueue>, Condvar),
+) {
     match req {
-        ToolRequest::Timing { paths, langs } => run_timing(paths, langs, cancel, state),
+        ToolRequest::Timing { paths, langs } => run_timing(paths, langs, scope, state),
+        ToolRequest::Audio { paths } => {
+            run_audio(paths, std::ffi::OsStr::new("ffmpeg"), scope, state);
+        }
+        ToolRequest::Retime { paths, langs } => run_retime(paths, langs, scope, state),
     }
 }
 
-fn run_timing(
+fn push_setup_error(state: &(Mutex<EventQueue>, Condvar), err: String) {
+    push_event(
+        state,
+        ToolEvent::Started {
+            total: 0,
+            warnings: Vec::new(),
+            errors: vec![err],
+        },
+    );
+    push_event(
+        state,
+        ToolEvent::Finished {
+            cancelled: false,
+            failed: 1,
+        },
+    );
+}
+
+fn run_files(
     paths: &[PathBuf],
-    langs: &[String],
-    cancel: &AtomicBool,
+    scope: &group::CancelScope,
     state: &(Mutex<EventQueue>, Condvar),
+    mut on_file: impl FnMut(&LabelledFile, usize, usize, &mut usize) -> Option<ToolEvent>,
 ) {
-    let Ok(discovered) = discover_mkv_files(paths, cancel) else {
+    let Ok(discovered) = discover_mkv_files(paths, scope.flag()) else {
         push_event(
             state,
             ToolEvent::Finished {
@@ -290,33 +365,153 @@ fn run_timing(
 
     let mut cancelled = false;
     for (idx, item) in discovered.files.iter().enumerate() {
-        if cancel.load(Ordering::Acquire) {
+        if scope.is_cancelled() {
             cancelled = true;
             break;
         }
+        let Some(event) = on_file(item, idx + 1, total, &mut failed) else {
+            cancelled = true;
+            break;
+        };
+        push_event(state, event);
+    }
+
+    push_event(state, ToolEvent::Finished { cancelled, failed });
+}
+
+fn run_audio(
+    paths: &[PathBuf],
+    ffmpeg: &std::ffi::OsStr,
+    scope: &group::CancelScope,
+    state: &(Mutex<EventQueue>, Condvar),
+) {
+    if scope.is_cancelled() {
+        push_event(
+            state,
+            ToolEvent::Finished {
+                cancelled: true,
+                failed: 0,
+            },
+        );
+        return;
+    }
+    if let Err(err) = crate::audio::decode::check(ffmpeg) {
+        push_setup_error(state, err);
+        return;
+    }
+    run_files(paths, scope, state, |item, done, total, failed| {
+        let report = match audio::analyze_file_until(&item.path, ffmpeg, scope) {
+            Ok(Some(analyzed)) => audio::report_from_analyzed(&item.path, &item.label, &analyzed),
+            Ok(None) => return None,
+            Err(e) => {
+                *failed += 1;
+                audio::report_from_error(&item.path, &item.label, format!("{e:#}"))
+            }
+        };
+        Some(ToolEvent::AudioFile {
+            done,
+            total,
+            report,
+        })
+    });
+}
+
+fn run_retime(
+    paths: &[PathBuf],
+    langs: &[String],
+    scope: &group::CancelScope,
+    state: &(Mutex<EventQueue>, Condvar),
+) {
+    if scope.is_cancelled() {
+        push_event(
+            state,
+            ToolEvent::Finished {
+                cancelled: true,
+                failed: 0,
+            },
+        );
+        return;
+    }
+    let prepared = match retime::prepare(None, "preview ASR retiming") {
+        Ok(p) => p,
+        Err(err) => {
+            push_setup_error(state, err);
+            return;
+        }
+    };
+    run_retime_with(
+        paths,
+        langs,
+        prepared.ffmpeg.as_os_str(),
+        prepared.provider.as_ref(),
+        &prepared.cfg,
+        scope,
+        state,
+    );
+}
+
+fn run_retime_with(
+    paths: &[PathBuf],
+    langs: &[String],
+    ffmpeg: &std::ffi::OsStr,
+    provider: &dyn AsrProvider,
+    cfg: &PlaceConfig,
+    scope: &group::CancelScope,
+    state: &(Mutex<EventQueue>, Condvar),
+) {
+    run_files(paths, scope, state, |item, done, total, failed| {
+        let report = match crate::asr::run::analyze_file_until(
+            &item.path, langs, ffmpeg, provider, cfg, scope,
+        ) {
+            Ok(Some(analyzed)) => {
+                if analyzed
+                    .notes
+                    .iter()
+                    .any(|n| matches!(n, crate::asr::run::TrackNote::ReadFailed { .. }))
+                {
+                    *failed += 1;
+                }
+                retime::report_from_analyzed(&item.path, &item.label, &analyzed)
+            }
+            Ok(None) => return None,
+            Err(e) => {
+                *failed += 1;
+                retime::report_from_error(&item.path, &item.label, e)
+            }
+        };
+        Some(ToolEvent::RetimeFile {
+            done,
+            total,
+            report,
+        })
+    });
+}
+
+fn run_timing(
+    paths: &[PathBuf],
+    langs: &[String],
+    scope: &group::CancelScope,
+    state: &(Mutex<EventQueue>, Condvar),
+) {
+    run_files(paths, scope, state, |item, done, total, failed| {
         let report = match timing::analyze_file(&item.path, langs) {
             Ok(analyzed) => {
                 if analyzed.unread {
-                    failed += 1;
+                    *failed += 1;
                 }
                 timing::report_from_analyzed(&item.path, &item.label, &analyzed)
             }
             Err(e) => {
-                failed += 1;
+                *failed += 1;
                 timing::report_from_error(&item.path, &item.label, format!("{e:#}"))
             }
         };
-        push_event(
-            state,
-            ToolEvent::TimingFile {
-                done: idx + 1,
-                total,
-                report,
-            },
-        );
-    }
-
-    push_event(state, ToolEvent::Finished { cancelled, failed });
+        Some(ToolEvent::TimingFile {
+            done,
+            total,
+            report,
+        })
+    });
 }
 
 impl Drop for ToolRun {
@@ -552,6 +747,9 @@ mod tests {
             match ev {
                 ToolEvent::Started { .. } => panic!("unexpected duplicate Started"),
                 ToolEvent::TimingFile { .. } => file_events += 1,
+                ToolEvent::AudioFile { .. } | ToolEvent::RetimeFile { .. } => {
+                    panic!("unexpected tool file event")
+                }
                 ToolEvent::Finished { cancelled, failed } => {
                     finished = Some((cancelled, failed));
                 }

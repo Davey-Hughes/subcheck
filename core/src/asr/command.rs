@@ -63,6 +63,42 @@ impl CommandProvider {
         let vad = VadBackend::from_config(entry.vad_model.clone(), entry.vad_command.clone())?;
         Ok(Self { entry, label, vad })
     }
+
+    fn transcribe_inner(
+        &self,
+        audio: &DecodedAudio,
+        language: Option<&str>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<AsrOutput>, String> {
+        if scope.is_some_and(group::CancelScope::is_cancelled) {
+            return Ok(None);
+        }
+        let lang = language.map_or("", str::trim);
+        if lang.contains('\0') {
+            return Err(format!("ASR language contains a NUL byte ({})", self.label));
+        }
+        let wav = TempWav::create(&audio.samples)?;
+        let Some(stdout) = run_shell_in(
+            &self.entry.command,
+            "subcheck-asr",
+            wav.path(),
+            Some(lang),
+            "ASR command",
+            scope,
+        )?
+        else {
+            return Ok(None);
+        };
+        let (words, speech) = parse_asr_json(&stdout, audio.offset_ms)?;
+        let speech = match speech {
+            Some(s) => s,
+            None => match self.vad.detect_in(audio, Some(wav.path()), scope)? {
+                Some(s) => s,
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(AsrOutput { words, speech }))
+    }
 }
 
 impl AsrProvider for CommandProvider {
@@ -79,24 +115,17 @@ impl AsrProvider for CommandProvider {
         audio: &DecodedAudio,
         language: Option<&str>,
     ) -> Result<AsrOutput, String> {
-        let lang = language.map_or("", str::trim);
-        if lang.contains('\0') {
-            return Err(format!("ASR language contains a NUL byte ({})", self.label));
-        }
-        let wav = TempWav::create(&audio.samples)?;
-        let stdout = run_shell(
-            &self.entry.command,
-            "subcheck-asr",
-            wav.path(),
-            Some(lang),
-            "ASR command",
-        )?;
-        let (words, speech) = parse_asr_json(&stdout, audio.offset_ms)?;
-        let speech = match speech {
-            Some(s) => s,
-            None => self.vad.detect(audio, Some(wav.path()))?,
-        };
-        Ok(AsrOutput { words, speech })
+        self.transcribe_inner(audio, language, None)
+            .map(|opt| opt.expect("uncancelled command ASR"))
+    }
+
+    fn transcribe_in(
+        &self,
+        audio: &DecodedAudio,
+        language: Option<&str>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<AsrOutput>, String> {
+        self.transcribe_inner(audio, language, scope)
     }
 }
 
@@ -116,18 +145,26 @@ fn shell_command(command: &str, argv0: &str, wav_path: &Path, lang: Option<&str>
     cmd
 }
 
-fn run_shell(
+fn run_shell_in(
     command: &str,
     argv0: &str,
     wav_path: &Path,
     lang: Option<&str>,
     kind: &str,
-) -> Result<String, String> {
+    scope: Option<&group::CancelScope>,
+) -> Result<Option<String>, String> {
     let mut cmd = shell_command(command, argv0, wav_path, lang);
-    let out = group::output(&mut cmd).map_err(|e| match e {
+    let out = match scope {
+        Some(scope) => group::output_in(&mut cmd, scope),
+        None => group::output(&mut cmd).map(Some),
+    }
+    .map_err(|e| match e {
         group::Failed::Start(err) => format!("starting {kind}: {err}"),
         group::Failed::Wait(err) => format!("waiting for {kind}: {err}"),
     })?;
+    let Some(out) = out else {
+        return Ok(None);
+    };
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let last = said.lines().rev().map(str::trim).find(|l| !l.is_empty());
@@ -137,7 +174,9 @@ fn run_shell(
             last.unwrap_or("it said nothing")
         ));
     }
-    String::from_utf8(out.stdout).map_err(|e| format!("{kind} output is not valid UTF-8: {e}"))
+    String::from_utf8(out.stdout)
+        .map(Some)
+        .map_err(|e| format!("{kind} output is not valid UTF-8: {e}"))
 }
 
 fn parse_asr_json(
@@ -247,13 +286,34 @@ pub fn run_vad_command(
     wav_path: &Path,
     offset_ms: i64,
 ) -> Result<Vec<SpeechSegment>, String> {
-    let stdout = run_shell(command, "subcheck-asr-vad", wav_path, None, "VAD command")?;
+    run_vad_command_in(command, wav_path, offset_ms, None)
+        .map(|opt| opt.expect("uncancelled VAD command"))
+}
+
+/// Cancellable variant of [`run_vad_command`], returning `Ok(None)` when `scope` cancels.
+pub fn run_vad_command_in(
+    command: &str,
+    wav_path: &Path,
+    offset_ms: i64,
+    scope: Option<&group::CancelScope>,
+) -> Result<Option<Vec<SpeechSegment>>, String> {
+    let Some(stdout) = run_shell_in(
+        command,
+        "subcheck-asr-vad",
+        wav_path,
+        None,
+        "VAD command",
+        scope,
+    )?
+    else {
+        return Ok(None);
+    };
     let value: Value = serde_json::from_str(&stdout)
         .map_err(|e| format!("parsing VAD command JSON output: {e}"))?;
     match &value {
-        Value::Array(arr) => parse_speech_array(arr, offset_ms, "VAD"),
+        Value::Array(arr) => parse_speech_array(arr, offset_ms, "VAD").map(Some),
         Value::Object(obj) => match obj.get("speech").and_then(Value::as_array) {
-            Some(arr) => parse_speech_array(arr, offset_ms, "VAD"),
+            Some(arr) => parse_speech_array(arr, offset_ms, "VAD").map(Some),
             None => Err("VAD command JSON object is missing a \"speech\" array".to_owned()),
         },
         _ => Err(

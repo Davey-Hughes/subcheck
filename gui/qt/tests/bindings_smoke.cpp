@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -609,6 +610,156 @@ void tools_cross_and_run_across_bindings() {
     }
     check(cancelFinished && cancelFinished->cancelled && cancelFinished->failed == 0,
           "ToolRun::cancel finishes with cancelled=true");
+
+    // Audio tool free function and streaming runner.
+    check(format_audio_sync_commands({}).empty(), "format_audio_sync_commands handles empty input");
+    const AudioWindowLag lagMatch{"0:30", "+26.70 ms", "0.96", "match"};
+    const AudioPairWindows pairWindows{1, 2, "Against Track 1 (Main)", {lagMatch}};
+    const AudioTrackReport refTrack{
+        1,
+        "Main",
+        AudioVerdictKind::kReference,
+        "reference",
+        false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        {},
+        std::nullopt,
+        {pairWindows},
+    };
+    const AudioTrackReport offTrack{
+        2,
+        "AC-3",
+        AudioVerdictKind::kOff,
+        "+27 ms vs track 1",
+        true,
+        1,
+        "mkvmerge --sync 2:-27",
+        "mkvmerge --sync 1:27",
+        std::nullopt,
+        {},
+        std::nullopt,
+        {pairWindows},
+    };
+    const AudioFileReport sampleAudio{
+        "/m/two.mkv",         "two.mkv", std::nullopt, std::nullopt, std::nullopt,
+        {refTrack, offTrack}, "",        "",
+    };
+    check(format_audio_sync_commands({sampleAudio}) == "# two.mkv\nmkvmerge --sync 2:-27",
+          "format_audio_sync_commands formats audio sync commands");
+
+    const std::string emptyPath = (fixtures / "empty.mkv").string();
+    std::shared_ptr<ToolRun> audioRun =
+        ToolRun::start(ToolRequest(ToolRequest::kAudio{{emptyPath}}));
+    const std::optional<ToolEvent> audioEv1 = audioRun->next_event();
+    const ToolEvent::kStarted *audioStarted =
+        audioEv1 ? as<ToolEvent::kStarted>(*audioEv1) : nullptr;
+    check(audioStarted && audioStarted->total == 1 && audioStarted->warnings.empty() &&
+              audioStarted->errors.empty(),
+          "ToolRun emits Started for Audio empty.mkv");
+    const std::optional<ToolEvent> audioEv2 = audioRun->next_event();
+    const ToolEvent::kAudioFile *audioFile =
+        audioEv2 ? as<ToolEvent::kAudioFile>(*audioEv2) : nullptr;
+    check(audioFile && audioFile->done == 1 && audioFile->total == 1 &&
+              audioFile->report.label == "empty.mkv" && !audioFile->report.error &&
+              audioFile->report.empty_reason == "no audio tracks" &&
+              audioFile->report.tracks.empty(),
+          "ToolRun emits AudioFile report for empty.mkv with empty_reason");
+    const std::optional<ToolEvent> audioEv3 = audioRun->next_event();
+    const ToolEvent::kFinished *audioFinished =
+        audioEv3 ? as<ToolEvent::kFinished>(*audioEv3) : nullptr;
+    check(audioFinished && !audioFinished->cancelled && audioFinished->failed == 0,
+          "ToolRun finishes Audio run cleanly");
+    check(!audioRun->next_event().has_value(), "Audio ToolRun returns nullopt after Finished");
+
+    // Retime preflight and streaming runner (unconfigured then configured via temp
+    // SUBCHECK_CONFIG).
+    struct ScopedEnv {
+        const char *name;
+        bool had;
+        std::string prev;
+
+        ScopedEnv(const char *var, const std::string &next) : name(var), had(false) {
+            if (const char *cur = std::getenv(var)) {
+                had = true;
+                prev = cur;
+            }
+            ::setenv(var, next.c_str(), 1);
+        }
+        ~ScopedEnv() {
+            if (had) {
+                ::setenv(name, prev.c_str(), 1);
+            } else {
+                ::unsetenv(name);
+            }
+        }
+        ScopedEnv(const ScopedEnv &) = delete;
+        ScopedEnv &operator=(const ScopedEnv &) = delete;
+    };
+
+    {
+        const ScopedEnv missingCfg("SUBCHECK_CONFIG", (tmp.path / "missing-asr.toml").string());
+        const RetimePreflight preMissing = retime_preflight();
+        check(!preMissing.ready && !preMissing.backend_label && preMissing.error &&
+                  preMissing.error->find("[asr]") != std::string::npos,
+              "retime_preflight reports unconfigured [asr]");
+
+        std::shared_ptr<ToolRun> unconfiguredRetime =
+            ToolRun::start(ToolRequest(ToolRequest::kRetime{{emptyPath}, {}}));
+        const std::optional<ToolEvent> u1 = unconfiguredRetime->next_event();
+        const ToolEvent::kStarted *uStarted = u1 ? as<ToolEvent::kStarted>(*u1) : nullptr;
+        check(uStarted && uStarted->total == 0 && uStarted->warnings.empty() &&
+                  uStarted->errors.size() == 1 &&
+                  uStarted->errors[0].find("[asr]") != std::string::npos,
+              "Retime ToolRun emits setup error when [asr] is unconfigured");
+        const std::optional<ToolEvent> u2 = unconfiguredRetime->next_event();
+        const ToolEvent::kFinished *uFinished = u2 ? as<ToolEvent::kFinished>(*u2) : nullptr;
+        check(uFinished && !uFinished->cancelled && uFinished->failed == 1,
+              "Unconfigured Retime ToolRun finishes with failed=1");
+        check(!unconfiguredRetime->next_event().has_value(),
+              "Unconfigured Retime ToolRun returns nullopt after Finished");
+    }
+
+    {
+        const std::filesystem::path asrConfig = tmp.path / "asr.toml";
+        {
+            std::ofstream out(asrConfig);
+            out << "[asr]\ncommand = \"true\"\n";
+        }
+        const ScopedEnv readyCfg("SUBCHECK_CONFIG", asrConfig.string());
+        const RetimePreflight preReady = retime_preflight();
+        check(preReady.ready && preReady.backend_label == "cmd:true" && !preReady.error,
+              "retime_preflight reports ready when [asr] is configured");
+
+        std::shared_ptr<ToolRun> retimeRun =
+            ToolRun::start(ToolRequest(ToolRequest::kRetime{{emptyPath}, {}}));
+        const std::optional<ToolEvent> r1 = retimeRun->next_event();
+        const ToolEvent::kStarted *rStarted = r1 ? as<ToolEvent::kStarted>(*r1) : nullptr;
+        check(rStarted && rStarted->total == 1 && rStarted->warnings.empty() &&
+                  rStarted->errors.empty(),
+              "Retime ToolRun emits Started for empty.mkv");
+        const std::optional<ToolEvent> r2 = retimeRun->next_event();
+        const ToolEvent::kRetimeFile *rFile = r2 ? as<ToolEvent::kRetimeFile>(*r2) : nullptr;
+        check(rFile && rFile->done == 1 && rFile->total == 1 &&
+                  rFile->report.label == "empty.mkv" && !rFile->report.error &&
+                  rFile->report.tracks.size() == 1 && rFile->report.tracks[0].track_id == 1 &&
+                  rFile->report.tracks[0].verdict_kind == RetimeVerdictKind::kNoDialogue &&
+                  !rFile->report.tracks[0].is_issue &&
+                  !rFile->report.tracks[0].word_match_pct.has_value() &&
+                  rFile->report.tracks[0].untouched_blocks == 0 &&
+                  rFile->report.tracks[0].flagged_count == 0 &&
+                  rFile->report.tracks[0].paired_tracks.empty() &&
+                  rFile->report.tracks[0].flagged_cues.empty(),
+              "Retime ToolRun emits RetimeFile report for empty.mkv");
+        const std::optional<ToolEvent> r3 = retimeRun->next_event();
+        const ToolEvent::kFinished *rFinished = r3 ? as<ToolEvent::kFinished>(*r3) : nullptr;
+        check(rFinished && !rFinished->cancelled && rFinished->failed == 0,
+              "Retime ToolRun finishes cleanly");
+        check(!retimeRun->next_event().has_value(),
+              "Retime ToolRun returns nullopt after Finished");
+    }
 }
 
 } // namespace

@@ -20,14 +20,14 @@ ReportWindow {
                 timingBridge.setTargets(paths);
             }
         }
-        win.settings.showReportWindow(win, win.parentWindow);
+        win.settings.showReportWindow(win, win.parentWindow, "timing");
         win.raise();
         win.requestActivate();
     }
 
     function closeTool() {
         timingBridge.closeRun();
-        win.settings.keepReportWindow();
+        win.settings.keepReportWindow("timing");
         win.close();
     }
 
@@ -88,6 +88,12 @@ ReportWindow {
         }
     }
 
+    component MonoMetrics: TextMetrics {
+        font.family: "monospace"
+        font.pointSize: win.font.pointSize
+    }
+
+    toolKey: "timing"
     toolTitle: qsTr("Check Timing")
     targets: timingBridge.targets
     running: timingBridge.running
@@ -129,14 +135,15 @@ ReportWindow {
         objectName: "timingBridge"
     }
 
-    FontMetrics {
-        id: langsMetrics
-
-        font: win.font
-    }
-
     optionsContent: RowLayout {
         spacing: 6
+
+        TextMetrics {
+            id: langsMetrics
+
+            font: win.font
+            text: langsField.placeholderText
+        }
 
         Label {
             text: qsTr("Languages:")
@@ -155,7 +162,7 @@ ReportWindow {
             Layout.minimumWidth: 120
             Layout.preferredWidth: Math.max(
                 180,
-                Math.ceil(langsMetrics.advanceWidth(langsField.placeholderText)
+                Math.ceil(langsMetrics.advanceWidth
                           + langsField.leftPadding + langsField.rightPadding + 8))
             onTextChanged: {
                 if (langsField.text !== timingBridge.langsText) {
@@ -309,13 +316,6 @@ ReportWindow {
             interval: 2500
             repeat: false
             onTriggered: insp.syncCopied = false
-        }
-
-        FontMetrics {
-            id: monoMetrics
-
-            font.family: "monospace"
-            font.pointSize: win.font.pointSize
         }
 
         ColumnLayout {
@@ -627,9 +627,20 @@ ReportWindow {
                         spacing: 4
 
                         readonly property real countColWidth:
-                            Math.max(36, Math.ceil(monoMetrics.advanceWidth("00000")))
+                            Math.max(36, Math.ceil(countColMetrics.advanceWidth))
                         readonly property real statusColWidth:
-                            Math.ceil(monoMetrics.advanceWidth("ignored")) + 8
+                            Math.ceil(statusColMetrics.advanceWidth) + 8
+
+                        MonoMetrics {
+                            id: countColMetrics
+
+                            text: "00000"
+                        }
+                        MonoMetrics {
+                            id: statusColMetrics
+
+                            text: qsTr("ignored")
+                        }
 
                         Label {
                             text: qsTr("Style offsets")

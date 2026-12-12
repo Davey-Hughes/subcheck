@@ -48,13 +48,16 @@
 #include <QTest>
 #include <QTimer>
 #include <QWheelEvent>
+#include <QtEndian>
 #include <QtMath>
 #include <QtQml/QQmlExtensionPlugin>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -1845,6 +1848,193 @@ private:
     }
 };
 
+class ScopedEnv {
+public:
+    ScopedEnv(const char *name, const QByteArray &value)
+        : name_(name), had_(qEnvironmentVariableIsSet(name)), prev_(qgetenv(name)) {
+        qputenv(name_, value);
+    }
+    ~ScopedEnv() {
+        if (had_) {
+            qputenv(name_, prev_);
+        } else {
+            qunsetenv(name_);
+        }
+    }
+    ScopedEnv(const ScopedEnv &) = delete;
+    ScopedEnv &operator=(const ScopedEnv &) = delete;
+
+private:
+    const char *name_;
+    bool had_;
+    QByteArray prev_;
+};
+
+bool writeFileBytes(const QString &path, const QByteArray &bytes) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return file.write(bytes) == bytes.size();
+}
+
+bool writeExecutableScript(const QString &path, const QByteArray &body) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    if (file.write(body) != body.size()) {
+        return false;
+    }
+    return file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                               QFileDevice::ExeOwner);
+}
+
+bool runExternalProcess(const QString &program, const QStringList &args) {
+    QProcess proc;
+    proc.start(program, args);
+    if (!proc.waitForFinished(30000)) {
+        qWarning() << program << args << "timed out";
+        return false;
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        qWarning() << program << args << "failed:" << proc.readAllStandardError();
+        return false;
+    }
+    return true;
+}
+
+std::vector<float> audioBurstSamples(uint64_t seed, double seconds, uint32_t rate,
+                                     double shiftSeconds) {
+    uint64_t state = (seed * UINT64_C(0x9E3779B97F4A7C15)) | 1ULL;
+    const auto next = [&state]() -> double {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return static_cast<double>(state >> 11) / static_cast<double>(1ULL << 53);
+    };
+    const double rateF = static_cast<double>(rate);
+    const size_t len = static_cast<size_t>(seconds * rateF);
+    std::vector<float> out(len, 0.0F);
+    constexpr double kTau = 6.28318530717958647692;
+    const size_t bursts = static_cast<size_t>(seconds * 6.0);
+    for (size_t b = 0; b < bursts; ++b) {
+        const double centre = 0.2 + next() * (seconds - 0.4) + shiftSeconds;
+        const double freq = 300.0 + next() * 2700.0;
+        const double width = 0.002 + next() * 0.003;
+        const double phase = next() * kTau;
+        const size_t from =
+            static_cast<size_t>(std::max(0.0, std::floor((centre - 5.0 * width) * rateF)));
+        const size_t to =
+            std::min(len, static_cast<size_t>(std::ceil((centre + 5.0 * width) * rateF)));
+        for (size_t i = from; i < to; ++i) {
+            const double t = static_cast<double>(i) / rateF - centre;
+            const double env = std::exp(-0.5 * (t / width) * (t / width));
+            out[i] += static_cast<float>(0.3 * env * std::sin(kTau * freq * t + phase));
+        }
+    }
+    return out;
+}
+
+bool writeMonoPcmWav(const QString &path, const std::vector<float> &samples,
+                     uint32_t sampleRate = 48000) {
+    const uint32_t dataBytes = static_cast<uint32_t>(samples.size() * sizeof(int16_t));
+    QByteArray wav;
+    wav.resize(44 + static_cast<qsizetype>(dataBytes));
+    uchar *p = reinterpret_cast<uchar *>(wav.data());
+    std::memcpy(p, "RIFF", 4);
+    qToLittleEndian<uint32_t>(36U + dataBytes, p + 4);
+    std::memcpy(p + 8, "WAVEfmt ", 8);
+    qToLittleEndian<uint32_t>(16U, p + 16);
+    qToLittleEndian<uint16_t>(1U, p + 20);
+    qToLittleEndian<uint16_t>(1U, p + 22);
+    qToLittleEndian<uint32_t>(sampleRate, p + 24);
+    qToLittleEndian<uint32_t>(sampleRate * 2U, p + 28);
+    qToLittleEndian<uint16_t>(2U, p + 32);
+    qToLittleEndian<uint16_t>(16U, p + 34);
+    std::memcpy(p + 36, "data", 4);
+    qToLittleEndian<uint32_t>(dataBytes, p + 40);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const double scaled = std::clamp(static_cast<double>(samples[i]), -1.0, 1.0) * 32767.0;
+        qToLittleEndian<int16_t>(static_cast<int16_t>(std::llround(scaled)),
+                                 p + 44 + static_cast<ptrdiff_t>(i * 2));
+    }
+    return writeFileBytes(path, wav);
+}
+
+QByteArray ebmlEl(const QByteArray &id, const QByteArray &data) {
+    QByteArray out = id;
+    const qsizetype len = data.size();
+    if (len < 0x7F) {
+        out.append(static_cast<char>(0x80 | len));
+    } else {
+        const uint16_t v = static_cast<uint16_t>(0x4000U | static_cast<uint16_t>(len));
+        out.append(static_cast<char>(v >> 8));
+        out.append(static_cast<char>(v & 0xFF));
+    }
+    out.append(data);
+    return out;
+}
+
+QByteArray u64Be(uint64_t value) {
+    QByteArray out(8, '\0');
+    qToBigEndian<uint64_t>(value, out.data());
+    return out;
+}
+
+QByteArray u32Be(uint32_t value) {
+    QByteArray out(4, '\0');
+    qToBigEndian<uint32_t>(value, out.data());
+    return out;
+}
+
+struct SyntheticAssCue {
+    uint64_t startMs;
+    uint64_t durationMs;
+    QByteArray payload;
+};
+
+bool buildSyntheticRetimeAssMkv(const QString &path, const std::vector<SyntheticAssCue> &cues) {
+    const QByteArray ebml = ebmlEl(QByteArray::fromHex("1A45DFA3"), {});
+    const QByteArray info = ebmlEl(QByteArray::fromHex("1549A966"),
+                                   ebmlEl(QByteArray::fromHex("2AD7B1"), u32Be(1000000)));
+
+    QByteArray audioEntry;
+    audioEntry += ebmlEl(QByteArray::fromHex("D7"), QByteArray(1, '\x01'));
+    audioEntry += ebmlEl(QByteArray::fromHex("73C5"), u64Be(100));
+    audioEntry += ebmlEl(QByteArray::fromHex("83"), QByteArray(1, '\x02'));
+    audioEntry += ebmlEl(QByteArray::fromHex("86"), QByteArrayLiteral("A_FLAC"));
+    audioEntry += ebmlEl(QByteArray::fromHex("22B59C"), QByteArrayLiteral("eng"));
+    audioEntry += ebmlEl(QByteArray::fromHex("88"), QByteArray(1, '\x01'));
+    audioEntry += ebmlEl(QByteArray::fromHex("536E"), QByteArrayLiteral("English"));
+
+    QByteArray subEntry;
+    subEntry += ebmlEl(QByteArray::fromHex("D7"), QByteArray(1, '\x02'));
+    subEntry += ebmlEl(QByteArray::fromHex("73C5"), u64Be(200));
+    subEntry += ebmlEl(QByteArray::fromHex("83"), QByteArray(1, '\x11'));
+    subEntry += ebmlEl(QByteArray::fromHex("86"), QByteArrayLiteral("S_TEXT/ASS"));
+    subEntry += ebmlEl(QByteArray::fromHex("22B59C"), QByteArrayLiteral("eng"));
+    subEntry += ebmlEl(QByteArray::fromHex("88"), QByteArray(1, '\x01'));
+    subEntry += ebmlEl(QByteArray::fromHex("536E"), QByteArrayLiteral("English ASS"));
+
+    const QByteArray tracksBody =
+        ebmlEl(QByteArray::fromHex("AE"), audioEntry) + ebmlEl(QByteArray::fromHex("AE"), subEntry);
+    const QByteArray tracks = ebmlEl(QByteArray::fromHex("1654AE6B"), tracksBody);
+
+    QByteArray clusters;
+    for (const SyntheticAssCue &cue : cues) {
+        const QByteArray blockBody = QByteArray::fromHex("82000000") + cue.payload;
+        const QByteArray groupBody = ebmlEl(QByteArray::fromHex("A1"), blockBody) +
+                                     ebmlEl(QByteArray::fromHex("9B"), u64Be(cue.durationMs));
+        const QByteArray clusterBody = ebmlEl(QByteArray::fromHex("E7"), u64Be(cue.startMs)) +
+                                       ebmlEl(QByteArray::fromHex("A0"), groupBody);
+        clusters += ebmlEl(QByteArray::fromHex("1F43B675"), clusterBody);
+    }
+
+    const QByteArray seg = ebmlEl(QByteArray::fromHex("18538067"), info + tracks + clusters);
+    return writeFileBytes(path, ebml + seg);
+}
+
 // An isolated temporary store + media directory seeded via the real `subcheck scan` binary and a
 // gateable/overridable offline LLM wrapper so media/DB mutations never touch the shared seeded
 // fixtures.
@@ -2671,7 +2861,7 @@ private slots:
         // The line-break item has its own seeded case.
         const std::vector<std::pair<const char *, int>> counts = {
             {"&File", 12},    {"&Edit", 4},  {"&View", 8},  {"&Show", 4}, {"&Rows", 3},
-            {"F&inding", 11}, {"Vi&deo", 9}, {"&Tools", 2}, {"&Help", 2}};
+            {"F&inding", 11}, {"Vi&deo", 9}, {"&Tools", 5}, {"&Help", 2}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
             QVERIFY2(each, title);
@@ -18798,7 +18988,7 @@ Window {
     }
 
     // Tools menu sits between Video and Help, stays enabled on empty launch and during active jobs,
-    // disables Extract Subtitle Track while editing, and disables both on fatal.
+    // disables Extract Subtitle Track while editing, and disables all items on fatal.
     void toolsMenuEnabledOnEmptyLaunch() {
         {
             IsolatedStore store;
@@ -18812,14 +19002,18 @@ Window {
 
             QObject *toolsMenu = w.menu("&Tools");
             QObject *checkTiming = w.find("checkTimingAction");
+            QObject *checkAudio = w.find("checkAudioAction");
+            QObject *previewRetime = w.find("previewRetimeAction");
             QObject *extractSub = w.find("extractSubtitleAction");
-            QVERIFY(toolsMenu && checkTiming && extractSub);
+            QVERIFY(toolsMenu && checkTiming && checkAudio && previewRetime && extractSub);
 
             QCOMPARE(w.barEntry(4)->property("text").toString(), QStringLiteral("Vi&deo"));
             QCOMPARE(w.barEntry(5)->property("text").toString(), QStringLiteral("&Tools"));
             QCOMPARE(w.barEntry(6)->property("text").toString(), QStringLiteral("&Help"));
 
             QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(checkAudio->property("enabled").toBool());
+            QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(extractSub->property("enabled").toBool());
 
             QSignalSpy finished(&w.bridge, &SessionBridge::finished);
@@ -18828,7 +19022,7 @@ Window {
             QCOMPARE(finished[0][0].toInt(), 0);
         }
 
-        // During an active job both stay enabled; while editing, Extract disables; on fatal both
+        // During an active job all stay enabled; while editing, Extract disables; on fatal all
         // disable.
         {
             Shown w({media()});
@@ -18839,9 +19033,13 @@ Window {
             const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
 
             QObject *checkTiming = w.find("checkTimingAction");
+            QObject *checkAudio = w.find("checkAudioAction");
+            QObject *previewRetime = w.find("previewRetimeAction");
             QObject *extractSub = w.find("extractSubtitleAction");
-            QVERIFY(checkTiming && extractSub);
+            QVERIFY(checkTiming && checkAudio && previewRetime && extractSub);
             QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(checkAudio->property("enabled").toBool());
+            QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(extractSub->property("enabled").toBool());
 
             subcheck_ffi::Summary busy = standIn.last->summary;
@@ -18851,6 +19049,8 @@ Window {
             standIn.emitChanged(busy);
             QTRY_VERIFY(w.bridge.jobRunning());
             QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(checkAudio->property("enabled").toBool());
+            QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(extractSub->property("enabled").toBool());
 
             subcheck_ffi::Summary editing = busy;
@@ -18858,14 +19058,442 @@ Window {
             standIn.emitChanged(editing);
             QTRY_VERIFY(w.bridge.editing());
             QVERIFY(checkTiming->property("enabled").toBool());
+            QVERIFY(checkAudio->property("enabled").toBool());
+            QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(!extractSub->property("enabled").toBool());
 
             emit w.bridge.eventArrived(
                 subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal error"), {}}));
             QTRY_VERIFY(!w.bridge.fatal().isEmpty());
             QVERIFY(!checkTiming->property("enabled").toBool());
+            QVERIFY(!checkAudio->property("enabled").toBool());
+            QVERIFY(!previewRetime->property("enabled").toBool());
             QVERIFY(!extractSub->property("enabled").toBool());
         }
+    }
+
+    // Check Audio Sync… seeds targets from currentReviewPaths(), runs on a multi-audio MKV and a
+    // 1-track MKV, displays "1 track" in the 1-track header badge, updates inspector on J/K
+    // stepping with --sync copy box and lag tables, toggles Issues only, and copies all --sync.
+    void audioReportWindowSeedsRunsAndInspects() {
+        if (QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_FFMPEG").isEmpty()) {
+                QFAIL("ffmpeg not found, and SUBCHECK_NEED_FFMPEG is set");
+            }
+            QSKIP("ffmpeg is not on PATH");
+        }
+        if (QStandardPaths::findExecutable(QStringLiteral("mkvmerge")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_MKVMERGE").isEmpty()) {
+                QFAIL("mkvmerge not found, and SUBCHECK_NEED_MKVMERGE is set");
+            }
+            QSKIP("mkvmerge is not on PATH");
+        }
+
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+        QCOMPARE(w.bridge.currentReviewPaths(), QStringList{store.mediaPath()});
+
+        QObject *checkAudio = w.find("checkAudioAction");
+        QQuickWindow *audioWin = qobject_cast<QQuickWindow *>(w.find("audioWindow"));
+        QVERIFY(checkAudio && audioWin);
+        QVERIFY(!audioWin->isVisible());
+
+        QVERIFY(QMetaObject::invokeMethod(checkAudio, "trigger"));
+        QTRY_VERIFY(audioWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(audioWin));
+        audioWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(audioWin));
+        QCOMPARE(audioWin->modality(), Qt::NonModal);
+        QVERIFY(!w.window->property("localDialogOpen").toBool());
+        QVERIFY(w.window->property("keysToReview").toBool());
+
+        QObject *audioBridge = audioWin->findChild<QObject *>("audioBridge");
+        QQuickItem *optionsLoader = Shown::item(audioWin->contentItem(), "reportOptionsLoader");
+        QVERIFY(audioBridge && optionsLoader);
+        QVERIFY(!optionsLoader->isVisible());
+        QCOMPARE(audioBridge->property("targets").toStringList(), QStringList{store.mediaPath()});
+
+        // Build temp multi-audio MKV (Main, Delayed +50ms, Delayed Copy +50ms) and 1-track MKV.
+        QTemporaryDir audioDir;
+        QVERIFY(audioDir.isValid());
+        constexpr uint32_t kRate = 48000;
+        constexpr double kDurationSec = 1.5;
+        const std::vector<float> mainSig = audioBurstSamples(1, kDurationSec, kRate, 0.0);
+        const std::vector<float> extraNoise = audioBurstSamples(2, kDurationSec, kRate, 0.0);
+        const std::vector<float> shiftedSig = audioBurstSamples(1, kDurationSec, kRate, 0.050);
+        std::vector<float> refSamples(mainSig.size());
+        std::vector<float> offSamples(shiftedSig.size());
+        for (size_t i = 0; i < refSamples.size(); ++i) {
+            refSamples[i] = 0.65F * mainSig[i] + 0.65F * extraNoise[i];
+            offSamples[i] = 0.85F * shiftedSig[i];
+        }
+        const QString refWav = audioDir.filePath("ref.wav");
+        const QString offWav = audioDir.filePath("off.wav");
+        const QString refFlac = audioDir.filePath("ref.flac");
+        const QString offFlac = audioDir.filePath("off.flac");
+        QVERIFY(writeMonoPcmWav(refWav, refSamples, kRate));
+        QVERIFY(writeMonoPcmWav(offWav, offSamples, kRate));
+        QVERIFY(runExternalProcess("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-i", refWav,
+                                              "-c:a", "flac", refFlac}));
+        QVERIFY(runExternalProcess("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-i", offWav,
+                                              "-c:a", "flac", offFlac}));
+
+        const QString multiMkv = audioDir.filePath("multi-audio.mkv");
+        QVERIFY(runExternalProcess("mkvmerge", {"--quiet",        "--deterministic",
+                                                "2026",           "--timestamp-scale",
+                                                "1000000",        "-o",
+                                                multiMkv,         "--language",
+                                                "0:eng",          "--track-name",
+                                                "0:Main",         refFlac,
+                                                "--language",     "0:eng",
+                                                "--track-name",   "0:Delayed",
+                                                offFlac,          "--language",
+                                                "0:eng",          "--track-name",
+                                                "0:Delayed Copy", offFlac}));
+
+        const QString singleMkv = audioDir.filePath("single-audio.mkv");
+        QVERIFY(runExternalProcess(
+            "mkvmerge", {"--quiet", "--deterministic", "2026", "--timestamp-scale", "1000000", "-o",
+                         singleMkv, "--language", "0:eng", "--track-name", "0:Solo", refFlac}));
+
+        QQuickItem *clearBtn = Shown::item(audioWin->contentItem(), "reportClearTargets");
+        QQuickItem *runBtn = Shown::item(audioWin->contentItem(), "reportRunButton");
+        QQuickItem *issuesFilter = Shown::item(audioWin->contentItem(), "reportFilterIssues");
+        QQuickItem *copyAllSync = Shown::item(audioWin->contentItem(), "reportCopyCommands");
+        QQuickItem *copyTextBtn = Shown::item(audioWin->contentItem(), "reportCopyText");
+        QQuickItem *copiedLabel = Shown::item(audioWin->contentItem(), "reportCopiedLabel");
+        QQuickItem *reportList = Shown::item(audioWin->contentItem(), "reportList");
+        QVERIFY(clearBtn && runBtn && issuesFilter && copyAllSync && copyTextBtn && copiedLabel &&
+                reportList);
+
+        w.click(audioWin, clearBtn);
+        QCOMPARE(audioBridge->property("targets").toStringList(), QStringList{});
+        QVERIFY(!runBtn->isEnabled());
+
+        const QStringList targets{multiMkv, singleMkv};
+        QVERIFY(QMetaObject::invokeMethod(audioBridge, "setTargets", Q_ARG(QStringList, targets)));
+        QVERIFY(runBtn->isEnabled());
+
+        w.click(audioWin, runBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!audioBridge->property("running").toBool() &&
+                                     audioBridge->property("fileCount").toInt() == 2,
+                                 15000);
+        // multiMkv (1 header + 3 tracks) + singleMkv (1 header + 1 empty row) = 6 rows.
+        QCOMPARE(reportList->property("count").toInt(), 6);
+        QCOMPARE(audioBridge->property("selectedRow").toInt(), 1);
+
+        // 1-track header badge shows "1 track" (row 4).
+        QQuickItem *singleHeader = Shown::item(audioWin->contentItem(), "reportHeader4");
+        QVERIFY(singleHeader);
+        QQuickItem *singleBadge = Shown::item(singleHeader, "reportHeaderBadge");
+        QVERIFY(singleBadge);
+        QCOMPARE(singleBadge->property("text").toString(), QStringLiteral("1 track"));
+
+        // Track 0 (reference) inspector shows unambiguous headings and lag tables.
+        QCOMPARE(audioBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("reference"));
+        QQuickItem *inspTitle = Shown::item(audioWin->contentItem(), "audioInspectorTitle");
+        QQuickItem *inspVerdict = Shown::item(audioWin->contentItem(), "audioInspectorVerdict");
+        QQuickItem *pairHeading0 = Shown::item(audioWin->contentItem(), "audioPairHeading0");
+        QQuickItem *pairTable0 = Shown::item(audioWin->contentItem(), "audioPairTable0");
+        QVERIFY(inspTitle && inspVerdict && pairHeading0 && pairTable0);
+        QVERIFY(inspTitle->property("text").toString().contains("Track 0"));
+        QCOMPARE(inspVerdict->property("text").toString(), QStringLiteral("reference"));
+        QCOMPARE(pairHeading0->property("text").toString(),
+                 QStringLiteral("Track 1 (Delayed) against this track"));
+        QVERIFY(pairTable0->isVisible());
+
+        // Step with J to Track 1 (off) -> sync box, Copy, and "Against Track 0 (Main)" heading.
+        reportList->forceActiveFocus();
+        QTest::keyClick(audioWin, Qt::Key_J);
+        QTRY_COMPARE(audioBridge->property("selectedDetail").toMap().value("trackId").toInt(), 1);
+        QCOMPARE(audioBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("off"));
+        QQuickItem *syncBox = Shown::item(audioWin->contentItem(), "audioSyncBox");
+        QQuickItem *syncCmd = Shown::item(audioWin->contentItem(), "audioSyncCommand");
+        QQuickItem *copySyncBtn = Shown::item(audioWin->contentItem(), "audioCopySync");
+        QVERIFY(syncBox && syncCmd && copySyncBtn);
+        QTRY_VERIFY(syncBox->isVisible());
+        QCOMPARE(syncCmd->property("text").toString(), QStringLiteral("mkvmerge --sync 1:-50"));
+        QQuickItem *offPairHeading0 = Shown::item(audioWin->contentItem(), "audioPairHeading0");
+        QVERIFY(offPairHeading0);
+        QCOMPARE(offPairHeading0->property("text").toString(),
+                 QStringLiteral("Against Track 0 (Main)"));
+
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->clear();
+        w.click(audioWin, copySyncBtn);
+        QCOMPARE(clipboard->text(), QStringLiteral("mkvmerge --sync 1:-50"));
+
+        // Step with J to Track 2 (followsOff), then back with K to Track 1.
+        QTest::keyClick(audioWin, Qt::Key_J);
+        QTRY_COMPARE(audioBridge->property("selectedDetail").toMap().value("trackId").toInt(), 2);
+        QCOMPARE(audioBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("followsOff"));
+        QQuickItem *adviceNote = Shown::item(audioWin->contentItem(), "audioAdviceNote");
+        QVERIFY(adviceNote && adviceNote->isVisible());
+        QCOMPARE(adviceNote->property("text").toString(),
+                 QStringLiteral("the same move as track 1's"));
+
+        QTest::keyClick(audioWin, Qt::Key_K);
+        QTRY_COMPARE(audioBridge->property("selectedDetail").toMap().value("trackId").toInt(), 1);
+
+        // Per-window lag table becomes horizontally scrollable at minimum width + 24 pt text size.
+        QQuickItem *offPairTable0 = Shown::item(audioWin->contentItem(), "audioPairTable0");
+        QQuickItem *pairFlick0 = Shown::item(audioWin->contentItem(), "audioPairFlick0");
+        QQuickItem *pairScroll0 = Shown::item(audioWin->contentItem(), "audioPairScroll0");
+        QVERIFY(offPairTable0 && pairFlick0 && pairScroll0);
+        const int savedWidth = audioWin->width();
+        audioWin->setWidth(760);
+        w.settings.setWindowTextSize(24);
+        QTRY_VERIFY(offPairTable0->property("implicitWidth").toReal() > pairFlick0->width());
+        QCOMPARE(pairFlick0->property("contentWidth").toReal(),
+                 offPairTable0->property("implicitWidth").toReal());
+        QVERIFY(pairScroll0->isVisible());
+        pairFlick0->setProperty("contentX", 24.0);
+        QCOMPARE(pairFlick0->property("contentX").toReal(), 24.0);
+        w.settings.useSystemTextSizes();
+        audioWin->setWidth(savedWidth);
+        QTRY_COMPARE(audioWin->width(), savedWidth);
+
+        // Toggle Issues only -> hides reference track 0 and 1-track single-audio.mkv.
+        w.click(issuesFilter);
+        QTRY_VERIFY(audioBridge->property("issuesOnly").toBool());
+        QCOMPARE(reportList->property("count").toInt(), 3); // header + track 1 + track 2
+
+        // Copy All --sync & Copy Text.
+        clipboard->clear();
+        w.click(audioWin, copyAllSync);
+        QTRY_VERIFY(copiedLabel->isVisible());
+        QCOMPARE(clipboard->text(),
+                 QStringLiteral("# multi-audio.mkv\nmkvmerge --sync 1:-50\nmkvmerge --sync 2:-50"));
+
+        clipboard->clear();
+        w.click(audioWin, copyTextBtn);
+        QVERIFY(clipboard->text().contains("multi-audio.mkv"));
+        QVERIFY(clipboard->text().contains("single-audio.mkv"));
+        QVERIFY(clipboard->text().contains("one audio track, nothing to compare"));
+
+        // Closing audioWindow directly leaves main window open.
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        audioWin->close();
+        QTRY_VERIFY(!audioWin->isVisible());
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(w.window->isVisible());
+
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // Preview ASR Retime… stays accessible without [asr], shows reportBlockedBanner and disables
+    // Run, live-reloads preflight on reopen after config.toml is written, runs and inspects move
+    // stats + flagged cues, and hides reportCopyCommands.
+    void retimeReportWindowPreflightReloadAndInspects() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+
+        QObject *previewRetime = w.find("previewRetimeAction");
+        QQuickWindow *retimeWin = qobject_cast<QQuickWindow *>(w.find("retimeWindow"));
+        QVERIFY(previewRetime && retimeWin);
+        QVERIFY(previewRetime->property("enabled").toBool());
+        QVERIFY(!retimeWin->isVisible());
+
+        // 1. Open with unconfigured [asr] -> reportBlockedBanner visible, Run disabled,
+        // reportCopyCommands hidden.
+        QVERIFY(QMetaObject::invokeMethod(previewRetime, "trigger"));
+        QTRY_VERIFY(retimeWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(retimeWin));
+        QCOMPARE(retimeWin->modality(), Qt::NonModal);
+        QVERIFY(!w.window->property("localDialogOpen").toBool());
+
+        QObject *retimeBridge = retimeWin->findChild<QObject *>("retimeBridge");
+        QQuickItem *blockedBanner = Shown::item(retimeWin->contentItem(), "reportBlockedBanner");
+        QQuickItem *langsField = Shown::item(retimeWin->contentItem(), "retimeLangsField");
+        QQuickItem *runBtn = Shown::item(retimeWin->contentItem(), "reportRunButton");
+        QQuickItem *copyAllSync = Shown::item(retimeWin->contentItem(), "reportCopyCommands");
+        QQuickItem *backendLabel = Shown::item(retimeWin->contentItem(), "retimeBackendLabel");
+        QQuickItem *reportList = Shown::item(retimeWin->contentItem(), "reportList");
+        QVERIFY(retimeBridge && blockedBanner && langsField && runBtn && copyAllSync &&
+                backendLabel && reportList);
+
+        QVERIFY(!retimeBridge->property("preflightReady").toBool());
+        QTRY_VERIFY(blockedBanner->isVisible());
+        QVERIFY(!langsField->isEnabled());
+        QVERIFY(!runBtn->isEnabled());
+        QVERIFY(!copyAllSync->isVisible());
+        QVERIFY(!backendLabel->isVisible());
+
+        // 2. Close window, write stub [asr] config to SUBCHECK_CONFIG, reopen -> banner clears,
+        // backendLabel shows, Run enables.
+        retimeWin->close();
+        QTRY_VERIFY(!retimeWin->isVisible());
+
+        QTemporaryDir asrDir;
+        QVERIFY(asrDir.isValid());
+        struct CueLine {
+            uint64_t startMs;
+            uint64_t endMs;
+            const char *text;
+        };
+        const std::vector<CueLine> matchedCues = {
+            {1000, 2500, "alpha bravo charlie delta"},
+            {4000, 5500, "echo foxtrot golf hotel"},
+            {7000, 8500, "india juliet kilo lima"},
+            {10000, 11500, "mike november oscar papa"},
+            {13000, 14500, "quebec romeo sierra tango"},
+            {16000, 17500, "uniform victor whiskey xray"},
+        };
+
+        QStringList words;
+        QStringList speech;
+        for (const CueLine &cue : matchedCues) {
+            const uint64_t onset = cue.startMs + 550;
+            speech << QStringLiteral("[%1, %2]").arg(onset).arg(onset + 1000);
+            const QStringList tokens =
+                QString::fromLatin1(cue.text).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            for (int wi = 0; wi < tokens.size(); ++wi) {
+                const uint64_t ws = onset + static_cast<uint64_t>(wi) * 220;
+                words << QStringLiteral("[%1, %2, \"%3\", 0.95]")
+                             .arg(ws)
+                             .arg(ws + 190)
+                             .arg(tokens[wi]);
+            }
+        }
+        const QString asrJson =
+            QStringLiteral("{\"words\": [%1], \"speech\": [%2]}")
+                .arg(words.join(QStringLiteral(", ")), speech.join(QStringLiteral(", ")));
+
+        const QString fakeFfmpeg = asrDir.filePath("fake-ffmpeg.sh");
+        QVERIFY(writeExecutableScript(fakeFfmpeg, "#!/bin/sh\n"
+                                                  "if [ \"$1\" = -version ]; then exit 0; fi\n"
+                                                  "printf '\\000\\000\\000\\000'\n"));
+        const QString realAsr = asrDir.filePath("real-asr.sh");
+        QVERIFY(writeExecutableScript(
+            realAsr, QStringLiteral("#!/bin/sh\nprintf '%s\\n' '%1'\n").arg(asrJson).toUtf8()));
+        QVERIFY(writeFileBytes(store.configPath(),
+                               QStringLiteral("[asr]\ncommand = \"'%1' \\\"$@\\\"\"\n"
+                                              "ffmpeg = \"%2\"\n")
+                                   .arg(realAsr, fakeFfmpeg)
+                                   .toUtf8()));
+
+        QVERIFY(QMetaObject::invokeMethod(previewRetime, "trigger"));
+        QTRY_VERIFY(retimeWin->isVisible());
+        QVERIFY(retimeBridge->property("preflightReady").toBool());
+        QTRY_VERIFY(!blockedBanner->isVisible());
+        QTRY_VERIFY(backendLabel->isVisible());
+        QVERIFY(backendLabel->property("text").toString().startsWith("cmd:"));
+        QVERIFY(langsField->isEnabled());
+        QVERIFY(runBtn->isEnabled());
+        QVERIFY(!copyAllSync->isVisible());
+
+        // 3. Build temp ASS+audio MKV + srt.mkv, run, and inspect move stats + flagged cues.
+        std::vector<SyntheticAssCue> assCues;
+        assCues.push_back({500, 400, "0,0,Default,,0,0,0,,{\\an8\\i1}Hold on!"});
+        assCues.push_back({1000, 1500, "1,0,Default,,0,0,0,,alpha bravo charlie delta"});
+        assCues.push_back({2000, 1500, "2,0,Default,,0,0,0,,{\\pos(320,240)}Store Sign"});
+        assCues.push_back({4000, 1500, "3,0,Default,,0,0,0,,echo foxtrot golf hotel"});
+        assCues.push_back({7000, 1500, "4,0,Default,,0,0,0,,india juliet kilo lima"});
+        assCues.push_back({10000, 1500, "5,0,Default,,0,0,0,,mike november oscar papa"});
+        assCues.push_back({13000, 1500, "6,0,Default,,0,0,0,,quebec romeo sierra tango"});
+        assCues.push_back({16000, 1500, "7,0,Default,,0,0,0,,uniform victor whiskey xray"});
+        const QString retimeMkv = asrDir.filePath("retime-ass.mkv");
+        QVERIFY(buildSyntheticRetimeAssMkv(retimeMkv, assCues));
+        const QString srtMkv = asrDir.filePath("z-srt.mkv");
+        QVERIFY(QFile::copy(QDir::cleanPath(QStringLiteral(QT_TESTCASE_SOURCEDIR
+                                                           "/../../core/tests/fixtures/srt.mkv")),
+                            srtMkv));
+
+        const QStringList retimeTargets{retimeMkv, srtMkv};
+        QVERIFY(QMetaObject::invokeMethod(retimeBridge, "setTargets",
+                                          Q_ARG(QStringList, retimeTargets)));
+        QVERIFY(runBtn->isEnabled());
+        w.click(retimeWin, runBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!retimeBridge->property("running").toBool() &&
+                                     retimeBridge->property("fileCount").toInt() == 2,
+                                 10000);
+        QCOMPARE(reportList->property("count").toInt(), 4);
+        QCOMPARE(retimeBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+                 QStringLiteral("retimed"));
+
+        QQuickItem *inspTitle = Shown::item(retimeWin->contentItem(), "retimeInspectorTitle");
+        QQuickItem *inspVerdict = Shown::item(retimeWin->contentItem(), "retimeInspectorVerdict");
+        QQuickItem *inspMatch = Shown::item(retimeWin->contentItem(), "retimeInspectorMatch");
+        QQuickItem *inspMoves = Shown::item(retimeWin->contentItem(), "retimeInspectorMoves");
+        QQuickItem *inspUntouched =
+            Shown::item(retimeWin->contentItem(), "retimeInspectorUntouched");
+        QQuickItem *inspBreakdown =
+            Shown::item(retimeWin->contentItem(), "retimeInspectorBreakdown");
+        QQuickItem *flaggedHeading = Shown::item(retimeWin->contentItem(), "retimeFlaggedHeading");
+        QQuickItem *cueRow0 = Shown::item(retimeWin->contentItem(), "retimeCueRow0");
+        QVERIFY(inspTitle && inspVerdict && inspMatch && inspMoves && inspUntouched &&
+                inspBreakdown && flaggedHeading && cueRow0);
+
+        QVERIFY(inspTitle->property("text").toString().contains("Track 1"));
+        QCOMPARE(inspVerdict->property("text").toString(), QStringLiteral("retimed"));
+        QVERIFY(inspMatch->isVisible());
+        QVERIFY(inspMatch->property("text").toString().contains("Audio track 0"));
+        QVERIFY(inspMatch->property("text").toString().contains("word match"));
+        QVERIFY(inspMoves->isVisible());
+        QVERIFY(inspMoves->property("text").toString().contains("median 400 ms"));
+        QVERIFY(inspUntouched->isVisible());
+        QVERIFY(inspUntouched->property("text").toString().contains("1 non-dialogue untouched"));
+        QVERIFY(inspBreakdown->isVisible());
+        QVERIFY(inspBreakdown->property("text").toString().contains("VAD-confirmed"));
+        QVERIFY(flaggedHeading->isVisible());
+        QVERIFY(cueRow0->isVisible());
+        QVERIFY(!copyAllSync->isVisible());
+
+        // Step to srt.mkv -> noMatchingAudio hides move stats & flagged cues and shows skip note.
+        reportList->forceActiveFocus();
+        retimeWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(retimeWin));
+        QTest::keyClick(retimeWin, Qt::Key_J);
+        QTRY_COMPARE(
+            retimeBridge->property("selectedDetail").toMap().value("verdictKind").toString(),
+            QStringLiteral("noMatchingAudio"));
+        QQuickItem *inspNote = Shown::item(retimeWin->contentItem(), "retimeInspectorNote");
+        QVERIFY(inspNote && inspNote->isVisible());
+        QVERIFY(inspNote->property("text").toString().contains("no matching audio track"));
+        QVERIFY(!inspMoves->isVisible());
+        QVERIFY(!flaggedHeading->isVisible());
+        QVERIFY(!copyAllSync->isVisible());
+
+        // optionsLoader expands cleanly at 24 pt text size and clamps to available width.
+        QQuickItem *optionsLoader = Shown::item(retimeWin->contentItem(), "reportOptionsLoader");
+        QVERIFY(optionsLoader);
+        QQuickItem *optionsItem = optionsLoader->property("item").value<QQuickItem *>();
+        QVERIFY(optionsItem);
+        const int savedWidth = retimeWin->width();
+        retimeWin->setWidth(760);
+        w.settings.setWindowTextSize(24);
+        QTRY_VERIFY(optionsLoader->width() > 0);
+        QTRY_VERIFY(optionsItem->width() <= optionsLoader->width() + 0.5);
+        w.settings.useSystemTextSizes();
+        retimeWin->setWidth(savedWidth);
+        QTRY_COMPARE(retimeWin->width(), savedWidth);
+
+        retimeWin->close();
+        QTRY_VERIFY(!retimeWin->isVisible());
+
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
     }
 
     // Check Timing… seeds targets from currentReviewPaths(), runs against timing.mkv and audio.mkv,
@@ -19333,9 +19961,9 @@ Window {
         QCOMPARE(finished[0][0].toInt(), 0);
     }
 
-    // Quit confirmation Keep Working leaves TimingReportWindow open and running; closing
-    // TimingReportWindow directly cancels active timing check without quitting main window;
-    // normal exit (finished) and fatal errors close TimingReportWindow cleanly.
+    // Quit confirmation Keep Working leaves all three tool windows open and running; closing one
+    // directly cancels only its own run without closing the others or main window; normal exit
+    // (finished) and fatal errors close all three tool windows cleanly.
     void timingWindowSurvivesQuitCancelAndClosesOnExit() {
         QTemporaryDir manyDir;
         QVERIFY(manyDir.isValid());
@@ -19349,6 +19977,36 @@ Window {
             manyTargets << link;
         }
 
+        const QString fakeFfmpeg = manyDir.filePath("fake-ffmpeg.sh");
+        QVERIFY(writeExecutableScript(fakeFfmpeg, "#!/bin/sh\n"
+                                                  "if [ \"$1\" = -version ]; then exit 0; fi\n"
+                                                  "printf '\\000\\000\\000\\000'\n"));
+        const QString slowAsr = manyDir.filePath("slow-asr.sh");
+        QVERIFY(writeExecutableScript(slowAsr, "#!/bin/sh\nsleep 30\n"));
+        const QString cfgPath = manyDir.filePath("config.toml");
+        QVERIFY(writeFileBytes(cfgPath, QStringLiteral("[asr]\ncommand = \"'%1' \\\"$@\\\"\"\n"
+                                                       "ffmpeg = \"%2\"\n")
+                                            .arg(slowAsr, fakeFfmpeg)
+                                            .toUtf8()));
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        const QString slowRetimeMkv = manyDir.filePath("slow-retime.mkv");
+        QVERIFY(buildSyntheticRetimeAssMkv(
+            slowRetimeMkv, {{1000, 1500, "0,0,Default,,0,0,0,,alpha bravo charlie delta"}}));
+
+        const bool hasFfmpeg = !QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty();
+        QStringList manyAudio;
+        if (hasFfmpeg) {
+            const QString audioSrc = QDir::cleanPath(
+                QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures/audio.mkv"));
+            for (int i = 0; i < 40; ++i) {
+                const QString link =
+                    manyDir.filePath(QStringLiteral("aud_%1.mkv").arg(i, 2, 10, QChar('0')));
+                QVERIFY(QFile::link(audioSrc, link));
+                manyAudio << link;
+            }
+        }
+
         Shown w({media()});
         StandIn standIn(w);
         QVERIFY(w.start());
@@ -19357,20 +20015,41 @@ Window {
         const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
 
         QObject *checkTiming = w.find("checkTimingAction");
+        QObject *checkAudio = w.find("checkAudioAction");
+        QObject *previewRetime = w.find("previewRetimeAction");
         QQuickWindow *timingWin = qobject_cast<QQuickWindow *>(w.find("timingWindow"));
+        QQuickWindow *audioWin = qobject_cast<QQuickWindow *>(w.find("audioWindow"));
+        QQuickWindow *retimeWin = qobject_cast<QQuickWindow *>(w.find("retimeWindow"));
         QObject *questionDialog = w.find("questionDialog");
-        QVERIFY(checkTiming && timingWin && questionDialog);
+        QVERIFY(checkTiming && checkAudio && previewRetime && timingWin && audioWin && retimeWin &&
+                questionDialog);
 
         QVERIFY(QMetaObject::invokeMethod(checkTiming, "trigger"));
-        QTRY_VERIFY(timingWin->isVisible());
-        QObject *timingBridge = timingWin->findChild<QObject *>("timingBridge");
-        QVERIFY(timingBridge);
+        QVERIFY(QMetaObject::invokeMethod(checkAudio, "trigger"));
+        QVERIFY(QMetaObject::invokeMethod(previewRetime, "trigger"));
+        QTRY_VERIFY(timingWin->isVisible() && audioWin->isVisible() && retimeWin->isVisible());
 
-        // Start a 200-file timing run so it is actively running while main has an active job.
+        QObject *timingBridge = timingWin->findChild<QObject *>("timingBridge");
+        QObject *audioBridge = audioWin->findChild<QObject *>("audioBridge");
+        QObject *retimeBridge = retimeWin->findChild<QObject *>("retimeBridge");
+        QVERIFY(timingBridge && audioBridge && retimeBridge);
+
+        // Start active runs on tool windows while main has an active job.
         QVERIFY(
             QMetaObject::invokeMethod(timingBridge, "setTargets", Q_ARG(QStringList, manyTargets)));
         QVERIFY(QMetaObject::invokeMethod(timingBridge, "start"));
-        QTRY_VERIFY(timingBridge->property("running").toBool());
+        const QStringList slowRetimeTargets{slowRetimeMkv};
+        QVERIFY(QMetaObject::invokeMethod(retimeBridge, "setTargets",
+                                          Q_ARG(QStringList, slowRetimeTargets)));
+        QVERIFY(QMetaObject::invokeMethod(retimeBridge, "start"));
+        if (hasFfmpeg) {
+            QVERIFY(QMetaObject::invokeMethod(audioBridge, "setTargets",
+                                              Q_ARG(QStringList, manyAudio)));
+            QVERIFY(QMetaObject::invokeMethod(audioBridge, "start"));
+            QTRY_VERIFY(audioBridge->property("running").toBool());
+        }
+        QTRY_VERIFY(timingBridge->property("running").toBool() &&
+                    retimeBridge->property("running").toBool());
 
         subcheck_ffi::Summary busy = standIn.last->summary;
         busy.busy = true;
@@ -19382,7 +20061,7 @@ Window {
         standIn.emitChanged(busy);
         QTRY_VERIFY(w.bridge.jobRunning());
 
-        // Closing main opens Quit confirmation sheet without closing TimingReportWindow.
+        // Closing main opens Quit confirmation sheet without closing any of the three tool windows.
         QSignalSpy finished(&w.bridge, &SessionBridge::finished);
         QVERIFY(!w.window->close());
         busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
@@ -19392,18 +20071,18 @@ Window {
                                                "E01", subcheck_ffi::ApplyStage::kPlan})})});
         standIn.emitChanged(busy);
         QTRY_VERIFY(questionDialog->property("opened").toBool());
-        QVERIFY(timingWin->isVisible());
+        QVERIFY(timingWin->isVisible() && audioWin->isVisible() && retimeWin->isVisible());
 
-        // Answering Keep Working leaves TimingReportWindow open.
+        // Answering Keep Working leaves all three tool windows open.
         w.click(dialogItem(w, "questionCancel"));
         busy.answered = static_cast<uint64_t>(w.bridge.sent.size());
         busy.question.reset();
         standIn.emitChanged(busy);
         QTRY_VERIFY(!questionDialog->property("visible").toBool());
-        QVERIFY(timingWin->isVisible());
+        QVERIFY(timingWin->isVisible() && audioWin->isVisible() && retimeWin->isVisible());
         QCOMPARE(finished.count(), 0);
 
-        // Closing TimingReportWindow directly cancels an active run without quitting main window.
+        // Closing one tool window directly cancels only its run without closing the others or main.
         if (!timingBridge->property("running").toBool()) {
             QVERIFY(QMetaObject::invokeMethod(timingBridge, "start"));
             QTRY_VERIFY(timingBridge->property("running").toBool());
@@ -19413,15 +20092,29 @@ Window {
         QTRY_VERIFY(!timingBridge->property("running").toBool());
         QVERIFY(timingBridge->property("statusText").toString().startsWith("Cancelled") ||
                 timingBridge->property("doneCount").toInt() < manyTargets.size());
+        QVERIFY(audioWin->isVisible() && retimeWin->isVisible());
+        QVERIFY(retimeBridge->property("running").toBool());
         QCOMPARE(finished.count(), 0);
         QVERIFY(w.window->isVisible());
 
-        // Reopen TimingReportWindow and start another run, then quit main -> TimingReportWindow
-        // closes cleanly when finished arrives.
+        // Closing retimeWindow cancels slow-asr cleanly without closing audioWindow or main.
+        retimeWin->close();
+        QTRY_VERIFY(!retimeWin->isVisible());
+        QTRY_VERIFY(!retimeBridge->property("running").toBool());
+        QVERIFY(audioWin->isVisible());
+        QVERIFY(w.window->isVisible());
+
+        // Reopen closed windows and start runs again, then confirm Quit -> all three close cleanly.
         QVERIFY(QMetaObject::invokeMethod(checkTiming, "trigger"));
-        QTRY_VERIFY(timingWin->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(previewRetime, "trigger"));
+        QTRY_VERIFY(timingWin->isVisible() && audioWin->isVisible() && retimeWin->isVisible());
         QVERIFY(QMetaObject::invokeMethod(timingBridge, "start"));
-        QTRY_VERIFY(timingBridge->property("running").toBool());
+        QVERIFY(QMetaObject::invokeMethod(retimeBridge, "start"));
+        if (hasFfmpeg && !audioBridge->property("running").toBool()) {
+            QVERIFY(QMetaObject::invokeMethod(audioBridge, "start"));
+        }
+        QTRY_VERIFY(timingBridge->property("running").toBool() &&
+                    retimeBridge->property("running").toBool());
 
         w.window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(w.window));
@@ -19438,22 +20131,31 @@ Window {
             subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::nullopt, {}}));
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(finished[0][0].toInt(), 0);
-        QTRY_VERIFY(!timingWin->isVisible());
-        QTRY_VERIFY(!timingBridge->property("running").toBool());
+        QTRY_VERIFY(!timingWin->isVisible() && !audioWin->isVisible() && !retimeWin->isVisible());
+        QTRY_VERIFY(!timingBridge->property("running").toBool() &&
+                    !audioBridge->property("running").toBool() &&
+                    !retimeBridge->property("running").toBool());
 
-        // Fatal error also closes an open TimingReportWindow cleanly.
+        // Fatal error also closes all three open tool windows cleanly.
         {
             Shown wFatal({media()});
             QVERIFY(wFatal.start());
             QTRY_COMPARE(wFatal.rows(), 2);
             QQuickWindow *fatalTimingWin =
                 qobject_cast<QQuickWindow *>(wFatal.find("timingWindow"));
-            QVERIFY(fatalTimingWin);
+            QQuickWindow *fatalAudioWin = qobject_cast<QQuickWindow *>(wFatal.find("audioWindow"));
+            QQuickWindow *fatalRetimeWin =
+                qobject_cast<QQuickWindow *>(wFatal.find("retimeWindow"));
+            QVERIFY(fatalTimingWin && fatalAudioWin && fatalRetimeWin);
             QVERIFY(QMetaObject::invokeMethod(wFatal.find("checkTimingAction"), "trigger"));
-            QTRY_VERIFY(fatalTimingWin->isVisible());
+            QVERIFY(QMetaObject::invokeMethod(wFatal.find("checkAudioAction"), "trigger"));
+            QVERIFY(QMetaObject::invokeMethod(wFatal.find("previewRetimeAction"), "trigger"));
+            QTRY_VERIFY(fatalTimingWin->isVisible() && fatalAudioWin->isVisible() &&
+                        fatalRetimeWin->isVisible());
             emit wFatal.bridge.eventArrived(
                 subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal failure"), {}}));
-            QTRY_VERIFY(!fatalTimingWin->isVisible());
+            QTRY_VERIFY(!fatalTimingWin->isVisible() && !fatalAudioWin->isVisible() &&
+                        !fatalRetimeWin->isVisible());
         }
     }
 };

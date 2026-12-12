@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::asr::audio::{DecodedAudio, encode_wav_16k_mono};
 use crate::asr::provider::{AsrProvider, VadBackend};
 use crate::asr::{AsrOutput, AsrWord};
+use crate::group;
 use crate::llm::TIMEOUT;
 use crate::llm::key::{self, Key};
 use crate::llm::server::{CHECK_KEY, agent, error_text, status_and_text, transport_error};
@@ -186,6 +187,37 @@ impl ServerProvider {
             _ => Err(why),
         }
     }
+
+    fn transcribe_inner(
+        &self,
+        audio: &DecodedAudio,
+        language: Option<&str>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<AsrOutput>, String> {
+        if scope.is_some_and(group::CancelScope::is_cancelled) {
+            return Ok(None);
+        }
+        let lang = language.map(str::trim).filter(|s| !s.is_empty());
+        if lang.is_some_and(|l| l.contains(['\0', '\r', '\n'])) {
+            return Err(format!(
+                "ASR language contains a NUL or newline character ({})",
+                self.label
+            ));
+        }
+        let wav = encode_wav_16k_mono(&audio.samples);
+        let (boundary, body) = build_multipart(&self.entry.model, lang, &wav);
+        let reply = self.post_with_auth(&boundary, &body);
+        if scope.is_some_and(group::CancelScope::is_cancelled) {
+            return Ok(None);
+        }
+        let (text, key) = reply?;
+        let words =
+            parse_verbose_json(&text, audio.offset_ms).map_err(|err| hide(key.as_ref(), err))?;
+        let Some(speech) = self.vad.detect_in(audio, None, scope)? else {
+            return Ok(None);
+        };
+        Ok(Some(AsrOutput { words, speech }))
+    }
 }
 
 enum Attempt {
@@ -208,20 +240,17 @@ impl AsrProvider for ServerProvider {
         audio: &DecodedAudio,
         language: Option<&str>,
     ) -> Result<AsrOutput, String> {
-        let lang = language.map(str::trim).filter(|s| !s.is_empty());
-        if lang.is_some_and(|l| l.contains(['\0', '\r', '\n'])) {
-            return Err(format!(
-                "ASR language contains a NUL or newline character ({})",
-                self.label
-            ));
-        }
-        let wav = encode_wav_16k_mono(&audio.samples);
-        let (boundary, body) = build_multipart(&self.entry.model, lang, &wav);
-        let (text, key) = self.post_with_auth(&boundary, &body)?;
-        let words =
-            parse_verbose_json(&text, audio.offset_ms).map_err(|err| hide(key.as_ref(), err))?;
-        let speech = self.vad.detect(audio, None)?;
-        Ok(AsrOutput { words, speech })
+        self.transcribe_inner(audio, language, None)
+            .map(|opt| opt.expect("uncancelled server ASR"))
+    }
+
+    fn transcribe_in(
+        &self,
+        audio: &DecodedAudio,
+        language: Option<&str>,
+        scope: Option<&group::CancelScope>,
+    ) -> Result<Option<AsrOutput>, String> {
+        self.transcribe_inner(audio, language, scope)
     }
 }
 
@@ -392,8 +421,27 @@ mod tests {
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
     }
 
+    type ServerGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
     impl StubServer {
         fn start(responses: Vec<(u16, String)>) -> Self {
+            Self::start_with_gate(responses, None)
+        }
+
+        fn start_gated(
+            responses: Vec<(u16, String)>,
+        ) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let server = Self::start_with_gate(responses, Some((arrived_tx, release_rx)));
+            (server, arrived_rx, release_tx)
+        }
+
+        fn start_with_gate(responses: Vec<(u16, String)>, gate: Option<ServerGate>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!(
                 "http://127.0.0.1:{}/v1",
@@ -408,6 +456,10 @@ mod tests {
                         continue;
                     };
                     req_log.lock().unwrap().push(req);
+                    if let Some((ref arrived_tx, ref release_rx)) = gate {
+                        let _ = arrived_tx.send(());
+                        let _ = release_rx.recv();
+                    }
                     let (status, body) = queue
                         .lock()
                         .unwrap()
@@ -836,5 +888,166 @@ printf '[[950, 1450]]\n'
                 "Bearer sk-rot-3",
             ]
         );
+    }
+
+    #[test]
+    fn server_provider_transcribe_in_skips_vad_when_cancelled_pre_or_in_flight_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let vad_marker = dir.path().join("vad-ran");
+        let vad_script = script(
+            dir.path(),
+            "vad.sh",
+            &format!(
+                "touch '{}'\nprintf '[[950, 1450]]\\n'\n",
+                vad_marker.display()
+            ),
+        );
+        let (stub, arrived_rx, release_tx) = StubServer::start_gated(vec![(
+            200,
+            r#"{"words": [{"word": "Hello", "start": 1.0, "end": 1.4}]}"#.into(),
+        )]);
+        let provider = Arc::new(test_provider(
+            stub.url.clone(),
+            KeySource::None,
+            Some(format!("'{}' \"$@\"", vad_script.display())),
+        ));
+        let audio = DecodedAudio {
+            samples: vec![0.0; 160],
+            offset_ms: 200,
+        };
+
+        let pre_cancelled = group::CancelScope::new();
+        pre_cancelled.cancel();
+        assert_eq!(
+            AsrProvider::transcribe_in(provider.as_ref(), &audio, Some("en"), Some(&pre_cancelled)),
+            Ok(None)
+        );
+        assert!(stub.requests.lock().unwrap().is_empty());
+        assert!(!vad_marker.exists());
+
+        let scope = Arc::new(group::CancelScope::new());
+        let scope_bg = Arc::clone(&scope);
+        let provider_bg = Arc::clone(&provider);
+        let audio_bg = audio;
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let res = AsrProvider::transcribe_in(
+                provider_bg.as_ref(),
+                &audio_bg,
+                Some("en"),
+                Some(&scope_bg),
+            );
+            let _ = res_tx.send(res);
+        });
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("HTTP request should arrive at stub server");
+        assert!(
+            res_rx.try_recv().is_err(),
+            "transcribe_in returned while HTTP request was still held open"
+        );
+        scope.cancel();
+        release_tx.send(()).unwrap();
+
+        let res = res_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("transcribe_in should finish after HTTP response arrives");
+        assert_eq!(res, Ok(None));
+        assert!(
+            !vad_marker.exists(),
+            "cancelled HTTP run must skip vad_command"
+        );
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn server_provider_transcribe_in_kills_vad_command_and_cleans_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let vad_marker_tmp = dir.path().join("vad-wav-path.tmp");
+        let vad_marker = dir.path().join("vad-wav-path");
+        let vad_script = script(
+            dir.path(),
+            "slow-vad.sh",
+            &format!(
+                "printf '%s' \"$SUBCHECK_ASR_AUDIO\" > '{}'\nmv '{}' '{}'\nsleep 30\n",
+                vad_marker_tmp.display(),
+                vad_marker_tmp.display(),
+                vad_marker.display(),
+            ),
+        );
+        let stub = StubServer::start(vec![(
+            200,
+            r#"{"words": [{"word": "Hello", "start": 1.0, "end": 1.4}]}"#.into(),
+        )]);
+        let provider = Arc::new(test_provider(
+            stub.url.clone(),
+            KeySource::None,
+            Some(format!("'{}' \"$@\"", vad_script.display())),
+        ));
+        let audio = DecodedAudio {
+            samples: vec![0.0; 160],
+            offset_ms: 200,
+        };
+
+        let scope = Arc::new(group::CancelScope::new());
+        let scope_bg = Arc::clone(&scope);
+        let provider_bg = Arc::clone(&provider);
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let res = AsrProvider::transcribe_in(
+                provider_bg.as_ref(),
+                &audio,
+                Some("en"),
+                Some(&scope_bg),
+            );
+            let _ = res_tx.send((res, std::time::Instant::now()));
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !vad_marker.exists() && std::time::Instant::now() < deadline {
+            assert!(
+                res_rx.try_recv().is_err(),
+                "transcribe_in returned before vad_command started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(vad_marker.exists(), "vad_command never started");
+
+        let wav_path_str = std::fs::read_to_string(&vad_marker).unwrap();
+        let wav_path = std::path::Path::new(&wav_path_str);
+        let wav_dir = wav_path.parent().unwrap();
+        assert!(wav_dir.exists(), "expected temp dir {}", wav_dir.display());
+        assert!(
+            wav_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("subcheck-asr-")),
+            "unexpected temp dir name: {}",
+            wav_dir.display()
+        );
+
+        let cancel_at = std::time::Instant::now();
+        scope.cancel();
+        let (res, finished_at) = res_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("transcribe_in should kill vad_command within 500 ms");
+        assert_eq!(res, Ok(None));
+        assert!(
+            finished_at.saturating_duration_since(cancel_at) <= Duration::from_millis(500),
+            "elapsed: {:?}",
+            finished_at.saturating_duration_since(cancel_at)
+        );
+        assert!(
+            !wav_path.exists(),
+            "temp VAD WAV left behind: {}",
+            wav_path.display()
+        );
+        assert!(
+            !wav_dir.exists(),
+            "temp ASR dir left behind: {}",
+            wav_dir.display()
+        );
+        t.join().unwrap();
     }
 }

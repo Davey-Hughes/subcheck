@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use subcheck_cli::{asr_models, tui};
 use subcheck_core::apply::{self, Mode};
 use subcheck_core::asr;
-use subcheck_core::audio::{self, correlate, decode};
+use subcheck_core::audio::{self, decode};
 use subcheck_core::blocks::ReadPath;
 use subcheck_core::group;
 use subcheck_core::list::{self, Filter};
@@ -710,11 +710,20 @@ fn audio(paths: &[PathBuf], ffmpeg: &std::ffi::OsStr, verbose: bool) -> ExitCode
     }
     let (files, mut failed) = labelled_files(paths);
     for (file, name) in &files {
-        match audio_file(file, ffmpeg) {
-            Ok((tracks, windows, pairs)) => {
+        match tools::audio::analyze_file(file, ffmpeg) {
+            Ok(analyzed) => {
+                if let Some(t) = analyzed.truncated {
+                    eprintln!("{}", t.warning(file));
+                }
                 print!(
                     "{}",
-                    audio::render(name, &tracks, &windows, &pairs, verbose)
+                    audio::render(
+                        name,
+                        &analyzed.tracks,
+                        &analyzed.windows,
+                        &analyzed.pairs,
+                        verbose
+                    )
                 );
             }
             Err(e) => {
@@ -736,25 +745,17 @@ fn retime(
     ffmpeg: Option<PathBuf>,
     verbose: bool,
 ) -> Result<ExitCode> {
-    let settings = Settings::load().map_err(anyhow::Error::msg)?;
-    let Some(asr) = &settings.asr else {
-        bail!(
-            "{}: [asr] is not configured; add an [asr] table to use `subcheck retime`",
-            settings.path.display()
-        );
-    };
-    let ffmpeg_path = ffmpeg
-        .or_else(|| asr.ffmpeg.clone())
-        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
-    let ffmpeg = ffmpeg_path.as_os_str();
-    decode::check(ffmpeg).map_err(anyhow::Error::msg)?;
-    let provider = asr::provider::from_settings(asr).map_err(anyhow::Error::msg)?;
-    provider.ready().map_err(anyhow::Error::msg)?;
-
-    let cfg = asr.place_config();
+    let prepared =
+        tools::retime::prepare(ffmpeg, "use `subcheck retime`").map_err(anyhow::Error::msg)?;
     let (files, mut failed) = labelled_files(paths);
     for (file, name) in &files {
-        match asr::run::analyze_file(file, langs, ffmpeg, provider.as_ref(), &cfg) {
+        match tools::retime::analyze_file(
+            file,
+            langs,
+            prepared.ffmpeg.as_os_str(),
+            prepared.provider.as_ref(),
+            &prepared.cfg,
+        ) {
             Ok(report) => {
                 if let Some(t) = report.truncated {
                     eprintln!("{}", t.warning(file));
@@ -821,76 +822,4 @@ fn labelled_files(paths: &[PathBuf]) -> (Vec<(PathBuf, String)>, bool) {
         .map(|f| (f.path, f.label))
         .collect();
     (labelled, failed)
-}
-
-/// One file's audio tracks, its windows' starts, and every pair's lag in each window.
-fn audio_file(
-    file: &Path,
-    ffmpeg: &std::ffi::OsStr,
-) -> Result<(Vec<audio::Track>, Vec<u64>, Vec<audio::Pair>)> {
-    let (_, layout) = mkv::open(file)?;
-    if let Some(t) = layout.truncated {
-        eprintln!("{}", t.warning(file));
-    }
-    let tracks: Vec<audio::Track> = layout
-        .tracks
-        .iter()
-        .filter(|t| t.kind == mkv::TRACK_TYPE_AUDIO)
-        .map(audio::Track::of)
-        .collect();
-    if tracks.len() < 2 {
-        return Ok((tracks, Vec::new(), Vec::new()));
-    }
-    let duration = layout
-        .duration_ns
-        .context("the file's Info has no Duration")?;
-    let windows = audio::windows(duration);
-    let mut pairs: Vec<audio::Pair> = Vec::new();
-    for (i, a) in tracks.iter().enumerate() {
-        for b in &tracks[i + 1..] {
-            pairs.push(audio::Pair {
-                a: a.id,
-                b: b.id,
-                lags: Vec::new(),
-            });
-        }
-    }
-    // One set of FFT plans: every window is as long as the first (ten seconds, or a short file's
-    // only one).
-    let Some(&(_, first_len)) = windows.first() else {
-        return Ok((tracks, Vec::new(), pairs));
-    };
-    debug_assert!(windows.iter().all(|w| w.1 == first_len), "{windows:?}");
-    let samples =
-        usize::try_from(u128::from(first_len) * u128::from(correlate::RATE) / 1_000_000_000)
-            .unwrap_or(usize::MAX);
-    let c = correlate::Correlator::new(samples);
-    for &(start, len) in &windows {
-        // Every track at once: each its own ffmpeg, reading the same clusters.
-        let decoded: Vec<Result<Vec<f32>, String>> = std::thread::scope(|s| {
-            let running: Vec<_> = (0..tracks.len())
-                .map(|index| s.spawn(move || decode::window(ffmpeg, file, index, start, len)))
-                .collect();
-            running
-                .into_iter()
-                .map(|r| r.join().expect("decoding does not panic"))
-                .collect()
-        });
-        let decoded = decoded
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("decoding the window at {} s", start / 1_000_000_000))?;
-        let prepared: Vec<correlate::Prepared> = decoded.iter().map(|d| c.prepare(d)).collect();
-        let at = |id: usize| {
-            tracks
-                .iter()
-                .position(|t| t.id == id)
-                .expect("a pair of its tracks")
-        };
-        for p in &mut pairs {
-            p.lags.push(c.lag(&prepared[at(p.a)], &prepared[at(p.b)]));
-        }
-    }
-    Ok((tracks, windows.iter().map(|w| w.0).collect(), pairs))
 }

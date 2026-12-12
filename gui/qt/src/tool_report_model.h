@@ -1,18 +1,42 @@
-// Grouped list model and issue-filtering proxy for standalone timing reports: each MKV file emits
-// one non-selectable header row followed by either its track rows, one selectable file-error row,
-// or one selectable empty-file status row.
+// Grouped list model and issue-filtering proxy for standalone tool reports: each MKV file emits one
+// non-selectable header row followed by either its track rows, one selectable file-error row, or
+// one selectable empty-file status row.
 #pragma once
-
-#include "subcheck_ffi.hpp"
 
 #include <QAbstractListModel>
 #include <QSortFilterProxyModel>
 #include <QString>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
 #include <vector>
 
-class TimingReportModel : public QAbstractListModel {
+struct ToolTrackEntry {
+    int trackId = -1;
+    QString trackName;
+    QString verdictKind;
+    QString verdictLabel;
+    bool isIssue = false;
+    QString syncCommand;
+    QString detail;
+    QVariantMap detailFields;
+};
+
+struct ToolFileEntry {
+    QString path;
+    QString label;
+    QString truncatedWarning;
+    QString errorText;
+    QString emptyBadge;
+    QString emptyLabel;
+    QString emptyDetail;
+    QString renderedText;
+    QString renderedVerboseText;
+    std::vector<ToolTrackEntry> tracks;
+    QVariantMap fileFields;
+};
+
+class ToolReportModel : public QAbstractListModel {
     Q_OBJECT
 
 public:
@@ -36,6 +60,8 @@ public:
         DetailRole,
         TrackCountRole,
         IssueCountRole,
+        EmptyBadgeRole,
+        EmptyLabelRole,
     };
 
     struct Row {
@@ -53,31 +79,29 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void clear();
-    void appendFile(subcheck_ffi::TimingFileReport report);
+    void appendFile(ToolFileEntry entry);
 
     int fileCount() const;
-    const std::vector<subcheck_ffi::TimingFileReport> &files() const;
-    const subcheck_ffi::TimingFileReport *fileAt(int fileIndex) const;
+    const std::vector<ToolFileEntry> &files() const;
+    const ToolFileEntry *fileAt(int fileIndex) const;
     const Row *rowAt(int row) const;
 
-    static QString verdictKindString(subcheck_ffi::TimingVerdictKind kind);
-
 private:
-    std::vector<subcheck_ffi::TimingFileReport> files_;
+    std::vector<ToolFileEntry> files_;
     std::vector<int> issueCounts_;
     std::vector<Row> rows_;
 };
 
-// Filters TimingReportModel between All rows and Issues only: under issuesOnly, clean tracks and
-// 0-track files hide along with their file headers, while issue tracks and file-level error rows
+// Filters ToolReportModel between All rows and Issues only: under issuesOnly, clean tracks and
+// empty files hide along with their file headers, while issue tracks and file-level error rows
 // remain visible with their headers.
-class TimingReportFilterModel : public QSortFilterProxyModel {
+class ToolReportFilterModel : public QSortFilterProxyModel {
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(bool issuesOnly READ issuesOnly WRITE setIssuesOnly NOTIFY issuesOnlyChanged)
 
 public:
-    explicit TimingReportFilterModel(QObject *parent = nullptr);
+    explicit ToolReportFilterModel(QObject *parent = nullptr);
 
     bool issuesOnly() const;
     void setIssuesOnly(bool on);

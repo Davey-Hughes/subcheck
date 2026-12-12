@@ -23,6 +23,7 @@
 #include <QtQml/qqmlregistration.h>
 
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -156,8 +157,11 @@ public:
     Q_INVOKABLE void prepareVideo(QQuickWindow *video);
     // Shows `report`, a non-modal tool report window beside `main`, at its size from last time,
     // else 960 by 620, centred on `main`'s screen on first show, Wayland-safe via `places()`.
-    // Already-visible report windows are left untouched.
-    Q_INVOKABLE void showReportWindow(QQuickWindow *report, QQuickWindow *main);
+    // Geometry is tracked per `toolKey` ("timing" uses tools/reportSize & tools/reportPlace;
+    // other keys use tools/<toolKey>ReportSize & tools/<toolKey>ReportPlace). Already-visible
+    // report windows for the same tool are left untouched.
+    Q_INVOKABLE void showReportWindow(QQuickWindow *report, QQuickWindow *main,
+                                      const QString &toolKey = QStringLiteral("timing"));
 
     // Keeps what each window last said, if it has said anything since this last ran, and writes
     // everything kept to the store at once.
@@ -167,8 +171,8 @@ public:
     // as it settles, by its own wait. Not written to the file at once: the store writes it at the
     // event loop's next pass, and keep at the run's end.
     Q_INVOKABLE void keepVideo();
-    // Keeps what the report window last said, without flushing the main or video windows.
-    Q_INVOKABLE void keepReportWindow();
+    // Keeps what `toolKey`'s report window last said, without flushing other windows.
+    Q_INVOKABLE void keepReportWindow(const QString &toolKey = QStringLiteral("timing"));
 
     int sidebarWidth() const;
     int detailsWidth() const;
@@ -305,6 +309,9 @@ private:
     void showAux(Watch &targetWatch, QQuickWindow *target, QSize defaultSize, QQuickWindow *main);
     // Has `watch` hear what `window` says from now on.
     void watch(Watch &watch, QQuickWindow *window);
+    void initWatch(Watch &watch);
+    Watch &reportWatchFor(const QString &toolKey);
+    Watch *findReportWatch(const QString &toolKey) const;
     // Writes what `watch`'s window last said, if anything, to the store.
     void keepSaid(Watch &watch);
     bool setDirKey(const QString &key, const QString &dir);
@@ -314,7 +321,8 @@ private:
 
     std::unique_ptr<QSettings> store;
     bool placed;
+    std::chrono::milliseconds settle_;
     Watch mainWatch;
     Watch videoWatch;
-    Watch reportWatch;
+    std::map<QString, std::unique_ptr<Watch>> reportWatches_;
 };

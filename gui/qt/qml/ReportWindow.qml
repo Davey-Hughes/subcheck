@@ -16,7 +16,9 @@ ApplicationWindow {
     required property WindowSettings settings
     required property ApplicationWindow parentWindow
 
+    property string toolKey: "timing"
     property string toolTitle: ""
+    property string blockedMessage: ""
     property list<string> targets: []
     property bool running: false
     property bool cancelling: false
@@ -107,7 +109,7 @@ ApplicationWindow {
         copiedTimer.stop();
         win.copied = false;
         win.dismissed();
-        win.settings.keepReportWindow();
+        win.settings.keepReportWindow(win.toolKey);
     }
 
     onSelectedRowChanged: {
@@ -287,7 +289,9 @@ ApplicationWindow {
                               ? (win.cancelling ? qsTr("Cancelling…") : qsTr("Cancel"))
                               : qsTr("Run")
                         highlighted: !win.running
-                        enabled: win.running ? !win.cancelling : win.targets.length > 0
+                        enabled: win.running
+                                 ? !win.cancelling
+                                 : (win.targets.length > 0 && win.blockedMessage === "")
                         Layout.alignment: Qt.AlignTop
                         onClicked: win.running ? win.cancelAsked() : win.runAsked()
                     }
@@ -475,10 +479,11 @@ ApplicationWindow {
                     verticalAlignment: Text.AlignVCenter
                     width: {
                         const used = filterRow.implicitWidth
-                                     + copyCommandsButton.implicitWidth
+                                     + (copyCommandsButton.visible
+                                        ? copyCommandsButton.implicitWidth + 8 : 0)
                                      + copyTextButton.implicitWidth
                                      + saveReportButton.implicitWidth
-                                     + (win.copied ? copiedLabel.implicitWidth + 8 : 0) + 48;
+                                     + (win.copied ? copiedLabel.implicitWidth + 8 : 0) + 40;
                         const spare = actionsFlow.width - used;
                         return spare >= 120 ? spare : Math.min(implicitWidth, actionsFlow.width);
                     }
@@ -500,6 +505,7 @@ ApplicationWindow {
                     id: copyCommandsButton
 
                     objectName: "reportCopyCommands"
+                    visible: win.copyCommandsLabel !== ""
                     text: win.copyCommandsLabel
                     enabled: win.canCopyCommands
                     focusPolicy: Qt.NoFocus
@@ -535,6 +541,40 @@ ApplicationWindow {
         }
 
         Rectangle {
+            color: win.separator
+            implicitHeight: 1
+            Layout.fillWidth: true
+        }
+
+        Control {
+            id: blockedBanner
+
+            objectName: "reportBlockedBanner"
+            visible: win.blockedMessage !== ""
+            leftPadding: 10
+            rightPadding: 10
+            topPadding: 8
+            bottomPadding: 8
+            Layout.fillWidth: true
+
+            background: Rectangle {
+                color: Qt.alpha(win.darkPalette ? "#e3b341" : "#9a6700",
+                                win.darkPalette ? 0.16 : 0.12)
+            }
+
+            contentItem: Label {
+                id: blockedBannerLabel
+
+                objectName: "reportBlockedBannerText"
+                text: win.blockedMessage
+                textFormat: Text.PlainText
+                color: win.palette.windowText
+                wrapMode: Text.Wrap
+            }
+        }
+
+        Rectangle {
+            visible: blockedBanner.visible
             color: win.separator
             implicitHeight: 1
             Layout.fillWidth: true
@@ -619,6 +659,7 @@ ApplicationWindow {
                         required property string truncatedWarning
                         required property int trackCount
                         required property int issueCount
+                        required property string emptyBadge
 
                         width: reportList.width - reportListBar.room
                         implicitHeight: listRow.isHeader
@@ -637,6 +678,7 @@ ApplicationWindow {
                         ColumnLayout {
                             id: headerBox
 
+                            objectName: "reportHeader" + listRow.index
                             visible: listRow.isHeader
                             anchors.left: parent.left
                             anchors.right: parent.right
@@ -697,12 +739,15 @@ ApplicationWindow {
                                     }
 
                                     Label {
+                                        objectName: "reportHeaderBadge"
                                         text: {
                                             if (listRow.isError) {
                                                 return qsTr("error");
                                             }
                                             if (listRow.isEmptyFile) {
-                                                return qsTr("0 tracks");
+                                                return listRow.emptyBadge !== ""
+                                                       ? listRow.emptyBadge
+                                                       : qsTr("0 tracks");
                                             }
                                             if (listRow.issueCount > 0) {
                                                 return listRow.issueCount === 1
