@@ -41,6 +41,8 @@ Proofread the text subtitles embedded in MKV files with an LLM, then review the 
   against matching-language audio using Whisper DTW word timestamps and Silero VAD
   ([ASR retiming](#asr-retiming)). Needs `[asr]` in the [settings file](#llm-settings) and ffmpeg;
   nothing recorded.
+- `subcheck asr fetch-models` downloads and SHA-256 verifies the default GGML Whisper and Silero VAD
+  models ([Models](#models)) and prints the `[asr]` config snippet for `config.toml`.
 
 ## Install
 
@@ -1267,8 +1269,25 @@ old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reas
 
 ### Models
 
-For local `whisper-rs` and Silero VAD, download the GGML models into `~/.local/share/subcheck/models/`
-(or any local path):
+Download and SHA-256 verify the default GGML Whisper (`ggml-small.en-q5_1.bin`) and Silero VAD
+(`ggml-silero-v6.2.0.bin`) models with:
+
+```sh
+subcheck asr fetch-models
+```
+
+Models are downloaded to a temporary file and atomically renamed into place only after their
+SHA-256 digests match. By default they go into `$XDG_DATA_HOME/subcheck/models` (or
+`~/.local/share/subcheck/models` on Linux, `~/Library/Application Support/subcheck/models` on
+macOS), and stdout prints a ready-to-paste `[asr]` snippet for `config.toml`:
+
+- `--vad-only`: download only `ggml-silero-v6.2.0.bin` (for external `command` or HTTP `url` ASR
+  servers that omit `"speech"`).
+- `--dir <PATH>`: install into a custom directory instead of the default path.
+- `--force`: re-download and overwrite existing model files (without `--force`, already-valid
+  files are skipped and corrupt or mismatched files fail with an error).
+
+Or download the files manually into `~/.local/share/subcheck/models/` (or any local path):
 
 ```sh
 mkdir -p ~/.local/share/subcheck/models

@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
-use subcheck_cli::tui;
+use subcheck_cli::{asr_models, tui};
 use subcheck_core::apply::{self, Mode};
 use subcheck_core::asr;
 use subcheck_core::audio::{self, correlate, decode};
@@ -18,7 +18,7 @@ use subcheck_core::llm::{self, Backend, WaitLines, Waits};
 use subcheck_core::mkv;
 use subcheck_core::review;
 use subcheck_core::scan::{self, Planned};
-use subcheck_core::settings::{MAX_TIMEOUT_MINUTES, Settings};
+use subcheck_core::settings::{MAX_TIMEOUT_MINUTES, Settings, config_path};
 use subcheck_core::store::{self, Selector, State, Store};
 use subcheck_core::subs;
 use subcheck_core::timing;
@@ -140,6 +140,11 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
+    /// Manage ASR models for local transcription and voice activity detection.
+    Asr {
+        #[command(subcommand)]
+        command: AsrCommand,
+    },
     /// Make a run's accepted fixes in its MKV files: those of the newest run's folders, the run
     /// named, or the files under some paths.
     ///
@@ -165,6 +170,24 @@ enum Command {
         /// Add the mpv command that opens each finding's moment.
         #[arg(long)]
         mpv: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AsrCommand {
+    /// Download and SHA-256 verify the default GGML Whisper and Silero VAD models.
+    FetchModels {
+        /// Destination directory. Default: $XDG_DATA_HOME/subcheck/models (or
+        /// ~/Library/Application Support/subcheck/models on macOS,
+        /// ~/.local/share/subcheck/models on Linux).
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Download only the Silero VAD model (for external command or HTTP ASR servers).
+        #[arg(long)]
+        vad_only: bool,
+        /// Re-download and overwrite existing model files.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -316,6 +339,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ffmpeg,
             verbose,
         } => retime(&paths, &langs, ffmpeg, verbose),
+        Command::Asr { command } => match command {
+            AsrCommand::FetchModels {
+                dir,
+                vad_only,
+                force,
+            } => asr_fetch_models_cmd(dir.as_deref(), vad_only, force),
+        },
         Command::Apply(args) => apply_run(args),
         Command::List {
             run,
@@ -749,6 +779,25 @@ fn retime(
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn asr_fetch_models_cmd(dir: Option<&Path>, vad_only: bool, force: bool) -> Result<ExitCode> {
+    let dest_dir = asr_models::resolve_dest_dir(dir).map_err(anyhow::Error::msg)?;
+    let cfg = config_path().ok();
+    let models = asr_models::selected_models(vad_only);
+    let opts = asr_models::RunOptions {
+        models,
+        dest_dir: &dest_dir,
+        vad_only,
+        force,
+        has_asr_feature: cfg!(feature = "asr"),
+        config_path: cfg.as_deref(),
+        stderr_is_tty: std::io::stderr().is_terminal(),
+    };
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    asr_models::run_fetch_models(&opts, &mut stdout, &mut stderr).map_err(anyhow::Error::msg)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The MKV files under `paths`, by path, each with the label its block is headed by, and whether

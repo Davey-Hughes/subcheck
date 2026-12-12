@@ -31,6 +31,8 @@ toml = { version = "0.9", default-features = false, features = ["std", "parse", 
 # runtime. rustls with ring, so no OpenSSL to find or link; certificates checked by the platform's
 # verifier, so a CA the user installed is trusted as their browser trusts it.
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
+# Verifies downloaded ASR GGML models in `cli/src/asr_models.rs`.
+sha2 = "0.10"
 # The review screen.
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29.0"

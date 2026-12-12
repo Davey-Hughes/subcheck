@@ -2072,8 +2072,10 @@ dependencies = [
  "rusqlite",
  "rustix",
  "serde_json",
+ "sha2",
  "subcheck-core",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]

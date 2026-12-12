@@ -26,13 +26,15 @@ crossterm.workspace = true
 jiff.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 subcheck-core = { path = "../core", features = ["test-support"] }
 libc.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true
