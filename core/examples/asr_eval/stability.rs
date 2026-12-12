@@ -1,6 +1,6 @@
 //! Two-model ASR placement stability comparison and disagreement aggregation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use subcheck_core::asr::place::{PlacePlan, PlacedCue, PlacementClass};
 
@@ -63,7 +63,11 @@ impl StabilityAccumulator {
         Self::default()
     }
 
-    /// Match cues by `index` between `primary` and `compare`, returning the matched cue count.
+    /// Match cues between `primary` and `compare`, returning the matched cue count.
+    ///
+    /// Uses `index` when cue counts and `(old_start_ms, old_end_ms, text_preview)` match across the
+    /// track, falling back to `(old_start_ms, old_end_ms, text_preview)` queues so differing ASS
+    /// stage-3 style drops never pair unrelated cues.
     pub fn add_track(
         &mut self,
         episode: &str,
@@ -73,28 +77,54 @@ impl StabilityAccumulator {
     ) -> usize {
         let compare_by_index: HashMap<usize, &PlacedCue> =
             compare.cues.iter().map(|c| (c.index, c)).collect();
+        let all_match_by_index = primary.cues.len() == compare.cues.len()
+            && compare_by_index.len() == compare.cues.len()
+            && primary.cues.iter().all(|a| {
+                compare_by_index
+                    .get(&a.index)
+                    .is_some_and(|b| cue_identity(a) == cue_identity(b))
+            });
 
         let mut matched = 0;
-        for a in &primary.cues {
-            let Some(&b) = compare_by_index.get(&a.index) else {
-                continue;
-            };
-            self.records.push(MatchedRecord {
-                old_start_ms: a.old_start_ms,
-                disagreement: Disagreement {
-                    episode: episode.to_owned(),
-                    track_name: track_name.to_owned(),
-                    cue_index: a.index,
-                    class: a.class,
-                    primary_ms: a.new_start_ms,
-                    compare_ms: b.new_start_ms,
-                    delta_ms: a.new_start_ms.saturating_sub(b.new_start_ms),
-                    text_preview: a.text_preview.clone(),
-                },
-            });
-            matched += 1;
+        if all_match_by_index {
+            for a in &primary.cues {
+                let b = compare_by_index[&a.index];
+                self.push_pair(episode, track_name, a, b);
+                matched += 1;
+            }
+        } else {
+            let mut by_key: HashMap<(i64, i64, &str), VecDeque<&PlacedCue>> = HashMap::new();
+            for c in &compare.cues {
+                by_key.entry(cue_identity(c)).or_default().push_back(c);
+            }
+            for a in &primary.cues {
+                let Some(queue) = by_key.get_mut(&cue_identity(a)) else {
+                    continue;
+                };
+                let Some(b) = queue.pop_front() else {
+                    continue;
+                };
+                self.push_pair(episode, track_name, a, b);
+                matched += 1;
+            }
         }
         matched
+    }
+
+    fn push_pair(&mut self, episode: &str, track_name: &str, a: &PlacedCue, b: &PlacedCue) {
+        self.records.push(MatchedRecord {
+            old_start_ms: a.old_start_ms,
+            disagreement: Disagreement {
+                episode: episode.to_owned(),
+                track_name: track_name.to_owned(),
+                cue_index: a.index,
+                class: a.class,
+                primary_ms: a.new_start_ms,
+                compare_ms: b.new_start_ms,
+                delta_ms: a.new_start_ms.saturating_sub(b.new_start_ms),
+                text_preview: a.text_preview.clone(),
+            },
+        });
     }
 
     /// Summarize per-class stability, dialogue held-out buckets, and top-`top_n` disagreements.
@@ -171,6 +201,10 @@ impl StabilityAccumulator {
     }
 }
 
+fn cue_identity(cue: &PlacedCue) -> (i64, i64, &str) {
+    (cue.old_start_ms, cue.old_end_ms, cue.text_preview.as_str())
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn build_class_bucket(label: &'static str, deltas: impl Iterator<Item = u64>) -> ClassBucket {
     let mut abs_deltas: Vec<u64> = deltas.collect();
@@ -192,7 +226,10 @@ fn build_class_bucket(label: &'static str, deltas: impl Iterator<Item = u64>) ->
     let median_abs_ms = if count % 2 == 1 {
         abs_deltas[count / 2] as f64
     } else {
-        ((abs_deltas[count / 2 - 1] + abs_deltas[count / 2]) as f64) / 2.0
+        f64::midpoint(
+            abs_deltas[count / 2 - 1] as f64,
+            abs_deltas[count / 2] as f64,
+        )
     };
 
     ClassBucket {
@@ -415,5 +452,47 @@ mod tests {
         assert!(summary.before_vs_compare.is_none());
         assert!(summary.after_vs_compare.is_none());
         assert_eq!(summary.worst, Vec::new());
+    }
+
+    #[test]
+    fn add_track_matches_by_cue_identity_when_dropped_cue_shifts_indices() {
+        let primary = PlacePlan {
+            summary: empty_summary(4),
+            cues: vec![
+                cue(0, PlacementClass::VadConfirmed, 1000, 1200, "line one"),
+                cue(
+                    1,
+                    PlacementClass::WordOnly,
+                    3000,
+                    3100,
+                    "style dropped in cmp",
+                ),
+                cue(2, PlacementClass::VadConfirmed, 8000, 8200, "line three"),
+                cue(3, PlacementClass::VadConfirmed, 8000, 8250, "line three"),
+            ],
+            flagged_order: Vec::new(),
+        };
+        let compare = PlacePlan {
+            summary: empty_summary(3),
+            cues: vec![
+                cue(0, PlacementClass::VadConfirmed, 1000, 1210, "line one"),
+                // Cue at 3000 ms was dropped by ASS stage-3 filtering, shifting indices 2,3 -> 1,2.
+                cue(1, PlacementClass::VadConfirmed, 8000, 8230, "line three"),
+                cue(2, PlacementClass::VadConfirmed, 8000, 8260, "line three"),
+            ],
+            flagged_order: Vec::new(),
+        };
+
+        let mut acc = StabilityAccumulator::new();
+        let matched = acc.add_track("ep01.mkv", "English", &primary, &compare);
+        assert_eq!(matched, 3);
+
+        let summary = acc.summarize(10);
+        let all = summary.buckets.last().expect("all bucket");
+        assert_eq!(all.count, 3);
+        // Deltas are |-10|, |-30|, |-10| -> none over 500 ms (no bogus 5s pairing).
+        assert!((all.within_100ms_pct - 100.0).abs() < 1e-9);
+        assert!((all.over_500ms_pct - 0.0).abs() < 1e-9);
+        assert!((all.median_abs_ms - 10.0).abs() < 1e-9);
     }
 }

@@ -33,7 +33,7 @@ usage: asr_eval [OPTIONS] <paths...>
 Evaluate ASR per-line retiming across MKV files or directories.
 
 Options:
-  --lang <LANG>                Filter subtitle tracks by language (repeatable)
+  --lang <LANG>                Filter subtitle tracks by ISO 639-2 code (repeatable)
   --compare-model <PATH>       Compare primary Whisper model against another GGML model
   --compare-config <TOML>      Compare primary [asr] against another config.toml
   --cache <DIR>                Cache AsrOutput JSON per (file, lang, provider)
@@ -134,6 +134,23 @@ impl EvalCollector {
         }
     }
 
+    fn record_compare_notes(&mut self, episode: &str, notes: &[TrackNote], stderr: &mut dyn Write) {
+        for note in notes {
+            if let TrackNote::ReadFailed {
+                track_name, error, ..
+            } = note
+            {
+                self.failed = true;
+                let _ = writeln!(stderr, "error: {episode} {track_name} (compare): {error}");
+                self.status_notes.push(StatusNote {
+                    episode: episode.to_owned(),
+                    track_name: track_name.clone(),
+                    status: format!("failed (compare): {error}"),
+                });
+            }
+        }
+    }
+
     fn collect_primary_energy(
         &mut self,
         episode: &str,
@@ -221,6 +238,17 @@ fn next_flag_value<'a>(
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn next_nonempty_flag_value<'a>(
+    flag: &str,
+    iter: &mut std::slice::Iter<'a, String>,
+) -> Result<&'a str, String> {
+    let val = next_flag_value(flag, iter)?;
+    if val.trim().is_empty() {
+        return Err(format!("{flag} cannot be empty"));
+    }
+    Ok(val)
+}
+
 fn parse_args(raw: &[String]) -> Result<ParsedArgs, String> {
     let mut langs = Vec::new();
     let mut compare_model = None;
@@ -251,19 +279,21 @@ fn parse_args(raw: &[String]) -> Result<ParsedArgs, String> {
                 langs.push(val.to_string());
             }
             "--compare-model" => {
-                compare_model = Some(PathBuf::from(next_flag_value(
+                compare_model = Some(PathBuf::from(next_nonempty_flag_value(
                     "--compare-model",
                     &mut iter,
                 )?));
             }
             "--compare-config" => {
-                compare_config = Some(PathBuf::from(next_flag_value(
+                compare_config = Some(PathBuf::from(next_nonempty_flag_value(
                     "--compare-config",
                     &mut iter,
                 )?));
             }
             "--cache" => {
-                cache_dir = Some(PathBuf::from(next_flag_value("--cache", &mut iter)?));
+                cache_dir = Some(PathBuf::from(next_nonempty_flag_value(
+                    "--cache", &mut iter,
+                )?));
             }
             "--lead-ms" => {
                 let val = next_flag_value("--lead-ms", &mut iter)?;
@@ -288,7 +318,9 @@ fn parse_args(raw: &[String]) -> Result<ParsedArgs, String> {
                 min_match_percent = Some(parsed);
             }
             "--ffmpeg" => {
-                ffmpeg = Some(PathBuf::from(next_flag_value("--ffmpeg", &mut iter)?));
+                ffmpeg = Some(PathBuf::from(next_nonempty_flag_value(
+                    "--ffmpeg", &mut iter,
+                )?));
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option {flag:?}\n{USAGE}"));
@@ -344,7 +376,9 @@ fn build_compare_settings(
             ),
         },
         (None, Some(cfg_path)) => {
-            let settings = Settings::read(cfg_path)?;
+            let text = std::fs::read_to_string(cfg_path)
+                .map_err(|err| format!("cannot read {}: {err}", cfg_path.display()))?;
+            let settings = Settings::parse(cfg_path, &text)?;
             let asr = settings.asr.ok_or_else(|| {
                 format!(
                     "{}: [asr] is not configured in comparison config",
@@ -452,13 +486,7 @@ fn evaluate_file(
         acc.cache_hits += cmp_wrapped.cache_hits();
         acc.cache_misses += cmp_wrapped.cache_misses();
 
-        if cmp_report
-            .notes
-            .iter()
-            .any(|n| matches!(n, TrackNote::ReadFailed { .. }))
-        {
-            acc.failed = true;
-        }
+        acc.record_compare_notes(&episode, &cmp_report.notes, stderr);
         compare_tracks(
             &episode,
             &primary_report.tracks,
@@ -551,12 +579,17 @@ fn run_eval(args: &Args) -> Result<bool, String> {
     };
 
     let rendered = render_report(&eval_report, args.verbose);
-    io::stdout()
-        .lock()
-        .write_all(rendered.as_bytes())
-        .map_err(|err| format!("failed to write report: {err}"))?;
+    write_report(&mut io::stdout().lock(), &rendered)?;
 
     Ok(acc.failed)
+}
+
+fn write_report(out: &mut dyn Write, report: &str) -> Result<(), String> {
+    match out.write_all(report.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("failed to write report: {err}")),
+    }
 }
 
 fn outcome_label(outcome: &PlaceOutcome) -> &'static str {
@@ -819,7 +852,7 @@ fn render_stability_section(
                 "  {}  {}  #{} [{}]  primary={}ms  compare={}ms  delta={:+}ms  {:?}",
                 d.episode,
                 d.track_name,
-                d.cue_index,
+                d.cue_index + 1,
                 class_label(d.class),
                 d.primary_ms,
                 d.compare_ms,
@@ -991,6 +1024,16 @@ mod tests {
             vec!["--lead-ms"],
             vec!["--min-match-percent"],
             vec!["--ffmpeg"],
+            vec!["--lang", "", "ep.mkv"],
+            vec!["--lang", "   ", "ep.mkv"],
+            vec!["--cache", "", "ep.mkv"],
+            vec!["--cache", "   ", "ep.mkv"],
+            vec!["--compare-model", "", "ep.mkv"],
+            vec!["--compare-model", "   ", "ep.mkv"],
+            vec!["--compare-config", "", "ep.mkv"],
+            vec!["--compare-config", "   ", "ep.mkv"],
+            vec!["--ffmpeg", "", "ep.mkv"],
+            vec!["--ffmpeg", "   ", "ep.mkv"],
         ];
 
         for case in cases {
@@ -1076,6 +1119,28 @@ mod tests {
             .expect("compare-config succeeds")
             .expect("compare settings present");
         assert_eq!(from_cfg.backend_label(), "cmd:compare-asr");
+    }
+
+    #[test]
+    fn build_compare_settings_errors_on_missing_compare_config() {
+        let primary = AsrSettings {
+            enabled: true,
+            backend: AsrBackend::Command(CommandAsrEntry {
+                command: "asr-cli".to_string(),
+                vad_model: None,
+                vad_command: None,
+            }),
+            lead_ms: None,
+            min_match_percent: None,
+            ffmpeg: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.toml");
+        let err = build_compare_settings(&primary, None, Some(&missing))
+            .expect_err("missing compare-config must error");
+        assert!(err.contains("cannot read"), "{err}");
+        let missing_str = missing.display().to_string();
+        assert!(err.contains(&missing_str), "{err}");
     }
 
     #[test]
@@ -1227,6 +1292,9 @@ mod tests {
         let verbose = render_report(&report, true);
         assert!(verbose.contains("second line"), "{verbose}");
         assert!(verbose.contains("first line"), "{verbose}");
+        assert!(verbose.contains("#2 [word-only]"), "{verbose}");
+        assert!(verbose.contains("#1 [VAD-confirmed]"), "{verbose}");
+        assert!(!verbose.contains("#0 "), "{verbose}");
     }
 
     struct StubProvider;
@@ -1408,5 +1476,61 @@ mod tests {
         let rendered = render_report(&empty_report, false);
         assert!(rendered.contains("(no retimed tracks)"), "{rendered}");
         assert!(rendered.contains("failed: corrupt"), "{rendered}");
+    }
+
+    #[test]
+    fn record_compare_notes_logs_read_failed_and_sets_failed() {
+        let mut cmp_acc = EvalCollector::new();
+        let mut cmp_stderr = Vec::new();
+        cmp_acc.record_compare_notes(
+            "ep.mkv",
+            &[
+                TrackNote::UnsupportedFormat {
+                    track_id: 4,
+                    track_name: "PGS".to_string(),
+                },
+                TrackNote::ReadFailed {
+                    track_id: 8,
+                    track_name: "BrokenCmp".to_string(),
+                    error: "read timeout".to_string(),
+                },
+            ],
+            &mut cmp_stderr,
+        );
+        assert!(cmp_acc.failed);
+        let cmp_err_log = String::from_utf8(cmp_stderr).unwrap();
+        assert!(cmp_err_log.contains("BrokenCmp"), "{cmp_err_log}");
+        assert!(cmp_err_log.contains("read timeout"), "{cmp_err_log}");
+        assert_eq!(cmp_acc.status_notes.len(), 1);
+        assert!(
+            cmp_acc.status_notes[0]
+                .status
+                .contains("failed (compare): read timeout")
+        );
+    }
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_report_ignores_broken_pipe_and_surfaces_other_errors() {
+        write_report(&mut FailingWriter(io::ErrorKind::BrokenPipe), "ok\n")
+            .expect("broken pipe should be ignored");
+        let err = write_report(&mut FailingWriter(io::ErrorKind::PermissionDenied), "ok\n")
+            .expect_err("non-broken-pipe error should propagate");
+        assert!(err.contains("failed to write report"), "{err}");
+
+        let mut buf = Vec::new();
+        write_report(&mut buf, "hello\n").expect("normal write succeeds");
+        assert_eq!(buf, b"hello\n");
     }
 }

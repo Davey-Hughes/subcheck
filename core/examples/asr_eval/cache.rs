@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -135,33 +135,37 @@ impl AsrProvider for RecordingCachingProvider<'_> {
         audio: &DecodedAudio,
         language: Option<&str>,
     ) -> Result<AsrOutput, String> {
-        self.record_envelope_if_needed(audio, language);
-
-        let Some(cache_dir) = self.cache_dir else {
-            return self.inner.transcribe(audio, language);
+        let output = match self.cache_dir {
+            None => self.inner.transcribe(audio, language)?,
+            Some(cache_dir) => {
+                let cache_path =
+                    cache_file_path(cache_dir, &self.fingerprint, language, &self.inner.label());
+                match fs::read(&cache_path) {
+                    Ok(bytes) => {
+                        let output: AsrOutput = serde_json::from_slice(&bytes).map_err(|err| {
+                            format!("corrupt ASR cache file {}: {err}", cache_path.display())
+                        })?;
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        output
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        self.misses.fetch_add(1, Ordering::Relaxed);
+                        let output = self.inner.transcribe(audio, language)?;
+                        write_cache_atomic(cache_dir, &cache_path, &output)?;
+                        output
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to read ASR cache file {}: {err}",
+                            cache_path.display()
+                        ));
+                    }
+                }
+            }
         };
 
-        let cache_path =
-            cache_file_path(cache_dir, &self.fingerprint, language, &self.inner.label());
-        match fs::read(&cache_path) {
-            Ok(bytes) => {
-                let output: AsrOutput = serde_json::from_slice(&bytes).map_err(|err| {
-                    format!("corrupt ASR cache file {}: {err}", cache_path.display())
-                })?;
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Ok(output)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                let output = self.inner.transcribe(audio, language)?;
-                write_cache_atomic(cache_dir, &cache_path, &output)?;
-                Ok(output)
-            }
-            Err(err) => Err(format!(
-                "failed to read ASR cache file {}: {err}",
-                cache_path.display()
-            )),
-        }
+        self.record_envelope_if_needed(audio, language);
+        Ok(output)
     }
 }
 
@@ -187,12 +191,21 @@ fn write_cache_atomic(
             )
         })?;
 
-    serde_json::to_writer(&mut tmp, output).map_err(|err| {
-        format!(
-            "failed to serialize ASR cache for {}: {err}",
-            cache_path.display()
-        )
-    })?;
+    {
+        let mut writer = io::BufWriter::new(&mut tmp);
+        serde_json::to_writer(&mut writer, output).map_err(|err| {
+            format!(
+                "failed to serialize ASR cache for {}: {err}",
+                cache_path.display()
+            )
+        })?;
+        writer.flush().map_err(|err| {
+            format!(
+                "failed to flush ASR cache for {}: {err}",
+                cache_path.display()
+            )
+        })?;
+    }
 
     tmp.persist(cache_path).map_err(|err| {
         format!(
@@ -346,7 +359,7 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temp leftovers found: {leftovers:?}");
 
-        let p2 = RecordingCachingProvider::new(&fake, Some(dir.path()), fp, false);
+        let p2 = RecordingCachingProvider::new(&fake, Some(dir.path()), fp.clone(), true);
         let out2 = p2
             .transcribe(&audio, Some("en"))
             .expect("cached transcribe");
@@ -354,7 +367,18 @@ mod tests {
         assert_eq!(fake.calls(), 1);
         assert_eq!(p2.cache_hits(), 1);
         assert_eq!(p2.cache_misses(), 0);
-        assert!(p2.take_envelopes().is_empty());
+        let envs2 = p2.take_envelopes();
+        assert_eq!(envs2.len(), 1);
+        assert!(envs2.contains_key(&Some("en".to_string())));
+
+        let p3 = RecordingCachingProvider::new(&fake, Some(dir.path()), fp, false);
+        let out3 = p3
+            .transcribe(&audio, Some("en"))
+            .expect("cached transcribe without energy recording");
+        assert_eq!(out3, expected);
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(p3.cache_hits(), 1);
+        assert!(p3.take_envelopes().is_empty());
     }
 
     #[test]
@@ -365,7 +389,7 @@ mod tests {
         fs::write(&cache_path, "{not valid json").unwrap();
 
         let fake = FakeProvider::new("whisper:base", sample_output());
-        let provider = RecordingCachingProvider::new(&fake, Some(dir.path()), fp, false);
+        let provider = RecordingCachingProvider::new(&fake, Some(dir.path()), fp, true);
         let err = provider
             .transcribe(&sample_audio(), Some("ja"))
             .expect_err("corrupt cache must error");
@@ -376,6 +400,7 @@ mod tests {
             "error {err:?} should name cache path {path_str:?}"
         );
         assert_eq!(fake.calls(), 0);
+        assert!(provider.take_envelopes().is_empty());
     }
 
     #[test]

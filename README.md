@@ -1386,9 +1386,10 @@ cargo run --release -p subcheck-core --features asr --example asr_eval -- <paths
   [--compare-model <PATH> | --compare-config <TOML>] [--cache <DIR>] [-v]
 ```
 
-Use `--lang`, `--lead-ms`, `--min-match-percent`, and `--ffmpeg` to override `[asr]` defaults,
-`--cache <DIR>` to reuse per-episode `AsrOutput` JSON across tuning sweeps, and `-v` to list the
-top 20 per-cue disagreements when comparing two models.
+Use `--lang <LANG>` (repeatable, ISO 639-2 code) to filter subtitle tracks, `--lead-ms`,
+`--min-match-percent`, and `--ffmpeg` to override `[asr]` defaults, `--cache <DIR>` to reuse
+per-episode `AsrOutput` JSON across tuning sweeps, and `-v` to list the top 20 per-cue
+disagreements when comparing two models.
 
 ## Apply
 

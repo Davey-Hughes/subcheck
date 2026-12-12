@@ -108,6 +108,7 @@ impl EnergyPool {
             .iter()
             .copied()
             .enumerate()
+            .rev()
             .min_by(|(_, a), (_, b)| a.total_cmp(b))?;
         let hi = mean[half..]
             .iter()
@@ -161,8 +162,12 @@ pub fn compute_speech_envelope(audio: &DecodedAudio) -> EnergyEnvelope {
     let mut pos = 0;
     while pos < audio.samples.len() {
         for (i, slot) in buffer.iter_mut().enumerate() {
-            let sample = f64::from(audio.samples.get(pos + i).copied().unwrap_or(0.0));
-            *slot = Complex::new(sample * hann[i], 0.0);
+            let sample = pos
+                .checked_add(i)
+                .and_then(|idx| audio.samples.get(idx))
+                .copied()
+                .unwrap_or(0.0);
+            *slot = Complex::new(f64::from(sample) * hann[i], 0.0);
         }
         fft.process(&mut buffer);
 
@@ -224,7 +229,9 @@ pub fn before_after_pools(
 
 fn extract_window(envelope: &EnergyEnvelope, start_ms: i64) -> Option<&[f64]> {
     let dt_ms = start_ms.checked_sub(envelope.offset_ms)?;
-    let center = (dt_ms + FRAME_STEP_MS / 2).div_euclid(FRAME_STEP_MS);
+    let center = dt_ms
+        .checked_add(FRAME_STEP_MS / 2)?
+        .div_euclid(FRAME_STEP_MS);
     let start_idx = usize::try_from(center.checked_sub(HALF_FRAMES_I64)?).ok()?;
     let end_idx = start_idx.checked_add(SLICE_LEN)?;
     envelope.frames.get(start_idx..end_idx)
@@ -487,5 +494,31 @@ mod tests {
         assert!((130.0..=170.0).contains(&after_stats.half_rise_ms));
         assert!(after_stats.iqr_ms <= 10.0);
         assert!(before_stats.iqr_ms > after_stats.iqr_ms);
+    }
+
+    #[test]
+    fn stats_tie_breaks_pre_start_minimum_to_latest_frame() {
+        let mut frames = vec![0.0_f64; SLICE_LEN];
+        // Pre-start (0..=HALF_FRAMES) has a flat minimum of 0.0 up to frame HALF_FRAMES - 5,
+        // then ramps up across frame HALF_FRAMES. If tie-breaking picked frame 0 instead of
+        // the latest pre-start minimum (HALF_FRAMES - 5), the half-rise search would still
+        // pass through the ramp, so put an earlier sub-0.5 bump at frame 2 to distinguish them:
+        // frame 2 = 0.6, frames 3..=45 = 0.0 (tied minimum), frame 50 = 0.5, frames 51.. = 1.0.
+        frames[2] = 0.6;
+        frames[HALF_FRAMES] = 0.5;
+        for slot in &mut frames[(HALF_FRAMES + 1)..] {
+            *slot = 1.0;
+        }
+        let env = EnergyEnvelope {
+            offset_ms: 0,
+            frames,
+        };
+        let cue_start_ms = (HALF_FRAMES_I64) * FRAME_STEP_MS;
+        let stats = evaluate_cues(&env, &[cue_start_ms], &[None]).expect("valid stats");
+        assert!(
+            stats.half_rise_ms.abs() < 1e-9,
+            "expected half_rise_ms near 0.0 (anchored at latest pre-start min), got {}",
+            stats.half_rise_ms
+        );
     }
 }
