@@ -11,6 +11,7 @@ enum LocalSheetKind: String, Identifiable, Equatable, Sendable {
     case applyFixes
     case applyCommands
     case extractSubtitle
+    case asrModels
     case shortcuts
     case llmCosts
 
@@ -396,6 +397,7 @@ enum FilePanelPresenter {
         title: String,
         initialDirectory: URL,
         allowsMultiple: Bool,
+        canCreateDirectories: Bool = false,
         hostWindow: NSWindow?,
         coordinator: MainSheetCoordinator,
         onSelect: @escaping ([URL]) -> Void
@@ -405,7 +407,7 @@ enum FilePanelPresenter {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = allowsMultiple
-        panel.canCreateDirectories = false
+        panel.canCreateDirectories = canCreateDirectories
         panel.directoryURL = initialDirectory
         present(panel, hostWindow: hostWindow, coordinator: coordinator) { response, chosen in
             guard response == .OK, let openPanel = chosen as? NSOpenPanel else {
@@ -890,6 +892,14 @@ struct MainWindowView<DetailsContent: View>: View {
         case .local(.extractSubtitle):
             ExtractSubtitleSheet(
                 bridge: bridge,
+                settings: settings,
+                coordinator: state.sheetCoordinator,
+                onClose: {
+                    state.sheetCoordinator.dismissLocalSheet(bridge: bridge)
+                }
+            )
+        case .local(.asrModels):
+            AsrModelsSheet(
                 settings: settings,
                 coordinator: state.sheetCoordinator,
                 onClose: {

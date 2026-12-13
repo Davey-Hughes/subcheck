@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var openCheckAudioSync: () -> Void = {}
         var openPreviewRetime: () -> Void = {}
         var openExtractSubtitle: () -> Void = {}
+        var openAsrModels: () -> Void = {}
         var openKeyboardShortcuts: () -> Void = {}
         var openLlmCosts: () -> Void = {}
         var openApplyCommands: () -> Void = {}
@@ -217,6 +218,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         uiHooks.openExtractSubtitle = { [weak self] in
             self?.presentLocalSheet(.extractSubtitle)
+        }
+        uiHooks.openAsrModels = { [weak self] in
+            self?.presentLocalSheet(.asrModels)
         }
         uiHooks.openKeyboardShortcuts = { [weak self] in
             self?.presentLocalSheet(.shortcuts)
@@ -704,6 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             openCheckAudioSync: { [weak self] in self?.uiHooks.openCheckAudioSync() },
             openPreviewRetime: { [weak self] in self?.uiHooks.openPreviewRetime() },
             openExtractSubtitle: { [weak self] in self?.uiHooks.openExtractSubtitle() },
+            openAsrModels: { [weak self] in self?.uiHooks.openAsrModels() },
             openKeyboardShortcuts: { [weak self] in self?.uiHooks.openKeyboardShortcuts() },
             openLlmCosts: { [weak self] in self?.uiHooks.openLlmCosts() }
         )
@@ -768,7 +773,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard !bridge.applyCommands.isEmpty else { return }
         case .extractSubtitle:
             guard !bridge.editing else { return }
-        case .shortcuts, .llmCosts:
+        case .asrModels, .shortcuts, .llmCosts:
             break
         }
         if isVideoOut || !mainWindow.isKeyWindow {

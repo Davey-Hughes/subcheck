@@ -23,6 +23,7 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
         var openCheckAudioSync: () -> Void = {}
         var openPreviewRetime: () -> Void = {}
         var openExtractSubtitle: () -> Void = {}
+        var openAsrModels: () -> Void = {}
         var openKeyboardShortcuts: () -> Void = {}
         var openLlmCosts: () -> Void = {}
     }
@@ -89,6 +90,7 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private var checkAudioSyncItem: NSMenuItem!
     private var previewRetimeItem: NSMenuItem!
     private var extractSubtitleItem: NSMenuItem!
+    private var downloadAsrModelsItem: NSMenuItem!
 
     private var keyboardShortcutsItem: NSMenuItem!
     private var llmCostsItem: NSMenuItem!
@@ -224,6 +226,9 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
         }
         if menuItem === extractSubtitleItem {
             return keysToReview && !bridge.editing && bridge.fatalText.isEmpty
+        }
+        if menuItem === downloadAsrModelsItem {
+            return keysToReview && bridge.fatalText.isEmpty
         }
 
         if menuItem === keyboardShortcutsItem || menuItem === llmCostsItem {
@@ -439,6 +444,10 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     @objc private func openExtractSubtitle(_ sender: Any?) {
         hooks.openExtractSubtitle()
+    }
+
+    @objc private func openAsrModels(_ sender: Any?) {
+        hooks.openAsrModels()
     }
 
     @objc private func openKeyboardShortcuts(_ sender: Any?) {
@@ -737,12 +746,15 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
         checkAudioSyncItem = makeItem("Check Audio Sync…", action: #selector(openCheckAudioSync(_:)))
         previewRetimeItem = makeItem("Preview ASR Retime…", action: #selector(openPreviewRetime(_:)))
         extractSubtitleItem = makeItem("Extract Subtitle Track…", action: #selector(openExtractSubtitle(_:)))
+        downloadAsrModelsItem = makeItem("Download ASR Models…", action: #selector(openAsrModels(_:)))
 
         menu.addItem(checkTimingItem)
         menu.addItem(checkAudioSyncItem)
         menu.addItem(previewRetimeItem)
         menu.addItem(.separator())
         menu.addItem(extractSubtitleItem)
+        menu.addItem(.separator())
+        menu.addItem(downloadAsrModelsItem)
 
         root.submenu = menu
         return root

@@ -1015,4 +1015,34 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         let seg = ebmlEl([0x18, 0x53, 0x80, 0x67], info + tracks + cluster)
         try (ebml + seg).write(to: URL(fileURLWithPath: path))
     }
+
+    func testAsrModelsDefaultsAndResetSmoke() async throws {
+        let defs = asrModelsDefaults()
+        XCTAssertFalse(defs.defaultDir.isEmpty)
+        XCTAssertFalse(defs.whisperFilename.isEmpty)
+        XCTAssertFalse(defs.vadFilename.isEmpty)
+
+        let bridge = AsrModelsBridge()
+        bridge.reset()
+
+        XCTAssertFalse(bridge.destDir.isEmpty)
+        XCTAssertEqual(bridge.destDir, ToolPath.clean(defs.defaultDir))
+        XCTAssertEqual(bridge.hasAsrFeature, defs.hasAsrFeature)
+        XCTAssertTrue(bridge.canStart)
+        XCTAssertTrue(bridge.destFolderURL().isFileURL)
+
+        // Live FFI offline check: a regular-file destination fails cleanly without network I/O.
+        let regularFile = tempDir.appendingPathComponent("not-a-dir")
+        try Data("file".utf8).write(to: regularFile)
+        bridge.destDir = regularFile.path
+        bridge.vadOnly = true
+        bridge.start()
+        try await waitUntil("live AsrModelsRun regular-file failure", timeout: .seconds(10)) {
+            !bridge.running
+        }
+        XCTAssertTrue(bridge.statusIsError)
+        XCTAssertTrue(bridge.statusMessage.contains("regular file"), bridge.statusMessage)
+        XCTAssertFalse(bridge.completed)
+        XCTAssertEqual(bridge.snippet, "")
+    }
 }

@@ -534,6 +534,7 @@ final class DialogsAndSettingsTests: IsolatedBridgeTestCase {
             AnyView(ApplyFixesSheet(bridge: bridge, settings: settings, coordinator: coordinator, onClose: {})),
             AnyView(ApplyCommandsSheet(bridge: bridge, settings: settings, onClose: {})),
             AnyView(ExtractSubtitleSheet(bridge: bridge, settings: settings, coordinator: coordinator, onClose: {})),
+            AnyView(AsrModelsSheet(settings: settings, coordinator: coordinator, onClose: {})),
             AnyView(ShortcutsSheet(settings: settings, onClose: {})),
             AnyView(LlmCostsSheet(bridge: bridge, settings: settings, onClose: {})),
         ]
@@ -754,6 +755,135 @@ final class DialogsAndSettingsTests: IsolatedBridgeTestCase {
         XCTAssertEqual(sync.text, "/tmp/chosen.ass")
     }
 
+    func testAsrModelsDirSyncPreservesTypingAndReflectsExternalChanges() {
+        let asrBridge = AsrModelsBridge(
+            loadDefaults: {
+                AsrModelsDefaults(
+                    defaultDir: "/tmp/default-models",
+                    configPath: "/tmp/config.toml",
+                    hasAsrFeature: true,
+                    whisperFilename: "ggml-base.bin",
+                    vadFilename: "ggml-silero-v5.1.2.bin"
+                )
+            },
+            startRun: { _ in
+                BlockingAsrModelsRunHandle()
+            }
+        )
+        asrBridge.reset()
+
+        var sync = AsrModelsDirSync()
+        sync.reset(to: asrBridge.destDir)
+        XCTAssertEqual(sync.text, "/tmp/default-models")
+
+        // Typing unnormalized path updates bridge.destDir and preserves raw typing when bridge emits it back
+        sync.applyFieldEdit("/tmp//models/", bridge: asrBridge)
+        XCTAssertEqual(asrBridge.destDir, "/tmp//models/")
+        sync.applyBridgeDestDir(asrBridge.destDir)
+        XCTAssertEqual(sync.text, "/tmp//models/")
+
+        // External update (e.g. folder picker or finished normalization) updates sync.text once prepared
+        sync.prepareForExternalSelection()
+        asrBridge.destDir = "/var/tmp/models"
+        sync.applyBridgeDestDir(asrBridge.destDir)
+        XCTAssertEqual(sync.text, "/var/tmp/models")
+    }
+
+    func testAsrModelsSheetCoordinatorAndHostingLifecycle() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 1)
+        let player = PlayerPort(onReport: { _ in })
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.mediaDir],
+            player: player,
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        bridge.start()
+        try await waitUntil("ready") { bridge.hasReview }
+
+        let coordinator = MainSheetCoordinator()
+        coordinator.openLocalSheet(.asrModels, bridge: bridge)
+        XCTAssertEqual(coordinator.activeLocalSheet, .asrModels)
+        XCTAssertEqual(coordinator.presentedSheet, .local(.asrModels))
+        XCTAssertTrue(coordinator.hasOpenSheet)
+
+        // Opening a second sheet while active is blocked
+        coordinator.openLocalSheet(.shortcuts, bridge: bridge)
+        XCTAssertEqual(coordinator.activeLocalSheet, .asrModels)
+        XCTAssertEqual(coordinator.presentedSheet, .local(.asrModels))
+
+        coordinator.dismissLocalSheet(bridge: bridge)
+        XCTAssertNil(coordinator.activeLocalSheet)
+        XCTAssertNil(coordinator.presentedSheet)
+        XCTAssertFalse(coordinator.hasOpenSheet)
+
+        let fakeRun = BlockingAsrModelsRunHandle()
+        let modelsDir = tempDir.appendingPathComponent("models").path
+        let configFile = tempDir.appendingPathComponent("config.toml").path
+        let asrBridge = AsrModelsBridge(
+            loadDefaults: {
+                AsrModelsDefaults(
+                    defaultDir: modelsDir,
+                    configPath: configFile,
+                    hasAsrFeature: true,
+                    whisperFilename: "ggml-base.bin",
+                    vadFilename: "ggml-silero-v5.1.2.bin"
+                )
+            },
+            startRun: { _ in fakeRun }
+        )
+
+        let hostWindow = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 720, height: 640),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.isReleasedWhenClosed = false
+        createdWindows.append(hostWindow)
+
+        var closeCount = 0
+        let sheet = AsrModelsSheet(
+            settings: settings,
+            coordinator: coordinator,
+            onClose: { closeCount += 1 },
+            asrBridge: asrBridge
+        )
+        hostWindow.contentViewController = NSHostingController(rootView: sheet)
+        hostWindow.makeKeyAndOrderFront(nil)
+        hostWindow.layoutIfNeeded()
+
+        try await waitUntil("AsrModelsSheet onAppear initialized bridge") {
+            !asrBridge.destDir.isEmpty
+        }
+
+        asrBridge.start()
+        try await waitUntil("download started") {
+            asrBridge.running && fakeRun.nextCallCount >= 1
+        }
+        XCTAssertEqual(fakeRun.closeCount, 0)
+
+        // Replacing contentViewController triggers SwiftUI onDisappear -> closeRun()
+        hostWindow.contentViewController = NSViewController()
+        hostWindow.layoutIfNeeded()
+
+        try await waitUntil("closeRun invoked on disappear") {
+            fakeRun.closeCount == 1 && !asrBridge.running
+        }
+        XCTAssertEqual(closeCount, 0)
+
+        hostWindow.orderOut(nil)
+        hostWindow.close()
+
+        bridge.quit()
+        try await waitUntil("quit") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
+
     private func findButton(titled title: String, in view: NSView?) -> NSButton? {
         guard let view else {
             return nil
@@ -767,5 +897,45 @@ final class DialogsAndSettingsTests: IsolatedBridgeTestCase {
             }
         }
         return nil
+    }
+}
+
+private final class BlockingAsrModelsRunHandle: AsrModelsRunHandle, @unchecked Sendable {
+    private let condition = NSCondition()
+    private var closed = false
+    private var _nextCallCount = 0
+    private var _closeCount = 0
+
+    var nextCallCount: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return _nextCallCount
+    }
+
+    var closeCount: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return _closeCount
+    }
+
+    func nextEvent() -> AsrModelsEvent? {
+        condition.lock()
+        defer { condition.unlock() }
+        _nextCallCount += 1
+        condition.broadcast()
+        while !closed {
+            condition.wait()
+        }
+        return nil
+    }
+
+    func cancel() {}
+
+    func close() {
+        condition.lock()
+        closed = true
+        _closeCount += 1
+        condition.broadcast()
+        condition.unlock()
     }
 }
