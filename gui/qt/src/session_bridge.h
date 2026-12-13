@@ -490,6 +490,13 @@ private:
         subcheck_ffi::FileLogs logs;
     };
 
+    // An episode's logs held across `SelectFile`'s answer while awaiting `ShowFileFindings` so
+    // the log and sidebar highlight do not flicker away before the clicked episode's finding shows.
+    struct HeldEpisode {
+        std::string path;
+        subcheck_ffi::FileLogs logs;
+    };
+
     // What review's answer did to a greyed episode's view: whether it changed what the window
     // shows, and whether a click's episode now shows, to be scrolled to.
     struct Settled {
@@ -530,6 +537,11 @@ private:
     // awaited, as between the two answers to a click on an episode with findings. Then the details
     // panel shows what the check said of it.
     bool showsQuietEpisode() const;
+    // Whether a previous episode's log is held across `SelectFile`'s answer while awaiting
+    // `ShowFileFindings` for a non-quiet episode click.
+    bool showsHeldEpisode() const;
+    // The live episode label matching `selectedFile()` and `details`, ignoring quiet/held state.
+    QString liveEpisodeName() const;
     bool lineBreakFindingVisible() const;
     // The path of review's selected file; none while it has none.
     std::optional<std::string> selectedFile() const;
@@ -617,6 +629,10 @@ private:
     std::optional<subcheck_ffi::EntryKey> selectedEntry;
     // The greyed episode's view that shows, until it ends, as showingEpisode says.
     std::optional<QuietView> quiet;
+    // Previous episode held across `SelectFile` while awaiting `ShowFileFindings` at
+    // `episodeSwitchUntil`.
+    std::optional<HeldEpisode> heldEpisode;
+    std::optional<uint64_t> episodeSwitchUntil;
     // The last action's change to that view, until review has taken it: one at a time, as the last
     // action that changes the view decides it.
     std::optional<ViewChange> viewChange;

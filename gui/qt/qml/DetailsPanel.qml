@@ -217,6 +217,16 @@ Control {
         field.forceActiveFocus();
     }
 
+    // Saves the edit field's current text when Finding ▸ Accept triggers during an open edit,
+    // restoring focus and scrolling the field into view so an empty-wording refusal leaves it
+    // visible and ready to type.
+    function acceptEdit() {
+        if (fixedBlock.editing) {
+            panel.focusField();
+            panel.bridge.reword(fixedBlock.field.text);
+        }
+    }
+
     // Another finding opens at its top; the same one, refreshed, stays where it was scrolled to.
     // What the check said of an episode with no findings, shown for a click on it, is scrolled to:
     // the panel can be scrolled down the finding it takes the place of.

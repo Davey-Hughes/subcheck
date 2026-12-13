@@ -53,13 +53,18 @@ ApplicationWindow {
                                          && !questionDialog.visible && !window.localDialogOpen
     readonly property bool canAcceptDrop: window.keysToReview && window.bridge.canStartScan
 
-    // Whether Accept, Reject, Edit Wording… and Back to Undecided have a finding to act on, by
-    // menu, key or the buttons under the video alike: one shown, and not a greyed episode's log in
-    // its place. Not while an edit is open, which Cancel and the edit's Accept decide, in Reject's
-    // and Accept's places under the video: a decision would decide the plain fix and drop the typed
-    // wording.
+    // Whether Reject, Edit Wording…, Keep the line break…, Back to Undecided, and the Reject and
+    // Accept buttons under the video have a finding to act on: one shown, and not a greyed
+    // episode's log in its place. Not while an edit is open, which Cancel and the edit's Accept
+    // under the video (and Finding ▸ Accept via canAccept) decide: those actions would decide
+    // the plain fix, start another edit, or drop the typed wording.
     readonly property bool canDecide: keysToReview && bridge.hasReview && !bridge.showingEpisode
                                       && bridge.detail.shown && !bridge.editing
+    // Whether Finding ▸ Accept can act: stays enabled during an open wording edit so the menu
+    // item saves the typed wording, while still waiting when a greyed episode's log hides the
+    // finding and its edit field.
+    readonly property bool canAccept: keysToReview && bridge.hasReview && !bridge.showingEpisode
+                                      && bridge.detail.shown
 
     // Whether the video's pane draws in a window of its own, which the details panel holds at the
     // video's place, rather than in this window's scene at that place. Pop Out needs it: only a
@@ -248,6 +253,16 @@ ApplicationWindow {
         target: window.bridge
         property: "videoPaused"
         value: !videoPane.showing || videoPane.paused
+    }
+
+    // Clear Finding ▸ Accept's single-letter shortcut while an edit is open so pressing A outside
+    // the field cannot accept early, while keeping the Action's initial "A" literal intact so menu
+    // item creation draws the shortcut label.
+    Binding {
+        target: acceptAction
+        property: "shortcut"
+        value: ""
+        when: window.bridge.editing
     }
 
     menuBar: MenuBar {
@@ -535,16 +550,18 @@ ApplicationWindow {
             popupType: Popup.Window
             font: window.font
 
-            // A greyed episode's log leaves the finding selected but out of view, so these keys
-            // wait. Wording, layout and ordinary decisions also need a finding that can be decided.
+            // A greyed episode's log leaves the finding selected but out of view, so decision
+            // actions wait. Accept uses canAccept so Finding ▸ Accept stays enabled during an open
+            // wording edit to save the typed wording (with its A shortcut cleared above), while the
+            // remaining decisions below use canDecide so they wait while editing.
             Action {
                 id: acceptAction
 
                 objectName: "accept"
-                enabled: window.canDecide
+                enabled: window.canAccept
                 text: qsTr("&Accept")
                 shortcut: "A"
-                onTriggered: window.bridge.accept()
+                onTriggered: window.bridge.editing ? details.acceptEdit() : window.bridge.accept()
             }
             Action {
                 id: rejectAction

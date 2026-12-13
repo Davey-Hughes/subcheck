@@ -13,7 +13,7 @@ use crate::apply::patch::Outcome;
 use crate::list::{self, Filter};
 use crate::mkv;
 use crate::player::Moment;
-use crate::store::{AssLayout, Check, Decision, Finding, Run, State, TrackRecord};
+use crate::store::{AssLayout, Check, Decision, FileRecord, Finding, Run, State, TrackRecord};
 use crate::timing::frame_count;
 
 /// How review ends now, whichever UI ends it ([`Review::ending`]).
@@ -70,6 +70,14 @@ pub fn note_for(run: &Run, path: &str, stamp: Option<(u64, Timestamp)>) -> Optio
     };
     let record = run.files.iter().rev().find(|f| f.path == path)?;
     (record.size != size || record.mtime != mtime).then_some(FileNote::Changed)
+}
+
+/// Each path's last recorded `(size, mtime)`, matching [`note_for`]'s newest-record rule.
+fn newest_stamps(files: &[FileRecord]) -> HashMap<&str, (u64, Timestamp)> {
+    files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.size, f.mtime)))
+        .collect()
 }
 
 /// Which list the left pane shows.
@@ -901,8 +909,9 @@ impl Review {
     }
 
     /// Take `view`, another view of the findings (`SwitchView`'s other one, `OpenView`'s or
-    /// `OpenFolder`'s). Its files' notes come later, once checked: the notes of the view left go,
-    /// and the view's number moves on, so that a late answer for the view left is dropped. The
+    /// `OpenFolder`'s). Its files' notes come later, once checked: notes whose file keeps findings
+    /// and the same newest recorded size and mtime stay until then, while the rest go, and the
+    /// view's number moves on, so that a late answer for the view left is dropped. The
     /// decisions written while the switch was under way are laid over the view's own, which the
     /// store may have been read before them. What pointed at a finding carries over by its ID,
     /// where the view has it: the selection, else the first row with a pending finding, as on
@@ -929,8 +938,22 @@ impl Review {
         self.labels = labels(&view);
         self.progress.show(&view);
         self.has_review = true;
+        if !self.notes.is_empty() {
+            let old_stamps = newest_stamps(&self.run.files);
+            let new_stamps = newest_stamps(&view.files);
+            let finding_paths: HashSet<&str> =
+                view.findings.iter().map(|f| f.file.as_str()).collect();
+            // Keep notes whose file still has findings and the same newest `(size, mtime)` record,
+            // so badges stay visible until `Input::Noted` re-checks them; drop any whose basis
+            // changed.
+            self.notes.retain(|path, _| {
+                finding_paths.contains(path.as_str())
+                    && old_stamps
+                        .get(path.as_str())
+                        .is_some_and(|old| new_stamps.get(path.as_str()) == Some(old))
+            });
+        }
         self.run = view;
-        self.notes.clear();
         self.fresh.clear();
         self.view_number += 1;
         self.editing = None;
@@ -2040,7 +2063,6 @@ pub mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::FileRecord;
 
     fn label(a: &str, b: &str) -> String {
         let (ra, rb) = changed(a, b);
@@ -2612,6 +2634,130 @@ mod tests {
         let other = without_e02(&m);
         m.switch(other);
         assert_eq!(m.selected, 0);
+    }
+
+    #[test]
+    fn switch_keeps_notes_for_matching_file_record_until_rechecked() {
+        use crate::review::update::{Input, update};
+        use tests_support::{path, sample};
+
+        let mut m = sample();
+        m.notes.insert(path(1), FileNote::Changed);
+        m.notes.insert(path(2), FileNote::Missing);
+        m.fresh.insert(path(1));
+
+        let mut other = m.run.clone();
+        other.of_paths = true;
+        other.paths = vec!["/m/K-On!".into()];
+        m.switch(other);
+
+        assert_eq!(
+            m.notes,
+            HashMap::from([(path(1), FileNote::Changed), (path(2), FileNote::Missing)])
+        );
+        assert!(m.fresh.is_empty());
+
+        let view = m.view_number;
+        update(
+            &mut m,
+            Input::Noted {
+                view,
+                stamps: vec![
+                    (path(1), Some((100, Timestamp::UNIX_EPOCH))),
+                    (path(2), Some((101, Timestamp::UNIX_EPOCH))),
+                ],
+            },
+            Timestamp::UNIX_EPOCH,
+        );
+        assert_eq!(m.notes, HashMap::from([(path(2), FileNote::Changed)]));
+    }
+
+    #[test]
+    fn switch_drops_notes_for_files_without_findings_or_changed_record() {
+        use jiff::SignedDuration;
+
+        use tests_support::{path, sample};
+
+        // Case 1: size changed on E01, 0 findings on E02, E03 absent from the new view.
+        let mut m = sample();
+        m.notes.insert(path(1), FileNote::Changed);
+        m.notes.insert(path(2), FileNote::Missing);
+        m.notes.insert(path(3), FileNote::Changed);
+
+        let mut other = m.run.clone();
+        other.files[0].size = 200;
+        other
+            .findings
+            .retain(|f| f.file != path(2) && f.file != path(3));
+        other.files.retain(|f| f.path != path(3));
+        m.switch(other);
+
+        assert!(m.notes.is_empty());
+
+        // Case 2: mtime-only change on a file with findings is also dropped.
+        let mut m_mtime = sample();
+        m_mtime.notes.insert(path(1), FileNote::Missing);
+        let mut other_mtime = m_mtime.run.clone();
+        other_mtime.files[0].mtime = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(1);
+        m_mtime.switch(other_mtime);
+
+        assert!(m_mtime.notes.is_empty());
+
+        // Case 3: a file that still has findings in `view.findings` but has no `FileRecord` in
+        // `view.files` also drops its note, while an unchanged file keeps its note.
+        let mut m_missing_record = sample();
+        m_missing_record.notes.insert(path(1), FileNote::Changed);
+        m_missing_record.notes.insert(path(3), FileNote::Changed);
+        let mut other_missing_record = m_missing_record.run.clone();
+        other_missing_record.files.retain(|f| f.path != path(3));
+        assert!(
+            other_missing_record
+                .findings
+                .iter()
+                .any(|f| f.file == path(3))
+        );
+        m_missing_record.switch(other_missing_record);
+
+        assert_eq!(
+            m_missing_record.notes,
+            HashMap::from([(path(1), FileNote::Changed)])
+        );
+    }
+
+    #[test]
+    fn switch_compares_newest_file_record_when_retaining_notes() {
+        use jiff::SignedDuration;
+
+        use tests_support::{file, path, sample};
+
+        let t1 = Timestamp::UNIX_EPOCH;
+        let t2 = t1 + SignedDuration::from_secs(10);
+
+        let switch_with = |records: &[(u64, Timestamp)]| {
+            let mut m = sample();
+            m.run.files.push(FileRecord {
+                size: 200,
+                mtime: t2,
+                ..file(1)
+            });
+            m.notes.insert(path(1), FileNote::Changed);
+
+            let mut view = m.run.clone();
+            view.files.retain(|f| f.path != path(1));
+            for &(size, mtime) in records {
+                view.files.push(FileRecord {
+                    size,
+                    mtime,
+                    ..file(1)
+                });
+            }
+            m.switch(view);
+            m.notes.get(&path(1)).copied()
+        };
+
+        assert_eq!(switch_with(&[(200, t2)]), Some(FileNote::Changed));
+        assert_eq!(switch_with(&[(100, t1)]), None);
+        assert_eq!(switch_with(&[(200, t2), (100, t1)]), None);
     }
 
     #[test]

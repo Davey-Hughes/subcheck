@@ -282,6 +282,53 @@ struct StandIn {
     void keepReports() { QObject::disconnect(&player, &PlayerPort::reported, &bridge, nullptr); }
 };
 
+struct EpisodeSwitchStart {
+    QString e01Path;
+    QString e02Path;
+    QStringList e01Log;
+    DetailNow e02Detail;
+    uint64_t count = 0;
+};
+
+// Positions `s` on E01's ungrouped member row (not shared with E02) with E01's log visible and
+// captures E02's ungrouped member detail before holding review.
+bool startUngroupedEpisodeSwitch(StandIn &s, EpisodeSwitchStart &out) {
+    s.bridge.start();
+    if (!QTest::qWaitFor([&] { return s.bridge.findings()->rowCount() == 2; })) {
+        return false;
+    }
+    s.bridge.openEpisode(1);
+    if (!QTest::qWaitFor([&] { return s.bridge.episodeName() == QLatin1String("E01"); })) {
+        return false;
+    }
+    s.bridge.toggle();
+    if (!QTest::qWaitFor([&] { return s.bridge.findings()->rowCount() == 4; })) {
+        return false;
+    }
+    s.bridge.move(2);
+    if (!QTest::qWaitFor([&] {
+            return s.bridge.selected() == 2 && s.last && s.last->detail && s.last->detail->detail &&
+                   s.last->detail->detail->label == "E02" && !s.last->detail->detail->group;
+        })) {
+        return false;
+    }
+    out.e02Detail = *s.last->detail;
+    s.bridge.move(-1);
+    if (!QTest::qWaitFor([&] { return s.bridge.selected() == 1; })) {
+        return false;
+    }
+    s.holdOnceQuiet();
+    if (!s.first || !s.first->files || s.first->files->inserted.size() != 3) {
+        return false;
+    }
+    out.e01Path = QString::fromStdString(s.first->files->inserted[1].path);
+    out.e02Path = QString::fromStdString(s.first->files->inserted[2].path);
+    out.e01Log = s.bridge.episodeLog();
+    out.count = static_cast<uint64_t>(s.bridge.sent.size());
+    return !out.e01Log.isEmpty() && s.bridge.episodeName() == QLatin1String("E01") &&
+           s.bridge.currentEpisodePath() == out.e01Path;
+}
+
 } // namespace
 
 class SessionBridgeTest : public QObject {
@@ -2428,6 +2475,167 @@ private slots:
         QCOMPARE(s.bridge.detail()->place(), "E01 · 0:01");
         QCOMPARE(s.bridge.episodeLog(), QStringList{"E02's log"});
         QCOMPARE(current(s.bridge), QStringList{"E02"});
+    }
+
+    // Clicking another episode with findings holds the previous episode's log and sidebar
+    // highlight across `SelectFile`'s answer until `ShowFileFindings` lands on the clicked
+    // episode's finding.
+    void aClickOnAnotherEpisodeWithFindingsHoldsThePreviousLogBetweenAnswers() {
+        StandIn s;
+        EpisodeSwitchStart start;
+        QVERIFY(startUngroupedEpisodeSwitch(s, start));
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+
+        s.bridge.openEpisode(2);
+        QCOMPARE(s.bridge.sent.mid(s.bridge.sent.size() - 2),
+                 (QStringList{"SelectFile " + start.e02Path, "ShowFileFindings"}));
+
+        // Answer 1 (`SelectFile E02`): `file_selected` and `logs` are E02's while `details` is
+        // still on E01; E01's log and highlight hold.
+        s.answer(start.count + 1, 2, 1, std::nullopt, LogsNow{FileLogs{{"E02's log"}, {}}});
+        QTRY_COMPARE(changed.count(), 1);
+        QVERIFY(!s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.episodeName(), QStringLiteral("E01"));
+        QCOMPARE(s.bridge.episodeLog(), start.e01Log);
+        QCOMPARE(s.bridge.currentEpisodePath(), start.e01Path);
+        QCOMPARE(current(s.bridge), QStringList{"E01"});
+
+        // Answer 2 (`ShowFileFindings`): `details` moves to E02, showing E02's log and highlight.
+        s.answer(start.count + 2, 2, 2, std::nullopt, std::nullopt, start.e02Detail);
+        QTRY_COMPARE(changed.count(), 2);
+        QVERIFY(!s.bridge.showingEpisode());
+        QCOMPARE(s.bridge.episodeName(), QStringLiteral("E02"));
+        QCOMPARE(s.bridge.episodeLog(), QStringList{"E02's log"});
+        QCOMPARE(s.bridge.currentEpisodePath(), start.e02Path);
+        QCOMPARE(current(s.bridge), QStringList{"E02"});
+    }
+
+    // When `ShowFileFindings` cannot switch to the clicked episode (filtered out with
+    // `NoFindingsShown`, or consumed as `Event::Answered`), Answer 2 clears the held log and
+    // highlight and notifies QML via `summaryChanged`.
+    void aClickOnAnEpisodeWhoseFindingsAreFilteredOutClearsTheHeldLogAtSecondAnswer() {
+        // Subcase 1: `ShowFileFindings` leaves `details` on E01 with `Refusal::NoFindingsShown`.
+        {
+            StandIn s;
+            EpisodeSwitchStart start;
+            QVERIFY(startUngroupedEpisodeSwitch(s, start));
+            QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+
+            s.bridge.openEpisode(2);
+            s.answer(start.count + 1, 2, 1, std::nullopt, LogsNow{FileLogs{{"E02's log"}, {}}});
+            QTRY_COMPARE(changed.count(), 1);
+            QCOMPARE(s.bridge.episodeName(), QStringLiteral("E01"));
+            QCOMPARE(s.bridge.episodeLog(), start.e01Log);
+
+            changed.clear();
+            s.last->summary.status =
+                Status(Status::kRefused{Refusal(Refusal::kNoFindingsShown{"E02"})});
+            s.answer(start.count + 2, 2, 1);
+            QTRY_COMPARE(changed.count(), 1);
+            QCOMPARE(s.bridge.episodeName(), QString());
+            QCOMPARE(s.bridge.episodeLog(), QStringList());
+            QCOMPARE(s.bridge.currentEpisodePath(), start.e01Path);
+            QCOMPARE(current(s.bridge), QStringList{"E01"});
+            QCOMPARE(s.bridge.statusLine(), QStringLiteral("No findings of E02 are shown"));
+        }
+
+        // Subcase 2: `ShowFileFindings` finishes with `Event::Answered` alone while holding E02 on
+        // a grouped row shared with E01 (`details.file()` is E01).
+        {
+            StandIn s;
+            s.bridge.start();
+            QTRY_COMPARE(s.bridge.findings()->rowCount(), 2);
+            s.bridge.openEpisode(2);
+            QTRY_COMPARE(s.bridge.episodeName(), QStringLiteral("E02"));
+            s.holdOnceQuiet();
+            QVERIFY(s.first && s.first->files && s.first->files->inserted.size() == 3);
+            const QString e01Path = QString::fromStdString(s.first->files->inserted[1].path);
+            const QString e02Path = QString::fromStdString(s.first->files->inserted[2].path);
+            FileView e03 = s.first->files->inserted[2];
+            e03.path = media() + "/typos - E03.mkv";
+            e03.label = "E03";
+            const auto count = static_cast<uint64_t>(s.bridge.sent.size());
+            s.answer(count, 2, 0, FilesSplice{3, 0, {e03}});
+            QTRY_COMPARE(s.bridge.episodes()->rowCount(), 4);
+            const QStringList e02Log = s.bridge.episodeLog();
+            QVERIFY(!e02Log.isEmpty());
+            QCOMPARE(s.bridge.currentEpisodePath(), e02Path);
+
+            QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+            s.bridge.openEpisode(3);
+            s.answer(count + 1, 3, 0, std::nullopt, LogsNow{FileLogs{{"E03's log"}, {}}});
+            QTRY_COMPARE(changed.count(), 1);
+            QCOMPARE(s.bridge.episodeName(), QStringLiteral("E02"));
+            QCOMPARE(s.bridge.episodeLog(), e02Log);
+            QCOMPARE(s.bridge.currentEpisodePath(), e02Path);
+            QCOMPARE(current(s.bridge), QStringList{"E02"});
+
+            changed.clear();
+            s.answerAlone(count + 2);
+            QTRY_COMPARE(changed.count(), 1);
+            QCOMPARE(s.bridge.episodeName(), QString());
+            QCOMPARE(s.bridge.episodeLog(), QStringList());
+            QCOMPARE(s.bridge.currentEpisodePath(), e01Path);
+            QCOMPARE(current(s.bridge), QStringList{"E01"});
+        }
+    }
+
+    // Rapid clicks B then C queue four actions; Answer 1 holds A, Answer 2 moves live to B (not
+    // stale A), Answer 3 holds B across C's `SelectFile`, and Answer 4 moves live to C.
+    void rapidEpisodeClicksAdvanceHeldLogAcrossIntermediateShows() {
+        StandIn s;
+        EpisodeSwitchStart start;
+        QVERIFY(startUngroupedEpisodeSwitch(s, start));
+        FileView e03 = s.first->files->inserted[2];
+        e03.path = media() + "/typos - E03.mkv";
+        e03.label = "E03";
+        DetailNow e03Detail = start.e02Detail;
+        e03Detail.detail->file = e03.path;
+        e03Detail.detail->label = "E03";
+
+        s.answer(start.count, 1, 1, FilesSplice{3, 0, {e03}});
+        QTRY_COMPARE(s.bridge.episodes()->rowCount(), 4);
+        QSignalSpy changed(&s.bridge, &SessionBridge::summaryChanged);
+
+        s.bridge.openEpisode(2);
+        s.bridge.openEpisode(3);
+        QCOMPARE(
+            s.bridge.sent.mid(s.bridge.sent.size() - 4),
+            (QStringList{"SelectFile " + start.e02Path, "ShowFileFindings",
+                         "SelectFile " + QString::fromStdString(e03.path), "ShowFileFindings"}));
+
+        // Answer 1 (`SelectFile B`): holds A (`E01`).
+        s.answer(start.count + 1, 2, 1, std::nullopt,
+                 LogsNow{FileLogs{{"E02's log"}, {"E02 apply"}}});
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(s.bridge.episodeName(), QStringLiteral("E01"));
+        QCOMPARE(s.bridge.episodeLog(), start.e01Log);
+        QCOMPARE(s.bridge.currentEpisodePath(), start.e01Path);
+        QCOMPARE(current(s.bridge), QStringList{"E01"});
+
+        // Answer 2 (`ShowFileFindings` for B): `details` moves to B, so B shows (not stale A).
+        s.answer(start.count + 2, 2, 2, std::nullopt, std::nullopt, start.e02Detail);
+        QTRY_COMPARE(changed.count(), 2);
+        QCOMPARE(s.bridge.episodeName(), QStringLiteral("E02"));
+        QCOMPARE(s.bridge.episodeLog(), (QStringList{"E02's log", "", "E02 apply"}));
+        QCOMPARE(s.bridge.currentEpisodePath(), start.e02Path);
+        QCOMPARE(current(s.bridge), QStringList{"E02"});
+
+        // Answer 3 (`SelectFile C`): holds B (`E02`) until C's `ShowFileFindings`.
+        s.answer(start.count + 3, 3, 2, std::nullopt, LogsNow{FileLogs{{"E03's log"}, {}}});
+        QTRY_COMPARE(changed.count(), 3);
+        QCOMPARE(s.bridge.episodeName(), QStringLiteral("E02"));
+        QCOMPARE(s.bridge.episodeLog(), (QStringList{"E02's log", "", "E02 apply"}));
+        QCOMPARE(s.bridge.currentEpisodePath(), start.e02Path);
+        QCOMPARE(current(s.bridge), QStringList{"E02"});
+
+        // Answer 4 (`ShowFileFindings` for C): `details` moves to C, showing C.
+        s.answer(start.count + 4, 3, 2, std::nullopt, std::nullopt, e03Detail);
+        QTRY_COMPARE(changed.count(), 4);
+        QCOMPARE(s.bridge.episodeName(), QStringLiteral("E03"));
+        QCOMPARE(s.bridge.episodeLog(), QStringList{"E03's log"});
+        QCOMPARE(s.bridge.currentEpisodePath(), QString::fromStdString(e03.path));
+        QCOMPARE(current(s.bridge), QStringList{"E03"});
     }
 
     // A change of review's own after a greyed click's answer, as a job's is, carries the click's

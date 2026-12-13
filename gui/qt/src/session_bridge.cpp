@@ -408,6 +408,13 @@ QString SessionBridge::episodeName() const {
     if (showsQuietEpisode()) {
         return QString::fromStdString(*files.labelOf(quiet->path));
     }
+    if (showsHeldEpisode()) {
+        return QString::fromStdString(*files.labelOf(heldEpisode->path));
+    }
+    return liveEpisodeName();
+}
+
+QString SessionBridge::liveEpisodeName() const {
     if (!logs || !summary.file_selected) {
         return {};
     }
@@ -420,7 +427,9 @@ QStringList SessionBridge::episodeLog() const {
     if (episodeName().isEmpty()) {
         return {};
     }
-    const FileLogs &of = showsQuietEpisode() ? quiet->logs : *logs;
+    const FileLogs &of = showsQuietEpisode()  ? quiet->logs
+                         : showsHeldEpisode() ? heldEpisode->logs
+                                              : *logs;
     QStringList said;
     for (const std::string &line : of.log) {
         said << QString::fromStdString(line);
@@ -1122,6 +1131,7 @@ void SessionBridge::openEpisode(int row) {
     if (!files.hasNoFindingsAt(*at)) {
         send(Action(Action::kSelectFile{*path}));
         send(Action(Action::kShowFileFindings{}));
+        episodeSwitchUntil = asked;
         leaveQuietEpisode();
         return;
     }
@@ -1214,6 +1224,15 @@ void SessionBridge::apply(const Event &event) {
 }
 
 void SessionBridge::changed(const Event::kChanged &change) {
+    // Capture the live episode before `files`, `logs`, `summary`, and `details` advance so
+    // `SelectFile`'s intermediate answer can hold it while awaiting `ShowFileFindings`.
+    std::optional<HeldEpisode> prev;
+    if (episodeSwitchUntil && hasReview() && !showsQuietEpisode() && logs &&
+        !liveEpisodeName().isEmpty()) {
+        if (const std::optional<std::string> file = selectedFile()) {
+            prev = HeldEpisode{*file, *logs};
+        }
+    }
     if (change.rows && !list.apply(*change.rows)) {
         fail("the list is out of step with review");
         return;
@@ -1278,6 +1297,19 @@ void SessionBridge::changed(const Event::kChanged &change) {
     const bool moved = !sameEntry(selectedEntry, entry);
     selectedEntry = entry;
     const bool shown = settleView(moved || findResult.value_or(false), asking).shown;
+    if (!hasReview() || !episodeSwitchUntil || summary.answered >= *episodeSwitchUntil) {
+        episodeSwitchUntil.reset();
+        heldEpisode.reset();
+    } else if (showsQuietEpisode() || !liveEpisodeName().isEmpty()) {
+        heldEpisode.reset();
+    } else if (!(heldEpisode && showsHeldEpisode())) {
+        const std::optional<std::string> label = prev ? files.labelOf(prev->path) : std::nullopt;
+        if (prev && label && details.isOf(*label)) {
+            heldEpisode = std::move(prev);
+        } else {
+            heldEpisode.reset();
+        }
+    }
     markEpisode();
     if (summary.question) {
         pendingMenu.reset();
@@ -1318,15 +1350,25 @@ void SessionBridge::answered(uint64_t count) {
         quitWait.stop();
         quitAskAt.reset();
     }
+    bool clearedHeld = false;
+    if (episodeSwitchUntil && summary.answered >= *episodeSwitchUntil) {
+        episodeSwitchUntil.reset();
+        if (heldEpisode) {
+            heldEpisode.reset();
+            clearedHeld = true;
+        }
+    }
     const Settled view = settleView(false, asking);
-    if (view.changed) {
+    if (view.changed || clearedHeld) {
         markEpisode();
         emit summaryChanged();
         if (view.shown) {
             emit episodeShown();
         }
-        // The wake waits out a greyed episode's view, so the view's end sets it again.
-        setWake();
+        if (view.changed) {
+            // The wake waits out a greyed episode's view, so the view's end sets it again.
+            setWake();
+        }
     }
     if (lineBreakWasVisible != lineBreakFindingVisible()) {
         emit lineBreakActionsChanged();
@@ -1428,14 +1470,17 @@ std::string SessionBridge::activeEpisodePath() const {
     if (!hasReview()) {
         return {};
     }
-    // The greyed episode whose view shows; or the one last clicked while it is the selected
-    // finding's or one of its row's, so that a click on an episode whose first finding is in a row
-    // of several marks it; else the selected finding's own. Each is the episode the details panel
-    // shows.
+    // The greyed episode whose view shows; or the previous episode held across `SelectFile` while
+    // awaiting `ShowFileFindings`; or the one last clicked while it is the selected finding's or
+    // one of its row's, so that a click on an episode whose first finding is in a row of several
+    // marks it; else the selected finding's own. Each is the episode the details panel shows.
     if (showsQuietEpisode()) {
         return quiet->path;
     }
-    if (!episodeName().isEmpty()) {
+    if (showsHeldEpisode()) {
+        return heldEpisode->path;
+    }
+    if (!liveEpisodeName().isEmpty()) {
         if (const std::optional<std::string> file = selectedFile()) {
             return *file;
         }
@@ -1507,6 +1552,14 @@ void SessionBridge::settleMenuAction(bool asking) {
 
 bool SessionBridge::showsQuietEpisode() const {
     return quiet && files.labelOf(quiet->path) && (viewChange || selectedFile() == quiet->path);
+}
+
+bool SessionBridge::showsHeldEpisode() const {
+    if (showsQuietEpisode() || !heldEpisode) {
+        return false;
+    }
+    const std::optional<std::string> label = files.labelOf(heldEpisode->path);
+    return label && details.isOf(*label);
 }
 
 bool SessionBridge::lineBreakFindingVisible() const {

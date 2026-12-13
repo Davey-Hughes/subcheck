@@ -8178,11 +8178,13 @@ Window {
         QTRY_VERIFY(!w.bridge.editing());
     }
 
-    // While an edit is open, the decisions and Undo wait, by menu, key and button alike: a
-    // decision would decide the plain fix, and Undo would undo another, either dropping the typed
-    // wording. Reject and Accept are hidden, Cancel and the edit's Accept in their places, which
-    // decide the edit, and Undo is greyed. Once it ends Reject, Accept and Undo are back, and
-    // Cancel and the edit's Accept hidden.
+    // While an edit is open, the other decisions and Undo wait, by menu, key and button alike:
+    // Reject, Edit Wording…, Keep the line break…, Back to Undecided and Undo would decide the
+    // plain fix or undo another, dropping the typed wording. Finding ▸ Accept stays enabled to
+    // save the open edit, with its A shortcut cleared so typing or pressing A outside the field
+    // cannot accept early. Under the video, Reject and Accept are hidden, Cancel and the edit's
+    // Accept stand in their places, and Undo is greyed. Once the edit ends, Reject, Accept and
+    // Undo are back, Accept regains its A shortcut, and Cancel and the edit's Accept hide.
     void theDecisionsWaitWhileAnEditIsOpen() {
         Shown w({media()});
         QVERIFY(w.start());
@@ -8190,7 +8192,9 @@ Window {
         QQuickItem *field = inEdit(w, "editField");
         QQuickItem *cancel = w.item("cancelButton");
         QQuickItem *save = w.item("saveButton");
-        QVERIFY(field && cancel && save);
+        QObject *accept = w.find("accept");
+        QObject *keepLineBreak = w.find("keepLineBreak");
+        QVERIFY(field && cancel && save && accept && keepLineBreak);
         // Whether Cancel and the edit's Accept each show, and each is enabled.
         const auto editsOwn = [cancel, save] {
             return QList<bool>{cancel->isVisible(), cancel->property("enabled").toBool(),
@@ -8218,10 +8222,13 @@ Window {
             return on;
         };
         QTRY_COMPARE(enabled(), actions + buttons);
+        QCOMPARE(accept->property("shortcut").toString(), "A");
         QCOMPARE(editsOwn(), (QList<bool>{false, true, false, true}));
         QTest::keyClick(w.window, Qt::Key_E);
         QTRY_VERIFY(field->hasActiveFocus());
-        QCOMPARE(enabled(), (QStringList{"rejectButton hidden", "acceptButton hidden"}));
+        QCOMPARE(enabled(), (QStringList{"accept", "rejectButton hidden", "acceptButton hidden"}));
+        QCOMPARE(accept->property("shortcut").toString(), "");
+        QVERIFY(!keepLineBreak->property("enabled").toBool());
         QCOMPARE(editsOwn(), (QList<bool>{true, true, true, true}));
         const qsizetype from = w.bridge.sent.size();
         // Only those that show: a hidden button takes no click, and Cancel or the edit's Accept now
@@ -8237,7 +8244,96 @@ Window {
         w.click(cancel);
         QCOMPARE(w.since(from), QStringList{"CancelEdit"});
         QTRY_COMPARE(enabled(), actions + buttons);
+        QCOMPARE(accept->property("shortcut").toString(), "A");
         QCOMPARE(editsOwn(), (QList<bool>{false, true, false, true}));
+    }
+
+    // Finding ▸ Accept saves an open wording edit when triggered directly, refuses empty wording
+    // with focus kept in the edit field, clears its A shortcut while editing so Key_A outside the
+    // field cannot accept, and disables when a greyed episode's log hides the finding. The saved
+    // decision is undone so that the run is left as found.
+    void findingAcceptMenuSavesTheOpenEditAndRefusesEmptyWording() {
+        Shown w({clean(), media()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QTRY_VERIFY(w.item("episode0") && w.delegate(0));
+        QQuickItem *field = inEdit(w, "editField");
+        QObject *accept = w.find("accept");
+        QObject *edit = w.find("edit");
+        QQuickItem *findings = w.item("findings");
+        QVERIFY(field && accept && edit && findings);
+        QTRY_VERIFY(edit->property("enabled").toBool());
+
+        // 1. Triggering Finding ▸ Accept during an open edit saves the typed wording (not the
+        // plain suggestion) and closes the edit.
+        qsizetype from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        const QString wording = w.bridge.editWording();
+        QTest::keyClick(w.window, Qt::Key_X);
+        QCOMPARE(field->property("text").toString(), wording + "x");
+        QVERIFY(accept->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(accept, "trigger"));
+        QCOMPARE(w.since(from), (QStringList{"Edit", "Reword " + wording + "x"}));
+        QTRY_COMPARE(w.decision(0), "Accepted");
+        QTRY_COMPARE(text(w.bridge.findings()->at(0)->wording), wording + "x");
+        QTRY_VERIFY(!w.bridge.editing());
+        QTRY_VERIFY(!field->isVisible());
+
+        QTest::keyClick(w.window, Qt::Key_U);
+        QTRY_COMPARE(w.decision(0), "To review");
+        QTRY_COMPARE(w.bridge.selected(), 0);
+        QTRY_COMPARE(text(w.bridge.findings()->at(0)->wording), wording);
+
+        // 2. Empty wording is refused on status, the edit stays open, and editField keeps focus
+        // (and regains it if focus had moved off the field).
+        QTRY_VERIFY(edit->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        field->setProperty("text", QString());
+        from = w.bridge.sent.size();
+        QVERIFY(QMetaObject::invokeMethod(accept, "trigger"));
+        QCOMPARE(w.since(from), QStringList{"Reword "});
+        QTRY_COMPARE(w.bridge.statusLine(), "The wording cannot be empty");
+        QVERIFY(w.bridge.editing());
+        QVERIFY(field->isVisible());
+        QVERIFY(field->hasActiveFocus());
+        findings->forceActiveFocus();
+        QTRY_VERIFY(!field->hasActiveFocus());
+        QVERIFY(QMetaObject::invokeMethod(accept, "trigger"));
+        QTRY_VERIFY(field->hasActiveFocus());
+        QCOMPARE(w.since(from), (QStringList{"Reword ", "Reword "}));
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!w.bridge.editing());
+
+        // 3. Moving focus off the edit field and pressing A leaves the edit open with nothing
+        // accepted because the A shortcut is cleared while editing.
+        QTRY_VERIFY(edit->property("enabled").toBool());
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        QCOMPARE(accept->property("shortcut").toString(), "");
+        findings->forceActiveFocus();
+        QTRY_VERIFY(!field->hasActiveFocus());
+        from = w.bridge.sent.size();
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTest::qWait(100);
+        QCOMPARE(w.since(from), QStringList());
+        QVERIFY(w.bridge.editing());
+        QCOMPARE(w.decision(0), "To review");
+
+        // 4. Clicking a greyed episode while an edit is open disables Finding ▸ Accept.
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+        QTRY_VERIFY(!accept->property("enabled").toBool());
+        QVERIFY(w.bridge.editing());
+
+        w.click(w.delegate(w.bridge.selected()));
+        QTRY_VERIFY(!w.bridge.showingEpisode());
+        QTRY_VERIFY(accept->property("enabled").toBool());
+        QTRY_VERIFY(field->isVisible() && field->hasActiveFocus());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QCOMPARE(w.last(), "CancelEdit");
+        QTRY_VERIFY(!w.bridge.editing());
     }
 
     // The row's buttons that the swap of an edit shows or hides stand where they are drawn the

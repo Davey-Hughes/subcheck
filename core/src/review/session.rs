@@ -25,7 +25,7 @@ use super::model::{
 use super::progress::{ApplyStage, FileProgress, Job, Stage};
 use super::runner::Runner;
 use super::status::Status;
-use super::update::{self, Action, Effect, Input, Task};
+use super::update::{self, Action, Effect, Input, Task, WriteFor};
 use crate::group;
 use crate::list::Filter;
 use crate::llm::Spent;
@@ -1033,6 +1033,19 @@ fn step(
     run_effects(review, runner, sent, effects, emit, shared);
 }
 
+/// Whether any queued effect writes an inherited decision from a read-back.
+fn has_pending_inherit(effects: &VecDeque<Effect>) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Task(Task::Write {
+                purpose: WriteFor::Inherit { .. },
+                ..
+            })
+        )
+    })
+}
+
 /// `effects` in turn, and those each leads to; none once `close` has run. A task's result goes
 /// back through `update` and is published in turn. A disk check's comes later instead, on the
 /// queue as an input of its own, from the lane the runner hands it to: a check stuck on a dead
@@ -1061,7 +1074,11 @@ fn run_effects(
                 if moved {
                     sent.read(runner.show_folders());
                 }
-                sent.publish(review, &effects, emit);
+                // Hold publish while a read-back's inherited write is queued so the UI never
+                // flashes refreshed rows as Pending with `saving: true` before inheritance lands.
+                if !has_pending_inherit(&effects) {
+                    sent.publish(review, &effects, emit);
+                }
             }
             Effect::Player(command) => {
                 sent.emitted(&command);
@@ -5823,5 +5840,302 @@ mod tests {
 
         s.send(Action::Quit);
         to_the_end(&s);
+    }
+
+    fn inherit_file(ep: u32) -> FileRecord {
+        FileRecord {
+            lines: 1,
+            ..tests_support::file(ep)
+        }
+    }
+
+    fn snacks_on_e2() -> Finding {
+        finding(
+            0,
+            2,
+            "Let's have snacks together everyday.",
+            "Let's have snacks together every day.",
+            894_190,
+        )
+    }
+
+    fn k_on_folder(to_review: usize) -> Vec<FolderView> {
+        vec![FolderView {
+            path: "/m/K-On!".into(),
+            name: "K-On!".into(),
+            to_review,
+            open: false,
+        }]
+    }
+
+    fn start_inherit_session(
+        dir: &Path,
+        extra_files: Vec<(u32, Vec<Finding>)>,
+        busy_timeout: Option<Duration>,
+    ) -> (Arc<Session>, Store, ScanRow, Event) {
+        let mut store = Store::open_at(&dir.join("subcheck.db")).unwrap();
+        let e1 = inherit_file(1);
+        let mut paths = vec![PathBuf::from(&e1.path)];
+        let extra: Vec<(FileRecord, Vec<Finding>)> = extra_files
+            .into_iter()
+            .map(|(ep, findings)| {
+                let record = inherit_file(ep);
+                paths.push(PathBuf::from(&record.path));
+                (record, findings)
+            })
+            .collect();
+        let scan = begin(&mut store, &paths);
+        save(
+            &mut store,
+            scan.id,
+            &e1,
+            vec![finding(0, 1, TYPO, FIXED, 165_060)],
+        );
+        store.decide(&[accepted_as_written(1)]).unwrap();
+        for (record, findings) in &extra {
+            save(&mut store, scan.id, record, findings.clone());
+        }
+        let peer = store.reopen().unwrap();
+        if let Some(timeout) = busy_timeout {
+            store.set_busy_timeout(timeout).unwrap();
+        }
+        let state = dir.join("state");
+        let name = scan.name.clone();
+        let s = Arc::new(Session::start_with(
+            move || opened(store, state, &[name], false),
+            answering,
+        ));
+        let initial = next(&s).expect("initial changed event");
+        (s, peer, scan, initial)
+    }
+
+    fn collect_changes_until_wake(s: &Arc<Session>) -> Vec<Event> {
+        s.send(Action::Wake);
+        let mut changed = Vec::new();
+        loop {
+            match next(s) {
+                Some(Event::Answered { .. }) => return changed,
+                Some(event @ Event::Changed { .. }) => changed.push(event),
+                other => panic!("unexpected event while collecting changes: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn read_back_with_inherit_publishes_once_after_inherit_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, mut peer, scan, initial) =
+            start_inherit_session(dir.path(), vec![(2, vec![snacks_on_e2()])], None);
+        let Event::Changed {
+            summary: init_summary,
+            folders: init_folders,
+            ..
+        } = initial
+        else {
+            panic!("expected initial Event::Changed: {initial:?}");
+        };
+        assert_eq!((init_summary.accepted, init_summary.pending), (1, 1));
+        assert_eq!(init_folders, Some(k_on_folder(1)));
+
+        let e2 = inherit_file(2);
+        save(
+            &mut peer,
+            scan.id,
+            &e2,
+            vec![finding(0, 2, TYPO, FIXED, 165_060)],
+        );
+        s.inputs
+            .send(Msg::Input(Input::Scan(scan::Event::Appended(vec![
+                Record::File(e2),
+            ]))))
+            .unwrap();
+
+        let changed = collect_changes_until_wake(&s);
+        s.send(Action::Quit);
+        to_the_end(&s);
+
+        assert_eq!(
+            changed.len(),
+            1,
+            "expected one Event::Changed for read-back + inherit: {changed:?}"
+        );
+        for event in &changed {
+            let Event::Changed { rows, summary, .. } = event else {
+                unreachable!();
+            };
+            assert!(!summary.saving, "intermediate saving: true: {event:?}");
+            assert_eq!(summary.pending, 0, "intermediate pending > 0: {event:?}");
+            if let Some(splice) = rows {
+                assert!(
+                    splice
+                        .inserted
+                        .iter()
+                        .all(|r| r.state != Some(State::Pending)),
+                    "intermediate Pending row emitted: {splice:?}"
+                );
+            }
+        }
+        let Event::Changed {
+            rows,
+            summary,
+            folders,
+            ..
+        } = &changed[0]
+        else {
+            unreachable!();
+        };
+        assert_eq!(summary.accepted, 2);
+        assert_eq!(summary.pending, 0);
+        assert!(!summary.saving);
+        assert_eq!(
+            summary.status,
+            Some(Status::Inherited {
+                label: "E02".into(),
+                findings: 1,
+                state: State::Accepted,
+            })
+        );
+        let rows = rows.as_ref().expect("rows splice");
+        assert_eq!((rows.at, rows.removed, rows.inserted.len()), (0, 2, 1));
+        assert_eq!(rows.inserted[0].key, EntryKey::Row(vec![1, 3]));
+        assert_eq!(rows.inserted[0].state, Some(State::Accepted));
+        assert_eq!(rows.inserted[0].total, 2);
+        assert_eq!(*folders, Some(k_on_folder(0)));
+    }
+
+    #[test]
+    fn read_back_with_inherit_failure_publishes_once_with_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, mut peer, scan, _initial) = start_inherit_session(
+            dir.path(),
+            vec![(2, vec![snacks_on_e2()])],
+            Some(Duration::from_millis(50)),
+        );
+
+        let e2 = inherit_file(2);
+        save(
+            &mut peer,
+            scan.id,
+            &e2,
+            vec![finding(0, 2, TYPO, FIXED, 165_060)],
+        );
+        drop(peer);
+        let held = hold_the_store(dir.path());
+
+        s.inputs
+            .send(Msg::Input(Input::Scan(scan::Event::Appended(vec![
+                Record::File(e2),
+            ]))))
+            .unwrap();
+
+        let changed = collect_changes_until_wake(&s);
+        drop(held);
+        s.send(Action::Quit);
+        to_the_end(&s);
+
+        assert_eq!(
+            changed.len(),
+            1,
+            "expected one Event::Changed on inherit failure: {changed:?}"
+        );
+        let Event::Changed { rows, summary, .. } = &changed[0] else {
+            unreachable!();
+        };
+        assert!(!summary.saving);
+        assert_eq!(summary.accepted, 1);
+        assert_eq!(summary.pending, 1);
+        assert!(
+            matches!(
+                &summary.status,
+                Some(Status::Failed {
+                    what: Failure::Save,
+                    error,
+                }) if !error.is_empty()
+            ),
+            "expected Failure::Save status, got {:?}",
+            summary.status
+        );
+        let rows = rows.as_ref().expect("rows splice");
+        assert_eq!((rows.at, rows.removed, rows.inserted.len()), (0, 2, 1));
+        assert_eq!(rows.inserted[0].key, EntryKey::Row(vec![1, 3]));
+        assert_eq!(rows.inserted[0].state, Some(State::Pending));
+        assert_eq!(rows.inserted[0].total, 2);
+        assert!(rows.inserted[0].mixed);
+    }
+
+    #[test]
+    fn batched_read_backs_hold_publish_until_queued_inherit_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, mut peer, scan, initial) =
+            start_inherit_session(dir.path(), vec![(2, vec![]), (3, vec![])], None);
+        let Event::Changed {
+            summary: init_summary,
+            ..
+        } = initial
+        else {
+            panic!("expected initial Event::Changed: {initial:?}");
+        };
+        assert_eq!((init_summary.accepted, init_summary.pending), (1, 0));
+
+        let e2 = inherit_file(2);
+        let e3 = inherit_file(3);
+        save(
+            &mut peer,
+            scan.id,
+            &e2,
+            vec![finding(0, 2, TYPO, FIXED, 165_060)],
+        );
+        save(
+            &mut peer,
+            scan.id,
+            &e3,
+            vec![finding(0, 3, "An erly line.", "An early line.", 1_000)],
+        );
+
+        s.inputs
+            .send(Msg::Input(Input::Scan(scan::Event::Appended(vec![
+                Record::File(e2),
+                Record::File(e3),
+            ]))))
+            .unwrap();
+
+        let changed = collect_changes_until_wake(&s);
+        s.send(Action::Quit);
+        to_the_end(&s);
+
+        assert_eq!(
+            changed.len(),
+            1,
+            "expected one Event::Changed for batched read-backs: {changed:?}"
+        );
+        let Event::Changed {
+            rows,
+            summary,
+            folders,
+            ..
+        } = &changed[0]
+        else {
+            unreachable!();
+        };
+        assert!(!summary.saving);
+        assert_eq!(summary.accepted, 2);
+        assert_eq!(summary.pending, 1);
+        assert_eq!(
+            summary.status,
+            Some(Status::Inherited {
+                label: "E02".into(),
+                findings: 1,
+                state: State::Accepted,
+            })
+        );
+        let rows = rows.as_ref().expect("rows splice");
+        assert_eq!((rows.at, rows.removed, rows.inserted.len()), (0, 1, 2));
+        assert_eq!(rows.inserted[0].key, EntryKey::Row(vec![1, 2]));
+        assert_eq!(rows.inserted[0].state, Some(State::Accepted));
+        assert_eq!(rows.inserted[0].total, 2);
+        assert_eq!(rows.inserted[1].key, EntryKey::Row(vec![3]));
+        assert_eq!(rows.inserted[1].state, Some(State::Pending));
+        assert_eq!(rows.inserted[1].label, "E03");
+        assert_eq!(*folders, Some(k_on_folder(1)));
     }
 }
