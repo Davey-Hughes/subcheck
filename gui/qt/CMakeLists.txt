@@ -163,7 +163,7 @@ qt_add_qml_module(subcheck_window
             qml/CheckFolderDialog.qml qml/ShortcutsDialog.qml qml/LlmCostsDialog.qml
             qml/ApplyDialog.qml qml/ApplyCommandsDialog.qml qml/ReportWindow.qml
             qml/TimingReportWindow.qml qml/AudioReportWindow.qml
-            qml/RetimeReportWindow.qml qml/ExtractDialog.qml
+            qml/RetimeReportWindow.qml qml/ExtractDialog.qml qml/AsrModelsDialog.qml
     SOURCES src/findings_model.h src/findings_model.cpp src/session_bridge.h
             src/session_bridge.cpp src/status_words.h src/status_words.cpp src/job_words.h
             src/job_words.cpp src/player_port.h
@@ -178,7 +178,8 @@ qt_add_qml_module(subcheck_window
             src/timing_report_bridge.h src/timing_report_bridge.cpp
             src/audio_report_bridge.h src/audio_report_bridge.cpp
             src/retime_report_bridge.h src/retime_report_bridge.cpp
-            src/extract_bridge.h src/extract_bridge.cpp)
+            src/extract_bridge.h src/extract_bridge.cpp
+            src/asr_models_bridge.h src/asr_models_bridge.cpp)
 target_include_directories(subcheck_window PUBLIC src)
 target_link_libraries(subcheck_window PUBLIC subcheck_bindings Qt6::Quick MpvQt::MpvQt)
 # Show File in Folder asks the file manager over the session bus on Linux (reveal.h); macOS has the

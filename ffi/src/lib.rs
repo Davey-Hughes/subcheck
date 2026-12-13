@@ -494,6 +494,92 @@ pub fn retime_preflight() -> RetimePreflight {
     RetimePreflight::from(tools::retime::preflight())
 }
 
+/// Default paths, filenames, and compile-time feature flag for ASR model downloads
+/// ([`asr::models::AsrModelsDefaults`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct AsrModelsDefaults {
+    pub default_dir: String,
+    pub config_path: Option<String>,
+    pub has_asr_feature: bool,
+    pub whisper_filename: String,
+    pub vad_filename: String,
+}
+
+/// Query default destination directory, `config.toml` path, and compiled ASR support
+/// ([`asr::models::defaults`]).
+#[uniffi::export]
+pub fn asr_models_defaults() -> AsrModelsDefaults {
+    AsrModelsDefaults::from(asr::models::defaults())
+}
+
+/// Options for a streaming [`AsrModelsRun`] ([`asr::models::AsrModelsRequest`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct AsrModelsRequest {
+    pub dest_dir: Option<String>,
+    pub vad_only: bool,
+    pub force: bool,
+}
+
+/// Events emitted in order by [`AsrModelsRun::next_event`] ([`asr::models::AsrModelsEvent`]).
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum AsrModelsEvent {
+    Progress {
+        /// Zero-based index of the model currently downloading.
+        model_index: u64,
+        total_models: u64,
+        filename: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    ModelDone {
+        /// Zero-based index of the model that finished.
+        model_index: u64,
+        total_models: u64,
+        filename: String,
+        up_to_date: bool,
+        bytes: u64,
+    },
+    Finished {
+        cancelled: bool,
+        error: Option<String>,
+        dest_dir: Option<String>,
+        snippet: Option<String>,
+        config_path: Option<String>,
+        has_asr_feature: bool,
+    },
+}
+
+/// Cancellable streaming runner for downloading and verifying ASR GGML models
+/// ([`asr::models::AsrModelsRun`]).
+#[derive(uniffi::Object)]
+pub struct AsrModelsRun(asr::models::AsrModelsRun);
+
+#[uniffi::export]
+impl AsrModelsRun {
+    /// Start executing `request` on a detached background worker thread.
+    #[uniffi::constructor]
+    pub fn start(request: AsrModelsRequest) -> Arc<AsrModelsRun> {
+        Arc::new(AsrModelsRun(asr::models::AsrModelsRun::start(
+            request.into(),
+        )))
+    }
+
+    /// Block until the next event is ready, returning `None` once finished or closed.
+    pub fn next_event(&self) -> Option<AsrModelsEvent> {
+        self.0.next_event().map(AsrModelsEvent::from)
+    }
+
+    /// Request cooperative cancellation of the in-flight download.
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    /// Cancel and unblock any waiting `next_event()` immediately without joining the worker.
+    pub fn close(&self) {
+        self.0.close();
+    }
+}
+
 /// Which mode an apply run is in ([`apply::ApplyKind`]).
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyKind {
@@ -3783,6 +3869,170 @@ impl From<ToolEvent> for tools::ToolEvent {
             ToolEvent::Finished { cancelled, failed } => tools::ToolEvent::Finished {
                 cancelled,
                 failed: narrow(failed),
+            },
+        }
+    }
+}
+
+impl From<asr::models::AsrModelsDefaults> for AsrModelsDefaults {
+    fn from(d: asr::models::AsrModelsDefaults) -> AsrModelsDefaults {
+        let asr::models::AsrModelsDefaults {
+            default_dir,
+            config_path,
+            has_asr_feature,
+            whisper_filename,
+            vad_filename,
+        } = d;
+        AsrModelsDefaults {
+            default_dir,
+            config_path,
+            has_asr_feature,
+            whisper_filename,
+            vad_filename,
+        }
+    }
+}
+
+impl From<AsrModelsDefaults> for asr::models::AsrModelsDefaults {
+    fn from(d: AsrModelsDefaults) -> asr::models::AsrModelsDefaults {
+        let AsrModelsDefaults {
+            default_dir,
+            config_path,
+            has_asr_feature,
+            whisper_filename,
+            vad_filename,
+        } = d;
+        asr::models::AsrModelsDefaults {
+            default_dir,
+            config_path,
+            has_asr_feature,
+            whisper_filename,
+            vad_filename,
+        }
+    }
+}
+
+impl From<AsrModelsRequest> for asr::models::AsrModelsRequest {
+    fn from(r: AsrModelsRequest) -> asr::models::AsrModelsRequest {
+        let AsrModelsRequest {
+            dest_dir,
+            vad_only,
+            force,
+        } = r;
+        asr::models::AsrModelsRequest {
+            dest_dir: dest_dir.map(PathBuf::from),
+            vad_only,
+            force,
+        }
+    }
+}
+
+impl From<asr::models::AsrModelsRequest> for AsrModelsRequest {
+    fn from(r: asr::models::AsrModelsRequest) -> AsrModelsRequest {
+        let asr::models::AsrModelsRequest {
+            dest_dir,
+            vad_only,
+            force,
+        } = r;
+        AsrModelsRequest {
+            dest_dir: dest_dir.map(|p| p.to_string_lossy().into_owned()),
+            vad_only,
+            force,
+        }
+    }
+}
+
+impl From<asr::models::AsrModelsEvent> for AsrModelsEvent {
+    fn from(ev: asr::models::AsrModelsEvent) -> AsrModelsEvent {
+        match ev {
+            asr::models::AsrModelsEvent::Progress {
+                model_index,
+                total_models,
+                filename,
+                downloaded,
+                total,
+            } => AsrModelsEvent::Progress {
+                model_index,
+                total_models,
+                filename,
+                downloaded,
+                total,
+            },
+            asr::models::AsrModelsEvent::ModelDone {
+                model_index,
+                total_models,
+                filename,
+                up_to_date,
+                bytes,
+            } => AsrModelsEvent::ModelDone {
+                model_index,
+                total_models,
+                filename,
+                up_to_date,
+                bytes,
+            },
+            asr::models::AsrModelsEvent::Finished {
+                cancelled,
+                error,
+                dest_dir,
+                snippet,
+                config_path,
+                has_asr_feature,
+            } => AsrModelsEvent::Finished {
+                cancelled,
+                error,
+                dest_dir,
+                snippet,
+                config_path,
+                has_asr_feature,
+            },
+        }
+    }
+}
+
+impl From<AsrModelsEvent> for asr::models::AsrModelsEvent {
+    fn from(ev: AsrModelsEvent) -> asr::models::AsrModelsEvent {
+        match ev {
+            AsrModelsEvent::Progress {
+                model_index,
+                total_models,
+                filename,
+                downloaded,
+                total,
+            } => asr::models::AsrModelsEvent::Progress {
+                model_index,
+                total_models,
+                filename,
+                downloaded,
+                total,
+            },
+            AsrModelsEvent::ModelDone {
+                model_index,
+                total_models,
+                filename,
+                up_to_date,
+                bytes,
+            } => asr::models::AsrModelsEvent::ModelDone {
+                model_index,
+                total_models,
+                filename,
+                up_to_date,
+                bytes,
+            },
+            AsrModelsEvent::Finished {
+                cancelled,
+                error,
+                dest_dir,
+                snippet,
+                config_path,
+                has_asr_feature,
+            } => asr::models::AsrModelsEvent::Finished {
+                cancelled,
+                error,
+                dest_dir,
+                snippet,
+                config_path,
+                has_asr_feature,
             },
         }
     }
@@ -8989,5 +9239,174 @@ mod tests {
             );
             assert_eq!(run.next_event(), None);
         }
+    }
+
+    #[test]
+    fn asr_models_round_trips_defaults_requests_and_events() {
+        let live_defaults = asr_models_defaults();
+        assert_eq!(
+            live_defaults.whisper_filename,
+            asr::models::WHISPER_SMALL_EN.filename
+        );
+        assert_eq!(live_defaults.vad_filename, asr::models::SILERO_VAD.filename);
+        assert_eq!(live_defaults.has_asr_feature, cfg!(feature = "asr"));
+
+        let core_defaults = asr::models::AsrModelsDefaults {
+            default_dir: "/models".into(),
+            config_path: Some("/etc/subcheck/config.toml".into()),
+            has_asr_feature: true,
+            whisper_filename: "w.bin".into(),
+            vad_filename: "v.bin".into(),
+        };
+        let ffi_defaults = AsrModelsDefaults::from(core_defaults.clone());
+        assert_eq!(
+            asr::models::AsrModelsDefaults::from(ffi_defaults),
+            core_defaults
+        );
+
+        for (ffi_req, core_req) in [
+            (
+                AsrModelsRequest {
+                    dest_dir: Some("/tmp/models".into()),
+                    vad_only: false,
+                    force: true,
+                },
+                asr::models::AsrModelsRequest {
+                    dest_dir: Some(PathBuf::from("/tmp/models")),
+                    vad_only: false,
+                    force: true,
+                },
+            ),
+            (
+                AsrModelsRequest {
+                    dest_dir: None,
+                    vad_only: true,
+                    force: false,
+                },
+                asr::models::AsrModelsRequest {
+                    dest_dir: None,
+                    vad_only: true,
+                    force: false,
+                },
+            ),
+        ] {
+            assert_eq!(
+                asr::models::AsrModelsRequest::from(ffi_req.clone()),
+                core_req
+            );
+            assert_eq!(AsrModelsRequest::from(core_req), ffi_req);
+        }
+    }
+
+    #[test]
+    fn asr_models_round_trips_events() {
+        let events = [
+            (
+                asr::models::AsrModelsEvent::Progress {
+                    model_index: 0,
+                    total_models: 2,
+                    filename: "w.bin".into(),
+                    downloaded: 1024,
+                    total: Some(4096),
+                },
+                AsrModelsEvent::Progress {
+                    model_index: 0,
+                    total_models: 2,
+                    filename: "w.bin".into(),
+                    downloaded: 1024,
+                    total: Some(4096),
+                },
+            ),
+            (
+                asr::models::AsrModelsEvent::Progress {
+                    model_index: 1,
+                    total_models: 2,
+                    filename: "v.bin".into(),
+                    downloaded: 512,
+                    total: None,
+                },
+                AsrModelsEvent::Progress {
+                    model_index: 1,
+                    total_models: 2,
+                    filename: "v.bin".into(),
+                    downloaded: 512,
+                    total: None,
+                },
+            ),
+            (
+                asr::models::AsrModelsEvent::ModelDone {
+                    model_index: 1,
+                    total_models: 2,
+                    filename: "v.bin".into(),
+                    up_to_date: true,
+                    bytes: 4096,
+                },
+                AsrModelsEvent::ModelDone {
+                    model_index: 1,
+                    total_models: 2,
+                    filename: "v.bin".into(),
+                    up_to_date: true,
+                    bytes: 4096,
+                },
+            ),
+            (
+                asr::models::AsrModelsEvent::Finished {
+                    cancelled: false,
+                    error: None,
+                    dest_dir: Some("/tmp/models".into()),
+                    snippet: Some("[asr]\n".into()),
+                    config_path: Some("/etc/subcheck/config.toml".into()),
+                    has_asr_feature: true,
+                },
+                AsrModelsEvent::Finished {
+                    cancelled: false,
+                    error: None,
+                    dest_dir: Some("/tmp/models".into()),
+                    snippet: Some("[asr]\n".into()),
+                    config_path: Some("/etc/subcheck/config.toml".into()),
+                    has_asr_feature: true,
+                },
+            ),
+        ];
+        for (core_ev, ffi_ev) in events {
+            assert_eq!(AsrModelsEvent::from(core_ev.clone()), ffi_ev);
+            assert_eq!(asr::models::AsrModelsEvent::from(ffi_ev), core_ev);
+        }
+    }
+
+    #[test]
+    fn asr_models_run_reports_dest_error_and_handles_cancel_close() {
+        // Offline AsrModelsRun check: regular-file destination fails cleanly before any network I/O.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"hello").unwrap();
+        let run = AsrModelsRun::start(AsrModelsRequest {
+            dest_dir: Some(file.to_string_lossy().into_owned()),
+            vad_only: true,
+            force: false,
+        });
+        let Some(AsrModelsEvent::Finished {
+            cancelled,
+            error,
+            snippet,
+            ..
+        }) = run.next_event()
+        else {
+            panic!("expected Finished");
+        };
+        assert!(!cancelled);
+        assert!(error.as_deref().is_some_and(|e| e.contains("regular file")));
+        assert_eq!(snippet, None);
+        assert_eq!(run.next_event(), None);
+
+        // Exercise cancel() and close() on a run with an invalid empty destination.
+        let cancel_run = AsrModelsRun::start(AsrModelsRequest {
+            dest_dir: Some(String::new()),
+            vad_only: true,
+            force: false,
+        });
+        cancel_run.cancel();
+        cancel_run.close();
+        assert_eq!(cancel_run.next_event(), None);
     }
 }

@@ -1,6 +1,7 @@
 // End-to-end tests for TimingReportBridge, AudioReportBridge, RetimeReportBridge, and ExtractBridge
 // against real fixture and generated MKVs, including NAS-stall-safe close/teardown, preflight,
 // mid-subprocess cancellation, selection reconciliation on filter toggle, and QML registration.
+#include "asr_models_bridge.h"
 #include "audio_report_bridge.h"
 #include "extract_bridge.h"
 #include "offscreen_main.h"
@@ -29,9 +30,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -50,6 +55,107 @@ protected:
     void closeToolRun(subcheck_ffi::ToolRun &) override {
         closeCalled = true;
         throw std::runtime_error("close panicked");
+    }
+};
+
+class FakeAsrModelsBridge : public AsrModelsBridge {
+public:
+    using AsrModelsBridge::AsrModelsBridge;
+    ~FakeAsrModelsBridge() override { closeRun(); }
+
+    struct ScriptedRun final : public RunHandle {
+        std::mutex lock;
+        std::condition_variable cv;
+        std::deque<subcheck_ffi::AsrModelsEvent> events;
+        bool holdForCancel = false;
+        bool cancelled = false;
+        bool closed = false;
+        bool throwOnNext = false;
+        bool throwOnCancel = false;
+        bool throwOnClose = false;
+        bool hangOnClose = false;
+
+        std::optional<subcheck_ffi::AsrModelsEvent> nextEvent() override {
+            std::unique_lock<std::mutex> guard(lock);
+            if (throwOnNext) {
+                throwOnNext = false;
+                throw std::runtime_error("next_event failed");
+            }
+            if (!events.empty()) {
+                subcheck_ffi::AsrModelsEvent ev = std::move(events.front());
+                events.pop_front();
+                return ev;
+            }
+            if (holdForCancel) {
+                cv.wait(guard, [&] { return cancelled || closed; });
+                holdForCancel = false;
+                if (closed && !cancelled) {
+                    return std::nullopt;
+                }
+                if (cancelled) {
+                    return subcheck_ffi::AsrModelsEvent(subcheck_ffi::AsrModelsEvent::kFinished{
+                        true,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        true,
+                    });
+                }
+            }
+            if (hangOnClose) {
+                cv.wait_for(guard, std::chrono::milliseconds(900), [&] { return false; });
+                return std::nullopt;
+            }
+            return std::nullopt;
+        }
+
+        void cancel() override {
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                cancelled = true;
+            }
+            cv.notify_all();
+            if (throwOnCancel) {
+                throw std::runtime_error("cancel failed");
+            }
+        }
+
+        void close() override {
+            if (throwOnClose) {
+                throw std::runtime_error("close failed");
+            }
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                closed = true;
+            }
+            cv.notify_all();
+        }
+    };
+
+    subcheck_ffi::AsrModelsDefaults defaultsValue{
+        "/tmp/default-models",    std::string("/tmp/config.toml"), true,
+        "ggml-small.en-q5_1.bin", "ggml-silero-v6.2.0.bin",
+    };
+    bool throwOnDefaults = false;
+    bool throwOnStart = false;
+    std::shared_ptr<ScriptedRun> nextRun;
+    std::optional<subcheck_ffi::AsrModelsRequest> lastRequest;
+
+protected:
+    subcheck_ffi::AsrModelsDefaults loadDefaults() const override {
+        if (throwOnDefaults) {
+            throw std::runtime_error("defaults failed");
+        }
+        return defaultsValue;
+    }
+
+    std::shared_ptr<RunHandle> startRun(const subcheck_ffi::AsrModelsRequest &request) override {
+        lastRequest = request;
+        if (throwOnStart) {
+            throw std::runtime_error("start failed");
+        }
+        return nextRun;
     }
 };
 
@@ -1499,6 +1605,204 @@ private slots:
         QVERIFY(savedReport.contains("Hold on!"));
     }
 
+    void asrModelsBridgeCoversProgressCompletionCancelErrorsAndLiveOfflineFfi() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString modelsDir = dir.filePath("nested/models");
+
+        FakeAsrModelsBridge bridge;
+        bridge.defaultsValue.default_dir = modelsDir.toStdString();
+        bridge.defaultsValue.config_path = std::string("/etc/subcheck/config.toml");
+        bridge.defaultsValue.has_asr_feature = false;
+
+        bridge.reset();
+        QCOMPARE(bridge.destDir(), modelsDir);
+        QCOMPARE(bridge.configPath(), "/etc/subcheck/config.toml");
+        QCOMPARE(bridge.hasAsrFeature(), false);
+        QCOMPARE(bridge.vadOnly(), false);
+        QCOMPARE(bridge.force(), false);
+        QCOMPARE(bridge.canStart(), true);
+        QCOMPARE(bridge.statusMessage(), "");
+        QCOMPARE(bridge.statusIsError(), false);
+        QCOMPARE(bridge.snippet(), "");
+
+        // destFolderUrl walks up to the existing parent when nested/models does not exist yet,
+        // returns the exact folder once created, and falls back to HomeLocation for relative/blank.
+        QCOMPARE(bridge.destFolderUrl(), QUrl::fromLocalFile(dir.path()));
+        QVERIFY(QDir().mkpath(modelsDir));
+        QCOMPARE(bridge.destFolderUrl(), QUrl::fromLocalFile(modelsDir));
+        bridge.setDestDir("relative/models");
+        QCOMPARE(bridge.destFolderUrl(), QUrl::fromLocalFile(QStandardPaths::writableLocation(
+                                             QStandardPaths::HomeLocation)));
+        bridge.setDestDir("   ");
+        QCOMPARE(bridge.canStart(), false);
+        bridge.start();
+        QVERIFY(!bridge.running());
+        bridge.setDestDir(modelsDir);
+        bridge.setDestDir(modelsDir);
+        QCOMPARE(bridge.canStart(), true);
+
+        bridge.setVadOnly(true);
+        bridge.setVadOnly(true);
+        bridge.setForce(true);
+        bridge.setForce(true);
+        QCOMPARE(bridge.vadOnly(), true);
+        QCOMPARE(bridge.force(), true);
+
+        // 1. Full progress (B, KiB, MiB, GiB + unknown total) -> ModelDone (downloaded &
+        // up-to-date)
+        //    -> Finished with snippet + copySnippet().
+        auto runOk = std::make_shared<FakeAsrModelsBridge::ScriptedRun>();
+        runOk->events.push_back(subcheck_ffi::AsrModelsEvent(
+            subcheck_ffi::AsrModelsEvent::kProgress{0, 2, "w.bin", 0, std::nullopt}));
+        runOk->events.push_back(subcheck_ffi::AsrModelsEvent(
+            subcheck_ffi::AsrModelsEvent::kProgress{0, 2, "w.bin", 512, std::nullopt}));
+        runOk->events.push_back(subcheck_ffi::AsrModelsEvent(
+            subcheck_ffi::AsrModelsEvent::kProgress{0, 2, "w.bin", 2048, 4096}));
+        runOk->events.push_back(subcheck_ffi::AsrModelsEvent(
+            subcheck_ffi::AsrModelsEvent::kModelDone{0, 2, "w.bin", false, 2ULL * 1024 * 1024}));
+        runOk->events.push_back(
+            subcheck_ffi::AsrModelsEvent(subcheck_ffi::AsrModelsEvent::kModelDone{
+                1, 2, "v.bin", true, 2ULL * 1024 * 1024 * 1024}));
+        runOk->events.push_back(
+            subcheck_ffi::AsrModelsEvent(subcheck_ffi::AsrModelsEvent::kFinished{
+                false,
+                std::nullopt,
+                std::string(modelsDir.toStdString() + "/resolved"),
+                std::string("[asr]\nenabled = true\n"),
+                std::string("/home/user/.config/subcheck/config.toml"),
+                true,
+            }));
+        bridge.nextRun = runOk;
+
+        QStringList seenStatuses;
+        QObject::connect(&bridge, &AsrModelsBridge::statusChanged, &bridge,
+                         [&] { seenStatuses << bridge.statusMessage(); });
+
+        bridge.start();
+        QVERIFY(bridge.running());
+        // Mutating properties while running is ignored.
+        bridge.setDestDir("/ignored");
+        bridge.setVadOnly(false);
+        bridge.setForce(false);
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running(); }, 10000));
+
+        QVERIFY(bridge.lastRequest.has_value());
+        QCOMPARE(bridge.lastRequest->vad_only, true);
+        QCOMPARE(bridge.lastRequest->force, true);
+        QCOMPARE(bridge.completed(), true);
+        QCOMPARE(bridge.progressIndeterminate(), false);
+        QCOMPARE(bridge.progressValue(), 1.0);
+        QCOMPARE(bridge.statusIsError(), false);
+        QVERIFY(bridge.statusMessage().contains("Models ready in"));
+        QCOMPARE(bridge.destDir(), QDir::cleanPath(modelsDir + "/resolved"));
+        QCOMPARE(bridge.configPath(), "/home/user/.config/subcheck/config.toml");
+        QCOMPARE(bridge.hasAsrFeature(), true);
+        QCOMPARE(bridge.snippet(), "[asr]\nenabled = true\n");
+        QVERIFY(seenStatuses.contains("Downloading w.bin (1/2)…"));
+        QVERIFY(seenStatuses.contains("Downloading w.bin (1/2): 512 B"));
+        QVERIFY(seenStatuses.contains("Downloading w.bin (1/2): 2.0 KiB / 4.0 KiB"));
+        QVERIFY(seenStatuses.contains("Downloaded w.bin (2.0 MiB)"));
+        QVERIFY(seenStatuses.contains("Up to date: v.bin (2.0 GiB)"));
+
+        bridge.copySnippet();
+        QCOMPARE(QGuiApplication::clipboard()->text(), "[asr]\nenabled = true\n");
+
+        // 2. Cooperative cancel while in flight (including throwing cancel() ignored safely).
+        auto runCancel = std::make_shared<FakeAsrModelsBridge::ScriptedRun>();
+        runCancel->events.push_back(subcheck_ffi::AsrModelsEvent(
+            subcheck_ffi::AsrModelsEvent::kProgress{0, 1, "v.bin", 100, 1000}));
+        runCancel->holdForCancel = true;
+        runCancel->throwOnCancel = true;
+        bridge.nextRun = runCancel;
+
+        bridge.start();
+        QVERIFY(QTest::qWaitFor([&] { return bridge.progressValue() > 0.0; }, 10000));
+        bridge.cancel();
+        bridge.cancel();
+        QVERIFY(bridge.cancelling() || !bridge.running());
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running(); }, 10000));
+        QCOMPARE(bridge.cancelling(), false);
+        QCOMPARE(bridge.completed(), false);
+        QCOMPARE(bridge.statusIsError(), false);
+        QCOMPARE(bridge.statusMessage(), "Download cancelled.");
+        QCOMPARE(bridge.snippet(), "");
+
+        // 3. Error paths: Finished error, throwing nextEvent, throwing startRun, throwing defaults,
+        //    and throwing closeRun with detached reader.
+        auto runErr = std::make_shared<FakeAsrModelsBridge::ScriptedRun>();
+        runErr->events.push_back(
+            subcheck_ffi::AsrModelsEvent(subcheck_ffi::AsrModelsEvent::kFinished{
+                false,
+                std::string("SHA-256 mismatch"),
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                true,
+            }));
+        bridge.nextRun = runErr;
+        bridge.start();
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running(); }, 10000));
+        QCOMPARE(bridge.statusIsError(), true);
+        QCOMPARE(bridge.statusMessage(), "SHA-256 mismatch");
+        QCOMPARE(bridge.snippet(), "");
+
+        auto runNextThrow = std::make_shared<FakeAsrModelsBridge::ScriptedRun>();
+        runNextThrow->throwOnNext = true;
+        bridge.nextRun = runNextThrow;
+        bridge.start();
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.running(); }, 10000));
+        QCOMPARE(bridge.statusIsError(), true);
+        QCOMPARE(bridge.statusMessage(), "next_event failed");
+
+        bridge.throwOnStart = true;
+        bridge.start();
+        QVERIFY(!bridge.running());
+        QCOMPARE(bridge.statusIsError(), true);
+        QCOMPARE(bridge.statusMessage(), "start failed");
+        bridge.throwOnStart = false;
+
+        bridge.throwOnDefaults = true;
+        bridge.reset();
+        QCOMPARE(bridge.statusIsError(), true);
+        QCOMPARE(bridge.statusMessage(), "defaults failed");
+        bridge.throwOnDefaults = false;
+        bridge.reset();
+        QCOMPARE(bridge.statusIsError(), false);
+        QCOMPARE(bridge.statusMessage(), "");
+
+        {
+            auto bridgePtr = std::make_unique<FakeAsrModelsBridge>();
+            bridgePtr->defaultsValue.default_dir = modelsDir.toStdString();
+            bridgePtr->reset();
+            auto runCloseThrow = std::make_shared<FakeAsrModelsBridge::ScriptedRun>();
+            runCloseThrow->throwOnClose = true;
+            runCloseThrow->hangOnClose = true;
+            bridgePtr->nextRun = runCloseThrow;
+            bridgePtr->start();
+            QVERIFY(bridgePtr->running());
+            bridgePtr->closeRun();
+            QVERIFY(!bridgePtr->running());
+            bridgePtr.reset();
+            QTest::qWait(1000);
+        }
+
+        // 4. Live FFI AsrModelsBridge offline check: regular file destination fails cleanly without
+        //    making any network request.
+        const QString regularFile = dir.filePath("not-a-dir");
+        QVERIFY(writeFileBytes(regularFile, "file"));
+        AsrModelsBridge liveBridge;
+        liveBridge.reset();
+        QVERIFY(!liveBridge.destDir().isEmpty());
+        liveBridge.setDestDir(regularFile);
+        liveBridge.setVadOnly(true);
+        liveBridge.start();
+        QVERIFY(QTest::qWaitFor([&] { return !liveBridge.running(); }, 10000));
+        QCOMPARE(liveBridge.statusIsError(), true);
+        QVERIFY2(liveBridge.statusMessage().contains("regular file"),
+                 qPrintable(liveBridge.statusMessage()));
+    }
+
     void qmlTypesAreRegisteredInSubcheckModule() {
         QQmlEngine engine;
         QQmlComponent component(&engine);
@@ -1513,11 +1817,13 @@ private slots:
                     property AudioReportBridge audio: audioBridge
                     property RetimeReportBridge retime: retimeBridge
                     property ExtractBridge extractor: extractBridge
+                    property AsrModelsBridge asrModels: asrModelsBridge
 
                     TimingReportBridge { id: timingBridge }
                     AudioReportBridge { id: audioBridge }
                     RetimeReportBridge { id: retimeBridge }
                     ExtractBridge { id: extractBridge }
+                    AsrModelsBridge { id: asrModelsBridge }
                 }
             )qml",
             QUrl(QStringLiteral("qrc:/test_tools_types.qml")));
@@ -1529,6 +1835,7 @@ private slots:
         QVERIFY(obj->property("audio").value<AudioReportBridge *>() != nullptr);
         QVERIFY(obj->property("retime").value<RetimeReportBridge *>() != nullptr);
         QVERIFY(obj->property("extractor").value<ExtractBridge *>() != nullptr);
+        QVERIFY(obj->property("asrModels").value<AsrModelsBridge *>() != nullptr);
     }
 };
 

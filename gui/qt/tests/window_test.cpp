@@ -2927,7 +2927,7 @@ private slots:
         // The line-break item has its own seeded case.
         const std::vector<std::pair<const char *, int>> counts = {
             {"&File", 12},    {"&Edit", 4},  {"&View", 8},  {"&Show", 4}, {"&Rows", 3},
-            {"F&inding", 11}, {"Vi&deo", 9}, {"&Tools", 5}, {"&Help", 2}};
+            {"F&inding", 11}, {"Vi&deo", 9}, {"&Tools", 7}, {"&Help", 2}};
         for (const auto &[title, count] : counts) {
             QObject *each = w.menu(title);
             QVERIFY2(each, title);
@@ -17943,6 +17943,23 @@ Window {
             w.window->requestActivate();
             QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
 
+            // 3e. AsrModelsDialog at 24 pt.
+            QObject *asrModelsDialog = w.find("asrModelsDialog");
+            QVERIFY(asrModelsDialog);
+            QVERIFY(QMetaObject::invokeMethod(w.find("fetchAsrModelsAction"), "trigger"));
+            QTRY_VERIFY(asrModelsDialog->property("opened").toBool());
+            verifyPopupDialogFits(w, "asrModelsDialog", {"asrModelsClose", "asrModelsStart"});
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QQuickItem *asrModelsClose = popupDialogItem(w, "asrModelsDialog", "asrModelsClose");
+            QVERIFY(asrModelsClose);
+            QTRY_VERIFY(asrModelsClose->hasActiveFocus());
+            QTest::keyClick(asrModelsClose->window(), Qt::Key_Escape);
+            QTRY_VERIFY(!asrModelsDialog->property("visible").toBool());
+            w.window->requestActivate();
+            QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+
             // 4. Footer job progress + Cancel Job at 24 pt on the narrowest window.
             subcheck_ffi::Summary busy24 = base;
             busy24.busy = true;
@@ -18011,7 +18028,7 @@ Window {
         // Fatal error closes any open local dialog and shows the fatal dialog.
         for (const char *name :
              {"openReviewDialog", "checkFolderDialog", "shortcutsDialog", "llmCostsDialog",
-              "applyDialog", "applyCommandsDialog", "extractDialog"}) {
+              "applyDialog", "applyCommandsDialog", "extractDialog", "asrModelsDialog"}) {
             Shown w({media()});
             QVERIFY(w.start());
             QTRY_COMPARE(w.rows(), 2);
@@ -18030,6 +18047,8 @@ Window {
                 QVERIFY(QMetaObject::invokeMethod(w.find("applyFixes"), "trigger"));
             } else if (qstrcmp(name, "extractDialog") == 0) {
                 QVERIFY(QMetaObject::invokeMethod(w.find("extractSubtitleAction"), "trigger"));
+            } else if (qstrcmp(name, "asrModelsDialog") == 0) {
+                QVERIFY(QMetaObject::invokeMethod(w.find("fetchAsrModelsAction"), "trigger"));
             } else {
                 QVERIFY(QMetaObject::invokeMethod(local, "openSheet"));
             }
@@ -19309,7 +19328,9 @@ Window {
             QObject *checkAudio = w.find("checkAudioAction");
             QObject *previewRetime = w.find("previewRetimeAction");
             QObject *extractSub = w.find("extractSubtitleAction");
-            QVERIFY(toolsMenu && checkTiming && checkAudio && previewRetime && extractSub);
+            QObject *fetchModels = w.find("fetchAsrModelsAction");
+            QVERIFY(toolsMenu && checkTiming && checkAudio && previewRetime && extractSub &&
+                    fetchModels);
 
             QCOMPARE(w.barEntry(4)->property("text").toString(), QStringLiteral("Vi&deo"));
             QCOMPARE(w.barEntry(5)->property("text").toString(), QStringLiteral("&Tools"));
@@ -19319,6 +19340,7 @@ Window {
             QVERIFY(checkAudio->property("enabled").toBool());
             QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(extractSub->property("enabled").toBool());
+            QVERIFY(fetchModels->property("enabled").toBool());
 
             QSignalSpy finished(&w.bridge, &SessionBridge::finished);
             w.bridge.quit();
@@ -19340,11 +19362,13 @@ Window {
             QObject *checkAudio = w.find("checkAudioAction");
             QObject *previewRetime = w.find("previewRetimeAction");
             QObject *extractSub = w.find("extractSubtitleAction");
-            QVERIFY(checkTiming && checkAudio && previewRetime && extractSub);
+            QObject *fetchModels = w.find("fetchAsrModelsAction");
+            QVERIFY(checkTiming && checkAudio && previewRetime && extractSub && fetchModels);
             QVERIFY(checkTiming->property("enabled").toBool());
             QVERIFY(checkAudio->property("enabled").toBool());
             QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(extractSub->property("enabled").toBool());
+            QVERIFY(fetchModels->property("enabled").toBool());
 
             subcheck_ffi::Summary busy = standIn.last->summary;
             busy.busy = true;
@@ -19356,6 +19380,7 @@ Window {
             QVERIFY(checkAudio->property("enabled").toBool());
             QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(extractSub->property("enabled").toBool());
+            QVERIFY(fetchModels->property("enabled").toBool());
 
             subcheck_ffi::Summary editing = busy;
             editing.edit = subcheck_ffi::Editing{w.bridge.findings()->at(0)->key, "before"};
@@ -19365,6 +19390,7 @@ Window {
             QVERIFY(checkAudio->property("enabled").toBool());
             QVERIFY(previewRetime->property("enabled").toBool());
             QVERIFY(!extractSub->property("enabled").toBool());
+            QVERIFY(fetchModels->property("enabled").toBool());
 
             emit w.bridge.eventArrived(
                 subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal error"), {}}));
@@ -19373,6 +19399,7 @@ Window {
             QVERIFY(!checkAudio->property("enabled").toBool());
             QVERIFY(!previewRetime->property("enabled").toBool());
             QVERIFY(!extractSub->property("enabled").toBool());
+            QVERIFY(!fetchModels->property("enabled").toBool());
         }
     }
 
@@ -20721,6 +20748,88 @@ Window {
             QVERIFY(QMetaObject::invokeMethod(w.window, "popIn"));
             QTRY_VERIFY(!w.window->property("videoOut").toBool());
         }
+    }
+
+    // Tools ▸ Download ASR Models… opens asrModelsDialog, populates the default models directory,
+    // toggles VAD-only and force checkboxes, updates Download button enablement on destination
+    // edits, and restores review focus cleanly when closed.
+    void asrModelsDialogOpensPopulatesTogglesAndRestoresFocus() {
+        Shown w({media()});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+
+        QObject *fetchAction = w.find("fetchAsrModelsAction");
+        QObject *dialog = w.find("asrModelsDialog");
+        QVERIFY(fetchAction && dialog);
+        QCOMPARE(dialog->property("popupType").toInt(), 1); // Popup.Window
+
+        QVERIFY(QMetaObject::invokeMethod(fetchAction, "trigger"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(w.window->property("localDialogOpen").toBool());
+        QVERIFY(!w.window->property("keysToReview").toBool());
+
+        QObject *modelsBridge = dialog->findChild<QObject *>("asrModelsBridge");
+        QQuickItem *dirField = popupDialogItem(w, "asrModelsDialog", "asrModelsDirField");
+        QQuickItem *vadOnlyCheck = popupDialogItem(w, "asrModelsDialog", "asrModelsVadOnlyCheck");
+        QQuickItem *forceCheck = popupDialogItem(w, "asrModelsDialog", "asrModelsForceCheck");
+        QQuickItem *progressBar = popupDialogItem(w, "asrModelsDialog", "asrModelsProgress");
+        QQuickItem *statusLabel = popupDialogItem(w, "asrModelsDialog", "asrModelsStatus");
+        QQuickItem *closeBtn = popupDialogItem(w, "asrModelsDialog", "asrModelsClose");
+        QQuickItem *startBtn = popupDialogItem(w, "asrModelsDialog", "asrModelsStart");
+        QVERIFY(modelsBridge && dirField && vadOnlyCheck && forceCheck && progressBar &&
+                statusLabel && closeBtn && startBtn);
+
+        const QString defaultDir = modelsBridge->property("destDir").toString();
+        QVERIFY2(defaultDir.endsWith("subcheck/models"), qPrintable(defaultDir));
+        QCOMPARE(dirField->property("text").toString(), defaultDir);
+        QVERIFY(!progressBar->isVisible());
+        QVERIFY(startBtn->isEnabled());
+
+        QCOMPARE(vadOnlyCheck->property("checked").toBool(), false);
+        QCOMPARE(forceCheck->property("checked").toBool(), false);
+        w.click(vadOnlyCheck);
+        QTRY_VERIFY(vadOnlyCheck->property("checked").toBool());
+        QCOMPARE(modelsBridge->property("vadOnly").toBool(), true);
+        w.click(forceCheck);
+        QTRY_VERIFY(forceCheck->property("checked").toBool());
+        QCOMPARE(modelsBridge->property("force").toBool(), true);
+
+        // Blank destination disables Download; typing a path with spaces preserves text and
+        // re-enables Download.
+        dirField->setProperty("text", QStringLiteral("   "));
+        QTRY_VERIFY(!startBtn->isEnabled());
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString customDir = tempDir.filePath("My Models");
+        dirField->setProperty("text", customDir);
+        QCOMPARE(modelsBridge->property("destDir").toString(), customDir);
+        QTRY_VERIFY(startBtn->isEnabled());
+
+        // Offline error path through UI: pointing at a regular file fails immediately without
+        // touching any remote server.
+        const QString regularFile = tempDir.filePath("not-a-dir");
+        {
+            QFile f(regularFile);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write("data"), 4);
+        }
+        dirField->setProperty("text", regularFile);
+        w.click(startBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!modelsBridge->property("running").toBool() &&
+                                     modelsBridge->property("statusIsError").toBool(),
+                                 10000);
+        QVERIFY2(statusLabel->property("text").toString().contains("regular file"),
+                 qPrintable(statusLabel->property("text").toString()));
+
+        w.click(closeBtn);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_COMPARE(QGuiApplication::focusWindow(), static_cast<QWindow *>(w.window));
+        QTRY_VERIFY(w.item("findings")->hasActiveFocus());
+
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
     }
 };
 

@@ -48,7 +48,7 @@ ApplicationWindow {
     readonly property bool localDialogOpen: openReviewDialog.visible || checkFolderDialog.visible
                                             || shortcutsDialog.visible || llmCostsDialog.visible
                                             || applyDialog.visible || applyCommandsDialog.visible
-                                            || extractDialog.visible
+                                            || extractDialog.visible || asrModelsDialog.visible
     readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
                                          && !questionDialog.visible && !window.localDialogOpen
     readonly property bool canAcceptDrop: window.keysToReview && window.bridge.canStartScan
@@ -719,6 +719,13 @@ ApplicationWindow {
                          && window.bridge.fatal === ""
                 text: qsTr("Extract &Subtitle Track…")
                 onTriggered: extractDialog.openDialog()
+            }
+            MenuSeparator {}
+            Action {
+                objectName: "fetchAsrModelsAction"
+                enabled: window.keysToReview && window.bridge.fatal === ""
+                text: qsTr("Download ASR &Models…")
+                onTriggered: asrModelsDialog.openDialog()
             }
         }
         WholeMenu {
@@ -1867,7 +1874,7 @@ ApplicationWindow {
                           || questionDialog.visible || checkFolderDialog.visible
                           || shortcutsDialog.visible || llmCostsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
-                          || extractDialog.visible
+                          || extractDialog.visible || asrModelsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1886,7 +1893,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || shortcutsDialog.visible || llmCostsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
-                          || extractDialog.visible
+                          || extractDialog.visible || asrModelsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1904,7 +1911,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || llmCostsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
-                          || extractDialog.visible
+                          || extractDialog.visible || asrModelsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1922,7 +1929,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
                           || applyDialog.visible || applyCommandsDialog.visible
-                          || extractDialog.visible
+                          || extractDialog.visible || asrModelsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1941,7 +1948,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
                           || llmCostsDialog.visible || applyCommandsDialog.visible
-                          || extractDialog.visible
+                          || extractDialog.visible || asrModelsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -1959,7 +1966,7 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
                           || llmCostsDialog.visible || applyDialog.visible
-                          || extractDialog.visible
+                          || extractDialog.visible || asrModelsDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -2005,7 +2012,25 @@ ApplicationWindow {
                           || questionDialog.visible || openReviewDialog.visible
                           || checkFolderDialog.visible || shortcutsDialog.visible
                           || llmCostsDialog.visible || applyDialog.visible
-                          || applyCommandsDialog.visible
+                          || applyCommandsDialog.visible || asrModelsDialog.visible
+        videoOut: window.videoOut
+        onAboutToShow: {
+            rowMenu.close();
+            episodeMenu.close();
+        }
+        onRestoreFocus: window.restoreReviewFocus()
+    }
+
+    AsrModelsDialog {
+        id: asrModelsDialog
+
+        bridge: window.bridge
+        parentWindow: window
+        otherDialogsOpen: settingsWindow.visible || lineBreakDialog.visible
+                          || questionDialog.visible || openReviewDialog.visible
+                          || checkFolderDialog.visible || shortcutsDialog.visible
+                          || llmCostsDialog.visible || applyDialog.visible
+                          || applyCommandsDialog.visible || extractDialog.visible
         videoOut: window.videoOut
         onAboutToShow: {
             rowMenu.close();
@@ -2042,6 +2067,7 @@ ApplicationWindow {
             applyDialog.close();
             applyCommandsDialog.close();
             extractDialog.close();
+            asrModelsDialog.close();
         }
         onClosed: window.bridge.dismiss()
 

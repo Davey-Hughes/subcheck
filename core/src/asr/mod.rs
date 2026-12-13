@@ -8,6 +8,7 @@ pub mod align;
 pub mod ass;
 pub mod audio;
 pub mod command;
+pub mod models;
 pub mod pair;
 pub mod place;
 pub mod provider;

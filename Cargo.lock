@@ -2075,7 +2075,6 @@ dependencies = [
  "sha2",
  "subcheck-core",
  "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -2091,6 +2090,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
  "subcheck-core",
  "tempfile",
