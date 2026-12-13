@@ -349,7 +349,7 @@ fn dialogue(
         .count();
     let mut fix = TimingFix {
         track: full.track.id,
-        frame_ns: cuts.video.frame_ns,
+        frame_ns: cuts.video.frame_ns(),
         stretches: fixed,
         unshifted: Vec::new(),
         scope: None,
@@ -488,7 +488,7 @@ pub(crate) fn findings_with_mixed(
             // A track that follows another gets that verdict's finding, or none, and no note: its
             // shared lines settle it.
             (Verdict::Unclear, None) => {
-                if let Some(r) = &a.rival {
+                for r in &a.rivals {
                     notes.push(format!("track {}: unclear: {}", t.id, rival_words(r)));
                 }
                 continue;
@@ -527,7 +527,7 @@ pub(crate) fn findings_with_mixed(
             after: Vec::new(),
             timing: Some(TimingFix {
                 track: t.id,
-                frame_ns: video.frame_ns,
+                frame_ns: video.frame_ns(),
                 stretches: fixed,
                 unshifted,
                 scope: None,
@@ -669,7 +669,7 @@ fn shown_frame_ms(video: &Video, time_ms: i64, frames: i64, centre: i64) -> i64 
     let ns = if frames > 0 {
         cut
     } else {
-        cut - i128::from(video.frame_ns)
+        cut - i128::from(video.frame_ns())
     };
     i64::try_from((ns + 500_000).div_euclid(1_000_000)).unwrap_or(i64::MAX)
 }
@@ -984,9 +984,9 @@ mod tests {
         let (full, signs) = (events(0), events(1));
         for (phase, expected_frames, offer) in [(400_000, 2, true), (-400_000, 3, false)] {
             let video = phase_video(&mixed_cuts(), phase);
-            assert!(video.judged && video.forced_gaps.is_empty());
+            assert!(video.judged() && video.forced_gaps().is_empty());
             let dialogue = &full[6];
-            let cut = video.cuts_ns[22];
+            let cut = video.cuts_ns()[22];
             assert_eq!(dialogue.start_ms, 48_560);
             assert_eq!(cut, 48_480_000_000_u64.checked_add_signed(phase).unwrap());
             assert_eq!(frame_offset_at(&video, dialogue.start_ms, 2), 2);
@@ -997,7 +997,7 @@ mod tests {
             let at = |ns| grid.certain_frame_of(ns).unwrap();
             assert_eq!(
                 at(i128::from(full[0].start_ms) * 1_000_000),
-                at(video.cuts_ns[0].into())
+                at(video.cuts_ns()[0].into())
             );
             assert_eq!(at(rendered.into()) - at(cut.into()), expected_frames);
 
@@ -1374,7 +1374,7 @@ mod tests {
             unshifted: Vec::new(),
             far: Vec::new(),
             centre: 0,
-            rival: None,
+            rivals: Vec::new(),
             peaks: Vec::new(),
         }
     }
@@ -1556,11 +1556,11 @@ mod tests {
             .map(|n| event(at(3 * n, 0), at(3 * n + 1, 0)))
             .collect();
         let mut a = analysis(Verdict::Unclear, vec![None; 20]);
-        a.rival = Some(Rival {
+        a.rivals = vec![Rival {
             ours: (-2, 135),
             theirs: (24, 134),
             span: None,
-        });
+        }];
         let track = Track {
             id: 3,
             events: &events,
@@ -1632,7 +1632,10 @@ mod tests {
         let on = synthetic::track(&cuts, 0);
         let (a3, a5) = (analyse(&video, &flagged), analyse(&video, &on));
         assert_eq!(a3.verdict, Verdict::Unclear);
-        assert_eq!(a3.rival.and_then(|r| r.span), Some((540_000, 900_000)));
+        assert_eq!(
+            a3.rivals.iter().map(|r| r.span).collect::<Vec<_>>(),
+            [Some((540_000, 900_000))]
+        );
         let said = shared::lines_of(&video, &[(3, &flagged, &a3), (5, &on, &a5)]);
         assert_eq!(said[0], None);
         let tracks = [
@@ -1670,7 +1673,9 @@ mod tests {
         let on = synthetic::track(&cuts, 0);
         let (a3, a5) = (analyse(&video, &split), analyse(&video, &on));
         assert_eq!(a3.verdict, Verdict::Unclear);
-        let r = a3.rival.expect("a rival");
+        let &[r] = a3.rivals.as_slice() else {
+            panic!("{:?}", a3.rivals);
+        };
         assert!(r.span.is_some(), "{r:?}");
         assert_eq!((r.ours.0, r.theirs.0), (0, 24), "{r:?}");
         let said = shared::lines_of(&video, &[(3, &split, &a3), (5, &on, &a5)]);
@@ -1791,5 +1796,39 @@ mod tests {
         };
         let got = evidence(&video(), &[&first, &second], &s, s.frames);
         assert_eq!(got, Some((&first, at(0, 1))));
+    }
+
+    #[test]
+    fn an_unclear_track_with_multiple_rivals_gets_a_note_per_rival() {
+        let events: Vec<Event> = (0..20)
+            .map(|n| event(at(3 * n, 0), at(3 * n + 1, 0)))
+            .collect();
+        let r1 = Rival {
+            ours: (0, 2),
+            theirs: (120, 50),
+            span: Some((180_000, 540_000)),
+        };
+        let r2 = Rival {
+            ours: (0, 1),
+            theirs: (-80, 42),
+            span: Some((900_000, 1_260_000)),
+        };
+        let mut a = analysis(Verdict::Unclear, vec![None; 20]);
+        a.rivals = vec![r1, r2];
+        let track = Track {
+            id: 3,
+            events: &events,
+            analysis: &a,
+            lines: None,
+        };
+        let (found, notes) = findings("/m/a.mkv", &video(), &[track]);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(
+            notes,
+            [
+                format!("track 3: unclear: {}", rival_words(&r1)),
+                format!("track 3: unclear: {}", rival_words(&r2)),
+            ]
+        );
     }
 }

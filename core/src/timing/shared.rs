@@ -39,7 +39,7 @@ impl Shared {
 /// further off, it would give a track following its twins a shift its own times are never
 /// measured for.
 fn reach(video: &Video) -> i64 {
-    if video.judged {
+    if video.judged() {
         wide::reach(video)
     } else {
         MAX_OFFSET
@@ -153,7 +153,7 @@ pub fn lines_of(video: &Video, tracks: &[(usize, &[Event], &Analysis)]) -> Vec<O
             // part they share. A track torn between two whole-track shifts is one track, and its
             // twins settle which way it points.
             if matches!(own.verdict, Verdict::Partial(_))
-                || own.rival.is_some_and(|r| r.span.is_some())
+                || own.rivals.iter().any(|r| r.span.is_some())
             {
                 return None;
             }
@@ -258,8 +258,8 @@ fn follow(
     // end of i64 ms is past an i64 in ns; `text::ms` truncates toward 0:00, and a time before 0:00
     // is in the first window either way.
     let far = |i: usize| {
-        let ns =
-            i128::from(mine[i].start_ms) * 1_000_000 - i128::from(gap) * i128::from(video.frame_ns);
+        let ns = i128::from(mine[i].start_ms) * 1_000_000
+            - i128::from(gap) * i128::from(video.frame_ns());
         theirs.far.contains(&super::window_of(crate::text::ms(ns)))
     };
     let of: Vec<Option<usize>> = blocks
@@ -335,7 +335,7 @@ pub(super) fn mixed_candidate(
     index: usize,
     legacy: Option<&Lines>,
 ) -> Option<MixedCandidate> {
-    if !video.judged || !matches!(legacy, Some(Lines::Disagrees { .. })) {
+    if !video.judged() || !matches!(legacy, Some(Lines::Disagrees { .. })) {
         return None;
     }
     let &(id, full, _) = tracks.get(index)?;
@@ -745,7 +745,7 @@ mod tests {
 
     /// [`video`], scanned wide: twins are looked for up to ten seconds apart.
     fn judged() -> Video {
-        Video::all_cuts(40_000_000, video().keyframes_ns)
+        Video::all_cuts(40_000_000, video().keyframes_ns().to_vec())
     }
 
     fn event(text: &str, start_ms: i64, end_ms: i64) -> Event {
@@ -857,7 +857,7 @@ mod tests {
     fn mixed_dialogue_is_local_even_within_one_window() {
         let cuts = mixed_cuts();
         let video = mixed_video(&cuts);
-        assert!(video.judged && video.forced_gaps.is_empty());
+        assert!(video.judged() && video.forced_gaps().is_empty());
         let prefix = mixed_region("Prefix", &cuts[..12], 0);
         let (full, other) = mixed_action(&cuts, &prefix, &prefix);
         // The paired prefix can also be held when only the companion has cut-timed lines there.
@@ -909,7 +909,7 @@ mod tests {
     fn mixed_far_openings_are_local_diagnostics() {
         let cuts = mixed_cuts();
         let video = mixed_video(&cuts);
-        assert!(video.judged && video.forced_gaps.is_empty());
+        assert!(video.judged() && video.forced_gaps().is_empty());
         let cases = [(-7, -2, 0), (-5, -1, 10), (-6, -1, 0)].map(|(opening, dialogue, before)| {
             let on = mixed_region("Opening", &cuts[before..before + 20], 0);
             let early = mixed_region("Opening", &cuts[before..before + 20], opening);
@@ -1137,7 +1137,7 @@ mod tests {
         let second: Vec<_> = cuts.iter().map(|&f| f + 4500).collect();
         let third: Vec<_> = cuts.iter().map(|&f| f + 9000).collect();
         let video = mixed_video(&[&cuts[..81], &second[..81], &third[..81]].concat());
-        assert!(video.judged && video.forced_gaps.is_empty());
+        assert!(video.judged() && video.forced_gaps().is_empty());
         let prefix = mixed_region("Prefix", &cuts[..12], 0);
         let suffix = mixed_region("Suffix", &third[71..81], 0);
         let other = [&prefix[..], &suffix].concat();
@@ -1186,7 +1186,7 @@ mod tests {
         let cuts = mixed_cuts();
         let second: Vec<_> = cuts.iter().map(|&f| f + 4500).collect();
         let video = mixed_video(&[&cuts[..61], &second[..61]].concat());
-        assert!(video.judged && video.forced_gaps.is_empty());
+        assert!(video.judged() && video.forced_gaps().is_empty());
         let first_style = [
             mixed_region("A", &cuts[..12], 2),
             mixed_region("A", &second[..6], 1),
@@ -1277,18 +1277,22 @@ mod tests {
         let cuts = mixed_cuts();
         let frames = synthetic::keyframes(&cuts, 26, &[24]);
         let video = mixed_video(&frames);
-        assert!(video.forced_gaps.contains(&26), "{:?}", video.forced_gaps);
+        assert!(
+            video.forced_gaps().contains(&26),
+            "{:?}",
+            video.forced_gaps()
+        );
         let forced: Vec<_> = frames
             .into_iter()
             .filter(|&f| {
                 f < cuts[15]
                     && cuts.binary_search(&f).is_err()
-                    && video.cuts_ns.binary_search(&mixed_ns(f)).is_err()
+                    && video.cuts_ns().binary_search(&mixed_ns(f)).is_err()
             })
             .take(10)
             .collect();
         let alias = mixed_region("Forced", &forced, 0);
-        let all = Video::all_cuts(MIXED_FRAME_NS, video.keyframes_ns.clone());
+        let all = Video::all_cuts(MIXED_FRAME_NS, video.keyframes_ns().to_vec());
         assert_eq!(wide::scan(&all, &alias).hits.get(&0), Some(&10));
         assert!(
             wide::scan(&video, &alias)
@@ -1453,7 +1457,9 @@ mod tests {
         let late = synthetic::track(&cuts, 24);
         let on = synthetic::track(&cuts, 0);
         let torn = analyse(&video, &late);
-        let r = torn.rival.expect("a rival");
+        let &[r] = torn.rivals.as_slice() else {
+            panic!("{:?}", torn.rivals);
+        };
         assert_eq!(
             (torn.verdict.clone(), r.ours.0, r.theirs.0, r.span),
             (Verdict::Unclear, -2, 24, None)
@@ -1501,7 +1507,7 @@ mod tests {
             unshifted: Vec::new(),
             far: Vec::new(),
             centre: 0,
-            rival: None,
+            rivals: Vec::new(),
             peaks: Vec::new(),
         }
     }
@@ -1971,5 +1977,27 @@ mod tests {
         // i64 counts.
         let late = [event("Sign", i64::MAX - 20_000, i64::MAX - 19_000)];
         assert_eq!(twins(&video, &theirs, &late), [None]);
+    }
+
+    #[test]
+    fn a_track_with_multiple_span_rivals_follows_no_twins() {
+        let v = video();
+        let full = signs(20, 0);
+        let in_sync = analysis(Verdict::InSync, vec![Some(0); 20]);
+        let mut multi_rival = analysis(Verdict::Unclear, vec![None; 20]);
+        multi_rival.rivals = vec![
+            wide::Rival {
+                ours: (0, 2),
+                theirs: (120, 30),
+                span: Some((180_000, 540_000)),
+            },
+            wide::Rival {
+                ours: (0, 1),
+                theirs: (-80, 25),
+                span: Some((900_000, 1_260_000)),
+            },
+        ];
+        let out = lines_of(&v, &[(3, &full, &multi_rival), (5, &full, &in_sync)]);
+        assert_eq!(out[0], None);
     }
 }

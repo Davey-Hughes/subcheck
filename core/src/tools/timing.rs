@@ -204,7 +204,10 @@ pub fn report_from_analyzed(
     label: &str,
     analyzed: &AnalyzedTimingFile,
 ) -> FileTimingReport {
-    let video_fps = analyzed.video.as_ref().and_then(|v| format_fps(v.frame_ns));
+    let video_fps = analyzed
+        .video
+        .as_ref()
+        .and_then(|v| format_fps(v.frame_ns()));
     let cuts_summary = analyzed.video.as_ref().map(timing::cuts_line);
     let tracks = analyzed.tracks.iter().map(track_timing_item).collect();
     FileTimingReport {
@@ -351,7 +354,13 @@ fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
         detail: timing::detail(a),
         sync_command: effective.sync_command,
         stretches: effective.stretches,
-        rival_note: a.rival.as_ref().map(timing::rival_words),
+        rival_note: (!a.rivals.is_empty()).then(|| {
+            a.rivals
+                .iter()
+                .map(timing::rival_words)
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
         shared_note: effective.shared_note,
         mixed_note: effective.mixed_note,
         offset_headers,
@@ -500,7 +509,7 @@ mod tests {
             unshifted: Vec::new(),
             far: Vec::new(),
             centre: 0,
-            rival: None,
+            rivals: Vec::new(),
             peaks: vec![(0, 100), (24, 5)],
         }
     }
@@ -525,13 +534,7 @@ mod tests {
         AnalyzedTimingFile {
             tracks,
             unread: false,
-            video: Some(Video {
-                frame_ns,
-                keyframes_ns: vec![0, 1_000_000_000],
-                cuts_ns: vec![0, 1_000_000_000],
-                forced_gaps: Vec::new(),
-                judged: false,
-            }),
+            video: Some(Video::new(frame_ns, vec![0, 1_000_000_000])),
             truncated: None,
         }
     }
@@ -626,11 +629,11 @@ mod tests {
         unclear_plain.agreeing = 0;
         let mut unclear_rival = sample_analysis(Verdict::Unclear);
         unclear_rival.agreeing = 0;
-        unclear_rival.rival = Some(Rival {
+        unclear_rival.rivals = vec![Rival {
             ours: (0, 20),
             theirs: (24, 19),
             span: None,
-        });
+        }];
 
         let tracks = vec![
             sample_track(
@@ -918,5 +921,46 @@ mod tests {
         assert!(!analyzed.unread);
         assert_eq!(analyzed.tracks.len(), 4);
         assert!(analyzed.video.is_some());
+    }
+
+    #[test]
+    fn report_from_analyzed_joins_multiple_rivals_with_newline() {
+        let r1 = Rival {
+            ours: (0, 2),
+            theirs: (120, 50),
+            span: Some((180_000, 540_000)),
+        };
+        let r2 = Rival {
+            ours: (0, 1),
+            theirs: (-80, 42),
+            span: Some((900_000, 1_260_000)),
+        };
+        let mut single = sample_analysis(Verdict::Unclear);
+        single.agreeing = 0;
+        single.rivals = vec![r1];
+
+        let mut multi = sample_analysis(Verdict::Unclear);
+        multi.agreeing = 0;
+        multi.rivals = vec![r1, r2];
+
+        let tracks = vec![
+            sample_track(1, "SingleRival", Ok(single), None, None),
+            sample_track(2, "MultiRival", Ok(multi), None, None),
+        ];
+        let report = report_from_analyzed(
+            Path::new("/media/ep.mkv"),
+            "ep.mkv",
+            &analyzed_with(tracks, FRAME_NS),
+        );
+
+        assert_eq!(report.tracks[0].rival_note, Some(timing::rival_words(&r1)));
+        assert_eq!(
+            report.tracks[1].rival_note,
+            Some(format!(
+                "{}\n{}",
+                timing::rival_words(&r1),
+                timing::rival_words(&r2)
+            ))
+        );
     }
 }

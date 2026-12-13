@@ -62,20 +62,20 @@ impl Grid<'_> {
     /// The grid of `video`'s frames, timestamps at `scale`; an error when no phase puts every
     /// keyframe on a frame (the frames are on no one grid, or not at the DefaultDuration).
     pub fn fit(video: &Video, scale: u64) -> Result<Grid<'static>, String> {
-        let frame_ns = i128::from(video.frame_ns.max(1));
+        let frame_ns = i128::from(video.frame_ns().max(1));
         let (frame, den) = RATES
             .iter()
             .map(|&(frames, seconds)| (1_000_000_000 * seconds, frames))
             .find(|&(ns, den)| (ns - frame_ns * den).abs() < den)
             .unwrap_or((frame_ns, 1));
         let scale = i128::from(scale.max(1));
-        let first = video.keyframes_ns.first().map_or(0, |&k| i128::from(k));
+        let first = video.keyframes_ns().first().map_or(0, |&k| i128::from(k));
         // Each keyframe stored at `k` was at a time in [k - scale/2, k + scale/2). Or at k +
         // scale/2, where the keyframes show the mux stores such a time either way. Keyframes that
         // fit a range of phases say nothing of that, and the frames are taken to be rounded half
         // up, as mkvmerge does.
         let (mut lo, mut hi) = (i128::MIN, i128::MAX);
-        for &k in &video.keyframes_ns {
+        for &k in video.keyframes_ns() {
             let k = i128::from(k);
             let n = ((k - first) * den * 2 + frame).div_euclid(frame * 2);
             lo = lo.max((k * 2 - scale) * den / 2 - n * frame);
@@ -104,7 +104,7 @@ impl Grid<'_> {
     /// `video`'s keyframes exactly between two stored times, with the times the Cues give them.
     pub fn cued(&self, video: &Video) -> Vec<(i128, i128)> {
         video
-            .keyframes_ns
+            .keyframes_ns()
             .iter()
             .map(|&k| (self.frame_of(i128::from(k)), i128::from(k)))
             .filter(|&(n, k)| self.is_tie(n) && self.either(n).contains(&k))
@@ -1112,11 +1112,13 @@ mod tests {
         assert_eq!(grid.at(5), 209_000_000);
         assert_eq!(grid.at(6), 250_000_000);
         // Either keyframe a millisecond further from its frame: no phase fits.
-        let mut late = valentine();
-        late.keyframes_ns[1] += 1_000_000;
-        let mut early = valentine();
-        early.keyframes_ns[2] -= 1_000_000;
-        for off in [late, early] {
+        let base = valentine();
+        let shifted = |i: usize, delta: i64| {
+            let mut keyframes = base.keyframes_ns().to_vec();
+            keyframes[i] = keyframes[i].checked_add_signed(delta).unwrap();
+            Video::unjudged(base.frame_ns(), keyframes)
+        };
+        for off in [shifted(1, 1_000_000), shifted(2, -1_000_000)] {
             assert_eq!(
                 Grid::fit(&off, 1_000_000).map(|_| ()),
                 Err("the video's keyframes are on no one frame grid".into())
@@ -1188,9 +1190,10 @@ mod tests {
     fn a_long_film_is_on_the_exact_rate_not_the_default_duration() {
         // Two hours in, 41708333 ns a frame has drifted 67 µs from 1001/24 ms: no one phase fits
         // its keyframes.
-        let mut film = e09();
-        film.keyframes_ns
-            .extend([8_342_251_000_000, 8_342_542_000_000]);
+        let base = e09();
+        let mut keyframes = base.keyframes_ns().to_vec();
+        keyframes.extend([8_342_251_000_000, 8_342_542_000_000]);
+        let film = Video::unjudged(base.frame_ns(), keyframes);
         let grid = Grid::fit(&film, 1_000_000).unwrap();
         assert_eq!(grid.at(200_021), 8_342_542_000_000);
     }

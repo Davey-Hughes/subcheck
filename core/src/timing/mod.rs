@@ -88,18 +88,18 @@ const MIN_AT_OFFSET: usize = 10;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Video {
     /// The video track's DefaultDuration.
-    pub frame_ns: u64,
+    frame_ns: u64,
     /// Sorted, distinct: every keyframe in the Cues. The frame grid is fitted to these, and the
     /// ±MAX_OFFSET analysis measures from them.
-    pub keyframes_ns: Vec<u64>,
+    keyframes_ns: Vec<u64>,
     /// The keyframes the wide scan measures shifts from: all but those at a forced gap. Sorted.
     /// The first keyframe is always one, so this is empty only when `keyframes_ns` is.
-    pub cuts_ns: Vec<u64>,
+    cuts_ns: Vec<u64>,
     /// The gaps, in whole frames, the encoder forced keyframes at.
-    pub forced_gaps: Vec<u64>,
+    forced_gaps: Vec<u64>,
     /// Whether there were gaps enough to tell forced keyframes from cuts. When not, every
     /// keyframe is taken for a cut and offsets are looked for within ±MAX_OFFSET only.
-    pub judged: bool,
+    judged: bool,
 }
 
 impl Video {
@@ -125,6 +125,31 @@ impl Video {
             forced_gaps,
             judged,
         }
+    }
+
+    /// The video track's `DefaultDuration`, in nanoseconds.
+    pub fn frame_ns(&self) -> u64 {
+        self.frame_ns
+    }
+
+    /// Every keyframe in the Cues, sorted and distinct, in nanoseconds.
+    pub fn keyframes_ns(&self) -> &[u64] {
+        &self.keyframes_ns
+    }
+
+    /// Keyframes the wide scan measures shifts from, excluding those at forced gaps, sorted, in nanoseconds.
+    pub fn cuts_ns(&self) -> &[u64] {
+        &self.cuts_ns
+    }
+
+    /// Gaps, in whole frames, where the encoder forced keyframes.
+    pub fn forced_gaps(&self) -> &[u64] {
+        &self.forced_gaps
+    }
+
+    /// Whether there were enough gaps to distinguish forced keyframes from cuts.
+    pub fn judged(&self) -> bool {
+        self.judged
     }
 }
 
@@ -239,11 +264,11 @@ pub fn frames(layout: &Layout) -> Result<Video, String> {
 /// [`frames`], or why its cuts cannot stand in for the picture's: too few keyframes are cuts.
 pub fn video(layout: &Layout) -> Result<Video, String> {
     let video = frames(layout)?;
-    if video.cuts_ns.len() < MIN_KEYFRAMES {
+    if video.cuts_ns().len() < MIN_KEYFRAMES {
         return Err(format!(
             "only {} of {} video keyframes are cuts",
-            video.cuts_ns.len(),
-            video.keyframes_ns.len()
+            video.cuts_ns().len(),
+            video.keyframes_ns().len()
         ));
     }
     Ok(video)
@@ -267,12 +292,12 @@ pub fn frame_offset_at(video: &Video, time_ms: i64, centre: i64) -> i128 {
 /// The keyframe a time `centre` frames late is measured from: the one nearest the point `centre`
 /// frames before `time_ms`, in nanoseconds.
 fn measured_from(video: &Video, time_ms: i64, centre: i64) -> i128 {
-    let x = i128::from(time_ms) * 1_000_000 - i128::from(centre) * i128::from(video.frame_ns);
-    let after = video.keyframes_ns.partition_point(|&k| i128::from(k) < x);
+    let x = i128::from(time_ms) * 1_000_000 - i128::from(centre) * i128::from(video.frame_ns());
+    let after = video.keyframes_ns().partition_point(|&k| i128::from(k) < x);
     [after.checked_sub(1), Some(after)]
         .into_iter()
         .flatten()
-        .filter_map(|i| video.keyframes_ns.get(i))
+        .filter_map(|i| video.keyframes_ns().get(i))
         .map(|&k| i128::from(k))
         .min_by_key(|k| (k - x).abs())
         .expect("frames() keeps MIN_KEYFRAMES keyframes")
@@ -283,7 +308,7 @@ fn measured_from(video: &Video, time_ms: i64, centre: i64) -> i128 {
 fn frames_from(video: &Video, time_ms: i64, origin_ns: i128) -> i128 {
     // ceil(d / frame), for a positive frame duration.
     let d = i128::from(time_ms) * 1_000_000 - origin_ns - SLACK_NS;
-    -(-d).div_euclid(i128::from(video.frame_ns))
+    -(-d).div_euclid(i128::from(video.frame_ns()))
 }
 
 /// An offset or gap in frames, if it is at most MAX_OFFSET either way.
@@ -298,7 +323,7 @@ fn within(frames: i128) -> Option<i64> {
 /// i128: at a short enough frame, a time read from a corrupt file is more frames in than an i64
 /// counts.
 pub fn frame_index(video: &Video, time_ms: i64) -> i128 {
-    let first = video.keyframes_ns.first().map_or(0, |&k| i128::from(k));
+    let first = video.keyframes_ns().first().map_or(0, |&k| i128::from(k));
     frames_from(video, time_ms, first)
 }
 
@@ -312,7 +337,7 @@ pub enum Verdict {
     /// Under 16 times, and they decide nothing.
     TooFew,
     /// 16 or more times and no offset stands out, or the times point two ways
-    /// ([`Analysis::rival`]).
+    /// ([`Analysis::rivals`]).
     Unclear,
 }
 
@@ -355,24 +380,27 @@ pub struct Analysis {
     /// found further off. `pool`, each style's counts and each `Time`'s offset are around it.
     pub centre: i64,
     /// Why the verdict is unclear, when the times point two ways.
-    pub rival: Option<wide::Rival>,
+    pub rivals: Vec<wide::Rival>,
     /// The wide scan's top shifts and their hits.
     pub peaks: Vec<(i64, usize)>,
 }
 
 /// One track's events against the video.
 pub fn analyse(video: &Video, events: &[Event]) -> Analysis {
-    let scan = if video.judged {
+    let scan = if video.judged() {
         wide::scan(video, events)
     } else {
         wide::Scan::default()
     };
     let wide_windows = wide::windows(&scan);
-    let (centre, rival) = match wide::centre(&scan.hits) {
-        wide::Centre::At(c) => (c, None),
+    let (centre, rivals) = match wide::centre(&scan.hits) {
+        wide::Centre::At(c) => (c, Vec::new()),
         // The whole track's peaks say only that its times point two ways; windows at the other
         // shift, when there are any, say where.
-        wide::Centre::Rival(r) => (0, Some(wide::flag(&wide_windows, 0).unwrap_or(r))),
+        wide::Centre::Rival(r) => {
+            let flagged = wide::flag(&wide_windows, 0);
+            (0, if flagged.is_empty() { vec![r] } else { flagged })
+        }
     };
     let (styles, pool) = styles(video, events, centre);
     // Among the several hundred shifts the scan reaches, one stands out over a handful of times by
@@ -402,15 +430,17 @@ pub fn analyse(video: &Video, events: &[Event]) -> Analysis {
         [one] => (whole(centre + one.offset), one.windows),
         many => (Verdict::Partial(stretches(&pool, many, centre)), 0),
     };
-    let rival = if thin {
-        None
+    let rivals = if thin {
+        Vec::new()
+    } else if !rivals.is_empty() {
+        rivals
     } else {
-        rival.or_else(|| wide::flag(&wide_windows, centre))
+        wide::flag(&wide_windows, centre)
     };
-    let (verdict, agreeing) = if rival.is_some() {
-        (Verdict::Unclear, 0)
-    } else {
+    let (verdict, agreeing) = if rivals.is_empty() {
         (verdict, agreeing)
+    } else {
+        (Verdict::Unclear, 0)
     };
     let (verdict, mut each, mut left) = match verdict {
         Verdict::Partial(pooled) => {
@@ -441,12 +471,12 @@ pub fn analyse(video: &Video, events: &[Event]) -> Analysis {
         windows: windows.len(),
         agreeing,
         styles,
-        frame_ns: video.frame_ns,
+        frame_ns: video.frame_ns(),
         each,
         unshifted,
         far,
         centre,
-        rival,
+        rivals,
         peaks: wide::peaks(&scan.hits, 3),
     }
 }
@@ -461,15 +491,11 @@ fn whole(offset: i64) -> Verdict {
 
 /// The top offset in `counts`, if it has at least MIN_AT_OFFSET and twice the runner-up.
 fn decided(counts: &[usize; OFFSETS]) -> Option<i64> {
-    let (top, &n) = counts.iter().enumerate().max_by_key(|&(_, &n)| n)?;
-    let runner_up = counts
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != top)
-        .map(|(_, &n)| n)
-        .max()
-        .unwrap_or(0);
-    (n >= MIN_AT_OFFSET && n >= 2 * runner_up).then(|| offset_at(top))
+    wide::decided_entries(
+        counts.iter().enumerate().map(|(i, &n)| (offset_at(i), n)),
+        |s, top| s != top,
+    )
+    .map(|(o, _)| o)
 }
 
 fn window_of(ms: i64) -> usize {
@@ -705,7 +731,7 @@ pub fn render(file: &str, video: Option<&Video>, tracks: &[TrackReport], verbose
         if !matches!(t.lines, Some(shared::Lines::Disagrees { .. })) {
             out.push_str(&fix(&indent, t.id, &a.verdict, a.frame_ns, &a.unshifted));
         }
-        if let Some(r) = &a.rival {
+        for r in &a.rivals {
             let _ = writeln!(out, "{indent}{}", rival_words(r));
         }
         match &t.lines {
@@ -776,17 +802,20 @@ pub fn rival_words(r: &wide::Rival) -> String {
 /// What the keyframes are taken for: "2000 keyframes, 900 of them cuts (forced gaps: 23, 24, 25,
 /// 26 frames)".
 pub fn cuts_line(v: &Video) -> String {
-    let n = v.keyframes_ns.len();
-    if !v.judged {
+    let n = v.keyframes_ns().len();
+    if !v.judged() {
         return format!("{n} keyframes, too few to tell forced ones from cuts: all taken for cuts");
     }
-    let forced = if v.forced_gaps.is_empty() {
+    let forced = if v.forced_gaps().is_empty() {
         "no forced gaps".to_string()
     } else {
-        let gaps: Vec<String> = v.forced_gaps.iter().map(u64::to_string).collect();
+        let gaps: Vec<String> = v.forced_gaps().iter().map(u64::to_string).collect();
         format!("forced gaps: {} frames", gaps.join(", "))
     };
-    format!("{n} keyframes, {} of them cuts ({forced})", v.cuts_ns.len())
+    format!(
+        "{n} keyframes, {} of them cuts ({forced})",
+        v.cuts_ns().len()
+    )
 }
 
 /// Under a shifted or partial verdict: the `mkvmerge --sync` fix, or the stretches; then the
@@ -869,7 +898,7 @@ pub(crate) fn detail(a: &Analysis) -> Option<String> {
         Verdict::Shifted(frames) => frames,
         Verdict::Partial(_) => return None,
         Verdict::TooFew => return Some(format!("({} times)", a.times)),
-        Verdict::Unclear if a.rival.is_some() => {
+        Verdict::Unclear if !a.rivals.is_empty() => {
             return Some(format!("({} times, they point two ways)", a.times));
         }
         Verdict::Unclear => return Some(format!("({} times, no offset stands out)", a.times)),
@@ -1168,6 +1197,19 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_rejects_zeros_ties_and_near_misses_and_accepts_exact_bounds() {
+        assert_eq!(decided(&[0; OFFSETS]), None);
+        assert_eq!(decided(&[0, 0, 0, 10, 10, 0, 0]), None);
+        assert_eq!(decided(&[0, 0, 10, 0, 10, 0, 0]), None);
+        assert_eq!(decided(&[0, 0, 0, 9, 0, 0, 0]), None);
+        assert_eq!(decided(&[0, 0, 0, 10, 19, 0, 0]), None);
+        assert_eq!(decided(&[0, 0, 0, 11, 20, 0, 0]), None);
+        assert_eq!(decided(&[0, 0, 0, 10, 20, 0, 0]), Some(1));
+        assert_eq!(decided(&[10, 0, 0, 0, 0, 0, 0]), Some(-3));
+        assert_eq!(decided(&[0, 0, 0, 0, 0, 0, 10]), Some(3));
+    }
+
+    #[test]
     fn a_short_tail_at_its_own_offset_decides_nothing() {
         // The last window holds only an ED's few lines, 4 times at -3 and 2 at +1, as at the end of
         // K-On!! E17. Over the background, that is 7 times at -3 against 3.
@@ -1304,7 +1346,7 @@ mod tests {
                 unshifted: Vec::new(),
                 far: Vec::new(),
                 centre: 0,
-                rival: None,
+                rivals: Vec::new(),
                 peaks: Vec::new(),
             }),
             lines: None,
@@ -1453,19 +1495,19 @@ mod tests {
     fn an_unclear_track_says_which_ways_its_times_point() {
         let mut whole = report(3, "Full", Verdict::Unclear, 402, 0);
         if let Ok(a) = &mut whole.result {
-            a.rival = Some(wide::Rival {
+            a.rivals = vec![wide::Rival {
                 ours: (-2, 135),
                 theirs: (24, 134),
                 span: None,
-            });
+            }];
         }
         let mut part = report(4, "SDH", Verdict::Unclear, 300, 0);
         if let Ok(a) = &mut part.result {
-            a.rival = Some(wide::Rival {
+            a.rivals = vec![wide::Rival {
                 ours: (0, 2),
                 theirs: (120, 259),
                 span: Some((540_000, 900_000)),
-            });
+            }];
         }
         assert_eq!(
             render("a.mkv", None, &[whole, part], false),
@@ -1502,8 +1544,8 @@ mod tests {
            D        0    1    2  478    3    0    1  used
            wide: +24 956, -168 62, -28 58
 ",
-                video.keyframes_ns.len(),
-                video.cuts_ns.len()
+                video.keyframes_ns().len(),
+                video.cuts_ns().len()
             )
         );
     }
@@ -1667,9 +1709,9 @@ mod tests {
             relative: None,
         });
         let v = video(&l).unwrap();
-        assert_eq!(v.frame_ns, FRAME_NS);
+        assert_eq!(v.frame_ns(), FRAME_NS);
         assert_eq!(
-            v.keyframes_ns,
+            v.keyframes_ns(),
             every_5_s(10)
                 .iter()
                 .map(|t| t * 1_000_000)
@@ -1765,17 +1807,17 @@ mod tests {
         for (first, then, forced) in cases {
             let keyframes = synthetic::keyframes(&cuts, first, then);
             let v = Video::new(synthetic::FRAME_NS, synthetic::keyframes_ns(&keyframes));
-            assert!(v.judged);
-            assert_eq!(v.forced_gaps, forced, "{first} then {then:?}");
+            assert!(v.judged());
+            assert_eq!(v.forced_gaps(), forced, "{first} then {then:?}");
             assert!(
-                v.cuts_ns.iter().all(|k| real.contains(k)),
+                v.cuts_ns().iter().all(|k| real.contains(k)),
                 "{first} then {then:?}"
             );
             // A cut at a forced gap is lost with the forced keyframes; most are not.
             assert!(
-                v.cuts_ns.len() * 100 >= cuts.len() * 80,
+                v.cuts_ns().len() * 100 >= cuts.len() * 80,
                 "{first} then {then:?}: {} of {}",
-                v.cuts_ns.len(),
+                v.cuts_ns().len(),
                 cuts.len()
             );
         }
@@ -1791,9 +1833,9 @@ mod tests {
             synthetic::FRAME_NS,
             synthetic::keyframes_ns(&synthetic::keyframes(&cuts, 26, &[24])),
         );
-        assert!(v.judged);
-        assert_eq!(v.forced_gaps, [23, 24, 26]);
-        assert!(v.cuts_ns.iter().all(|k| real.contains(k)));
+        assert!(v.judged());
+        assert_eq!(v.forced_gaps(), [23, 24, 26]);
+        assert!(v.cuts_ns().iter().all(|k| real.contains(k)));
     }
 
     #[test]
@@ -1804,8 +1846,8 @@ mod tests {
             synthetic::FRAME_NS,
             synthetic::keyframes_ns(&synthetic::keyframes(&cuts, 250, &[250])),
         );
-        assert!(v.forced_gaps.is_empty(), "{:?}", v.forced_gaps);
-        assert_eq!(v.cuts_ns, v.keyframes_ns);
+        assert!(v.forced_gaps().is_empty(), "{:?}", v.forced_gaps());
+        assert_eq!(v.cuts_ns(), v.keyframes_ns());
     }
 
     #[test]
@@ -1813,9 +1855,9 @@ mod tests {
         // 100 keyframes, 99 gaps, every one 24 frames: a spike, but too few gaps to call it one.
         let keyframes: Vec<i64> = (0..100).map(|i| i * 24).collect();
         let v = Video::new(synthetic::FRAME_NS, synthetic::keyframes_ns(&keyframes));
-        assert!(!v.judged);
-        assert!(v.forced_gaps.is_empty(), "{:?}", v.forced_gaps);
-        assert_eq!(v.cuts_ns, v.keyframes_ns);
+        assert!(!v.judged());
+        assert!(v.forced_gaps().is_empty(), "{:?}", v.forced_gaps());
+        assert_eq!(v.cuts_ns(), v.keyframes_ns());
     }
 
     #[test]
@@ -1826,7 +1868,7 @@ mod tests {
         let i = (1..cuts.len() - 1)
             .find(|&i| {
                 let ns = u64::try_from(synthetic::ms(cuts[i])).unwrap() * 1_000_000;
-                v.cuts_ns.contains(&ns) && cuts[i + 1] - cuts[i] > 50
+                v.cuts_ns().contains(&ns) && cuts[i + 1] - cuts[i] > 50
             })
             .unwrap();
         // 24 frames after it, 2 before the keyframe forced 26 after it: measured from the nearest
@@ -1849,10 +1891,63 @@ mod tests {
             vec![track(1, TRACK_TYPE_VIDEO, Some(synthetic::FRAME_NS))],
             &times,
         );
-        assert_eq!(frames(&l).unwrap().keyframes_ns.len(), 150);
+        assert_eq!(frames(&l).unwrap().keyframes_ns().len(), 150);
         assert_eq!(
             video(&l).unwrap_err(),
             "only 1 of 150 video keyframes are cuts"
+        );
+    }
+
+    #[test]
+    fn video_accessors_expose_fields_for_judged_and_unjudged_videos() {
+        let short_keyframes = vec![0, 1_001_000_000, 2_002_000_000];
+        let unjudged = Video::new(FRAME_NS, short_keyframes.clone());
+        assert_eq!(unjudged.frame_ns(), FRAME_NS);
+        assert_eq!(unjudged.keyframes_ns(), short_keyframes.as_slice());
+        assert_eq!(unjudged.cuts_ns(), short_keyframes.as_slice());
+        assert_eq!(unjudged.forced_gaps(), [] as [u64; 0]);
+        assert!(!unjudged.judged());
+
+        let cuts = synthetic::cuts(500);
+        let keyframes = synthetic::keyframes_ns(&synthetic::keyframes(&cuts, 26, &[24]));
+        let judged = Video::new(synthetic::FRAME_NS, keyframes.clone());
+        assert_eq!(judged.frame_ns(), synthetic::FRAME_NS);
+        assert_eq!(judged.keyframes_ns(), keyframes.as_slice());
+        assert_eq!(judged.forced_gaps(), [23, 24, 25, 26]);
+        assert!(judged.judged());
+        assert_ne!(judged.cuts_ns(), [] as [u64; 0]);
+        assert_eq!(judged.cuts_ns().first(), keyframes.first());
+        assert!(judged.cuts_ns().len() < judged.keyframes_ns().len());
+        assert!(judged.cuts_ns().iter().all(|k| keyframes.contains(k)));
+    }
+
+    #[test]
+    fn render_lists_every_rival_stretch_on_its_own_line() {
+        let r1 = wide::Rival {
+            ours: (0, 2),
+            theirs: (120, 50),
+            span: Some((180_000, 540_000)),
+        };
+        let r2 = wide::Rival {
+            ours: (0, 1),
+            theirs: (-80, 42),
+            span: Some((900_000, 1_260_000)),
+        };
+        let mut track = report(3, "Full", Verdict::Unclear, 300, 0);
+        if let Ok(a) = &mut track.result {
+            a.rivals = vec![r1, r2];
+        }
+        assert_eq!(
+            render("a.mkv", None, &[track], false),
+            format!(
+                "a.mkv
+  track 3  Full  unclear          (300 times, they point two ways)
+           {}
+           {}
+",
+                rival_words(&r1),
+                rival_words(&r2)
+            )
         );
     }
 }

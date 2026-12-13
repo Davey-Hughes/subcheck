@@ -25,7 +25,7 @@ pub type Hits = BTreeMap<i64, usize>;
 
 /// REACH_MS in whole frames of `video`, within MAX_OFFSET and MAX_REACH.
 pub fn reach(video: &Video) -> i64 {
-    let frame = i128::from(video.frame_ns.max(1));
+    let frame = i128::from(video.frame_ns().max(1));
     let frames = (i128::from(REACH_MS) * 1_000_000 + frame / 2) / frame;
     i64::try_from(frames)
         .unwrap_or(i64::MAX)
@@ -42,13 +42,12 @@ pub fn shifts_of(video: &Video, ms: i64, reach: i64) -> Vec<i64> {
 }
 
 fn cut_shifts(video: &Video, ms: i64, reach: i64) -> impl Iterator<Item = (i64, u64)> + '_ {
+    let cuts = video.cuts_ns();
     let x = i128::from(ms) * 1_000_000;
-    let span = (i128::from(reach) + 1) * i128::from(video.frame_ns);
-    let lo = video.cuts_ns.partition_point(|&c| i128::from(c) < x - span);
-    let hi = video
-        .cuts_ns
-        .partition_point(|&c| i128::from(c) <= x + span);
-    video.cuts_ns[lo..hi].iter().filter_map(move |&c| {
+    let span = (i128::from(reach) + 1) * i128::from(video.frame_ns());
+    let lo = cuts.partition_point(|&c| i128::from(c) < x - span);
+    let hi = cuts.partition_point(|&c| i128::from(c) <= x + span);
+    cuts[lo..hi].iter().filter_map(move |&c| {
         let s = i64::try_from(frames_from(video, ms, i128::from(c))).ok()?;
         (s.unsigned_abs() <= reach.unsigned_abs()).then_some((s, c))
     })
@@ -105,7 +104,7 @@ pub fn scan(video: &Video, events: &[Event]) -> Scan {
 }
 
 fn timed_style(hits: &Hits) -> bool {
-    best_where(hits, |_| true)
+    best_hit(hits, |_| true)
         .is_some_and(|(top, n)| n >= MIN_AT_OFFSET && is_timed(&around(hits, top)))
 }
 
@@ -194,7 +193,7 @@ pub(super) struct FittedCuts<'a> {
 impl<'a> FittedCuts<'a> {
     pub fn new(video: &'a Video, grid: Grid<'a>) -> Option<Self> {
         let cuts: Vec<_> = video
-            .cuts_ns
+            .cuts_ns()
             .iter()
             .map(|&cut| Some((grid.certain_frame_of(cut.into())?, cut)))
             .collect::<Option<_>>()?;
@@ -276,11 +275,24 @@ fn around(hits: &Hits, centre: i64) -> [usize; OFFSETS] {
     out
 }
 
+/// `(shift, count)` pairs from `hits`, cloneable for multi-pass checks without allocation.
+fn hit_entries(hits: &Hits) -> impl Iterator<Item = (i64, usize)> + Clone + '_ {
+    hits.iter().map(|(&s, &n)| (s, n))
+}
+
+/// The shift in `hits` with the most hits among those `keep` allows.
+fn best_hit(hits: &Hits, keep: impl Fn(i64) -> bool) -> Option<(i64, usize)> {
+    best_where(hit_entries(hits), keep)
+}
+
 /// The shift with the most hits among those `keep` allows; on a tie, the one nearest 0, then the
 /// lower.
-fn best_where(hits: &Hits, keep: impl Fn(i64) -> bool) -> Option<(i64, usize)> {
-    hits.iter()
-        .map(|(&s, &n)| (s, n))
+fn best_where(
+    entries: impl IntoIterator<Item = (i64, usize)>,
+    keep: impl Fn(i64) -> bool,
+) -> Option<(i64, usize)> {
+    entries
+        .into_iter()
         .filter(|&(s, _)| keep(s))
         .max_by_key(|&(s, n)| (n, Reverse(s.unsigned_abs()), Reverse(s)))
 }
@@ -291,12 +303,21 @@ fn apart(a: i64, b: i64) -> bool {
     a.abs_diff(b) > MAX_OFFSET.unsigned_abs()
 }
 
+/// The shift `entries` agree on, with its count: the best, with at least MIN_AT_OFFSET, and twice
+/// as many as any shift `rival(s, best)` says competes with it.
+pub(super) fn decided_entries(
+    entries: impl Iterator<Item = (i64, usize)> + Clone,
+    rival: impl Fn(i64, i64) -> bool,
+) -> Option<(i64, usize)> {
+    let (top, n) = best_where(entries.clone(), |_| true)?;
+    let second = best_where(entries, |s| rival(s, top)).map_or(0, |(_, r)| r);
+    (n >= MIN_AT_OFFSET && n >= 2 * second).then_some((top, n))
+}
+
 /// The shift `hits` agree on, with its hits: the best, with at least MIN_AT_OFFSET, and twice as
 /// many as any shift `rival(s, best)` says competes with it.
 pub fn decided_by(hits: &Hits, rival: impl Fn(i64, i64) -> bool) -> Option<(i64, usize)> {
-    let (top, n) = best_where(hits, |_| true)?;
-    let second = best_where(hits, |s| rival(s, top)).map_or(0, |(_, r)| r);
-    (n >= MIN_AT_OFFSET && n >= 2 * second).then_some((top, n))
+    decided_entries(hit_entries(hits), rival)
 }
 
 /// The shift `hits` agree on: at least MIN_AT_OFFSET, and twice any shift apart from it.
@@ -312,7 +333,8 @@ pub struct Rival {
     /// rivals it. Part of it: the centre.
     pub ours: (i64, usize),
     /// The whole track: the best shift apart from `ours`; with `ours` within MAX_OFFSET of 0,
-    /// outside ±MAX_OFFSET as well. Part of it: the shift the first flagged window decides.
+    /// outside ±MAX_OFFSET as well. Part of it: the shift the first flagged window decides, and
+    /// all hits within ±MAX_OFFSET of it across the run.
     pub theirs: (i64, usize),
     /// For part of the track: from the first flagged window's start to the last one's end, in ms.
     pub span: Option<(i64, i64)>,
@@ -339,8 +361,8 @@ pub fn centre(hits: &Hits) -> Centre {
     if let Some((top, _)) = decisive(hits) {
         return Centre::At(if top.abs() > MAX_OFFSET { top } else { 0 });
     }
-    let near = best_where(hits, |s| s.abs() <= MAX_OFFSET).unwrap_or((0, 0));
-    let far = best_where(hits, |_| true)
+    let near = best_hit(hits, |s| s.abs() <= MAX_OFFSET).unwrap_or((0, 0));
+    let far = best_hit(hits, |_| true)
         .filter(|&(top, _)| top.abs() > MAX_OFFSET && near.1 < MIN_AT_OFFSET)
         .and_then(|top| rival(hits, top, |s| apart(s, top.0)));
     match far.or_else(|| rival(hits, near, |s| s.abs() > MAX_OFFSET && apart(s, near.0))) {
@@ -352,7 +374,7 @@ pub fn centre(hits: &Hits) -> Centre {
 /// `ours` against the best shift `keep` allows, when that one has at least twice MIN_AT_OFFSET
 /// hits and three quarters of ours.
 fn rival(hits: &Hits, ours: (i64, usize), keep: impl Fn(i64) -> bool) -> Option<Rival> {
-    let theirs = best_where(hits, keep)?;
+    let theirs = best_hit(hits, keep)?;
     (theirs.1 >= 2 * MIN_AT_OFFSET && 4 * theirs.1 >= 3 * ours.1).then_some(Rival {
         ours,
         theirs,
@@ -413,12 +435,12 @@ struct FarRun {
     windows: usize,
 }
 
-/// Part of the track at a shift the analysis at `centre` cannot see: two or more windows whose
-/// hits decide on shifts apart from it, each within MAX_OFFSET of the first one's. A window that
-/// decides nothing is skipped over, as a quiet stretch or a song says nothing of the shift; one
-/// that decides near `centre` ends the run. One window alone is as likely a song timed to the
-/// beat as a shift.
-pub fn flag(windows: &Windows, centre: i64) -> Option<Rival> {
+/// Stretches of the track at shifts the analysis at `centre` cannot see: each run of two or more
+/// windows whose hits decide on shifts apart from it, each within MAX_OFFSET of the first one's. A
+/// window that decides nothing is skipped over, as a quiet stretch or a song says nothing of the
+/// shift; one that decides near `centre` ends the run. One window alone is as likely a song timed
+/// to the beat as a shift.
+pub fn flag(windows: &Windows, centre: i64) -> Vec<Rival> {
     let mut runs: Vec<FarRun> = Vec::new();
     let mut open = false;
     for (w, shift) in decided_windows(windows) {
@@ -442,26 +464,29 @@ pub fn flag(windows: &Windows, centre: i64) -> Option<Rival> {
             }
         }
     }
-    let run = runs.into_iter().find(|r| r.windows >= 2)?;
-    let mut both = Hits::new();
-    for window in windows.range(run.first..=run.last).map(|(_, w)| w) {
-        for (&s, &n) in &window.hits {
-            *both.entry(s).or_default() += n;
-        }
-    }
-    let at = |s: i64| both.get(&s).copied().unwrap_or(0);
-    Some(Rival {
-        ours: (centre, at(centre)),
-        theirs: (run.shift, at(run.shift)),
-        span: Some((window_start(run.first), window_start(run.last + 1))),
-    })
+    runs.into_iter()
+        .filter(|r| r.windows >= 2)
+        .map(|run| {
+            let mut both = Hits::new();
+            for window in windows.range(run.first..=run.last).map(|(_, w)| w) {
+                for (&s, &n) in &window.hits {
+                    *both.entry(s).or_default() += n;
+                }
+            }
+            Rival {
+                ours: (centre, both.get(&centre).copied().unwrap_or(0)),
+                theirs: (run.shift, around(&both, run.shift).iter().sum()),
+                span: Some((window_start(run.first), window_start(run.last + 1))),
+            }
+        })
+        .collect()
 }
 
 /// Up to `n` shifts with the most hits, each apart from those before it.
 pub fn peaks(hits: &Hits, n: usize) -> Vec<(i64, usize)> {
     let mut out: Vec<(i64, usize)> = Vec::new();
     while out.len() < n {
-        let Some(p) = best_where(hits, |s| out.iter().all(|&(o, _)| apart(s, o))) else {
+        let Some(p) = best_hit(hits, |s| out.iter().all(|&(o, _)| apart(s, o))) else {
             break;
         };
         out.push(p);
@@ -517,9 +542,9 @@ mod tests {
     fn e08s_track_as_released_reads_24_frames_late_and_as_fixed_in_sync() {
         let (video, three, five) = e08();
         assert!(
-            video.forced_gaps.contains(&24) && video.forced_gaps.contains(&26),
+            video.forced_gaps().contains(&24) && video.forced_gaps().contains(&26),
             "{:?}",
-            video.forced_gaps
+            video.forced_gaps()
         );
         let released: Vec<Event> = three
             .iter()
@@ -590,6 +615,57 @@ mod tests {
     }
 
     #[test]
+    fn a_decisive_tie_within_three_frames_prefers_nearest_zero_then_lower_shift() {
+        assert_eq!(decisive(&hits(&[(0, 20), (1, 20)])), Some((0, 20)));
+        assert_eq!(decisive(&hits(&[(-1, 20), (1, 20)])), Some((-1, 20)));
+        assert_eq!(decisive(&hits(&[(-2, 20), (1, 20)])), Some((1, 20)));
+        assert_eq!(decisive(&hits(&[(-3, 20), (3, 20)])), None);
+    }
+
+    #[test]
+    fn decided_entries_enforces_threshold_twice_runner_up_and_ties() {
+        let distinct = |s, top| s != top;
+        assert_eq!(decided_entries(std::iter::empty(), distinct), None);
+        assert_eq!(
+            decided_entries([(-1, 0), (0, 0), (1, 0)].into_iter(), distinct),
+            None
+        );
+        assert_eq!(
+            decided_entries([(0, 20), (1, 20)].into_iter(), distinct),
+            None
+        );
+        assert_eq!(
+            decided_entries([(-1, 20), (1, 20)].into_iter(), distinct),
+            None
+        );
+        assert_eq!(decided_entries([(0, 9)].into_iter(), distinct), None);
+        assert_eq!(
+            decided_entries([(0, 19), (1, 10)].into_iter(), distinct),
+            None
+        );
+        assert_eq!(
+            decided_entries([(0, 20), (1, 11)].into_iter(), distinct),
+            None
+        );
+        assert_eq!(
+            decided_entries([(0, 10)].into_iter(), distinct),
+            Some((0, 10))
+        );
+        assert_eq!(
+            decided_entries([(1, 10), (0, 20)].into_iter(), distinct),
+            Some((0, 20))
+        );
+        assert_eq!(
+            decided_entries([(1, 20), (0, 20)].into_iter(), apart),
+            Some((0, 20))
+        );
+        assert_eq!(
+            decided_entries([(1, 20), (-1, 20)].into_iter(), apart),
+            Some((-1, 20))
+        );
+    }
+
+    #[test]
     fn the_centre_is_a_decisive_shift_outside_three_frames_and_a_close_rival_refuses() {
         assert_eq!(centre(&hits(&[(24, 100), (-2, 40)])), Centre::At(24));
         assert_eq!(centre(&hits(&[(2, 100), (30, 40)])), Centre::At(0));
@@ -636,7 +712,7 @@ mod tests {
             (120, Verdict::Shifted(120)),
         ] {
             let a = analyse(&video, &synthetic::track(&cuts, late));
-            assert_eq!((a.verdict, a.rival), (verdict, None), "{late}");
+            assert_eq!((a.verdict, a.rivals), (verdict, Vec::new()), "{late}");
         }
     }
 
@@ -658,7 +734,9 @@ mod tests {
         );
         let a = analyse(&all, &synthetic::track(&cuts, 24));
         assert_eq!(a.verdict, Verdict::Unclear);
-        let r = a.rival.expect("a rival");
+        let &[r] = a.rivals.as_slice() else {
+            panic!("{:?}", a.rivals);
+        };
         assert_eq!((r.ours.0, r.theirs.0, r.span), (-2, 24, None));
         assert!(a.each.iter().all(Option::is_none));
     }
@@ -676,7 +754,9 @@ mod tests {
         };
         let a = analyse(&video, &synthetic::track_by(&cuts, late));
         assert_eq!(a.verdict, Verdict::Unclear);
-        let r = a.rival.expect("a rival");
+        let &[r] = a.rivals.as_slice() else {
+            panic!("{:?}", a.rivals);
+        };
         assert_eq!(
             (r.ours.0, r.theirs.0, r.span),
             (0, 120, Some((540_000, 900_000)))
@@ -702,7 +782,9 @@ mod tests {
         .concat();
         let a = analyse(&video, &events);
         assert_eq!(a.verdict, Verdict::Unclear);
-        let r = a.rival.expect("a rival");
+        let &[r] = a.rivals.as_slice() else {
+            panic!("{:?}", a.rivals);
+        };
         assert_eq!(
             (r.ours.0, r.theirs.0, r.span),
             (0, 120, Some((540_000, 1_080_000)))
@@ -720,7 +802,7 @@ mod tests {
             }
         };
         let a = analyse(&video, &synthetic::track_by(&cuts, late));
-        assert_eq!((a.verdict, a.rival), (Verdict::InSync, None));
+        assert_eq!((a.verdict, a.rivals), (Verdict::InSync, Vec::new()));
     }
 
     #[test]
@@ -751,7 +833,8 @@ mod tests {
         assert_eq!((r.ours, r.theirs.0, r.span), ((0, 12), 120, None), "{r:?}");
         // The song's window is far and left out: the four signs outside it decide nothing.
         let a = analyse(&video, &events);
-        assert_eq!((a.verdict, a.rival, a.times), (Verdict::TooFew, None, 8));
+        assert_eq!(a.verdict, Verdict::TooFew);
+        assert_eq!((a.rivals, a.times), (Vec::new(), 8));
     }
 
     #[test]
@@ -780,8 +863,8 @@ mod tests {
         // The song's windows are far and left out; before they leave, its times and the signs'
         // are too few for a far peak to doubt the rest.
         assert_eq!(
-            (a.verdict.clone(), a.rival, a.times),
-            (Verdict::TooFew, None, 8),
+            (a.verdict.clone(), a.rivals.clone(), a.times),
+            (Verdict::TooFew, Vec::new(), 8),
             "{:?}",
             a.peaks
         );
@@ -817,7 +900,9 @@ mod tests {
         let a = analyse(&video, &events);
         // Once the late window leaves the pool, 14 times are left; before it leaves, its times,
         // read as 2 frames early, count too.
-        let r = a.rival.expect("a rival");
+        let &[r] = a.rivals.as_slice() else {
+            panic!("{:?}", a.rivals);
+        };
         assert_eq!(
             (a.verdict, a.times, r.ours.0, r.theirs.0, r.span),
             (Verdict::Unclear, 14, 0, 24, None)
@@ -837,7 +922,7 @@ mod tests {
             }
         };
         let a = analyse(&video, &synthetic::track_by(&cuts, late));
-        assert_eq!((a.verdict, a.rival), (Verdict::InSync, None));
+        assert_eq!((a.verdict, a.rivals), (Verdict::InSync, Vec::new()));
     }
 
     /// Asserts that the events starting in `window`, and only those, stay where they are, and that
@@ -878,7 +963,10 @@ mod tests {
         };
         let events = synthetic::track_by(&cuts, late);
         let a = analyse(&video, &events);
-        assert_eq!((a.verdict.clone(), a.rival), (Verdict::Shifted(24), None));
+        assert_eq!(
+            (a.verdict.clone(), a.rivals.clone()),
+            (Verdict::Shifted(24), Vec::new())
+        );
         left_alone_in(&a, &events, 540_000..720_000);
         // The finding apply carries out names them.
         let track = record::Track {
@@ -936,8 +1024,8 @@ mod tests {
         // Decided by the pool, and the window a second late counted nowhere: its times, read as 2
         // frames early, would leave the pool undecided.
         assert_eq!(
-            (a.verdict, a.agreeing, a.rival, a.times, a.pool),
-            (Verdict::InSync, 0, None, 40, [0, 0, 0, 40, 0, 0, 0]),
+            (a.verdict, a.agreeing, a.rivals, a.times, a.pool),
+            (Verdict::InSync, 0, Vec::new(), 40, [0, 0, 0, 40, 0, 0, 0]),
             "{:?}",
             a.peaks
         );
@@ -968,9 +1056,152 @@ mod tests {
             .collect();
         let a = analyse(&video, &events);
         assert_eq!(
-            (a.verdict, a.centre, a.rival),
-            (Verdict::Shifted(1), 0, None)
+            (a.verdict, a.centre, a.rivals),
+            (Verdict::Shifted(1), 0, Vec::new())
         );
         assert_eq!(a.peaks, []);
+    }
+
+    fn window(pairs: &[(i64, usize)]) -> Window {
+        let hits = hits(pairs);
+        let shift = decisive(&hits).map(|(s, _)| s);
+        Window { hits, shift }
+    }
+
+    #[test]
+    fn far_windows_a_frame_apart_sum_theirs_across_neighbours() {
+        // ±MAX_OFFSET around 120 (117 and 123) count; ±4 (116 and 124) stay outside.
+        let windows = Windows::from([
+            (
+                3,
+                window(&[(120, 15), (119, 1), (117, 3), (123, 2), (116, 4), (124, 5)]),
+            ),
+            (5, window(&[(121, 12)])),
+        ]);
+        assert_eq!(
+            flag(&windows, 0),
+            vec![Rival {
+                ours: (0, 0),
+                theirs: (120, 33),
+                span: Some((window_start(3), window_start(6))),
+            }]
+        );
+    }
+
+    #[test]
+    fn flag_reports_all_separate_qualifying_far_runs() {
+        // Two far runs separated by an in-sync window and an undecided window.
+        let separated = Windows::from([
+            (1, window(&[(120, 14)])),
+            (2, window(&[(120, 16), (121, 2)])),
+            (3, window(&[(0, 20)])),
+            (4, window(&[(0, 5), (120, 5)])),
+            (5, window(&[(-80, 11)])),
+            (6, window(&[(-80, 13)])),
+        ]);
+        assert_eq!(
+            flag(&separated, 0),
+            vec![
+                Rival {
+                    ours: (0, 0),
+                    theirs: (120, 32),
+                    span: Some((window_start(1), window_start(3))),
+                },
+                Rival {
+                    ours: (0, 0),
+                    theirs: (-80, 24),
+                    span: Some((window_start(5), window_start(7))),
+                },
+            ]
+        );
+
+        // Two adjacent far runs more than 3 frames apart, after a lone far window.
+        let adjacent = Windows::from([
+            (0, window(&[(50, 12)])),
+            (1, window(&[(120, 15)])),
+            (2, window(&[(120, 15)])),
+            (3, window(&[(-80, 12)])),
+            (4, window(&[(-80, 13)])),
+        ]);
+        assert_eq!(
+            flag(&adjacent, 0),
+            vec![
+                Rival {
+                    ours: (0, 0),
+                    theirs: (120, 30),
+                    span: Some((window_start(1), window_start(3))),
+                },
+                Rival {
+                    ours: (0, 0),
+                    theirs: (-80, 25),
+                    span: Some((window_start(3), window_start(5))),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_thin_track_with_multiple_far_runs_clears_rivals() {
+        let to_ms = |f: i64| f * 40;
+        let mut cuts = Vec::with_capacity(200);
+        let mut frame = 240;
+        for i in 0..200 {
+            cuts.push(frame);
+            frame += [90, 115, 140, 165, 190][i % 5];
+        }
+        let keyframes_ns: Vec<u64> = cuts
+            .iter()
+            .map(|&f| u64::try_from(to_ms(f)).unwrap() * 1_000_000)
+            .collect();
+        let video = Video::new(40_000_000, keyframes_ns);
+        assert!(video.judged() && video.forced_gaps().is_empty());
+
+        let song_lines = |start_ms: i64, late: i64, prefix: &str| -> Vec<Event> {
+            let start = cuts.partition_point(|&c| to_ms(c + late) < start_ms) - 6;
+            (start..start + 12)
+                .map(|i| {
+                    let (from, to) = (cuts[i] + late, cuts[i + 1] + late);
+                    synthetic::event(prefix, to_ms(from), to_ms(to), &format!("{prefix} {i}"))
+                })
+                .collect()
+        };
+        let mut events = song_lines(180_000, 15, "OP");
+        events.extend(song_lines(540_000, -15, "ED"));
+        let after = cuts.partition_point(|&c| to_ms(c) < 720_000);
+        for i in after..after + 4 {
+            events.push(synthetic::event(
+                "Sign",
+                to_ms(cuts[i]),
+                to_ms(cuts[i + 1]),
+                &format!("Sign {i}"),
+            ));
+        }
+        let scan = scan(&video, &events);
+        assert_eq!(flag(&windows(&scan), 0).len(), 2);
+        let a = analyse(&video, &events);
+        assert_eq!((a.verdict, a.rivals, a.times), (Verdict::TooFew, vec![], 8));
+    }
+
+    #[test]
+    fn two_separate_far_stretches_leave_the_track_unclear_with_all_rivals() {
+        let (cuts, video) = yuru();
+        let late = |cut: i64| match ms(cut) {
+            180_000..540_000 => 120,
+            900_000..1_260_000 => -80,
+            _ => 0,
+        };
+        let a = analyse(&video, &synthetic::track_by(&cuts, late));
+        assert_eq!(a.verdict, Verdict::Unclear);
+        let [r1, r2] = a.rivals.as_slice() else {
+            panic!("{:?}", a.rivals);
+        };
+        assert_eq!(
+            (r1.ours.0, r1.theirs.0, r1.span),
+            (0, 120, Some((180_000, 540_000)))
+        );
+        assert_eq!(
+            (r2.ours.0, r2.theirs.0, r2.span),
+            (0, -80, Some((900_000, 1_260_000)))
+        );
     }
 }
