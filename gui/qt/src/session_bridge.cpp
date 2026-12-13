@@ -8,9 +8,11 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QKeySequence>
 #include <QRegularExpression>
+#include <QSet>
 
 #include <algorithm>
 #include <chrono>
@@ -854,6 +856,39 @@ QStringList SessionBridge::urlsToLocalPaths(const QList<QUrl> &urls) const {
         }
     }
     return paths;
+}
+
+QStringList SessionBridge::filterDroppableScanPaths(const QList<QUrl> &urls) const {
+    QStringList paths;
+    QSet<QString> seen;
+    paths.reserve(urls.size());
+    for (const QUrl &url : urls) {
+        const QString path = urlToLocalPath(url);
+        if (path.isEmpty() || seen.contains(path)) {
+            continue;
+        }
+        const QFileInfo info(path);
+        const bool droppable =
+            info.isDir() || (info.isFile() &&
+                             info.suffix().compare(QLatin1String("mkv"), Qt::CaseInsensitive) == 0);
+        if (droppable) {
+            seen.insert(path);
+            paths << path;
+        }
+    }
+    return paths;
+}
+
+QString SessionBridge::scanDirForPath(const QString &path) const {
+    if (path.isEmpty()) {
+        return {};
+    }
+    const QString cleaned = QDir::cleanPath(path);
+    const QFileInfo info(cleaned);
+    if (info.isDir()) {
+        return cleaned;
+    }
+    return info.isFile() ? QDir::cleanPath(info.absolutePath()) : QString();
 }
 
 QStringList SessionBridge::currentReviewPaths() const {

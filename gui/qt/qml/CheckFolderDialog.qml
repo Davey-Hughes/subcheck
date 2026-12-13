@@ -72,6 +72,10 @@ Dialog {
     }
 
     function openDialog() {
+        openDialogWithPaths([]);
+    }
+
+    function openDialogWithPaths(initialPaths: list<string>) {
         if (dialog.visible) {
             return;
         }
@@ -137,6 +141,16 @@ Dialog {
             } else {
                 const idx = values.indexOf(defaultLlm);
                 llmCombo.currentIndex = idx >= 0 ? idx : 0;
+            }
+        }
+
+        if (initialPaths && initialPaths.length > 0) {
+            dialog.addPaths(initialPaths);
+            if (dialog.paths.length > 0) {
+                const scanDir = dialog.bridge.scanDirForPath(dialog.paths[0]);
+                if (scanDir.length > 0) {
+                    dialog.settings.lastScanDir = scanDir;
+                }
             }
         }
 
@@ -238,214 +252,260 @@ Dialog {
         }
     }
 
-    contentItem: ScrollView {
-        id: formScroll
+    contentItem: Item {
+        implicitWidth: formScroll.implicitWidth
+        implicitHeight: formScroll.implicitHeight
 
-        objectName: "checkFolderScroll"
-        clip: true
-        implicitHeight: formBody.implicitHeight
-        contentHeight: formBody.implicitHeight
-        contentWidth: availableWidth
-        ScrollBar.vertical: ScrollBar {
-            id: formScrollBar
-        }
+        ScrollView {
+            id: formScroll
 
-        ColumnLayout {
-            id: formBody
-
-            width: Math.max(0, formScroll.availableWidth - formScrollBar.implicitWidth)
-            spacing: 10
-
-            Label {
-                text: qsTr("Files or folders")
-                textFormat: Text.PlainText
-                font.bold: true
-                Layout.fillWidth: true
+            objectName: "checkFolderScroll"
+            anchors.fill: parent
+            clip: true
+            implicitHeight: formBody.implicitHeight
+            contentHeight: formBody.implicitHeight
+            contentWidth: availableWidth
+            ScrollBar.vertical: ScrollBar {
+                id: formScrollBar
             }
 
-            Frame {
-                Layout.fillWidth: true
-                implicitHeight: Math.max(Math.ceil(metrics.lineSpacing) + 28,
-                                         Math.min(Math.max(pathList.count, 1)
-                                                  * (Math.ceil(metrics.lineSpacing) + 18) + 16,
-                                                  160))
+            ColumnLayout {
+                id: formBody
 
-                ListView {
-                    id: pathList
+                width: Math.max(0, formScroll.availableWidth - formScrollBar.implicitWidth)
+                spacing: 10
 
-                    objectName: "checkFolderPathList"
-                    anchors.fill: parent
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-                    model: dialog.paths
-                    ScrollBar.vertical: ListScrollBar {
-                        id: pathListBar
-                    }
+                Label {
+                    text: qsTr("Files or folders")
+                    textFormat: Text.PlainText
+                    font.bold: true
+                    Layout.fillWidth: true
+                }
 
-                    delegate: RowLayout {
-                        id: pathRow
+                Frame {
+                    Layout.fillWidth: true
+                    implicitHeight: Math.max(Math.ceil(metrics.lineSpacing) + 28,
+                                             Math.min(Math.max(pathList.count, 1)
+                                                      * (Math.ceil(metrics.lineSpacing) + 18) + 16,
+                                                      160))
 
-                        required property int index
-                        required property string modelData
+                    ListView {
+                        id: pathList
 
-                        width: ListView.view.width - pathListBar.room
-                        spacing: 6
+                        objectName: "checkFolderPathList"
+                        anchors.fill: parent
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        model: dialog.paths
+                        ScrollBar.vertical: ListScrollBar {
+                            id: pathListBar
+                        }
+
+                        delegate: RowLayout {
+                            id: pathRow
+
+                            required property int index
+                            required property string modelData
+
+                            width: ListView.view.width - pathListBar.room
+                            spacing: 6
+
+                            Label {
+                                text: pathRow.modelData
+                                textFormat: Text.PlainText
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                            ToolButton {
+                                text: "×"
+                                Accessible.name: qsTr("Remove %1").arg(pathRow.modelData)
+                                onClicked: dialog.removePath(pathRow.index)
+                            }
+                        }
 
                         Label {
-                            text: pathRow.modelData
+                            anchors.centerIn: parent
+                            width: Math.max(0, pathList.width - 16)
+                            visible: pathList.count === 0
+                            text: qsTr("No folders or files selected")
                             textFormat: Text.PlainText
-                            elide: Text.ElideMiddle
-                            Layout.fillWidth: true
-                        }
-                        ToolButton {
-                            text: "×"
-                            Accessible.name: qsTr("Remove %1").arg(pathRow.modelData)
-                            onClicked: dialog.removePath(pathRow.index)
+                            horizontalAlignment: Text.AlignHCenter
+                            opacity: 0.7
+                            wrapMode: Text.Wrap
                         }
                     }
+                }
 
-                    Label {
-                        anchors.centerIn: parent
-                        width: Math.max(0, pathList.width - 16)
-                        visible: pathList.count === 0
-                        text: qsTr("No folders or files selected")
-                        textFormat: Text.PlainText
-                        horizontalAlignment: Text.AlignHCenter
-                        opacity: 0.7
-                        wrapMode: Text.Wrap
+                Flow {
+                    spacing: 8
+                    Layout.fillWidth: true
+
+                    Button {
+                        id: addFolderButton
+
+                        objectName: "addFolderButton"
+                        text: qsTr("Add Folder…")
+                        onClicked: {
+                            folderPicker.currentFolder = dialog.settings.lastScanFolderUrl();
+                            folderPicker.open();
+                        }
+                    }
+                    Button {
+                        id: addFilesButton
+
+                        objectName: "addFilesButton"
+                        text: qsTr("Add MKV Files…")
+                        onClicked: {
+                            filePicker.currentFolder = dialog.settings.lastScanFolderUrl();
+                            filePicker.open();
+                        }
                     }
                 }
-            }
 
-            Flow {
-                spacing: 8
-                Layout.fillWidth: true
+                Label {
+                    text: qsTr("LLM")
+                    textFormat: Text.PlainText
+                    font.bold: true
+                    Layout.topMargin: 4
+                    Layout.fillWidth: true
+                }
 
-                Button {
-                    id: addFolderButton
+                ComboBox {
+                    id: llmCombo
 
-                    objectName: "addFolderButton"
-                    text: qsTr("Add Folder…")
-                    onClicked: {
-                        folderPicker.currentFolder = dialog.settings.lastScanFolderUrl();
-                        folderPicker.open();
+                    objectName: "llmCombo"
+                    model: dialog.llmLabels
+                    enabled: !(dialog.asrConfigured && asrOnlyCheck.checked)
+                    Layout.fillWidth: true
+                }
+
+                TextField {
+                    id: ollamaModelField
+
+                    objectName: "ollamaModelField"
+                    visible: dialog.isOllama
+                    enabled: !(dialog.asrConfigured && asrOnlyCheck.checked)
+                    placeholderText: qsTr("e.g. qwen2.5:14b")
+                    Accessible.name: qsTr("Ollama model")
+                    Layout.fillWidth: true
+                    onAccepted: dialog.startCheck()
+                }
+
+                Label {
+                    id: configErrorLabel
+
+                    objectName: "configErrorLabel"
+                    visible: dialog.configError !== ""
+                    text: dialog.configError
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    opacity: 0.85
+                    Layout.fillWidth: true
+                }
+
+                Label {
+                    text: qsTr("Languages")
+                    textFormat: Text.PlainText
+                    font.bold: true
+                    Layout.topMargin: 4
+                    Layout.fillWidth: true
+                }
+
+                TextField {
+                    id: langsField
+
+                    objectName: "langsField"
+                    text: "eng"
+                    placeholderText: qsTr("e.g. eng, und")
+                    Accessible.name: qsTr("Languages")
+                    Layout.fillWidth: true
+                    onAccepted: dialog.startCheck()
+                }
+
+                Label {
+                    text: qsTr("ISO 639-2 codes, e.g. eng, und")
+                    textFormat: Text.PlainText
+                    opacity: 0.7
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+
+                CheckBox {
+                    id: forceCheck
+
+                    objectName: "forceCheck"
+                    text: qsTr("Recheck files unchanged since last scan")
+                    Layout.topMargin: 4
+                    Layout.fillWidth: true
+                }
+
+                CheckBox {
+                    id: asrCheck
+
+                    objectName: "asrCheck"
+                    visible: dialog.asrConfigured
+                    enabled: !asrOnlyCheck.checked
+                    checked: asrOnlyCheck.checked || dialog.userAsrChecked
+                    text: qsTr("Run ASR subtitle retiming")
+                    Layout.fillWidth: true
+                    // Re-bind after Qt's built-in toggle so checking ASR-only still shows this box
+                    // checked while disabled and unchecking ASR-only restores the user's choice.
+                    onToggled: {
+                        dialog.userAsrChecked = asrCheck.checked;
+                        asrCheck.checked =
+                            Qt.binding(() => asrOnlyCheck.checked || dialog.userAsrChecked);
                     }
                 }
-                Button {
-                    id: addFilesButton
 
-                    objectName: "addFilesButton"
-                    text: qsTr("Add MKV Files…")
-                    onClicked: {
-                        filePicker.currentFolder = dialog.settings.lastScanFolderUrl();
-                        filePicker.open();
-                    }
+                CheckBox {
+                    id: asrOnlyCheck
+
+                    objectName: "asrOnlyCheck"
+                    visible: dialog.asrConfigured
+                    text: qsTr("ASR + timing only (skip LLM)")
+                    Layout.fillWidth: true
                 }
             }
+        }
 
-            Label {
-                text: qsTr("LLM")
-                textFormat: Text.PlainText
-                font.bold: true
-                Layout.topMargin: 4
-                Layout.fillWidth: true
-            }
+        DropArea {
+            id: dialogDropArea
 
-            ComboBox {
-                id: llmCombo
-
-                objectName: "llmCombo"
-                model: dialog.llmLabels
-                enabled: !(dialog.asrConfigured && asrOnlyCheck.checked)
-                Layout.fillWidth: true
-            }
-
-            TextField {
-                id: ollamaModelField
-
-                objectName: "ollamaModelField"
-                visible: dialog.isOllama
-                enabled: !(dialog.asrConfigured && asrOnlyCheck.checked)
-                placeholderText: qsTr("e.g. qwen2.5:14b")
-                Accessible.name: qsTr("Ollama model")
-                Layout.fillWidth: true
-                onAccepted: dialog.startCheck()
-            }
-
-            Label {
-                id: configErrorLabel
-
-                objectName: "configErrorLabel"
-                visible: dialog.configError !== ""
-                text: dialog.configError
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                opacity: 0.85
-                Layout.fillWidth: true
-            }
-
-            Label {
-                text: qsTr("Languages")
-                textFormat: Text.PlainText
-                font.bold: true
-                Layout.topMargin: 4
-                Layout.fillWidth: true
-            }
-
-            TextField {
-                id: langsField
-
-                objectName: "langsField"
-                text: "eng"
-                placeholderText: qsTr("e.g. eng, und")
-                Accessible.name: qsTr("Languages")
-                Layout.fillWidth: true
-                onAccepted: dialog.startCheck()
-            }
-
-            Label {
-                text: qsTr("ISO 639-2 codes, e.g. eng, und")
-                textFormat: Text.PlainText
-                opacity: 0.7
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
-            }
-
-            CheckBox {
-                id: forceCheck
-
-                objectName: "forceCheck"
-                text: qsTr("Recheck files unchanged since last scan")
-                Layout.topMargin: 4
-                Layout.fillWidth: true
-            }
-
-            CheckBox {
-                id: asrCheck
-
-                objectName: "asrCheck"
-                visible: dialog.asrConfigured
-                enabled: !asrOnlyCheck.checked
-                checked: asrOnlyCheck.checked || dialog.userAsrChecked
-                text: qsTr("Run ASR subtitle retiming")
-                Layout.fillWidth: true
-                // Re-bind after Qt's built-in toggle so checking ASR-only still shows this box
-                // checked while disabled and unchecking ASR-only restores the user's choice.
-                onToggled: {
-                    dialog.userAsrChecked = asrCheck.checked;
-                    asrCheck.checked =
-                        Qt.binding(() => asrOnlyCheck.checked || dialog.userAsrChecked);
+            objectName: "checkFolderDropArea"
+            anchors.fill: parent
+            onEntered: drag => {
+                if (!dialog.visible || !drag.hasUrls
+                        || dialog.bridge.filterDroppableScanPaths(drag.urls).length === 0) {
+                    drag.accepted = false;
+                    return;
                 }
+                drag.accept();
             }
-
-            CheckBox {
-                id: asrOnlyCheck
-
-                objectName: "asrOnlyCheck"
-                visible: dialog.asrConfigured
-                text: qsTr("ASR + timing only (skip LLM)")
-                Layout.fillWidth: true
+            onDropped: drop => {
+                const dropped = drop.hasUrls
+                                ? dialog.bridge.filterDroppableScanPaths(drop.urls) : [];
+                if (!dialog.visible || dropped.length === 0) {
+                    drop.accepted = false;
+                    return;
+                }
+                dialog.addPaths(dropped);
+                const scanDir = dialog.bridge.scanDirForPath(dropped[0]);
+                if (scanDir.length > 0) {
+                    dialog.settings.lastScanDir = scanDir;
+                }
+                drop.accept();
             }
+        }
+
+        Rectangle {
+            objectName: "checkFolderDropHighlight"
+            anchors.fill: parent
+            z: 2
+            radius: 6
+            color: Qt.alpha(dialog.palette.highlight, 0.1)
+            border.color: dialog.palette.highlight
+            border.width: 2
+            visible: dialogDropArea.containsDrag
         }
     }
 

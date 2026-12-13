@@ -20,6 +20,10 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
@@ -30,6 +34,7 @@
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QMetaProperty>
+#include <QMimeData>
 #include <QPalette>
 #include <QPointingDevice>
 #include <QProcess>
@@ -20392,6 +20397,256 @@ Window {
                 subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal failure"), {}}));
             QTRY_VERIFY(!fatalTimingWin->isVisible() && !fatalAudioWin->isVisible() &&
                         !fatalRetimeWin->isVisible());
+        }
+    }
+
+    void dragAndDropOpensAndAppendsCheckFolderDialog() {
+        QTemporaryDir dropRoot;
+        QVERIFY(dropRoot.isValid());
+        const QString folderA = dropRoot.filePath("DropShowA");
+        const QString folderB = dropRoot.filePath("DropShowB");
+        QVERIFY(QDir().mkpath(folderA) && QDir().mkpath(folderB));
+        const QString mkvA = folderA + "/ep01.mkv";
+        const QString mkvB = folderB + "/EP02.MKV";
+        const QString txtFile = dropRoot.filePath("readme.txt");
+        for (const QString &path : {mkvA, mkvB, txtFile}) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("x");
+        }
+
+        const auto sendDragEnter = [](QQuickWindow *target, const QPointF &pos,
+                                      const QMimeData &mime) {
+            QDragEnterEvent event(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &event);
+            return event.isAccepted();
+        };
+        const auto sendDragLeave = [](QQuickWindow *target) {
+            QDragLeaveEvent event;
+            QCoreApplication::sendEvent(target, &event);
+        };
+        const auto sendDrop = [](QQuickWindow *target, const QPointF &pos, const QMimeData &mime) {
+            QDragEnterEvent enter(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &enter);
+            if (!enter.isAccepted()) {
+                return false;
+            }
+            QDragMoveEvent move(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &move);
+            QDropEvent drop(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &drop);
+            return drop.isAccepted();
+        };
+
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        standIn.holdQuiet();
+        const auto releaseHolding = qScopeGuard([&] { w.bridge.holding = false; });
+
+        QObject *dialog = w.find("checkFolderDialog");
+        QQuickItem *dropOverlay = w.item("dropOverlay");
+        QQuickItem *videoDropOverlay = w.videoItem("videoDropOverlay");
+        QQuickWindow *videoWin = w.videoWindow();
+        QVERIFY(dialog && dropOverlay && videoDropOverlay && videoWin);
+        QVERIFY(!dropOverlay->isVisible());
+        QVERIFY(!videoDropOverlay->isVisible());
+
+        const QPoint mainCenter(w.window->width() / 2, w.window->height() / 2);
+
+        // 1. Unsupported files and plain text are rejected without showing the overlay or dialog.
+        {
+            QMimeData badUrls;
+            badUrls.setUrls({QUrl::fromLocalFile(txtFile),
+                             QUrl::fromLocalFile(dropRoot.filePath("missing.mkv"))});
+            QVERIFY(!sendDragEnter(w.window, mainCenter, badUrls));
+            QVERIFY(!dropOverlay->isVisible());
+            QVERIFY(!dialog->property("visible").toBool());
+            sendDragLeave(w.window);
+
+            QMimeData plainText;
+            plainText.setText(QStringLiteral("not a file"));
+            QVERIFY(!sendDragEnter(w.window, mainCenter, plainText));
+            QVERIFY(!dropOverlay->isVisible());
+            QVERIFY(!dialog->property("visible").toBool());
+            sendDragLeave(w.window);
+        }
+
+        // 2. Hovering valid paths shows dropOverlay, and leaving hides it.
+        {
+            QMimeData valid;
+            valid.setUrls({QUrl::fromLocalFile(mkvA)});
+            QVERIFY(sendDragEnter(w.window, mainCenter, valid));
+            QTRY_VERIFY(dropOverlay->isVisible());
+            sendDragLeave(w.window);
+            QTRY_VERIFY(!dropOverlay->isVisible());
+            QVERIFY(!dialog->property("visible").toBool());
+        }
+
+        // 3. Dropping MKV + folder + unsupported file onto main opens CheckFolderDialog filtered,
+        //    sets lastScanDir to the first file's parent, and keeps form fields when appending.
+        {
+            QMimeData mixed;
+            mixed.setUrls({QUrl::fromLocalFile(txtFile), QUrl::fromLocalFile(mkvA),
+                           QUrl::fromLocalFile(folderB)});
+            QVERIFY(sendDrop(w.window, mainCenter, mixed));
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QVERIFY(!dropOverlay->isVisible());
+            QCOMPARE(dialog->property("paths").toStringList(),
+                     (QStringList{QDir::cleanPath(mkvA), QDir::cleanPath(folderB)}));
+            QCOMPARE(w.settings.lastScanDir(), QDir::cleanPath(folderA));
+
+            // Customize form inputs so appending via drop on the dialog must preserve them.
+            QQuickItem *langsField = popupDialogItem(w, "checkFolderDialog", "langsField");
+            QQuickItem *forceCheck = popupDialogItem(w, "checkFolderDialog", "forceCheck");
+            QQuickItem *cancelBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderCancel");
+            QQuickItem *highlight =
+                popupDialogItem(w, "checkFolderDialog", "checkFolderDropHighlight");
+            QQuickItem *scroll = popupDialogItem(w, "checkFolderDialog", "checkFolderScroll");
+            QVERIFY(langsField && forceCheck && cancelBtn && highlight && scroll);
+            langsField->setProperty("text", QStringLiteral("jpn, eng"));
+            forceCheck->setProperty("checked", true);
+
+            // While CheckFolderDialog is open, dragging onto the main window is rejected.
+            QMimeData extra;
+            extra.setUrls({QUrl::fromLocalFile(mkvA), QUrl::fromLocalFile(mkvB)});
+            QVERIFY(!sendDragEnter(w.window, mainCenter, extra));
+            QVERIFY(!dropOverlay->isVisible());
+            sendDragLeave(w.window);
+
+            // Dragging unsupported files onto the dialog is rejected.
+            QQuickWindow *dialogWin = scroll->window();
+            QVERIFY(dialogWin);
+            const QPoint dialogCenter =
+                scroll->mapToScene(QPointF(scroll->width() / 2.0, scroll->height() / 2.0))
+                    .toPoint();
+            QMimeData badDialog;
+            badDialog.setUrls({QUrl::fromLocalFile(txtFile)});
+            QVERIFY(!sendDragEnter(dialogWin, dialogCenter, badDialog));
+            QVERIFY(!highlight->isVisible());
+            sendDragLeave(dialogWin);
+
+            // Hovering valid files over the open dialog shows highlight; dropping appends & dedups
+            // without clearing existing paths or user form inputs.
+            QVERIFY(sendDragEnter(dialogWin, dialogCenter, extra));
+            QTRY_VERIFY(highlight->isVisible());
+            sendDragLeave(dialogWin);
+            QTRY_VERIFY(!highlight->isVisible());
+
+            QVERIFY(sendDrop(dialogWin, dialogCenter, extra));
+            QTRY_VERIFY(!highlight->isVisible());
+            QCOMPARE(dialog->property("paths").toStringList(),
+                     (QStringList{QDir::cleanPath(mkvA), QDir::cleanPath(folderB),
+                                  QDir::cleanPath(mkvB)}));
+            QCOMPARE(langsField->property("text").toString(), QStringLiteral("jpn, eng"));
+            QVERIFY(forceCheck->property("checked").toBool());
+            QCOMPARE(w.settings.lastScanDir(), QDir::cleanPath(folderA));
+
+            w.click(cancelBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+        }
+
+        // 4. Dropping while a modal dialog (Settings or Open Review) is open is rejected.
+        {
+            QMimeData valid;
+            valid.setUrls({QUrl::fromLocalFile(folderA)});
+
+            QVERIFY(QMetaObject::invokeMethod(w.find("settings"), "trigger"));
+            QQuickWindow *settingsWin = w.settingsWindow();
+            QTRY_VERIFY(settingsWin && settingsWin->isVisible());
+            QVERIFY(!sendDragEnter(w.window, mainCenter, valid));
+            QVERIFY(!dialog->property("visible").toBool());
+            sendDragLeave(w.window);
+            settingsWin->close();
+            QTRY_VERIFY(!settingsWin->isVisible());
+
+            QVERIFY(QMetaObject::invokeMethod(w.find("openReview"), "trigger"));
+            QObject *openReview = w.find("openReviewDialog");
+            QTRY_VERIFY(openReview && openReview->property("opened").toBool());
+            QVERIFY(!sendDragEnter(w.window, mainCenter, valid));
+            QVERIFY(!dialog->property("visible").toBool());
+            sendDragLeave(w.window);
+            QVERIFY(QMetaObject::invokeMethod(openReview, "close"));
+            QTRY_VERIFY(!openReview->property("visible").toBool());
+        }
+
+        // 5. Dropping while a job is running (!canStartScan) is rejected.
+        {
+            subcheck_ffi::Summary busy = standIn.last->summary;
+            busy.busy = true;
+            busy.job = subcheck_ffi::Job(
+                subcheck_ffi::Job::kScanning{"r1", false, 0, 2, 0, 0, {}, busy.spent, false});
+            standIn.emitChanged(busy);
+            QTRY_VERIFY(!w.bridge.canStartScan());
+
+            QMimeData valid;
+            valid.setUrls({QUrl::fromLocalFile(folderA)});
+            QVERIFY(!sendDragEnter(w.window, mainCenter, valid));
+            QVERIFY(!dialog->property("visible").toBool());
+            sendDragLeave(w.window);
+
+            busy.busy = false;
+            busy.job.reset();
+            standIn.emitChanged(busy);
+            QTRY_VERIFY(w.bridge.canStartScan());
+        }
+
+        // 6. Dropping onto embedded videoWindow and popped-out videoWindow forwards to
+        //    CheckFolderDialog and sets lastScanDir to the folder itself when a folder is dropped.
+        {
+            QTRY_VERIFY(videoWin->width() > 0 && videoWin->height() > 0);
+            const QPoint videoCenter(videoWin->width() / 2, videoWin->height() / 2);
+
+            QMimeData bad;
+            bad.setUrls({QUrl::fromLocalFile(txtFile)});
+            QVERIFY(!sendDragEnter(videoWin, videoCenter, bad));
+            QVERIFY(!videoDropOverlay->isVisible());
+            sendDragLeave(videoWin);
+
+            QMimeData folderDrop;
+            folderDrop.setUrls({QUrl::fromLocalFile(folderA + "/")});
+            QVERIFY(sendDragEnter(videoWin, videoCenter, folderDrop));
+            QTRY_VERIFY(videoDropOverlay->isVisible());
+            sendDragLeave(videoWin);
+            QTRY_VERIFY(!videoDropOverlay->isVisible());
+
+            QVERIFY(sendDrop(videoWin, videoCenter, folderDrop));
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QVERIFY(!videoDropOverlay->isVisible());
+            QCOMPARE(dialog->property("paths").toStringList(),
+                     QStringList{QDir::cleanPath(folderA)});
+            QCOMPARE(w.settings.lastScanDir(), QDir::cleanPath(folderA));
+
+            // While dialog is open, videoWindow also rejects drags.
+            QVERIFY(!sendDragEnter(videoWin, videoCenter, folderDrop));
+            sendDragLeave(videoWin);
+
+            QQuickItem *cancelBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderCancel");
+            QVERIFY(cancelBtn);
+            w.click(cancelBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+
+            // Popped-out videoWindow also accepts drops and opens CheckFolderDialog.
+            QVERIFY(QMetaObject::invokeMethod(w.window, "popOut"));
+            QTRY_VERIFY(w.window->property("videoOut").toBool());
+            QVERIFY(QTest::qWaitForWindowExposed(videoWin));
+            QQuickItem *videoPane = w.videoItem("videoPane");
+            QVERIFY(videoPane);
+            QTRY_VERIFY(videoPane->width() >= videoWin->width() - 1 &&
+                        videoPane->height() >= videoWin->height() - 1);
+            const QPoint poppedCenter(videoWin->width() / 2, videoWin->height() / 2);
+            QMimeData fileDrop;
+            fileDrop.setUrls({QUrl::fromLocalFile(mkvB)});
+            QVERIFY(sendDrop(videoWin, poppedCenter, fileDrop));
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QCOMPARE(dialog->property("paths").toStringList(), QStringList{QDir::cleanPath(mkvB)});
+            QCOMPARE(w.settings.lastScanDir(), QDir::cleanPath(folderB));
+
+            w.click(cancelBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QVERIFY(QMetaObject::invokeMethod(w.window, "popIn"));
+            QTRY_VERIFY(!w.window->property("videoOut").toBool());
         }
     }
 };

@@ -35,9 +35,12 @@ Control {
     // The least width that keeps each of the control bar's groups whole, which sizes the pop-out:
     // its least width.
     readonly property real leastWidth: bar.leastWidth
+    readonly property bool canAcceptDrop: pane.keysToReview && pane.bridge.canStartScan
 
     // The bar's Pop Out, or Pop In, was clicked.
     signal popAsked()
+    // Valid folders or MKV files dropped onto the video pane.
+    signal pathsDropped(list<string> paths)
 
     // The control bar's height were the pane `width` wide, which sizes the pop-out: its least
     // height counts the bar as it wraps at the least width.
@@ -118,5 +121,62 @@ Control {
         canPopOut: pane.canPopOut
         keysToReview: pane.keysToReview
         onPopAsked: pane.popAsked()
+    }
+    // The embedded video lives in a separate native Window, so drags over it never reach Main.qml.
+    DropArea {
+        id: videoDropArea
+
+        objectName: "videoDropArea"
+        anchors.fill: parent
+        onEntered: drag => {
+            if (!pane.canAcceptDrop || !drag.hasUrls
+                    || pane.bridge.filterDroppableScanPaths(drag.urls).length === 0) {
+                drag.accepted = false;
+                return;
+            }
+            drag.accept();
+        }
+        onPositionChanged: drag => {
+            if (!pane.canAcceptDrop) {
+                drag.accepted = false;
+            }
+        }
+        onDropped: drop => {
+            const paths = drop.hasUrls ? pane.bridge.filterDroppableScanPaths(drop.urls) : [];
+            if (!pane.canAcceptDrop || paths.length === 0) {
+                drop.accepted = false;
+                return;
+            }
+            drop.accept();
+            pane.pathsDropped(paths);
+        }
+    }
+    Rectangle {
+        objectName: "videoDropOverlay"
+        anchors.fill: parent
+        color: Qt.alpha(pane.palette.window, 0.78)
+        visible: videoDropArea.containsDrag && pane.canAcceptDrop
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 24, videoDropLabel.implicitWidth + 32)
+            height: videoDropLabel.implicitHeight + 24
+            radius: 8
+            color: pane.palette.base
+            border.color: pane.palette.highlight
+            border.width: 2
+
+            Label {
+                id: videoDropLabel
+
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 20)
+                text: qsTr("Drop folders or MKV files to check")
+                textFormat: Text.PlainText
+                font.bold: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+            }
+        }
     }
 }

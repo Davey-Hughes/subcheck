@@ -4339,6 +4339,71 @@ private slots:
             QCOMPARE(s.bridge.currentEpisodePath(), QString());
         }
     }
+
+    void filterDroppableScanPathsAndScanDirForPath() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+
+        const QString showDir = root.filePath("Show A");
+        const QString dotTxtDir = root.filePath("Folder.txt");
+        QVERIFY(QDir().mkpath(showDir));
+        QVERIFY(QDir().mkpath(dotTxtDir));
+
+        const QString mkvLower = root.filePath("ep01.mkv");
+        const QString mkvUpper = showDir + "/EP02.MKV";
+        const QString mkvMixed = showDir + "/ep03.Mkv";
+        const QString srtFile = root.filePath("ep01.srt");
+        const QString assFile = root.filePath("ep01.ass");
+        const QString txtFile = root.filePath("notes.txt");
+        const QString mp4File = root.filePath("ep01.mp4");
+        const QString bakFile = root.filePath("ep01.mkv.bak");
+        const QString missingMkv = root.filePath("missing.mkv");
+        const QString missingDir = root.filePath("missing-dir");
+
+        for (const QString &file :
+             {mkvLower, mkvUpper, mkvMixed, srtFile, assFile, txtFile, mp4File, bakFile}) {
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("x");
+        }
+
+        Opened o({media()});
+        const QList<QUrl> urls{
+            QUrl(),
+            QUrl("https://example.com/remote.mkv"),
+            QUrl::fromLocalFile(srtFile),
+            QUrl::fromLocalFile(showDir + "/"),
+            QUrl::fromLocalFile(assFile),
+            QUrl::fromLocalFile(mkvLower),
+            QUrl::fromLocalFile(txtFile),
+            QUrl::fromLocalFile(showDir),
+            QUrl::fromLocalFile(showDir + "/."),
+            QUrl::fromLocalFile(mkvUpper),
+            QUrl::fromLocalFile(mp4File),
+            QUrl::fromLocalFile(bakFile),
+            QUrl::fromLocalFile(missingMkv),
+            QUrl::fromLocalFile(missingDir),
+            QUrl::fromLocalFile(mkvLower),
+            QUrl::fromLocalFile(dotTxtDir),
+            QUrl::fromLocalFile(mkvMixed),
+        };
+        QCOMPARE(o.bridge.filterDroppableScanPaths(urls),
+                 (QStringList{QDir::cleanPath(showDir), QDir::cleanPath(mkvLower),
+                              QDir::cleanPath(mkvUpper), QDir::cleanPath(dotTxtDir),
+                              QDir::cleanPath(mkvMixed)}));
+
+        QCOMPARE(o.bridge.filterDroppableScanPaths({QUrl::fromLocalFile(txtFile),
+                                                    QUrl::fromLocalFile(missingMkv),
+                                                    QUrl("https://example.com/a.mkv"), QUrl()}),
+                 QStringList{});
+
+        QCOMPARE(o.bridge.scanDirForPath(showDir + "/"), QDir::cleanPath(showDir));
+        QCOMPARE(o.bridge.scanDirForPath(showDir), QDir::cleanPath(showDir));
+        QCOMPARE(o.bridge.scanDirForPath(mkvUpper), QDir::cleanPath(showDir));
+        QCOMPARE(o.bridge.scanDirForPath(mkvLower), QDir::cleanPath(root.path()));
+        QCOMPARE(o.bridge.scanDirForPath(missingMkv), QString());
+        QCOMPARE(o.bridge.scanDirForPath(QString()), QString());
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(SessionBridgeTest)

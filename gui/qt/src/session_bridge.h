@@ -303,6 +303,12 @@ public:
     Q_INVOKABLE QString urlToLocalPath(const QUrl &url) const;
     Q_INVOKABLE QUrl localPathToUrl(const QString &path) const;
     Q_INVOKABLE QStringList urlsToLocalPaths(const QList<QUrl> &urls) const;
+    // Keeps existing directories and `.mkv` files (case-insensitive), normalized and deduplicated
+    // in drop order.
+    Q_INVOKABLE QStringList filterDroppableScanPaths(const QList<QUrl> &urls) const;
+    // Returns `path` itself when it is an existing directory, its parent when it is an existing
+    // file, or empty otherwise.
+    Q_INVOKABLE QString scanDirForPath(const QString &path) const;
     // Active paths for the open review view (folder/file paths in paths views, else the view's
     // episode paths); empty when no review is open.
     Q_INVOKABLE QStringList currentReviewPaths() const;

@@ -51,6 +51,7 @@ ApplicationWindow {
                                             || extractDialog.visible
     readonly property bool keysToReview: !settingsWindow.visible && !lineBreakDialog.visible
                                          && !questionDialog.visible && !window.localDialogOpen
+    readonly property bool canAcceptDrop: window.keysToReview && window.bridge.canStartScan
 
     // Whether Accept, Reject, Edit Wording… and Back to Undecided have a finding to act on, by
     // menu, key or the buttons under the video alike: one shown, and not a greyed episode's log in
@@ -1220,7 +1221,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
             }
             Label {
-                text: qsTr("Pick a folder or MKV files to check their subtitles.")
+                text: qsTr("Pick or drop a folder or MKV files to check their subtitles.")
                 textFormat: Text.PlainText
                 opacity: 0.7
                 horizontalAlignment: Text.AlignHCenter
@@ -1374,6 +1375,75 @@ ApplicationWindow {
         canPopOut: window.canPopOut
         keysToReview: window.keysToReview
         onPopAsked: window.videoOut ? window.popIn() : window.popOut()
+        onPathsDropped: paths => checkFolderDialog.openDialogWithPaths(paths)
+    }
+
+    // Window-wide drop target on window.contentItem so drags over the sidebar, list, details,
+    // and welcome pane all reach one handler.
+    DropArea {
+        id: windowDropArea
+
+        objectName: "windowDropArea"
+        parent: window.contentItem
+        anchors.fill: parent
+        z: 100
+        onEntered: drag => {
+            if (!window.canAcceptDrop || !drag.hasUrls
+                    || window.bridge.filterDroppableScanPaths(drag.urls).length === 0) {
+                drag.accepted = false;
+                return;
+            }
+            drag.accept();
+        }
+        onPositionChanged: drag => {
+            if (!window.canAcceptDrop) {
+                drag.accepted = false;
+            }
+        }
+        onDropped: drop => {
+            const paths = drop.hasUrls ? window.bridge.filterDroppableScanPaths(drop.urls) : [];
+            if (!window.canAcceptDrop || paths.length === 0) {
+                drop.accepted = false;
+                return;
+            }
+            drop.accept();
+            checkFolderDialog.openDialogWithPaths(paths);
+        }
+    }
+
+    Rectangle {
+        id: dropOverlay
+
+        objectName: "dropOverlay"
+        parent: window.contentItem
+        anchors.fill: parent
+        z: 101
+        color: Qt.alpha(window.palette.window, 0.78)
+        visible: windowDropArea.containsDrag && window.canAcceptDrop
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 48, dropOverlayLabel.implicitWidth + 48)
+            height: dropOverlayLabel.implicitHeight + 32
+            radius: 8
+            color: window.palette.base
+            border.color: window.palette.highlight
+            border.width: 2
+
+            Label {
+                id: dropOverlayLabel
+
+                objectName: "dropOverlayLabel"
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 32)
+                text: qsTr("Drop folders or MKV files to check")
+                textFormat: Text.PlainText
+                font.bold: true
+                font.pointSize: window.font.pointSize + 2
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+            }
+        }
     }
 
     footer: Control {
