@@ -1739,6 +1739,61 @@ QQuickItem *popupDialogItem(const Shown &w, const char *dialogName, const char *
     return qobject_cast<QQuickItem *>(dialog->findChild<QObject *>(name));
 }
 
+// Waits for layout and Popup.Window resize to settle, scrolls `scroll` (a QML ScrollView) so
+// `target` lies unclipped inside both `scroll` and the popup window, and confirms its scene center
+// stays stable across an event-loop pass before returning.
+bool scrollPopupItemIntoView(QQuickItem *scroll, QQuickItem *target) {
+    if (!scroll || !target || !target->window()) {
+        return false;
+    }
+    auto *flickable = scroll->property("contentItem").value<QQuickItem *>();
+    std::optional<QPointF> stableCenter;
+    return QTest::qWaitFor(
+        [scroll, flickable, target, &stableCenter] {
+            QQuickWindow *win = target->window();
+            if (!win || !target->isVisible() || target->height() <= 0 || scroll->height() <= 0) {
+                stableCenter.reset();
+                return false;
+            }
+            if (flickable) {
+                const qreal contentH = flickable->property("contentHeight").toReal();
+                const qreal viewH = flickable->height();
+                if (contentH > viewH) {
+                    const QPointF inScroll = target->mapToItem(scroll, QPointF(0, 0));
+                    const qreal currentY = flickable->property("contentY").toReal();
+                    const qreal maxY = contentH - viewH;
+                    if (inScroll.y() < 0) {
+                        flickable->setProperty("contentY",
+                                               std::clamp(currentY + inScroll.y(), 0.0, maxY));
+                        stableCenter.reset();
+                        return false;
+                    }
+                    if (inScroll.y() + target->height() > scroll->height()) {
+                        const qreal delta = inScroll.y() + target->height() - scroll->height();
+                        flickable->setProperty("contentY", std::clamp(currentY + delta, 0.0, maxY));
+                        stableCenter.reset();
+                        return false;
+                    }
+                }
+            }
+            const QPointF center =
+                target->mapToScene(QPointF(target->width() / 2.0, target->height() / 2.0));
+            const QRectF scrollRect =
+                scroll->mapRectToScene(QRectF(0, 0, scroll->width(), scroll->height()));
+            const QRectF winRect(0, 0, win->width(), win->height());
+            if (!scrollRect.contains(center) || !winRect.contains(center)) {
+                stableCenter.reset();
+                return false;
+            }
+            if (stableCenter && (*stableCenter - center).manhattanLength() < 0.5) {
+                return true;
+            }
+            stableCenter = center;
+            return false;
+        },
+        5000);
+}
+
 // An item inside `questionDialog`, whether in its contentItem or its footer (which Popup.Window
 // parents inside the popup's window rather than Main.qml's scene).
 QQuickItem *dialogItem(const Shown &w, const char *name) {
@@ -18318,12 +18373,14 @@ Window {
         QQuickItem *keepBackupCheck = popupDialogItem(w, "applyDialog", "applyKeepBackupCheck");
         QQuickItem *fullCheck = popupDialogItem(w, "applyDialog", "applyFullCheck");
         QQuickItem *fullRequiredNote = popupDialogItem(w, "applyDialog", "applyFullRequiredNote");
+        QQuickItem *applyScroll = popupDialogItem(w, "applyDialog", "applyScroll");
         QQuickItem *karaokeCheck = popupDialogItem(w, "applyDialog", "applyKaraokeCheck");
         QQuickItem *cancelBtn = popupDialogItem(w, "applyDialog", "applyCancel");
         QQuickItem *startBtn = popupDialogItem(w, "applyDialog", "applyStart");
-        QVERIFY(targetCurrent && targetFolder && targetFolderPath && currentSummary && modeApply &&
-                modePreview && modeTracksOnly && modeCheck && tracksDirField && keepBackupCheck &&
-                fullCheck && fullRequiredNote && karaokeCheck && cancelBtn && startBtn);
+        QVERIFY(applyScroll && targetCurrent && targetFolder && targetFolderPath &&
+                currentSummary && modeApply && modePreview && modeTracksOnly && modeCheck &&
+                tracksDirField && keepBackupCheck && fullCheck && fullRequiredNote &&
+                karaokeCheck && cancelBtn && startBtn);
 
         QVERIFY(targetCurrent->isVisible() && targetCurrent->property("checked").toBool());
         QCOMPARE(currentSummary->property("text").toString(), QStringLiteral("1 fix in 1 episode"));
@@ -18347,9 +18404,11 @@ Window {
         QCOMPARE(fullRequiredNote->property("text").toString(),
                  QStringLiteral("Required when backups are off"));
 
+        QVERIFY(scrollPopupItemIntoView(applyScroll, karaokeCheck));
         w.click(karaokeCheck);
         QVERIFY(karaokeCheck->property("checked").toBool());
 
+        QVERIFY(scrollPopupItemIntoView(applyScroll, modeCheck));
         w.click(modeCheck);
         QVERIFY(modeCheck->property("checked").toBool());
         QVERIFY(!keepBackupCheck->isEnabled());
@@ -18357,6 +18416,7 @@ Window {
         QVERIFY(!fullRequiredNote->isVisible());
         QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Check Remuxes"));
 
+        QVERIFY(scrollPopupItemIntoView(applyScroll, targetFolder));
         w.click(targetFolder);
         targetFolderPath->setProperty("text", store.root.filePath("unsaved-folder"));
 
@@ -18393,15 +18453,22 @@ Window {
 
         // 5. Switch back to Apply fixes, uncheck Keep .orig backups, check Fix karaoke, switch to
         // Check and back (confirming userFullCheck stays false), then switch to Preview and submit.
+        QVERIFY(scrollPopupItemIntoView(applyScroll, modeApply));
         w.click(modeApply);
+        QVERIFY(scrollPopupItemIntoView(applyScroll, keepBackupCheck));
         w.click(keepBackupCheck);
         QVERIFY(fullCheck->property("checked").toBool() && !fullCheck->isEnabled());
+        QVERIFY(scrollPopupItemIntoView(applyScroll, karaokeCheck));
         w.click(karaokeCheck);
+        QVERIFY(karaokeCheck->property("checked").toBool());
+        QVERIFY(scrollPopupItemIntoView(applyScroll, modeCheck));
         w.click(modeCheck);
         QVERIFY(!fullCheck->property("checked").toBool() && fullCheck->isEnabled());
+        QVERIFY(scrollPopupItemIntoView(applyScroll, modeApply));
         w.click(modeApply);
         QVERIFY(fullCheck->property("checked").toBool() && !fullCheck->isEnabled());
 
+        QVERIFY(scrollPopupItemIntoView(applyScroll, modePreview));
         w.click(modePreview);
         QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Preview Fixes"));
         QVERIFY(startBtn->isEnabled());
@@ -18428,14 +18495,17 @@ Window {
         QVERIFY(fullCheck->property("checked").toBool() && !fullCheck->isEnabled());
         QVERIFY(fullRequiredNote->isVisible());
         QVERIFY(karaokeCheck->property("checked").toBool());
+        QVERIFY(scrollPopupItemIntoView(applyScroll, keepBackupCheck));
         w.click(keepBackupCheck);
         QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
         QVERIFY(!fullRequiredNote->isVisible());
 
         // 7. Explicitly check fullCheck while backups are kept, submit Preview ->
         // settings.applyFullCheck() == true is persisted and remembered on next reopen.
+        QVERIFY(scrollPopupItemIntoView(applyScroll, fullCheck));
         w.click(fullCheck);
         QVERIFY(fullCheck->property("checked").toBool());
+        QVERIFY(scrollPopupItemIntoView(applyScroll, modePreview));
         w.click(modePreview);
         const qsizetype fromPreview2 = w.bridge.sent.size();
         w.click(startBtn);
@@ -18554,14 +18624,15 @@ Window {
             QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
             QTRY_VERIFY(applyDialog->property("opened").toBool());
 
+            QQuickItem *applyScroll = popupDialogItem(w, "applyDialog", "applyScroll");
             QQuickItem *targetReview = popupDialogItem(w, "applyDialog", "applyTargetReview");
             QQuickItem *reviewCombo = popupDialogItem(w, "applyDialog", "applyTargetReviewCombo");
             QQuickItem *modeTracksOnly = popupDialogItem(w, "applyDialog", "applyModeTracksOnly");
             QQuickItem *tracksDirField = popupDialogItem(w, "applyDialog", "applyTracksDirField");
             QQuickItem *karaokeCheck = popupDialogItem(w, "applyDialog", "applyKaraokeCheck");
             QQuickItem *startBtn = popupDialogItem(w, "applyDialog", "applyStart");
-            QVERIFY(targetReview && reviewCombo && modeTracksOnly && tracksDirField &&
-                    karaokeCheck && startBtn);
+            QVERIFY(applyScroll && targetReview && reviewCombo && modeTracksOnly &&
+                    tracksDirField && karaokeCheck && startBtn);
 
             int showAIndex = -1;
             for (int i = 0; i < w.bridge.folders()->rowCount(); ++i) {
@@ -18576,9 +18647,11 @@ Window {
             w.click(targetReview);
             reviewCombo->setProperty("currentIndex", showAIndex);
             w.click(modeTracksOnly);
+            QTRY_VERIFY(tracksDirField->isVisible() && tracksDirField->height() > 0);
             QVERIFY(!startBtn->isEnabled());
             tracksDirField->setProperty("text", exportDir);
             QVERIFY(startBtn->isEnabled());
+            QVERIFY(scrollPopupItemIntoView(applyScroll, karaokeCheck));
             w.click(karaokeCheck);
             QVERIFY(karaokeCheck->property("checked").toBool());
 
