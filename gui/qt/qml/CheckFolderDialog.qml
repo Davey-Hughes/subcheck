@@ -106,17 +106,38 @@ Dialog {
         dialog.asrConfigured = Boolean(cfg["asrConfigured"]);
         dialog.paths = [];
         ollamaModelField.text = "";
-        langsField.text = "eng";
+        const savedLangs = dialog.settings.lastScanLangs.trim();
+        langsField.text = savedLangs.length > 0 ? savedLangs : "eng";
         forceCheck.checked = false;
         dialog.userAsrChecked = Boolean(cfg["asrEnabled"]);
         asrOnlyCheck.checked = false;
 
-        if (defaultLlm.startsWith("ollama:")) {
-            llmCombo.currentIndex = values.indexOf("__ollama__");
-            ollamaModelField.text = defaultLlm.slice(7);
-        } else {
-            const idx = values.indexOf(defaultLlm);
-            llmCombo.currentIndex = idx >= 0 ? idx : 0;
+        const savedLlm = dialog.settings.lastScanLlm.trim();
+        let selected = false;
+        if (savedLlm.length > 0) {
+            if (savedLlm.startsWith("ollama:")) {
+                const savedModel = savedLlm.slice(7).trim();
+                if (savedModel.length > 0) {
+                    llmCombo.currentIndex = values.indexOf("__ollama__");
+                    ollamaModelField.text = savedModel;
+                    selected = true;
+                }
+            } else if (savedLlm !== "__ollama__") {
+                const savedIdx = values.indexOf(savedLlm);
+                if (savedIdx >= 0) {
+                    llmCombo.currentIndex = savedIdx;
+                    selected = true;
+                }
+            }
+        }
+        if (!selected) {
+            if (defaultLlm.startsWith("ollama:")) {
+                llmCombo.currentIndex = values.indexOf("__ollama__");
+                ollamaModelField.text = defaultLlm.slice(7);
+            } else {
+                const idx = values.indexOf(defaultLlm);
+                llmCombo.currentIndex = idx >= 0 ? idx : 0;
+            }
         }
 
         if (dialog.videoOut) {
@@ -134,6 +155,11 @@ Dialog {
         const llm = asrOnly ? ""
                             : (dialog.isOllama ? ("ollama:" + ollamaModelField.text.trim())
                                                : dialog.currentLlmValue);
+        dialog.settings.lastScanLangs = langsField.text.trim();
+        // Keep the remembered LLM across ASR-only runs so switching back restores it.
+        if (!asrOnly && llm.length > 0) {
+            dialog.settings.lastScanLlm = llm;
+        }
         dialog.bridge.startScan(dialog.paths, llm, langsField.text, forceCheck.checked,
                                 asrEnabled, asrOnly);
         dialog.close();

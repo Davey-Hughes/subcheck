@@ -74,6 +74,10 @@ class WindowSettings : public QObject {
     Q_PROPERTY(bool videoFollows READ videoFollows WRITE setVideoFollows NOTIFY videoFollowsChanged)
     // The last folder chosen for Check Folder; used to seed the folder picker when it still exists.
     Q_PROPERTY(QString lastScanDir READ lastScanDir WRITE setLastScanDir NOTIFY lastScanDirChanged)
+    // Remembered Check Folder dialog LLM and language choices.
+    Q_PROPERTY(QString lastScanLlm READ lastScanLlm WRITE setLastScanLlm NOTIFY scanPrefsChanged)
+    Q_PROPERTY(
+        QString lastScanLangs READ lastScanLangs WRITE setLastScanLangs NOTIFY scanPrefsChanged)
     // Remembered Apply Fixes dialog preferences and last track export directory.
     Q_PROPERTY(
         bool applyKeepBackup READ applyKeepBackup WRITE setApplyKeepBackup NOTIFY applyPrefsChanged)
@@ -231,6 +235,12 @@ public:
     // `lastScanDir` as a file URL when it is an existing directory, else the home directory URL.
     Q_INVOKABLE QUrl lastScanFolderUrl() const;
 
+    QString lastScanLlm() const;
+    void setLastScanLlm(const QString &llm);
+
+    QString lastScanLangs() const;
+    void setLastScanLangs(const QString &langs);
+
     bool applyKeepBackup() const;
     void setApplyKeepBackup(bool on);
 
@@ -268,6 +278,7 @@ signals:
     void layoutChanged();
     void videoFollowsChanged();
     void lastScanDirChanged();
+    void scanPrefsChanged();
     void applyPrefsChanged();
     void lastTracksDirChanged();
     void lastToolDirChanged();
@@ -314,7 +325,7 @@ private:
     Watch *findReportWatch(const QString &toolKey) const;
     // Writes what `watch`'s window last said, if anything, to the store.
     void keepSaid(Watch &watch);
-    bool setDirKey(const QString &key, const QString &dir);
+    bool setStringKey(const QString &key, const QString &value);
 
     qreal textSize(const QString &key) const;
     void setTextSize(const QString &key, qreal points);

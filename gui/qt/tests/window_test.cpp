@@ -18993,6 +18993,226 @@ Window {
                                  .arg(showDir)});
     }
 
+    // CheckFolderDialog remembers the chosen LLM (named/preset and ollama:<model>) and languages
+    // across reopens and restarts, falls back cleanly to config.toml's default when a saved LLM is
+    // unknown or removed, and preserves the remembered LLM across ASR-only runs.
+    void checkFolderDialogRemembersLlmAndLanguagesAcrossOpensAndRestarts() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        const QString showDir = store.root.filePath("PrefsShow");
+        QVERIFY(QDir().mkpath(showDir));
+        const QStringList paths{showDir};
+        auto writeConfig = [&](const QByteArray &toml) {
+            QFile cfg(store.configPath());
+            if (!cfg.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return false;
+            }
+            return cfg.write(toml) == toml.size();
+        };
+        const QByteArray fullConfig =
+            QByteArrayLiteral("default = \"fake\"\n\n[llm.fake]\ncommand = \"echo\"\n\n"
+                              "[llm.alt]\ncommand = \"echo\"\n\n[asr]\ncommand = \"echo\"\n");
+        QVERIFY(writeConfig(fullConfig));
+        const auto env = store.isolateEnv();
+
+        QTemporaryDir settingsDir;
+        QVERIFY(settingsDir.isValid());
+
+        auto openCheckDialog = [](Shown &w, QObject *dialog) {
+            w.window->requestActivate();
+            if (!QTest::qWaitFor([&] { return QGuiApplication::focusWindow() == w.window; },
+                                 5000)) {
+                return false;
+            }
+            QTest::keyClick(w.window, Qt::Key_N, Qt::ControlModifier);
+            return QTest::qWaitFor([&] { return dialog->property("opened").toBool(); }, 5000);
+        };
+
+        {
+            Shown w({}, settingsDir.path());
+            QVERIFY(w.start());
+            QTRY_VERIFY(w.bridge.canStartScan());
+            w.bridge.holding = true;
+
+            QObject *dialog = w.find("checkFolderDialog");
+            QVERIFY(dialog);
+
+            // 1. Default open uses config.toml default ("fake") and "eng"; Cancel discards edits.
+            QVERIFY(openCheckDialog(w, dialog));
+            QQuickItem *llmCombo = popupDialogItem(w, "checkFolderDialog", "llmCombo");
+            QQuickItem *ollamaField = popupDialogItem(w, "checkFolderDialog", "ollamaModelField");
+            QQuickItem *langsField = popupDialogItem(w, "checkFolderDialog", "langsField");
+            QQuickItem *forceCheck = popupDialogItem(w, "checkFolderDialog", "forceCheck");
+            QQuickItem *asrOnlyCheck = popupDialogItem(w, "checkFolderDialog", "asrOnlyCheck");
+            QQuickItem *startBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderStart");
+            QQuickItem *cancelBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderCancel");
+            QVERIFY(llmCombo && ollamaField && langsField && forceCheck && asrOnlyCheck &&
+                    startBtn && cancelBtn);
+
+            // Model order: alt, fake (default), claude, gpt, Ollama model…
+            QCOMPARE(llmCombo->property("count").toInt(), 5);
+            QCOMPARE(llmCombo->property("currentIndex").toInt(), 1);
+            QVERIFY(llmCombo->property("currentText").toString().startsWith("fake"));
+            QCOMPARE(langsField->property("text").toString(), QStringLiteral("eng"));
+            QVERIFY(!ollamaField->isVisible());
+
+            llmCombo->setProperty("currentIndex", 3); // gpt
+            langsField->setProperty("text", QStringLiteral("eng, jpn"));
+            w.click(cancelBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.settings.lastScanLlm(), QString());
+            QCOMPARE(w.settings.lastScanLangs(), QString());
+
+            // 2. Starting a scan with a named entry ("alt") and custom languages persists both.
+            QVERIFY(openCheckDialog(w, dialog));
+            QCOMPARE(llmCombo->property("currentIndex").toInt(), 1);
+            QCOMPARE(langsField->property("text").toString(), QStringLiteral("eng"));
+            llmCombo->setProperty("currentIndex", 0); // alt
+            langsField->setProperty("text", QStringLiteral("  eng, und  "));
+            QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, paths)));
+            QVERIFY(startBtn->isEnabled());
+            const qsizetype beforeAlt = w.bridge.sent.size();
+            w.click(startBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.bridge.sent.mid(beforeAlt),
+                     QStringList{QStringLiteral("StartScan paths=[%1] llm=alt langs=[eng, und] asr")
+                                     .arg(showDir)});
+            QCOMPARE(w.settings.lastScanLlm(), QStringLiteral("alt"));
+            QCOMPARE(w.settings.lastScanLangs(), QStringLiteral("eng, und"));
+
+            // Next open restores "alt" and "eng, und", keeping force/asrOnly unchecked.
+            QVERIFY(openCheckDialog(w, dialog));
+            QCOMPARE(llmCombo->property("currentIndex").toInt(), 0);
+            QCOMPARE(llmCombo->property("currentText").toString(), QStringLiteral("alt"));
+            QVERIFY(!ollamaField->isVisible());
+            QCOMPARE(ollamaField->property("text").toString(), QString());
+            QCOMPARE(langsField->property("text").toString(), QStringLiteral("eng, und"));
+            QVERIFY(!forceCheck->property("checked").toBool());
+            QVERIFY(!asrOnlyCheck->property("checked").toBool());
+
+            // 3. Starting a scan with a preset ("gpt") persists it too, then switching to Ollama
+            // persists "ollama:<model>".
+            llmCombo->setProperty("currentIndex", 3); // gpt
+            QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, paths)));
+            w.click(startBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.settings.lastScanLlm(), QStringLiteral("gpt"));
+
+            QVERIFY(openCheckDialog(w, dialog));
+            QCOMPARE(llmCombo->property("currentIndex").toInt(), 3);
+            QCOMPARE(llmCombo->property("currentText").toString(), QStringLiteral("gpt"));
+
+            const int ollamaIndex = llmCombo->property("count").toInt() - 1;
+            llmCombo->setProperty("currentIndex", ollamaIndex);
+            QTRY_VERIFY(ollamaField->isVisible());
+            ollamaField->setProperty("text", QStringLiteral("  qwen2.5:14b  "));
+            langsField->setProperty("text", QStringLiteral("jpn"));
+            QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, paths)));
+            const qsizetype beforeOllama = w.bridge.sent.size();
+            w.click(startBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.bridge.sent.mid(beforeOllama),
+                     QStringList{QStringLiteral(
+                                     "StartScan paths=[%1] llm=ollama:qwen2.5:14b langs=[jpn] asr")
+                                     .arg(showDir)});
+            QCOMPARE(w.settings.lastScanLlm(), QStringLiteral("ollama:qwen2.5:14b"));
+            QCOMPARE(w.settings.lastScanLangs(), QStringLiteral("jpn"));
+        }
+
+        // 4. Across a restart (new Shown reading the same settings file), Ollama model and
+        // languages restore, ASR-only preserves lastScanLlm while updating/clearing lastScanLangs,
+        // and unknown/removed/invalid lastScanLlm falls back to config.toml's default.
+        {
+            Shown w({}, settingsDir.path());
+            QVERIFY(w.start());
+            QTRY_VERIFY(w.bridge.canStartScan());
+            w.bridge.holding = true;
+
+            QObject *dialog = w.find("checkFolderDialog");
+            QVERIFY(dialog);
+
+            QVERIFY(openCheckDialog(w, dialog));
+            QQuickItem *llmCombo = popupDialogItem(w, "checkFolderDialog", "llmCombo");
+            QQuickItem *ollamaField = popupDialogItem(w, "checkFolderDialog", "ollamaModelField");
+            QQuickItem *langsField = popupDialogItem(w, "checkFolderDialog", "langsField");
+            QQuickItem *asrOnlyCheck = popupDialogItem(w, "checkFolderDialog", "asrOnlyCheck");
+            QQuickItem *startBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderStart");
+            QQuickItem *cancelBtn = popupDialogItem(w, "checkFolderDialog", "checkFolderCancel");
+            QVERIFY(llmCombo && ollamaField && langsField && asrOnlyCheck && startBtn && cancelBtn);
+
+            const int ollamaIndex = llmCombo->property("count").toInt() - 1;
+            QCOMPARE(llmCombo->property("currentIndex").toInt(), ollamaIndex);
+            QVERIFY(ollamaField->isVisible());
+            QCOMPARE(ollamaField->property("text").toString(), QStringLiteral("qwen2.5:14b"));
+            QCOMPARE(langsField->property("text").toString(), QStringLiteral("jpn"));
+
+            // ASR-only run updates lastScanLangs without overwriting lastScanLlm.
+            w.click(asrOnlyCheck);
+            QTRY_VERIFY(asrOnlyCheck->property("checked").toBool());
+            langsField->setProperty("text", QStringLiteral("eng, fra"));
+            QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, paths)));
+            const qsizetype beforeAsrOnly = w.bridge.sent.size();
+            w.click(startBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.bridge.sent.mid(beforeAsrOnly),
+                     QStringList{
+                         QStringLiteral("StartScan paths=[%1] llm=<default> langs=[eng, fra] asr "
+                                        "asr_only")
+                             .arg(showDir)});
+            QCOMPARE(w.settings.lastScanLlm(), QStringLiteral("ollama:qwen2.5:14b"));
+            QCOMPARE(w.settings.lastScanLangs(), QStringLiteral("eng, fra"));
+
+            QVERIFY(openCheckDialog(w, dialog));
+            QCOMPARE(llmCombo->property("currentIndex").toInt(), ollamaIndex);
+            QVERIFY(ollamaField->isVisible());
+            QCOMPARE(ollamaField->property("text").toString(), QStringLiteral("qwen2.5:14b"));
+            QCOMPARE(langsField->property("text").toString(), QStringLiteral("eng, fra"));
+            QVERIFY(!asrOnlyCheck->property("checked").toBool());
+
+            // Clearing languages during a check removes lastScanLangs so next open defaults to
+            // "eng", while still keeping lastScanLlm intact under ASR-only.
+            w.click(asrOnlyCheck);
+            QTRY_VERIFY(asrOnlyCheck->property("checked").toBool());
+            langsField->setProperty("text", QStringLiteral("   "));
+            QVERIFY(QMetaObject::invokeMethod(dialog, "addPaths", Q_ARG(QStringList, paths)));
+            w.click(startBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.settings.lastScanLlm(), QStringLiteral("ollama:qwen2.5:14b"));
+            QCOMPARE(w.settings.lastScanLangs(), QString());
+
+            QVERIFY(openCheckDialog(w, dialog));
+            QCOMPARE(langsField->property("text").toString(), QStringLiteral("eng"));
+            QCOMPARE(ollamaField->property("text").toString(), QStringLiteral("qwen2.5:14b"));
+            w.click(cancelBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+
+            // Unknown, removed, or invalid lastScanLlm falls back cleanly to defaultLlm ("fake").
+            for (const QString &stale :
+                 {QStringLiteral("removed-llm"), QStringLiteral("ollama:"),
+                  QStringLiteral("ollama:   "), QStringLiteral("__ollama__")}) {
+                w.settings.setLastScanLlm(stale);
+                QVERIFY(openCheckDialog(w, dialog));
+                QCOMPARE(llmCombo->property("currentIndex").toInt(), 1);
+                QVERIFY(llmCombo->property("currentText").toString().startsWith("fake"));
+                QVERIFY(!ollamaField->isVisible());
+                QCOMPARE(ollamaField->property("text").toString(), QString());
+                w.click(cancelBtn);
+                QTRY_VERIFY(!dialog->property("visible").toBool());
+            }
+
+            // Removing a previously saved named entry from config.toml also falls back to default.
+            w.settings.setLastScanLlm(QStringLiteral("alt"));
+            QVERIFY(writeConfig(
+                QByteArrayLiteral("default = \"fake\"\n\n[llm.fake]\ncommand = \"echo\"\n")));
+            QVERIFY(openCheckDialog(w, dialog));
+            QCOMPARE(llmCombo->property("currentIndex").toInt(), 0);
+            QVERIFY(llmCombo->property("currentText").toString().startsWith("fake"));
+            QVERIFY(!ollamaField->isVisible());
+            w.click(cancelBtn);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+        }
+    }
+
     // Tools menu sits between Video and Help, stays enabled on empty launch and during active jobs,
     // disables Extract Subtitle Track while editing, and disables all items on fatal.
     void toolsMenuEnabledOnEmptyLaunch() {

@@ -1107,6 +1107,70 @@ private slots:
         QCOMPARE(again.lastScanFolderUrl(), homeUrl);
     }
 
+    void lastScanLlmAndLangsPersistTrimRemoveAndEmitOnChange() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        {
+            WindowSettings settings(in(dir), "offscreen");
+            QCOMPARE(settings.lastScanLlm(), "");
+            QCOMPARE(settings.lastScanLangs(), "");
+            QVERIFY(!in(dir)->contains("scan/lastLlm"));
+            QVERIFY(!in(dir)->contains("scan/lastLangs"));
+
+            QSignalSpy changed(&settings, &WindowSettings::scanPrefsChanged);
+            // Writing empty or whitespace-only values to unset keys emits nothing and creates no
+            // keys.
+            settings.setLastScanLlm("");
+            settings.setLastScanLlm("   \t ");
+            settings.setLastScanLangs("");
+            settings.setLastScanLangs(" \n ");
+            QCOMPARE(changed.count(), 0);
+            QVERIFY(!in(dir)->contains("scan/lastLlm"));
+            QVERIFY(!in(dir)->contains("scan/lastLangs"));
+
+            settings.setLastScanLlm("  gpt  ");
+            QCOMPARE(changed.count(), 1);
+            QCOMPARE(settings.lastScanLlm(), "gpt");
+            settings.setLastScanLangs("  eng, jpn\t");
+            QCOMPARE(changed.count(), 2);
+            QCOMPARE(settings.lastScanLangs(), "eng, jpn");
+
+            // Same normalized value again emits nothing.
+            settings.setLastScanLlm("gpt");
+            settings.setLastScanLlm("  gpt\n");
+            settings.setLastScanLangs("eng, jpn");
+            settings.setLastScanLangs("\teng, jpn ");
+            QCOMPARE(changed.count(), 2);
+
+            settings.setLastScanLlm("ollama:qwen2.5:14b");
+            QCOMPARE(changed.count(), 3);
+            QCOMPARE(settings.lastScanLlm(), "ollama:qwen2.5:14b");
+        }
+
+        WindowSettings reopened(in(dir), "offscreen");
+        QCOMPARE(reopened.lastScanLlm(), "ollama:qwen2.5:14b");
+        QCOMPARE(reopened.lastScanLangs(), "eng, jpn");
+        QCOMPARE(in(dir)->value("scan/lastLlm").toString(), "ollama:qwen2.5:14b");
+        QCOMPARE(in(dir)->value("scan/lastLangs").toString(), "eng, jpn");
+
+        QSignalSpy cleared(&reopened, &WindowSettings::scanPrefsChanged);
+        reopened.setLastScanLlm("   ");
+        QCOMPARE(cleared.count(), 1);
+        QCOMPARE(reopened.lastScanLlm(), "");
+        QVERIFY(!in(dir)->contains("scan/lastLlm"));
+
+        reopened.setLastScanLangs("");
+        QCOMPARE(cleared.count(), 2);
+        QCOMPARE(reopened.lastScanLangs(), "");
+        QVERIFY(!in(dir)->contains("scan/lastLangs"));
+
+        // Clearing again emits nothing.
+        reopened.setLastScanLlm("");
+        reopened.setLastScanLangs("  ");
+        QCOMPARE(cleared.count(), 2);
+    }
+
     void applyPrefsAndLastTracksDirPersistWithFallbacks() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());

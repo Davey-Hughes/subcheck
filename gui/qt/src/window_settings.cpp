@@ -42,6 +42,8 @@ const QString videoSizeKey = QStringLiteral("video/size");
 const QString videoPlaceKey = QStringLiteral("video/place");
 const QString videoFollowsKey = QStringLiteral("video/follows");
 const QString lastScanDirKey = QStringLiteral("scan/lastDir");
+const QString lastScanLlmKey = QStringLiteral("scan/lastLlm");
+const QString lastScanLangsKey = QStringLiteral("scan/lastLangs");
 const QString applyKeepBackupKey = QStringLiteral("apply/keepBackup");
 const QString applyFullCheckKey = QStringLiteral("apply/fullCheck");
 const QString applyKaraokeKey = QStringLiteral("apply/karaoke");
@@ -568,14 +570,14 @@ void WindowSettings::setVideoFollows(bool on) {
     emit videoFollowsChanged();
 }
 
-bool WindowSettings::setDirKey(const QString &key, const QString &dir) {
-    if (dir == store->value(key).toString()) {
+bool WindowSettings::setStringKey(const QString &key, const QString &value) {
+    if (value == store->value(key).toString()) {
         return false;
     }
-    if (dir.isEmpty()) {
+    if (value.isEmpty()) {
         store->remove(key);
     } else {
-        store->setValue(key, dir);
+        store->setValue(key, value);
     }
     return true;
 }
@@ -583,7 +585,7 @@ bool WindowSettings::setDirKey(const QString &key, const QString &dir) {
 QString WindowSettings::lastScanDir() const { return store->value(lastScanDirKey).toString(); }
 
 void WindowSettings::setLastScanDir(const QString &dir) {
-    if (setDirKey(lastScanDirKey, dir)) {
+    if (setStringKey(lastScanDirKey, dir)) {
         emit lastScanDirChanged();
     }
 }
@@ -593,6 +595,26 @@ QUrl WindowSettings::lastScanFolderUrl() const {
         return *url;
     }
     return QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+}
+
+QString WindowSettings::lastScanLlm() const {
+    return store->value(lastScanLlmKey).toString().trimmed();
+}
+
+void WindowSettings::setLastScanLlm(const QString &llm) {
+    if (setStringKey(lastScanLlmKey, llm.trimmed())) {
+        emit scanPrefsChanged();
+    }
+}
+
+QString WindowSettings::lastScanLangs() const {
+    return store->value(lastScanLangsKey).toString().trimmed();
+}
+
+void WindowSettings::setLastScanLangs(const QString &langs) {
+    if (setStringKey(lastScanLangsKey, langs.trimmed())) {
+        emit scanPrefsChanged();
+    }
 }
 
 bool WindowSettings::applyKeepBackup() const {
@@ -634,7 +656,7 @@ void WindowSettings::setApplyKaraoke(bool on) {
 QString WindowSettings::lastTracksDir() const { return store->value(lastTracksDirKey).toString(); }
 
 void WindowSettings::setLastTracksDir(const QString &dir) {
-    if (setDirKey(lastTracksDirKey, dir)) {
+    if (setStringKey(lastTracksDirKey, dir)) {
         emit lastTracksDirChanged();
     }
 }
@@ -649,7 +671,7 @@ QUrl WindowSettings::lastTracksFolderUrl() const {
 QString WindowSettings::lastToolDir() const { return store->value(lastToolDirKey).toString(); }
 
 void WindowSettings::setLastToolDir(const QString &dir) {
-    if (setDirKey(lastToolDirKey, dir)) {
+    if (setStringKey(lastToolDirKey, dir)) {
         emit lastToolDirChanged();
     }
 }
@@ -666,7 +688,7 @@ QString WindowSettings::lastExtractDir() const {
 }
 
 void WindowSettings::setLastExtractDir(const QString &dir) {
-    if (setDirKey(lastExtractDirKey, dir)) {
+    if (setStringKey(lastExtractDirKey, dir)) {
         emit lastExtractDirChanged();
     }
 }
