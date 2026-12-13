@@ -25,28 +25,22 @@ cd "$(git rev-parse --show-toplevel)"
 
 run() { echo; echo "==> $*"; "$@"; }
 
-# The C++ line floor, read from CI's job (which says why it is what it is), so that this gate
-# cannot check another; and the bindgen's tag, read from both CI files, which must agree, so that
-# this generates with the bindgen both jobs install. The bindgen has no --version, so the installed
-# one's tag comes from cargo's list of its install root. gui/qt/CMakeLists.txt finds the copy
-# there, but for the cases its comment names, and regenerates the bindings when a newer copy is
-# installed, so a reused build directory keeps none from an older copy. Each must come out as
-# exactly one value: two matches, or none, stop the run.
+# The C++ line floor and the bindgen's tag, read from CI's job (which says why the floor is what
+# it is), so that this gate cannot check another floor or generate with another bindgen than CI
+# installs. The bindgen has no --version, so the installed one's tag comes from cargo's list of its
+# install root. gui/qt/CMakeLists.txt finds the copy there, but for the cases its comment names,
+# and regenerates the bindings when a newer copy is installed, so a reused build directory keeps
+# none from an older copy. Each must come out as exactly one value: two matches, or none, stop
+# the run.
 ci=.forgejo/workflows/ci.yml
-mac=.github/workflows/ci.yml
 floor=$(sed -n 's/^ *cpp_floor=\([0-9][0-9]*\)$/\1/p' "$ci")
 [[ $floor =~ ^[0-9]+$ ]] || {
   echo "error: no single \`cpp_floor=N\` line in $ci to read the floor from" >&2
   exit 1
 }
-tag_in() { sed -n 's#.*cargo install uniffi-bindgen-cpp .* --tag \([^ ]*\) .*#\1#p' "$1"; }
-tag=$(tag_in "$ci")
+tag=$(sed -n 's#.*cargo install uniffi-bindgen-cpp .* --tag \([^ ]*\) .*#\1#p' "$ci")
 [[ $tag =~ ^v[0-9.]+\+v[0-9.]+$ ]] || {
   echo "error: no single \`cargo install uniffi-bindgen-cpp\` line in $ci to read the tag from" >&2
-  exit 1
-}
-[ "$(tag_in "$mac")" = "$tag" ] || {
-  echo "error: $mac does not install uniffi-bindgen-cpp $tag, as $ci does, once" >&2
   exit 1
 }
 # Checked before the slow steps, as it is needed only after them.

@@ -54,27 +54,22 @@ jobs:
           SUBCHECK_NEED_MKVMERGE: ${{ runner.os == 'Linux' && '1' || '' }}
           SUBCHECK_NEED_FFMPEG: ${{ runner.os == 'Linux' && '1' || '' }}
 
-  # The Qt app on macOS, built and tested as the gui job in .forgejo/workflows/ci.yml does it,
-  # less clang-format, which one platform is enough for, and the C++ floor, which is measured there
-  # only, as the Rust's is. Its Release leg builds every target Release, its tests not run, as the
-  # README's macOS commands build the app Release, then makes Subcheck.app of that build, checks it,
-  # starts it again with Homebrew moved aside, and uploads it; it is a leg of its own so that it
-  # runs beside the Debug build and its tests rather than after them. Like that job it does not
-  # gate, so look at both legs before merging, as at the macOS leg above. Keep the steps the two
-  # share in step.
+  # The native macOS app (gui/macos/): patched libmpv + MoltenVK, Rust FFI + Swift UniFFI bindings,
+  # SubcheckCore unit & seeded integration tests with a 90% coverage floor, and the self-contained
+  # Release Subcheck.app bundle with the CLI inside it. Like `check`, this job runs on GitHub and
+  # does not gate Forgejo PRs, so inspect both legs before merging.
   #
-  # Unlike that job, it keeps the bindgen and the outside crates in GitHub's cache, as both come out
-  # the same from one run to the next. The bindgen's key hashes this file, the install line's tag
-  # among it, so a new tag installs afresh. The crates' key names the leg's build type, Cargo.lock,
-  # the workspace's Cargo.toml files, rust-toolchain.toml and the month, so the outside crates a hit
-  # restores were built for this leg and these files at most a month before. Our own crates compile
-  # again from the checkout on every run, as cargo judges a crate in the repository by its sources'
-  # mtimes, which a checkout makes new.
+  # Caches:
+  # - ~/.cache/subcheck-libmpv: keyed on mpv tag/commit, mpv-macvk-wid.patch hash, Homebrew dep
+  #   versions, and month, so patched libmpv builds only when mpv, its patch, its Homebrew deps, or
+  #   the month changes.
+  # - gui/macos/bindgen/target: keyed on bindgen manifests/sources and rust-toolchain.toml.
+  # - Cargo registry + target/: keyed on build type, Cargo manifests/lockfile, rust-toolchain.toml,
+  #   and month, matching the previous layout while compiling workspace crates from the checkout.
   gui-macos:
     name: gui-macos (${{ matrix.build }})
     runs-on: macos-latest
-    # A hang outside the tests, which CTest limits one by one (gui/qt/CMakeLists.txt), fails the job
-    # rather than running to GitHub's six hours, on every push of every branch: a download, a build.
+    # Fails a hang outside tests rather than running to GitHub's six-hour limit.
     timeout-minutes: 30
     strategy:
       # One leg's failure does not cancel the other: each checks what the other does not.
@@ -83,62 +78,41 @@ jobs:
         build: [Debug, Release]
     steps:
       - uses: actions/checkout@v7
+      - name: Syntax check
+        run: bash -n dev/*.sh gui/macos/scripts/*.sh
       - run: rustup toolchain install
       - run: rustc --version
-      # Qt's two formulae the app uses, not `qt`, which is every Qt module; mpv, whose library
-      # draws the video; and for MpvQt's build, KDE's CMake modules and pkgconf, which its
-      # FindLibmpv.cmake runs and the runner's image need not have.
-      - run: brew install qtbase qtdeclarative mpv extra-cmake-modules pkgconf corrosion ninja
-      # MpvQt, which Homebrew does not package, at the release Arch's package is, checked by its
-      # commit, as a tag can move. Built outside the checkout, so nothing of it is in build/.
-      - name: Build MpvQt
+      - name: Install Homebrew dependencies
+        run: brew install ffmpeg libass libplacebo vulkan-loader molten-vk meson ninja pkgconf xcodegen
+      - name: Name the libmpv cache key
+        id: libmpv-key
+        env:
+          PATCH_HASH: ${{ hashFiles('gui/macos/scripts/build-libmpv.sh', 'gui/macos/patches/mpv-macvk-wid.patch') }}
         run: |
-          git clone -q --depth 1 --branch v1.2.1 https://invent.kde.org/libraries/mpvqt.git "$RUNNER_TEMP/mpvqt-src"
-          expected=8a4d1ae9d1a1c5c94cd96bccb5330b83c1704b99
-          found=$(git -C "$RUNNER_TEMP/mpvqt-src" rev-parse HEAD)
-          [ "$found" = "$expected" ] || { echo "error: MpvQt's tag v1.2.1 is at $found, not $expected" >&2; exit 1; }
-          cmake -S "$RUNNER_TEMP/mpvqt-src" -B "$RUNNER_TEMP/mpvqt-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/mpvqt" -DCMAKE_PREFIX_PATH="$(brew --prefix)"
-          cmake --build "$RUNNER_TEMP/mpvqt-build"
-          cmake --install "$RUNNER_TEMP/mpvqt-build"
-      # The bindgen as an earlier run of this same file installed it. The install below runs only
-      # when the key misses, rather than every time with cargo left to see that the tag is installed
-      # already: cargo writes the tag's `+` into its record of the install as it is, reads it back
-      # as a different tag, and so builds the bindgen again on every run. No restore-keys: an older
-      # entry would put a bindgen in ~/.cargo/bin with no record of its install, which cargo install
-      # refuses to overwrite without --force, so the install would fail.
-      - name: Restore uniffi-bindgen-cpp
-        id: bindgen
+          mpv_tag=$(sed -n 's/^MPV_TAG="\([^"]*\)"/\1/p' gui/macos/scripts/build-libmpv.sh)
+          mpv_commit=$(sed -n 's/^MPV_COMMIT="\([^"]*\)"/\1/p' gui/macos/scripts/build-libmpv.sh)
+          deps_hash=$(brew list --versions ffmpeg libass libplacebo vulkan-loader molten-vk | shasum -a 256 | awk '{print $1}')
+          echo "key=gui-macos-libmpv-$RUNNER_OS-$RUNNER_ARCH-${mpv_tag}-${mpv_commit}-${PATCH_HASH}-${deps_hash}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore libmpv
+        id: libmpv
         uses: actions/cache/restore@v6
         with:
-          path: ~/.cargo/bin/uniffi-bindgen-cpp
-          key: uniffi-bindgen-cpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml') }}
-      - name: Install uniffi-bindgen-cpp
-        if: steps.bindgen.outputs.cache-hit != 'true'
-        run: cargo install uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0 --locked
-      # Saved straight after the install, not when the job ends, so that a run that fails later
-      # keeps it. On a miss both legs install it and both save it, so that either keeps it when the
-      # other fails before its save; of two saves of one key, the second is refused and the step
-      # goes on.
-      - name: Save uniffi-bindgen-cpp
-        if: steps.bindgen.outputs.cache-hit != 'true'
+          path: ~/.cache/subcheck-libmpv
+          key: ${{ steps.libmpv-key.outputs.key }}
+      - name: Build patched libmpv
+        run: gui/macos/scripts/build-libmpv.sh
+      - name: Save libmpv
+        if: steps.libmpv.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: ~/.cargo/bin/uniffi-bindgen-cpp
-          key: ${{ steps.bindgen.outputs.cache-primary-key }}
-      # The crate cache's key, made in a step, as an expression cannot name the month.
-      - name: Name the crate cache's key
+          path: ~/.cache/subcheck-libmpv
+          key: ${{ steps.libmpv-key.outputs.key }}
+      - name: Name the crate cache key
         id: crates-key
         env:
           BUILD: ${{ matrix.build }}
           HASH: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'cli/Cargo.toml', 'core/Cargo.toml', 'ffi/Cargo.toml', 'rust-toolchain.toml') }}
         run: echo "key=gui-macos-cargo-$RUNNER_OS-$RUNNER_ARCH-$BUILD-$HASH-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-      # Cargo's registry, less the sources, which cargo unpacks again from cache/; and the target
-      # dir Corrosion gives cargo in the build dir, which it names after the checkout's path inside
-      # cargo/, so cargo/ is what is listed. In the Debug leg that dir also holds our own crates'
-      # incremental state, with which cargo compiles them again faster. The month in the key: an
-      # exact hit is not saved again (below), so the month bounds how long an entry that cargo finds
-      # partly stale goes on being restored. No restore-keys, as a fallback would carry old
-      # artifacts from one month's entry into the next.
       - name: Restore the outside crates
         id: crates
         uses: actions/cache/restore@v6
@@ -146,16 +120,28 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            build/cargo
+            target
           key: ${{ steps.crates-key.outputs.key }}
-      - run: cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build }} -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/mpvqt;$(brew --prefix)"
-      - name: qmllint
+      - name: Restore Swift bindgen
+        id: bindgen
+        uses: actions/cache/restore@v6
+        with:
+          path: gui/macos/bindgen/target
+          key: gui-macos-bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gui/macos/bindgen/Cargo.toml', 'gui/macos/bindgen/Cargo.lock', 'gui/macos/bindgen/src/**', 'rust-toolchain.toml') }}
+      - name: Build FFI and Swift bindings (Debug)
         if: matrix.build == 'Debug'
-        run: cmake --build build --target all_qmllint
-      - run: cmake --build build
-      # Saved once the build has passed and before the tests, so that a failing test keeps it, and
-      # not after a failed build, which can leave the target dir half built. Not on a hit, as an
-      # entry is never replaced.
+        run: gui/macos/scripts/build-ffi.sh debug
+      - name: Build FFI, Swift bindings, and CLI (Release)
+        if: matrix.build == 'Release'
+        run: |
+          gui/macos/scripts/build-ffi.sh release
+          cargo build --locked --release -p subcheck
+      - name: Save Swift bindgen
+        if: steps.bindgen.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: gui/macos/bindgen/target
+          key: ${{ steps.bindgen.outputs.cache-primary-key }}
       - name: Save the outside crates
         if: steps.crates.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -163,28 +149,76 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            build/cargo
+            target
           key: ${{ steps.crates.outputs.cache-primary-key }}
-      - if: matrix.build == 'Debug'
-        run: ctest --test-dir build --output-on-failure --no-tests=error
-      # The app as cmake --install makes it on a Mac, from the Release build the app ships as. In
-      # the runner's temporary directory, outside the checkout, so that none of it is in build/ or
-      # the crate cache.
-      - name: Make the app
+      - name: Generate Xcode project
+        run: xcodegen generate --spec gui/macos/project.yml
+      - name: Test SubcheckCore and integrations
+        if: matrix.build == 'Debug'
+        run: |
+          rm -rf "${RUNNER_TEMP:?}/Subcheck.xcresult"
+          xcodebuild test \
+            -project gui/macos/Subcheck.xcodeproj \
+            -scheme SubcheckTests \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -enableCodeCoverage YES \
+            -resultBundlePath "$RUNNER_TEMP/Subcheck.xcresult"
+      # Share of gui/macos/Core/ lines reached by SubcheckUnitTests and SubcheckIntegrationTests,
+      # excluding Core/Generated/. dev/check-macos.sh reads the floor from the `swift_floor=` line
+      # below, so it stays a line of its own and the one such line in this file.
+      - name: SubcheckCore coverage
+        if: matrix.build == 'Debug'
+        run: |
+          swift_floor=90
+          summary=$(xcrun xccov view --report --json "$RUNNER_TEMP/Subcheck.xcresult" | jq -r '
+            [ .targets[].files[]
+              | select((.path | contains("/gui/macos/Core/")) and ((.path | contains("/gui/macos/Core/Generated/")) | not)) ]
+            | group_by(.path)
+            | map(max_by(.coveredLines))
+            | [length, (map(.coveredLines) | add // 0), (map(.executableLines) | add // 0)]
+            | @tsv
+          ')
+          IFS=$'\t' read -r file_count covered executable <<<"$summary"
+          [ -n "$file_count" ] && [ "$file_count" -gt 0 ] && [ "$executable" -gt 0 ] || {
+            echo "error: no SubcheckCore coverage data found in $RUNNER_TEMP/Subcheck.xcresult" >&2
+            exit 1
+          }
+          pct=$(awk -v c="$covered" -v e="$executable" 'BEGIN { printf "%.2f", (c * 100.0) / e }')
+          echo "SubcheckCore line coverage: ${covered}/${executable} (${pct}%) across ${file_count} files (floor: ${swift_floor}%)"
+          if [ $((covered * 100)) -lt $((swift_floor * executable)) ]; then
+            echo "error: SubcheckCore line coverage ${pct}% is below the ${swift_floor}% floor" >&2
+            exit 1
+          fi
+      - name: Build Subcheck.app (Release)
         if: matrix.build == 'Release'
-        run: cmake --install build --prefix "$RUNNER_TEMP/app"
-      # The script, not steps of its own, so that a release workflow can run the same checks; its
-      # header says what each proves. The runner has a window server, so the window starts on
-      # cocoa, as from the Finder.
+        run: |
+          xcodebuild build \
+            -project gui/macos/Subcheck.xcodeproj \
+            -scheme Subcheck \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64'
+      # Assemble and verify the self-contained bundle in the runner's temporary directory, outside
+      # the checkout, so Cargo's target cache and Xcode's build directory stay untouched.
+      - name: Finish the app bundle
+        if: matrix.build == 'Release'
+        run: |
+          rm -rf "${RUNNER_TEMP:?}/app"
+          mkdir -p "$RUNNER_TEMP/app"
+          ditto gui/macos/build/Release/Subcheck.app "$RUNNER_TEMP/app/Subcheck.app"
+          gui/macos/scripts/finish-bundle.sh \
+            "$RUNNER_TEMP/app/Subcheck.app" \
+            target/release/subcheck \
+            "$HOME/.cache/subcheck-libmpv" \
+            "$(brew --prefix)" \
+            "$PWD"
       - name: Check the app
         if: matrix.build == 'Release'
-        run: gui/qt/macos/check-bundle.sh "$RUNNER_TEMP/app/Subcheck.app"
+        run: gui/macos/scripts/check-bundle.sh "$RUNNER_TEMP/app/Subcheck.app"
       # The app must need nothing from Homebrew, and self-contained proves that of the load
       # commands alone: a bundled library may still open a file by a path into Homebrew's prefix
       # that it was built with, which a start where Homebrew is finds. So the window starts, and the
-      # CLI runs, with the prefix moved aside, by the system's shell and tools alone. The runner is
-      # thrown away after the job, and the prefix goes back in a step that runs whatever happened,
-      # before the steps after it and the job's own post steps, which may run Homebrew's programs.
+      # CLI runs, with the prefix moved aside, by the system's shell and tools alone.
       - name: Move Homebrew aside
         if: matrix.build == 'Release'
         shell: /bin/bash -e {0}
@@ -194,7 +228,7 @@ jobs:
         shell: /bin/bash -e {0}
         env:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
-        run: gui/qt/macos/check-bundle.sh "$RUNNER_TEMP/app/Subcheck.app" starts cli
+        run: gui/macos/scripts/check-bundle.sh "$RUNNER_TEMP/app/Subcheck.app" starts cli
       - name: Put Homebrew back
         if: always() && matrix.build == 'Release'
         shell: /bin/bash -e {0}
@@ -205,10 +239,7 @@ jobs:
         if: matrix.build == 'Release'
         run: ditto -c -k --keepParent "$RUNNER_TEMP/app/Subcheck.app" "$RUNNER_TEMP/Subcheck-macos-arm64.zip"
       # Zipped once more by upload-artifact, as Subcheck-macos-arm64, so that gh run download and
-      # a browser hand over ditto's zip whole: gh's unzip turns a symbolic link into a plain file,
-      # so it must meet only the outer zip, which holds no links. Kept 14 days rather than GitHub's
-      # default of 90, as each run of the leg uploads another. A missing zip fails the step, where
-      # the action's default only warns and the leg would pass with nothing uploaded.
+      # a browser hand over ditto's zip whole. Kept 14 days rather than GitHub's default of 90.
       - name: Upload the app
         if: matrix.build == 'Release'
         uses: actions/upload-artifact@v7

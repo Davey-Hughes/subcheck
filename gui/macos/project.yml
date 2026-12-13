@@ -1,0 +1,145 @@
+name: Subcheck
+options:
+  bundleIdPrefix: com.daveyhughes
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+configs:
+  Debug: debug
+  Release: release
+
+configFiles:
+  Debug: Config/Debug.xcconfig
+  Release: Config/Release.xcconfig
+
+targets:
+  SubcheckCore:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: Core
+        excludes:
+          - Generated/subcheck_ffiFFI.h
+          - Generated/subcheck_ffiFFI.modulemap
+    settings:
+      base:
+        PRODUCT_NAME: SubcheckCore
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+
+  Subcheck:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+          - Video/CLibMpvModule
+    dependencies:
+      - target: SubcheckCore
+    settings:
+      base:
+        PRODUCT_NAME: Subcheck
+        EXECUTABLE_NAME: subcheck-macos
+        PRODUCT_BUNDLE_IDENTIFIER: com.daveyhughes.subcheck
+        INFOPLIST_FILE: App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_INCLUDE_PATHS: $(inherited) $(SRCROOT)/App/Video/CLibMpvModule
+        LIBRARY_SEARCH_PATHS: $(inherited) $(LIBMPV_PREFIX)/lib
+        HEADER_SEARCH_PATHS: $(inherited) $(LIBMPV_PREFIX)/include
+        LD_RUNPATH_SEARCH_PATHS: $(inherited) @executable_path/../Frameworks $(LIBMPV_PREFIX)/lib
+        OTHER_LDFLAGS: $(inherited) $(SUBCHECK_RUST_TARGET_DIR)/libsubcheck_ffi.a -lmpv -framework Security -framework CoreFoundation -framework Accelerate -framework Foundation -framework Metal -framework MetalKit -framework QuartzCore -framework AppKit -lc++ -liconv
+
+  SubcheckUnitTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/UnitTests
+      - path: App/KeyRouter.swift
+    dependencies:
+      - target: SubcheckCore
+    settings:
+      base:
+        PRODUCT_NAME: SubcheckUnitTests
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS: $(inherited) $(SUBCHECK_RUST_TARGET_DIR)/libsubcheck_ffi.a -framework Security -framework CoreFoundation -framework Accelerate -framework Foundation -framework Metal -framework MetalKit -lc++ -liconv
+
+  SubcheckIntegrationTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/IntegrationTests
+      - path: App/Video
+        excludes:
+          - CLibMpvModule
+      - path: App/Views
+      - path: App/KeyRouter.swift
+    dependencies:
+      - target: SubcheckCore
+    settings:
+      base:
+        PRODUCT_NAME: SubcheckIntegrationTests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_INCLUDE_PATHS: $(inherited) $(SRCROOT)/App/Video/CLibMpvModule
+        LIBRARY_SEARCH_PATHS: $(inherited) $(LIBMPV_PREFIX)/lib
+        HEADER_SEARCH_PATHS: $(inherited) $(LIBMPV_PREFIX)/include
+        LD_RUNPATH_SEARCH_PATHS: $(inherited) @loader_path/../Frameworks $(LIBMPV_PREFIX)/lib
+        OTHER_LDFLAGS: $(inherited) $(SUBCHECK_RUST_TARGET_DIR)/libsubcheck_ffi.a -lmpv -framework Security -framework CoreFoundation -framework Accelerate -framework Foundation -framework Metal -framework MetalKit -framework QuartzCore -framework AppKit -lc++ -liconv
+
+schemes:
+  Subcheck:
+    build:
+      targets:
+        Subcheck: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: true
+      targets:
+        - SubcheckUnitTests
+        - SubcheckIntegrationTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  SubcheckTests:
+    build:
+      targets:
+        SubcheckCore: all
+        SubcheckUnitTests: [testing]
+        SubcheckIntegrationTests: [testing]
+    test:
+      config: Debug
+      gatherCoverageData: true
+      targets:
+        - SubcheckUnitTests
+        - SubcheckIntegrationTests
+
+  SubcheckUnitTests:
+    build:
+      targets:
+        SubcheckCore: all
+        SubcheckUnitTests: [testing]
+    test:
+      config: Debug
+      gatherCoverageData: true
+      targets:
+        - SubcheckUnitTests
+
+  SubcheckIntegrationTests:
+    build:
+      targets:
+        SubcheckCore: all
+        SubcheckIntegrationTests: [testing]
+    test:
+      config: Debug
+      gatherCoverageData: true
+      targets:
+        - SubcheckIntegrationTests

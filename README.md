@@ -112,7 +112,17 @@ pane's and the app's end to end, so the script needs Xvfb and xdotool there too,
 mpv needs to draw the subtitle the pane's test looks for; those displays are the tests' alone, and
 nothing they play makes a sound.
 
-The app is `subcheck-qt [run | paths…]`, which takes the run or paths `subcheck review` takes, and
+`dev/check-macos.sh` is the local mirror of GitHub's `gui-macos` job for the native macOS app under
+`gui/macos/`: shell script syntax checks (`bash -n dev/*.sh gui/macos/scripts/*.sh`), building the
+minimal patched `libmpv` and Swift UniFFI bindings, generating the Xcode project with `xcodegen`,
+running Debug unit and seeded integration tests under coverage against CI's `SubcheckCore` floor
+(`xcrun xccov`), building Release `Subcheck.app` and the `subcheck` CLI, bundling with
+`finish-bundle.sh`, and running `check-bundle.sh` over the self-contained app. Besides Xcode and
+Rust from rustup (`rust-toolchain.toml`), it needs `ffmpeg`, `libass`, `libplacebo`,
+`vulkan-loader`, `molten-vk`, `meson`, `ninja`, `pkgconf`, and `xcodegen` from Homebrew.
+
+The app is `subcheck-qt [run | paths…]` on Linux and `subcheck-macos [run | paths…]` on macOS,
+which takes the run or paths `subcheck review` takes, and
 with none opens the newest check's folders, as bare `subcheck review` does. Its window has two
 views, which View ▸ List and View ▸ One by One choose (Ctrl+1 and Ctrl+2, ⌘1 and ⌘2 on macOS), List
 until chosen. List has three columns: a sidebar with the reviews (one per show folder the store
@@ -206,10 +216,11 @@ drag of a column or of the window's edge stays smooth. A column drag stretches t
 until the drag ends, when mpv draws it again at its new size. The window keeps its size and the
 popped-out video's, their places on X11 and macOS (Wayland lets no window place itself), its view,
 its columns' widths in List and the list's in One by One, the episodes' order and its settings for
-the next run, in `$XDG_CONFIG_HOME/subcheck/subcheck-qt.conf` on Linux and macOS when
-`XDG_CONFIG_HOME` is an absolute path; otherwise in `~/.config/subcheck/subcheck-qt.conf` on Linux
-and in the app's preferences on macOS. `Subcheck.app` opened from the Finder takes `XDG_CONFIG_HOME`
-from the login shell, as [The macOS app](#the-macos-app) says. At the end it prints the counts as
+the next run, in `$XDG_CONFIG_HOME/subcheck/subcheck-qt.conf` on Linux when
+`XDG_CONFIG_HOME` is an absolute path (otherwise `~/.config/subcheck/subcheck-qt.conf`), and in
+the app's preferences (`com.daveyhughes.subcheck`) on macOS. `Subcheck.app` opened from the Finder
+takes `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, and `SUBCHECK_*` from the login shell, as
+[The macOS app](#the-macos-app) says. At the end it prints the counts as
 the terminal does, but names a view of paths as its window's title does: by the first path's last
 part, and `+N` for the others. It exits with 1 after an error, or when review has not ended 10 s
 after quitting, and with 0 otherwise. The 10 s gives one decision's write time to wait out another
@@ -330,14 +341,16 @@ shows none. It opens at 960×540 the first time, in the middle of the main windo
 that at the size it was left, and where it was left; on Wayland, which lets no window place itself,
 the compositor places it each time.
 
-The video pane is mpv, inside the window through MpvQt. It reads its options from
-`$XDG_CONFIG_HOME/mpvqt/mpvqt.conf` on Linux (by default `~/.config/mpvqt/mpvqt.conf`) and
-`~/Library/Preferences/mpvqt/mpvqt.conf` on macOS, not from `~/.config/mpv/mpv.conf` as the
-terminal's mpv does, so subtitle styling set there does not reach it; a line
-`include=~/.config/mpv/mpv.conf` in `mpvqt.conf` brings it in. The window sets `video-timing-offset`
-to 0 over any value set there, so that it keeps its own frame rate while a video plays. To build and
-run the app, with the same tools (on Linux, Xvfb and xdotool among them: configuring adds the tests
-that use them):
+On Linux, the video pane is mpv inside the Qt window through MpvQt; it reads its options from
+`$XDG_CONFIG_HOME/mpvqt/mpvqt.conf` (by default `~/.config/mpvqt/mpvqt.conf`), not from
+`~/.config/mpv/mpv.conf` as the terminal's mpv does, so subtitle styling set there does not reach
+it; a line `include=~/.config/mpv/mpv.conf` in `mpvqt.conf` brings it in. On macOS, the native
+app (`gui/macos/`) embeds minimal patched `libmpv` directly onto a Metal layer (`vo=gpu-next`,
+`gpu-api=vulkan`, `gpu-context=macvk` via MoltenVK) and reads `mpv.conf` from
+`~/Library/Application Support/subcheck/mpv/` (or `$SUBCHECK_MPV_CONFIG_DIR`). Both set
+`video-timing-offset` to 0 over any value set there, so that each keeps its own frame rate while a
+video plays. To build and run the Linux Qt app, with the same tools (Xvfb and xdotool among them:
+configuring adds the tests that use them):
 
 ```sh
 cmake -S gui/qt -B ~/.cache/subcheck-qt-build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -345,45 +358,51 @@ cmake --build ~/.cache/subcheck-qt-build --target subcheck-qt
 ~/.cache/subcheck-qt-build/subcheck-qt
 ```
 
-Pass `-DSUBCHECK_ASR_GPU=vulkan` (or `metal` on macOS, or `cuda`) when configuring to build
-`subcheck-qt` with GPU-accelerated `whisper.cpp` (default `OFF`).
+Pass `-DSUBCHECK_ASR_GPU=vulkan` (or `cuda`) when configuring to build `subcheck-qt` with
+GPU-accelerated `whisper.cpp` (default `OFF`).
 
-On macOS, Homebrew has no MpvQt, so it is built from its release first, into a prefix of its
-own, and the app's build is told where it is and where Homebrew's Qt and mpv are. The third
-command must print `8a4d1ae9d1a1c5c94cd96bccb5330b83c1704b99`, the commit CI checks the tag
-against:
+On macOS, `gui/macos/scripts/build-libmpv.sh` builds minimal `libmpv` `v0.42.0` (commit-pinned and
+patched with `gui/macos/patches/mpv-macvk-wid.patch` so `wid` binds a `CAMetalLayer`) into
+`~/.cache/subcheck-libmpv`, `gui/macos/scripts/build-ffi.sh` builds `subcheck-ffi` and generates the
+Swift UniFFI bindings under `gui/macos/Core/Generated/`, and `xcodegen` generates
+`gui/macos/Subcheck.xcodeproj`:
 
 ```sh
-brew install qtbase qtdeclarative mpv extra-cmake-modules pkgconf corrosion ninja cmake
-git clone --depth 1 --branch v1.2.1 https://invent.kde.org/libraries/mpvqt.git ~/.cache/mpvqt-src
-git -C ~/.cache/mpvqt-src rev-parse HEAD
-cmake -S ~/.cache/mpvqt-src -B ~/.cache/mpvqt-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local/opt/mpvqt" -DCMAKE_PREFIX_PATH="$(brew --prefix)"
-cmake --build ~/.cache/mpvqt-build
-cmake --install ~/.cache/mpvqt-build
-cmake -S gui/qt -B ~/.cache/subcheck-qt-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$HOME/.local/opt/mpvqt;$(brew --prefix)"
-cmake --build ~/.cache/subcheck-qt-build --target subcheck-qt
-~/.cache/subcheck-qt-build/subcheck-qt.app/Contents/MacOS/subcheck-qt
+brew install ffmpeg libass libplacebo vulkan-loader molten-vk meson ninja pkgconf xcodegen
+gui/macos/scripts/build-libmpv.sh
+gui/macos/scripts/build-ffi.sh release
+cargo build --locked --release -p subcheck
+xcodegen generate --spec gui/macos/project.yml
+xcodebuild build -project gui/macos/Subcheck.xcodeproj -scheme Subcheck -configuration Release
+gui/macos/build/Release/Subcheck.app/Contents/MacOS/subcheck-macos
 ```
 
-On macOS the build makes the window an app, `subcheck-qt.app` in the build directory, which the
-last command runs; it loads Qt, MpvQt and mpv from where they are installed. `cmake --install`
-makes [the macOS app](#the-macos-app) of it, `Subcheck.app`, with them inside, and
-`gui/qt/macos/check-bundle.sh` checks that app. The install copies the window and the CLI as the
-build directory holds them, and builds neither, so the first command builds both:
+Set `SUBCHECK_ASR_GPU=metal` for `build-ffi.sh` and `finish-bundle.sh` (and pass
+`--features asr-metal` to `cargo build`) to enable Metal-accelerated `whisper.cpp` (default `OFF`).
+
+The last command runs `gui/macos/build/Release/Subcheck.app` directly against the local `libmpv`
+cache and Homebrew libraries. `gui/macos/scripts/finish-bundle.sh` turns a copy of it into a
+self-contained [macOS app](#the-macos-app) with the CLI, `libmpv`, transitive Homebrew dylibs,
+MoltenVK, and licences inside, and `gui/macos/scripts/check-bundle.sh` verifies that app:
 
 ```sh
-cmake --build ~/.cache/subcheck-qt-build --target subcheck-qt subcheck
-cmake --install ~/.cache/subcheck-qt-build --prefix ~/.cache/subcheck-qt-app
-gui/qt/macos/check-bundle.sh ~/.cache/subcheck-qt-app/Subcheck.app
+rm -rf ~/.cache/subcheck-macos-app
+mkdir -p ~/.cache/subcheck-macos-app
+ditto gui/macos/build/Release/Subcheck.app ~/.cache/subcheck-macos-app/Subcheck.app
+gui/macos/scripts/finish-bundle.sh ~/.cache/subcheck-macos-app/Subcheck.app \
+  target/release/subcheck ~/.cache/subcheck-libmpv "$(brew --prefix)" "$PWD"
+gui/macos/scripts/check-bundle.sh ~/.cache/subcheck-macos-app/Subcheck.app
 ```
 
-The install runs Qt's deploy (macdeployqt), brings in what the deploy left outside the app, adds
-the CLI and the licences of what the app carries, sets the oldest macOS it runs on, and signs it
-ad hoc. `check-bundle.sh`'s header says what each of its checks proves. Its `starts` check opens
-the window, which a session over ssh cannot; there, name the others:
+`finish-bundle.sh` installs the CLI beside `subcheck-macos`, copies `libmpv`, transitive Homebrew
+dylibs, `libMoltenVK.dylib`, and a bundle-relative `MoltenVK_icd.json` into the app, strips
+external rpaths, generates `Contents/Resources/licenses/`, stamps `LSMinimumSystemVersion` and the
+version from `Cargo.toml`, and signs it ad hoc. `check-bundle.sh`'s header says what each of its
+checks proves. Its `starts` check opens the window, which a session over ssh cannot; there, name
+the others:
 
 ```sh
-gui/qt/macos/check-bundle.sh ~/.cache/subcheck-qt-app/Subcheck.app self-contained signed cli licenses
+gui/macos/scripts/check-bundle.sh ~/.cache/subcheck-macos-app/Subcheck.app self-contained signed cli licenses
 ```
 
 CI also checks `Cargo.lock` against the [RustSec](https://rustsec.org) advisory database, in a
@@ -424,7 +443,8 @@ that repository's pull request N.
 
 ### The macOS app
 
-`Subcheck.app` is the window with the CLI, Qt, MpvQt and libmpv inside it, so that a Mac needs
+`Subcheck.app` is the native Swift/AppKit window (`subcheck-macos`), the CLI (`subcheck`), minimal
+patched `libmpv` (`v0.42.0` + `mpv-macvk-wid.patch`), and MoltenVK inside it, so that a Mac needs
 nothing from Homebrew to run it. It is for Apple Silicon and macOS 26.0 or later: its libraries were
 built for the macOS of the CI runner that made it, and its `Info.plist`'s `LSMinimumSystemVersion`
 names the newest macOS any file in it was built for, so that an older Mac refuses it in the Finder
@@ -465,17 +485,18 @@ it the `subcheck` command, and a new copy of the app in the same place updates t
 ln -s /Applications/Subcheck.app/Contents/MacOS/subcheck ~/.local/bin/subcheck   # any directory on your PATH
 ```
 
-Inside the app are the window, `Contents/MacOS/subcheck-qt`, and the CLI, both GPL-3.0-or-later;
-Qt 6.12's QtBase, Qt Declarative and Qt SVG, whose libraries are LGPL-3.0 or GPL; MpvQt 1.2.1,
-LGPL-2.1 or LGPL-3.0; and libmpv with the libraries it links, ffmpeg among them, as Homebrew builds
-them, which makes libmpv GPL-2.0-or-later and ffmpeg GPL-3.0-or-later. subcheck being
-GPL-3.0-or-later, the app may carry GPL and LGPL libraries. `Contents/Resources/licenses/` holds
+Inside the app are the window, `Contents/MacOS/subcheck-macos`, and the CLI, both GPL-3.0-or-later;
+minimal `libmpv` (`v0.42.0`, built from source with `gui/macos/patches/mpv-macvk-wid.patch`),
+`GPL-2.0-or-later AND LGPL-2.1-or-later`; `libMoltenVK.dylib`, `Apache-2.0`, with its bundle-relative
+Vulkan ICD manifest under `Contents/Resources/vulkan/icd.d/`; and the transitive Homebrew libraries
+`libmpv` links, `ffmpeg` among them, which makes `ffmpeg` `GPL-3.0-or-later`. `subcheck` being
+`GPL-3.0-or-later`, the app may carry GPL and LGPL libraries. `Contents/Resources/licenses/` holds
 what passing them on asks for:
 
 - `manifest.tsv`, a line for each library in the app: its file, the project and version it is from,
-  its licence, where that version's source is, and the Homebrew formula that built it (MpvQt, which
-  CI builds, has none);
-- a directory for each of those projects, with its licence files;
+  its licence, where that version's source is (for `mpv`, the pinned tag, commit SHA, and patch
+  SHA-256), and the Homebrew formula that built it (`mpv`, which is built from source, has none);
+- a directory for each of those projects, with its licence files (and `mpv/mpv-macvk-wid.patch`);
 - `formulae/`, each of those formulae as Homebrew installed it, which says how the library was built
   from that source;
 - `subcheck/LICENSE`;
@@ -495,12 +516,14 @@ those of the shell and the terminal (`PWD`, `SHLVL`, `TERM`, `SSH_CONNECTION`, `
 like; `SSH_AUTH_SOCK` is kept) and those that would load another copy of a library the app
 carries, or plugins and modules built for another copy (`DYLD_*`, `QT_PLUGIN_PATH`,
 `QML2_IMPORT_PATH` and the like). Those of a Vulkan driver or layer, `JAVA_HOME` and `LIBAACS_PATH`
-are kept, as a terminal launch keeps them. It then finds the store and its settings where subcheck
+are kept, as a terminal launch keeps them, and `subcheck-macos` then points `VK_DRIVER_FILES` and
+`VK_ICD_FILENAMES` at its bundled `MoltenVK_icd.json` so stale shell ICD settings cannot break
+video playback. It then finds the store and its settings where subcheck
 does in a terminal. The shell has 5 s to print its environment and is
 stopped if it has not, so a startup file that hangs holds the window back that long and no more.
 When the read fails, the window goes on with macOS's environment, and should it then end in its
 error dialog (`no runs yet`, say), the dialog says why the read failed.
-Started from a terminal, as `Subcheck.app/Contents/MacOS/subcheck-qt`, the window keeps the
+Started from a terminal, as `Subcheck.app/Contents/MacOS/subcheck-macos`, the window keeps the
 terminal's environment and runs no shell.
 
 ## Review
@@ -626,7 +649,7 @@ click on a row, a file or `? help`, and a turn of the wheel over the list; other
 wheel over the detail pane, leave it open. While the editor is open, the mouse lets it go only by a
 click on `? help`; while the box of keys is open, a click only closes the box.
 
-Whatever `mpv.conf` says (or, for the window, `mpvqt.conf`), a file `o` loads gets, beside its
+Whatever `mpv.conf` says (or, for the Linux window, `mpvqt.conf`), a file `o` loads gets, beside its
 start, `sub-visibility=yes` and, when the finding names one, its subtitle track, three more options
 of its own: `hr-seek=yes`, so that it lands on the frame and not on the keyframe before it, which
 makes mpv's own relative seeks in that file exact too; `rebase-start-time=no`, so that mpv's clock
@@ -1250,7 +1273,7 @@ old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reas
 - **Scan and apply:** `subcheck scan` runs ASR retiming alongside LLM proofreading when `[asr]` has
   `enabled = true` (default when `[asr]` is configured). Use `--asr` to enable it when
   `enabled = false`, `--no-asr` to skip it, `--asr-only` to run ASR and timing without an LLM, and
-  `--ffmpeg` to override `[asr].ffmpeg`. In the Qt window's Check a Folder… dialog, the same
+  `--ffmpeg` to override `[asr].ffmpeg`. In the desktop window's Check a Folder… dialog, the same
   options appear as **Run ASR subtitle retiming** and **ASR + timing only (skip LLM)** whenever
   `[asr]` is configured. Accepted ASR findings are applied by `subcheck apply` atomically across
   primary and paired subset tracks, compose with accepted wording and line-break fixes (including
@@ -1259,7 +1282,7 @@ old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reas
 - **Review:** Retime findings show word-match rate, move statistics, confidence breakdown (plus any
   untouched non-dialogue count), and flagged cues for spot-checking. In the terminal TUI, `{` and
   `}` step through flagged cues, `o` opens the focused flagged cue in mpv, and `s` toggles skipping
-  that cue; in the Qt window, each flagged cue has a **Play** button and a **Skip** checkbox. Skips
+  that cue; in the desktop window, each flagged cue has a **Play** button and a **Skip** checkbox. Skips
   that would break cue ordering (allowing equal starts on originally-overlapping ASS/SSA cues while
   still refusing start-order inversions) are refused, and skips lock once the retime has been
   applied (restore `.orig` or recheck to change them).

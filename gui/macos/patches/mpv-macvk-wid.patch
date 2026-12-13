@@ -1,0 +1,321 @@
+diff --git a/video/out/vulkan/context_mac.m b/video/out/vulkan/context_mac.m
+index 559e361..18a2075 100644
+--- a/video/out/vulkan/context_mac.m
++++ b/video/out/vulkan/context_mac.m
+@@ -16,6 +16,7 @@
+  */
+ 
+ #import <QuartzCore/QuartzCore.h>
++#include <math.h>
+ 
+ #include "video/out/gpu/context.h"
+ #include "osdep/mac/swift.h"
+@@ -24,9 +25,137 @@
+ #include "context.h"
+ #include "utils.h"
+ 
++static void *const kMPVMetalLayerKVOContext = (void *)&kMPVMetalLayerKVOContext;
++
++@interface MPVMetalLayerObserver : NSObject
++@property (nonatomic, assign) CAMetalLayer *layer;
++- (instancetype)initWithLayer:(CAMetalLayer *)layer vo:(struct vo *)vo;
++- (void)flagEvents:(int)events;
++- (int)takeEvents;
++- (void)invalidate;
++@end
++
++@implementation MPVMetalLayerObserver {
++    struct vo *_vo;
++    NSLock *_lock;
++    int _pendingEvents;
++    BOOL _observing;
++    BOOL _invalidated;
++}
++
++- (instancetype)initWithLayer:(CAMetalLayer *)layer vo:(struct vo *)vo
++{
++    self = [super init];
++    if (self) {
++        _layer = layer;
++        _vo = vo;
++        _lock = [[NSLock alloc] init];
++        CAMetalLayer *observedLayer = layer;
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [self->_lock lock];
++            BOOL attach = !self->_invalidated && !self->_observing;
++            if (attach)
++                self->_observing = YES;
++            [self->_lock unlock];
++            if (attach) {
++                [observedLayer addObserver:self
++                                 forKeyPath:@"bounds"
++                                    options:0
++                                    context:kMPVMetalLayerKVOContext];
++                [observedLayer addObserver:self
++                                 forKeyPath:@"contentsScale"
++                                    options:0
++                                    context:kMPVMetalLayerKVOContext];
++                [observedLayer addObserver:self
++                                 forKeyPath:@"drawableSize"
++                                    options:0
++                                    context:kMPVMetalLayerKVOContext];
++                [self flagEvents:VO_EVENT_RESIZE | VO_EVENT_EXPOSE];
++            }
++        });
++    }
++    return self;
++}
++
++- (void)observeValueForKeyPath:(NSString *)keyPath
++                      ofObject:(id)object
++                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
++                       context:(void *)context
++{
++    if (context != kMPVMetalLayerKVOContext) {
++        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
++        return;
++    }
++    [self flagEvents:VO_EVENT_RESIZE | VO_EVENT_EXPOSE];
++}
++
++- (void)flagEvents:(int)events
++{
++    [_lock lock];
++    if (_vo) {
++        _pendingEvents |= events;
++        vo_wakeup(_vo);
++    }
++    [_lock unlock];
++}
++
++- (int)takeEvents
++{
++    [_lock lock];
++    int events = _pendingEvents;
++    _pendingEvents = 0;
++    [_lock unlock];
++    return events;
++}
++
++- (void)invalidate
++{
++    [_lock lock];
++    if (_invalidated) {
++        [_lock unlock];
++        return;
++    }
++    _invalidated = YES;
++    _vo = NULL;
++    CAMetalLayer *observedLayer = _layer;
++    _layer = nil;
++    [_lock unlock];
++
++    if (observedLayer) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [self->_lock lock];
++            BOOL wasObserving = self->_observing;
++            self->_observing = NO;
++            [self->_lock unlock];
++            if (wasObserving) {
++                [observedLayer removeObserver:self
++                                   forKeyPath:@"bounds"
++                                      context:kMPVMetalLayerKVOContext];
++                [observedLayer removeObserver:self
++                                   forKeyPath:@"contentsScale"
++                                      context:kMPVMetalLayerKVOContext];
++                [observedLayer removeObserver:self
++                                   forKeyPath:@"drawableSize"
++                                      context:kMPVMetalLayerKVOContext];
++            }
++        });
++    }
++}
++
++- (void)dealloc
++{
++    [_lock release];
++    _lock = nil;
++    [super dealloc];
++}
++
++@end
++
+ struct priv {
+     struct mpvk_ctx vk;
+     MacCommon *vo_mac;
++    CAMetalLayer *wid_layer;
++    MPVMetalLayerObserver *wid_observer;
+ };
+ 
+ static void mac_vk_uninit(struct ra_ctx *ctx)
+@@ -35,7 +164,17 @@ static void mac_vk_uninit(struct ra_ctx *ctx)
+ 
+     ra_vk_ctx_uninit(ctx);
+     mpvk_uninit(&p->vk);
+-    [p->vo_mac uninit:ctx->vo];
++    if (p->vo_mac)
++        [p->vo_mac uninit:ctx->vo];
++    if (p->wid_observer) {
++        [p->wid_observer invalidate];
++        [p->wid_observer release];
++        p->wid_observer = nil;
++    }
++    if (p->wid_layer) {
++        [p->wid_layer release];
++        p->wid_layer = nil;
++    }
+ }
+ 
+ static void mac_vk_swap_buffers(struct ra_ctx *ctx)
+@@ -66,31 +205,50 @@ static bool mac_vk_init(struct ra_ctx *ctx)
+     struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
+     struct mpvk_ctx *vk = &p->vk;
+     int msgl = ctx->opts.probing ? MSGL_V : MSGL_ERR;
++    int64_t wid = ctx->vo->opts->WinID;
++    bool use_wid = wid != 0 && wid != -1;
+ 
+-    if (!NSApp) {
++    if (!use_wid && !NSApp) {
+         MP_ERR(ctx, "Failed to initialize macvk context, no NSApplication initialized.\n");
+         goto error;
+     }
+ 
++    if (use_wid) {
++        id obj = (id)(intptr_t)wid;
++        if (![obj isKindOfClass:[CAMetalLayer class]]) {
++            MP_MSG(ctx, msgl, "Invalid wid for macvk context, expected CAMetalLayer.\n");
++            goto error;
++        }
++        p->wid_layer = [(CAMetalLayer *)obj retain];
++    }
++
+     if (!mpvk_init(vk, ctx, VK_EXT_METAL_SURFACE_EXTENSION_NAME))
+         goto error;
+ 
+-    p->vo_mac = [[MacCommon alloc] init:ctx->vo];
+-    if (!p->vo_mac)
+-        goto error;
++    CAMetalLayer *layer = p->wid_layer;
++    struct ra_ctx_params params = {
++        .color_depth = mac_vk_color_depth,
++    };
++
++    if (use_wid) {
++        p->wid_observer = [[MPVMetalLayerObserver alloc] initWithLayer:p->wid_layer vo:ctx->vo];
++        if (!p->wid_observer)
++            goto error;
++    } else {
++        p->vo_mac = [[MacCommon alloc] init:ctx->vo];
++        if (!p->vo_mac)
++            goto error;
++        layer = p->vo_mac.layer;
++        params.swap_buffers = mac_vk_swap_buffers;
++        params.get_vsync = mac_vk_get_vsync;
++        params.check_visible = mac_vk_check_visible;
++    }
+ 
+     VkMetalSurfaceCreateInfoEXT mac_info = {
+         .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
+         .pNext = NULL,
+         .flags = 0,
+-        .pLayer = p->vo_mac.layer,
+-    };
+-
+-    struct ra_ctx_params params = {
+-        .swap_buffers = mac_vk_swap_buffers,
+-        .get_vsync = mac_vk_get_vsync,
+-        .color_depth = mac_vk_color_depth,
+-        .check_visible = mac_vk_check_visible,
++        .pLayer = layer,
+     };
+ 
+     VkInstance inst = vk->vkinst->instance;
+@@ -105,8 +263,7 @@ static bool mac_vk_init(struct ra_ctx *ctx)
+ 
+     return true;
+ error:
+-    if (p->vo_mac)
+-        [p->vo_mac uninit:ctx->vo];
++    mac_vk_uninit(ctx);
+     return false;
+ }
+ 
+@@ -114,6 +271,21 @@ static bool resize(struct ra_ctx *ctx)
+ {
+     struct priv *p = ctx->priv;
+ 
++    if (p->wid_layer) {
++        CGSize bounds = p->wid_layer.bounds.size;
++        CGFloat scale = p->wid_layer.contentsScale > 0.0 ? p->wid_layer.contentsScale : 1.0;
++        int width = (int)llround(bounds.width * scale);
++        int height = (int)llround(bounds.height * scale);
++        if (width <= 0 || height <= 0) {
++            CGSize drawable = p->wid_layer.drawableSize;
++            width = (int)llround(drawable.width);
++            height = (int)llround(drawable.height);
++        }
++        if (width <= 0 || height <= 0)
++            return true;
++        return ra_vk_ctx_resize(ctx, width, height);
++    }
++
+     if (!p->vo_mac.window) {
+         return false;
+     }
+@@ -125,6 +297,13 @@ static bool resize(struct ra_ctx *ctx)
+ static bool mac_vk_reconfig(struct ra_ctx *ctx)
+ {
+     struct priv *p = ctx->priv;
++    if (p->wid_layer) {
++        if (!resize(ctx))
++            return false;
++        [p->wid_observer flagEvents:VO_EVENT_RESIZE | VO_EVENT_EXPOSE];
++        return true;
++    }
++
+     if (![p->vo_mac config:ctx->vo])
+         return false;
+ 
+@@ -136,6 +315,32 @@ static bool mac_vk_reconfig(struct ra_ctx *ctx)
+ static int mac_vk_control(struct ra_ctx *ctx, int *events, int request, void *arg)
+ {
+     struct priv *p = ctx->priv;
++    if (p->wid_layer) {
++        int ret = VO_NOTIMPL;
++        switch (request) {
++        case VOCTRL_CHECK_EVENTS:
++            *events |= [p->wid_observer takeEvents];
++            ret = VO_TRUE;
++            break;
++        case VOCTRL_GET_WINDOW_ID:
++            *(int64_t *)arg = ctx->vo->opts->WinID;
++            ret = VO_TRUE;
++            break;
++        case VOCTRL_GET_HIDPI_SCALE:
++            *(double *)arg = p->wid_layer.contentsScale > 0.0
++                ? (double)p->wid_layer.contentsScale : 1.0;
++            ret = VO_TRUE;
++            break;
++        default:
++            break;
++        }
++        if (*events & VO_EVENT_RESIZE) {
++            if (!resize(ctx))
++                return VO_ERROR;
++        }
++        return ret;
++    }
++
+     int ret = [p->vo_mac control:ctx->vo events:events request:request data:arg];
+ 
+     if (*events & VO_EVENT_RESIZE) {
+@@ -149,7 +354,8 @@ static int mac_vk_control(struct ra_ctx *ctx, int *events, int request, void *ar
+ static void mac_vk_update_render_opts(struct ra_ctx *ctx)
+ {
+     struct priv *p = ctx->priv;
+-    [p->vo_mac updateWithAlpha:ctx->opts.want_alpha];
++    if (p->vo_mac)
++        [p->vo_mac updateWithAlpha:ctx->opts.want_alpha];
+ }
+ 
+ const struct ra_ctx_fns ra_ctx_vulkan_mac = {

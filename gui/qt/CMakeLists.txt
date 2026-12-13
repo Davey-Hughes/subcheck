@@ -35,11 +35,11 @@ else()
     set(cargo_root "$ENV{HOME}/.cargo")
 endif()
 find_program(UNIFFI_BINDGEN_CPP uniffi-bindgen-cpp HINTS "${cargo_root}/bin" REQUIRED NO_CACHE)
-# The Qt both CI jobs build with, Arch's and Homebrew's. The standard setup runs moc where it is
-# needed, and gives a QML module's files the resource prefix that `loadFromModule` looks under.
+# The Qt the gui CI job builds with, Arch's. The standard setup runs moc where it is needed, and
+# gives a QML module's files the resource prefix that `loadFromModule` looks under.
 find_package(Qt6 6.12 REQUIRED COMPONENTS Quick Test)
 qt_standard_project_setup(REQUIRES 6.12)
-# The video pane: MpvQt, as Arch packages it and the macOS job builds it.
+# The video pane: MpvQt, as Arch packages it.
 find_package(MpvQt 1.2.1 REQUIRED)
 
 # The gui CI job builds with this on, so that its one run of the tests also gives gcovr what they
@@ -194,12 +194,7 @@ subcheck_warnings(subcheck_window)
 qt_add_executable(subcheck-qt src/main.cpp)
 target_link_libraries(subcheck-qt PRIVATE subcheck_window subcheck_windowplugin)
 subcheck_warnings(subcheck-qt)
-# On macOS the window is an app, which cmake --install makes self-contained and signs.
-if(APPLE)
-    include(macos/bundle.cmake)
-else()
-    install(TARGETS subcheck-qt)
-endif()
+install(TARGETS subcheck-qt)
 
 enable_testing()
 
@@ -500,8 +495,7 @@ set_tests_properties(app_starts_with_nothing_to_open PROPERTIES
 # The tests on real mpv, each on an X display of its own: the pane as the player's mpv
 # (tests/pane_test.cpp), on timing.mkv and ties.mkv, two fixtures with video; and the app end to
 # end (tests/end_to_end_test.cpp), over runs of timing.mkv and apply.mkv, fixtures with video, the
-# second with a typo to edit. Linux only, as Xvfb and xdotool are X11's: the gui job runs them,
-# and gui-macos does not.
+# second with a typo to edit. Linux only, as Xvfb and xdotool are X11's: the gui job runs them.
 if(NOT APPLE)
     find_program(XVFB Xvfb REQUIRED)
     find_program(XDOTOOL xdotool REQUIRED)
@@ -557,8 +551,8 @@ set(DESKTOP_SESSION_NAMES DISPLAY WAYLAND_DISPLAY PULSE_SERVER PIPEWIRE_REMOTE
     XDG_VTNR KDE_FULL_SESSION KDE_SESSION_VERSION XDG_SESSION_TYPE)
 list(TRANSFORM DESKTOP_SESSION_NAMES APPEND "=unset:" OUTPUT_VARIABLE unset_desktop_session)
 # And every test draws the window in Fusion, whatever style the desktop would pick, so that the
-# window's sizes are the same on every machine, gui-macos's among them; a person's run sees the
-# platform's own. window_test_material alone draws it in Material, for the menu that fades.
+# window's sizes are the same on every machine; a person's run sees the platform's own.
+# window_test_material alone draws it in Material, for the menu that fades.
 get_property(tests DIRECTORY PROPERTY TESTS)
 foreach(test IN LISTS tests)
     set(style Fusion)

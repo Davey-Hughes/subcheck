@@ -1,0 +1,5 @@
+module CLibMpv [system] {
+    header "CLibMpv.h"
+    link "mpv"
+    export *
+}

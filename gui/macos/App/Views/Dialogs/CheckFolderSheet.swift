@@ -1,0 +1,378 @@
+import AppKit
+import Observation
+import SubcheckCore
+import SwiftUI
+
+/// Form state and request builder for Check a Folder… (`⌘N`).
+@MainActor
+@Observable
+final class CheckFolderFormModel {
+    struct LlmOption: Identifiable, Equatable, Hashable, Sendable {
+        let value: String
+        let label: String
+
+        var id: String { value }
+    }
+
+    static let ollamaSentinel = "__ollama__"
+
+    var paths: [String] = []
+    private(set) var llmOptions: [LlmOption] = []
+    var selectedLlmValue: String = ollamaSentinel
+    var ollamaModel: String = ""
+    var langsText: String = "eng"
+    var force: Bool = false
+    private(set) var asrConfigured: Bool = false
+    var userAsrChecked: Bool = false
+    var asrOnly: Bool = false
+    private(set) var configError: String = ""
+
+    var isOllama: Bool {
+        selectedLlmValue == Self.ollamaSentinel
+    }
+
+    var effectiveAsrOnly: Bool {
+        asrConfigured && asrOnly
+    }
+
+    var effectiveAsrEnabled: Bool {
+        asrConfigured && (effectiveAsrOnly || userAsrChecked)
+    }
+
+    var canStart: Bool {
+        guard !paths.isEmpty else {
+            return false
+        }
+        if effectiveAsrOnly {
+            return true
+        }
+        return !isOllama || !ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func load(from config: ScanConfig) {
+        var values: [String] = []
+        var options: [LlmOption] = []
+        let defaultLlm = config.defaultLlm
+
+        func appendOption(_ raw: String) {
+            guard !raw.isEmpty, !values.contains(raw) else {
+                return
+            }
+            values.append(raw)
+            let label = raw == defaultLlm ? "\(raw) (default)" : raw
+            options.append(LlmOption(value: raw, label: label))
+        }
+
+        for entry in config.entries {
+            appendOption(entry)
+        }
+        for preset in config.presets {
+            appendOption(preset)
+        }
+        options.append(LlmOption(value: Self.ollamaSentinel, label: "Ollama model…"))
+
+        llmOptions = options
+        configError = config.configError ?? ""
+        asrConfigured = config.asrConfigured
+        paths = []
+        ollamaModel = ""
+        langsText = "eng"
+        force = false
+        userAsrChecked = config.asrEnabled
+        asrOnly = false
+
+        if defaultLlm.hasPrefix("ollama:") {
+            selectedLlmValue = Self.ollamaSentinel
+            ollamaModel = String(defaultLlm.dropFirst("ollama:".count))
+        } else if values.contains(defaultLlm) {
+            selectedLlmValue = defaultLlm
+        } else {
+            selectedLlmValue = options.first?.value ?? Self.ollamaSentinel
+        }
+    }
+
+    func addPaths(_ newPaths: [String]) {
+        for raw in newPaths where !raw.isEmpty {
+            if !paths.contains(raw) {
+                paths.append(raw)
+            }
+        }
+    }
+
+    func removePath(at index: Int) {
+        guard paths.indices.contains(index) else {
+            return
+        }
+        paths.remove(at: index)
+    }
+
+    func parsedLanguages() -> [String] {
+        langsText
+            .split { $0 == "," || $0.isWhitespace }
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    func buildRequest() -> ScanRequest {
+        let trimmedOllama = ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let llm: String? = effectiveAsrOnly
+            ? nil
+            : (isOllama ? "ollama:\(trimmedOllama)" : selectedLlmValue)
+        return ScanRequest(
+            paths: paths,
+            llm: llm,
+            langs: parsedLanguages(),
+            force: force,
+            asrEnabled: effectiveAsrEnabled,
+            asrOnly: effectiveAsrOnly
+        )
+    }
+}
+
+/// Native modal sheet for File ▸ Check a Folder… (`⌘N`).
+struct CheckFolderSheet: View {
+    let bridge: SessionBridge
+    let settings: AppSettings
+    let coordinator: MainSheetCoordinator
+    let loadConfig: () -> ScanConfig
+    let onClose: () -> Void
+
+    @State private var form = CheckFolderFormModel()
+    @State private var hostWindow: NSWindow?
+    @State private var didLoadConfig = false
+
+    init(
+        bridge: SessionBridge,
+        settings: AppSettings,
+        coordinator: MainSheetCoordinator,
+        loadConfig: @escaping () -> ScanConfig = { SubcheckCore.scanConfig() },
+        onClose: @escaping () -> Void
+    ) {
+        self.bridge = bridge
+        self.settings = settings
+        self.coordinator = coordinator
+        self.loadConfig = loadConfig
+        self.onClose = onClose
+    }
+
+    var body: some View {
+        let baseFont = FindingRowFormatting.font(size: settings.windowTextSize)
+        let boldFont = FindingRowFormatting.font(size: settings.windowTextSize, weight: .semibold)
+        let pointSize = settings.windowTextSize ?? Double(NSFont.systemFontSize)
+        let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: NSFont.systemFont(ofSize: pointSize)))
+        let listHeight = max(lineHeight + 24, min(CGFloat(max(form.paths.count, 1)) * (lineHeight + 14) + 12, 160))
+
+        DialogSheetScaffold(
+            title: "Check a Folder",
+            windowTextSize: settings.windowTextSize,
+            baseWidth: 540,
+            minContentHeight: 280,
+            maxContentHeight: 540,
+            scrollable: true
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Files or folders")
+                    .font(boldFont)
+
+                pathListBox(baseFont: baseFont, height: listHeight)
+
+                HStack(spacing: 8) {
+                    Button("Add Folder…") {
+                        pickFolders()
+                    }
+                    .font(baseFont)
+
+                    Button("Add MKV Files…") {
+                        pickMKVFiles()
+                    }
+                    .font(baseFont)
+                }
+
+                Text("LLM")
+                    .font(boldFont)
+                    .padding(.top, 4)
+
+                Picker("LLM", selection: $form.selectedLlmValue) {
+                    ForEach(form.llmOptions) { option in
+                        Text(option.label).tag(option.value)
+                    }
+                }
+                .labelsHidden()
+                .disabled(form.effectiveAsrOnly)
+
+                if form.isOllama {
+                    TextField("e.g. qwen2.5:14b", text: $form.ollamaModel)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(form.effectiveAsrOnly)
+                        .accessibilityLabel("Ollama model")
+                        .onSubmit {
+                            startCheckIfReady()
+                        }
+                }
+
+                if !form.configError.isEmpty {
+                    Text(form.configError)
+                        .font(baseFont)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("Languages")
+                    .font(boldFont)
+                    .padding(.top, 4)
+
+                TextField("e.g. eng, und", text: $form.langsText)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Languages")
+                    .onSubmit {
+                        startCheckIfReady()
+                    }
+
+                Text("ISO 639-2 codes, e.g. eng, und")
+                    .font(baseFont)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Toggle("Recheck files unchanged since last scan", isOn: $form.force)
+                    .padding(.top, 4)
+
+                if form.asrConfigured {
+                    Toggle(
+                        "Run ASR subtitle retiming",
+                        isOn: Binding(
+                            get: { form.asrOnly || form.userAsrChecked },
+                            set: { form.userAsrChecked = $0 }
+                        )
+                    )
+                    .disabled(form.asrOnly)
+
+                    Toggle("ASR + timing only (skip LLM)", isOn: $form.asrOnly)
+                }
+            }
+        } footer: {
+            Spacer(minLength: 0)
+
+            Button("Cancel", role: .cancel) {
+                onClose()
+            }
+            .keyboardShortcut(.cancelAction)
+
+            Button("Start Check") {
+                startCheckIfReady()
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!form.canStart || !bridge.canStartScan)
+        }
+        .background(
+            WindowReader { window in
+                hostWindow = window
+            }
+        )
+        .onAppear {
+            if !didLoadConfig {
+                didLoadConfig = true
+                form.load(from: loadConfig())
+            }
+        }
+    }
+
+    private func pathListBox(baseFont: Font, height: CGFloat) -> some View {
+        ZStack {
+            if form.paths.isEmpty {
+                Text("No folders or files selected")
+                    .font(baseFont)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            } else {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(form.paths.enumerated()), id: \.offset) { index, path in
+                            HStack(spacing: 6) {
+                                Text(path)
+                                    .font(baseFont)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .help(path)
+
+                                Button {
+                                    form.removePath(at: index)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove \(path)")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+    }
+
+    private func pickFolders() {
+        FilePanelPresenter.openFolder(
+            title: "Add Folder",
+            initialDirectory: settings.lastScanFolderURL(),
+            allowsMultiple: true,
+            hostWindow: hostWindow,
+            coordinator: coordinator
+        ) { urls in
+            let selectedPaths = urls.map(\.path).filter { !$0.isEmpty }
+            guard !selectedPaths.isEmpty else {
+                return
+            }
+            form.addPaths(selectedPaths)
+            if selectedPaths.count == 1 {
+                settings.lastScanDir = selectedPaths[0]
+            } else if let firstURL = urls.first {
+                settings.lastScanDir = firstURL.deletingLastPathComponent().path
+            }
+        }
+    }
+
+    private func pickMKVFiles() {
+        FilePanelPresenter.openMKVFiles(
+            title: "Add MKV Files",
+            initialDirectory: settings.lastScanFolderURL(),
+            allowsMultiple: true,
+            hostWindow: hostWindow,
+            coordinator: coordinator
+        ) { urls in
+            let selectedPaths = urls.map(\.path).filter { !$0.isEmpty }
+            guard !selectedPaths.isEmpty else {
+                return
+            }
+            form.addPaths(selectedPaths)
+            if let firstParent = urls.first?.deletingLastPathComponent().path, !firstParent.isEmpty {
+                settings.lastScanDir = firstParent
+            }
+        }
+    }
+
+    private func startCheckIfReady() {
+        guard form.canStart, bridge.canStartScan else {
+            return
+        }
+        bridge.startScan(form.buildRequest())
+        onClose()
+    }
+}

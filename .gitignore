@@ -14,3 +14,9 @@
 # Specs, plans, and review findings. Kept on disk as a working record, but not tracked, so a routine
 # `git add -A` cannot put them in the history.
 /docs/
+
+# Native macOS GUI generated Xcode project, Swift UniFFI bindings, and Xcode build outputs.
+/gui/macos/Subcheck.xcodeproj
+/gui/macos/Core/Generated
+/gui/macos/build
+/gui/macos/bindgen/target
