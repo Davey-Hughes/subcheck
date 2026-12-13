@@ -12,7 +12,7 @@ struct QuestionSheet: View {
     let onDisappearWithoutButton: (Int) -> Void
 
     @FocusState private var isCancelFocused: Bool
-    @State private var lastQuestion: ActiveQuestion?
+    @SwiftUI.State private var lastQuestion: ActiveQuestion?
 
     private var displayedQuestion: ActiveQuestion? {
         if let current = bridge.activeQuestion, current.id == questionId {

@@ -13,9 +13,9 @@ struct FindingRowView: View {
     let pointSize: Double
     let onEditWording: () -> Void
 
-    @State private var rowWidth: CGFloat = 0
-    @State private var linesHeight: CGFloat = 0
-    @State private var lineAreaWidth: CGFloat = 0
+    @SwiftUI.State private var rowWidth: CGFloat = 0
+    @SwiftUI.State private var linesHeight: CGFloat = 0
+    @SwiftUI.State private var lineAreaWidth: CGFloat = 0
 
     var body: some View {
         let listFont = Font.system(size: pointSize)

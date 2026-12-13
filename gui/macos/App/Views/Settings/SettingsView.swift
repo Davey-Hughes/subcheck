@@ -51,7 +51,7 @@ struct SettingsView: View {
     let bridge: SessionBridge
     let onClose: () -> Void
 
-    @State private var measuredContentHeight: CGFloat = 560
+    @SwiftUI.State private var measuredContentHeight: CGFloat = 560
 
     var body: some View {
         let windowPointSize = SettingsTextSizeFormatting.effectiveSize(settings.windowTextSize)

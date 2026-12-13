@@ -226,9 +226,9 @@ struct ChangeBlockView: View {
     let onSaveEdit: (String) -> Void
     let onCancelEdit: () -> Void
 
-    @State private var lineTextFrame: CGRect = .zero
-    @State private var isFieldFocused = false
-    @State private var answeredSinceAsk = true
+    @SwiftUI.State private var lineTextFrame: CGRect = .zero
+    @SwiftUI.State private var isFieldFocused = false
+    @SwiftUI.State private var answeredSinceAsk = true
 
     init(
         label: String,

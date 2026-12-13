@@ -234,14 +234,14 @@ struct DetailsPanelView: View {
     let onPopOut: () -> Void
     let onOpenEditWording: () -> Void
 
-    @State private var panelSize: CGSize = .zero
-    @State private var showTechnical = false
-    @State private var draftWording = ""
-    @State private var pendingCursorAt = -1
-    @State private var focusTargetCursorAt = 0
-    @State private var focusRequestID = 0
-    @State private var editAnsweredToken = 0
-    @State private var clickDebounce = DecisionClickDebounce()
+    @SwiftUI.State private var panelSize: CGSize = .zero
+    @SwiftUI.State private var showTechnical = false
+    @SwiftUI.State private var draftWording = ""
+    @SwiftUI.State private var pendingCursorAt = -1
+    @SwiftUI.State private var focusTargetCursorAt = 0
+    @SwiftUI.State private var focusRequestID = 0
+    @SwiftUI.State private var editAnsweredToken = 0
+    @SwiftUI.State private var clickDebounce = DecisionClickDebounce()
 
     private var isOneByOne: Bool {
         settings.layout == .oneByOne

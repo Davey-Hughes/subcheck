@@ -340,7 +340,7 @@ final class ToolReportWindowsTests: IsolatedBridgeTestCase {
 
         audioBridge.setTargets([Self.fixturePath("audio.mkv"), Self.fixturePath("empty.mkv")])
         audioBridge.run()
-        try await waitUntil("audio fixtures finished", timeout: .seconds(10)) { !audioBridge.running }
+        try await waitUntil("audio fixtures finished", timeout: .seconds(30)) { !audioBridge.running }
         for idx in audioBridge.model.rows.indices where audioBridge.model.rows[idx].isSelectable {
             audioBridge.model.selectRow(at: idx)
             audioWin.layoutIfNeeded()

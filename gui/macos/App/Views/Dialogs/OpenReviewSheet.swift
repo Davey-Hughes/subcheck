@@ -8,7 +8,7 @@ struct OpenReviewSheet: View {
     let settings: AppSettings
     let onClose: () -> Void
 
-    @State private var selectedIndex: Int?
+    @SwiftUI.State private var selectedIndex: Int?
     @FocusState private var isListFocused: Bool
 
     private var folders: [FolderItem] {

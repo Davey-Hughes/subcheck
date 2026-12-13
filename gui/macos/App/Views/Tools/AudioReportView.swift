@@ -133,7 +133,7 @@ struct AudioReportInspectorView: View {
     let row: ToolReportRow?
     let settings: AppSettings
 
-    @State private var containerWidth: CGFloat = 0
+    @SwiftUI.State private var containerWidth: CGFloat = 0
 
     var body: some View {
         let pointSize = settings.windowTextSize ?? Double(NSFont.systemFontSize)

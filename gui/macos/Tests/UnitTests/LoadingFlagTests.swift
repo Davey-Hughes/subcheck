@@ -106,10 +106,16 @@ final class LoadingFlagTests: XCTestCase {
     func testDefaultContinuousClockInitializerWorks() async throws {
         let flag = LoadingFlag(showAfter: .milliseconds(20), hideAfter: .milliseconds(10))
         flag.setWaiting(true)
-        try await Task.sleep(for: .milliseconds(60))
+        let showDeadline = ContinuousClock.now + .seconds(2)
+        while !flag.isShowing && ContinuousClock.now < showDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertTrue(flag.isShowing)
         flag.setWaiting(false)
-        try await Task.sleep(for: .milliseconds(40))
+        let hideDeadline = ContinuousClock.now + .seconds(2)
+        while flag.isShowing && ContinuousClock.now < hideDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertFalse(flag.isShowing)
     }
 }

@@ -69,6 +69,61 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
         XCTAssertEqual(layer.drawableSize, CGSize(width: 960, height: 540))
     }
 
+    private func runVoNullLifecycleFallback(
+        videoView: MetalVideoView,
+        streamURL: String,
+        baselineWindows: Int
+    ) async throws {
+        var fallbackReports: [PlayerReport] = []
+        let fallbackPlayer = PlayerPort(
+            settle: .seconds(2),
+            answer: .seconds(2),
+            ready: .seconds(5),
+            onReport: { fallbackReports.append($0) }
+        )
+        let fallbackBackend = LibMpvBackend(
+            videoView: videoView,
+            extraOptions: [("ao", "null"), ("vo", "null")],
+            logLevel: "warn"
+        )
+        defer {
+            fallbackPlayer.release()
+            fallbackBackend.shutdown()
+        }
+        XCTAssertTrue(
+            fallbackBackend.isReady,
+            "LibMpvBackend(vo=null) failed to initialize: \(fallbackBackend.initError ?? "unknown")"
+        )
+        fallbackPlayer.attach(fallbackBackend)
+        fallbackPlayer.run(.open(
+            moment: Moment(file: streamURL, startUs: 0, sid: nil),
+            how: .load,
+            options: [],
+            play: false
+        ))
+        try await waitUntil("vo=null opens test stream", timeout: .seconds(5)) {
+            fallbackPlayer.isShowingVideo && !fallbackReports.isEmpty
+        }
+        XCTAssertTrue(fallbackPlayer.isShowingVideo)
+        XCTAssertEqual(NSApp.windows.count, baselineWindows + 1)
+
+        let window2 = makeTestWindow(size: CGSize(width: 480, height: 270), origin: CGPoint(x: 500, y: 120))
+        let host2 = NSView(frame: NSRect(origin: .zero, size: CGSize(width: 480, height: 270)))
+        window2.contentView = host2
+        window2.orderFront(nil)
+        videoView.embed(in: host2)
+        XCTAssertTrue(fallbackPlayer.isShowingVideo)
+        XCTAssertEqual(NSApp.windows.count, baselineWindows + 2)
+
+        fallbackPlayer.release()
+        let endedExpectation = expectation(description: "vo=null file ends cleanly")
+        fallbackPlayer.whenFileEnds(within: .seconds(2)) { ended in
+            XCTAssertTrue(ended)
+            endedExpectation.fulfill()
+        }
+        await fulfillment(of: [endedExpectation], timeout: 3.0)
+    }
+
     func testMetalEmbedResizeAndPopOutReparenting() async throws {
         let baselineWindows = NSApp.windows.count
 
@@ -81,6 +136,25 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
         videoView.embed(in: host1)
         XCTAssertFalse(videoView.isShowingVideo)
 
+        let streamURL = "av://lavfi:testsrc=duration=2:size=320x180:rate=30"
+
+        // Virtualized macOS CI runners (Apple Paravirtual GPU) crash inside MoltenVK/Metal
+        // layer presentation; fall back cleanly to vo=null lifecycle verification there while
+        // keeping full gpu-next/macvk rendering verification on real Apple Silicon hardware.
+        let metalDeviceName = MTLCreateSystemDefaultDevice()?.name ?? ""
+        if metalDeviceName.isEmpty || metalDeviceName.localizedCaseInsensitiveContains("paravirtual") {
+            NSLog(
+                "MetalVideoViewTests notice: Metal GPU unavailable or paravirtualized (%@); falling back to vo=null lifecycle verification.",
+                metalDeviceName.isEmpty ? "none" : metalDeviceName
+            )
+            try await runVoNullLifecycleFallback(
+                videoView: videoView,
+                streamURL: streamURL,
+                baselineWindows: baselineWindows
+            )
+            return
+        }
+
         var reports: [PlayerReport] = []
         let player = PlayerPort(
             settle: .seconds(2),
@@ -90,7 +164,7 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
         )
 
         var logMessages: [String] = []
-        var backend = LibMpvBackend(
+        let backend = LibMpvBackend(
             videoView: videoView,
             extraOptions: [("ao", "null")],
             logLevel: "v"
@@ -106,7 +180,6 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
         XCTAssertTrue(backend.isReady, "LibMpvBackend failed to initialize: \(backend.initError ?? "unknown")")
         player.attach(backend)
 
-        let streamURL = "av://lavfi:testsrc=duration=2:size=320x180:rate=30"
         player.run(.open(
             moment: Moment(file: streamURL, startUs: 0, sid: nil),
             how: .load,
@@ -129,50 +202,11 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
             NSLog("MetalVideoViewTests notice: Vulkan/Metal GPU unavailable in runner; falling back to vo=null lifecycle verification. Logs: %@", logMessages.joined(separator: " | "))
             player.release()
             backend.shutdown()
-
-            reports.removeAll()
-            let fallbackPlayer = PlayerPort(
-                settle: .seconds(2),
-                answer: .seconds(2),
-                ready: .seconds(5),
-                onReport: { reports.append($0) }
-            )
-            let fallbackBackend = LibMpvBackend(
+            try await runVoNullLifecycleFallback(
                 videoView: videoView,
-                extraOptions: [("ao", "null"), ("vo", "null")],
-                logLevel: "warn"
+                streamURL: streamURL,
+                baselineWindows: baselineWindows
             )
-            backend = fallbackBackend
-            XCTAssertTrue(fallbackBackend.isReady)
-            fallbackPlayer.attach(fallbackBackend)
-            fallbackPlayer.run(.open(
-                moment: Moment(file: streamURL, startUs: 0, sid: nil),
-                how: .load,
-                options: [],
-                play: false
-            ))
-            try await waitUntil("vo=null opens test stream", timeout: .seconds(5)) {
-                fallbackPlayer.isShowingVideo && !reports.isEmpty
-            }
-            XCTAssertEqual(fallbackPlayer.isShowingVideo, true)
-            XCTAssertEqual(NSApp.windows.count, baselineWindows + 1)
-
-            let window2 = makeTestWindow(size: CGSize(width: 480, height: 270), origin: CGPoint(x: 500, y: 120))
-            let host2 = NSView(frame: NSRect(origin: .zero, size: CGSize(width: 480, height: 270)))
-            window2.contentView = host2
-            window2.orderFront(nil)
-            videoView.embed(in: host2)
-            XCTAssertTrue(fallbackPlayer.isShowingVideo)
-            XCTAssertEqual(NSApp.windows.count, baselineWindows + 2)
-
-            fallbackPlayer.release()
-            let endedExpectation = expectation(description: "vo=null file ends cleanly")
-            fallbackPlayer.whenFileEnds(within: .seconds(2)) { ended in
-                XCTAssertTrue(ended)
-                endedExpectation.fulfill()
-            }
-            await fulfillment(of: [endedExpectation], timeout: 3.0)
-            fallbackBackend.shutdown()
             return
         }
 

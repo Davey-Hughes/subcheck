@@ -84,6 +84,9 @@ jobs:
       - run: rustc --version
       - name: Install Homebrew dependencies
         run: brew install ffmpeg libass libplacebo vulkan-loader molten-vk meson ninja pkgconf xcodegen
+      - name: Install mkvtoolnix for integration tests
+        if: matrix.build == 'Debug'
+        run: brew install mkvtoolnix
       - name: Name the libmpv cache key
         id: libmpv-key
         env:

@@ -1509,8 +1509,8 @@ struct ToolSyncCommandBox: View {
     let resetToken: ToolReportRow.SelectionKey?
     let pointSize: Double
 
-    @State private var copied = false
-    @State private var resetTask: Task<Void, Never>?
+    @SwiftUI.State private var copied = false
+    @SwiftUI.State private var resetTask: Task<Void, Never>?
 
     var body: some View {
         if !command.isEmpty {

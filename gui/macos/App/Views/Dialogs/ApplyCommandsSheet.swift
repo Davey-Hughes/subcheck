@@ -8,8 +8,8 @@ struct ApplyCommandsSheet: View {
     let settings: AppSettings
     let onClose: () -> Void
 
-    @State private var copied = false
-    @State private var resetTask: Task<Void, Never>?
+    @SwiftUI.State private var copied = false
+    @SwiftUI.State private var resetTask: Task<Void, Never>?
 
     private var commandsText: String {
         bridge.applyCommands.joined(separator: "\n")

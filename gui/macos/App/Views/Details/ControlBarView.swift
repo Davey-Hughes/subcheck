@@ -168,7 +168,7 @@ struct FlowGroupsLayout: Layout {
 /// Compact hover-highlighted button style matching Qt's `ToolButton` in the video control bar.
 private struct ControlBarButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovered = false
+    @SwiftUI.State private var isHovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

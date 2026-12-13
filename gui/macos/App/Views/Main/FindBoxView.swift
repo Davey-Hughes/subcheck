@@ -124,7 +124,7 @@ struct FindBoxView: View {
     let coordinator: FindBoxCoordinator
     let windowTextSize: Double?
 
-    @State private var query: String = ""
+    @SwiftUI.State private var query: String = ""
 
     private var isEnabled: Bool {
         bridge.hasReview && !bridge.editing

@@ -529,7 +529,7 @@ struct DialogSheetScaffold<Content: View, Footer: View>: View {
     @ViewBuilder let content: () -> Content
     @ViewBuilder let footer: () -> Footer
 
-    @State private var measuredContentHeight: CGFloat = 120
+    @SwiftUI.State private var measuredContentHeight: CGFloat = 120
 
     init(
         title: String,
@@ -657,10 +657,10 @@ struct MainWindowView<DetailsContent: View>: View {
     let onBeforeFatalAlert: () -> Void
     let detailsContent: () -> DetailsContent
 
-    @State private var columnVisibility: NavigationSplitViewVisibility
-    @State private var sidebarFrame: CGRect = .zero
-    @State private var isSuppressingWidthPersistence = false
-    @State private var isWindowLiveResizing = false
+    @SwiftUI.State private var columnVisibility: NavigationSplitViewVisibility
+    @SwiftUI.State private var sidebarFrame: CGRect = .zero
+    @SwiftUI.State private var isSuppressingWidthPersistence = false
+    @SwiftUI.State private var isWindowLiveResizing = false
 
     init(
         bridge: SessionBridge,
@@ -686,7 +686,7 @@ struct MainWindowView<DetailsContent: View>: View {
         self.onViewCommands = onViewCommands
         self.onBeforeFatalAlert = onBeforeFatalAlert
         self.detailsContent = detailsContent
-        _columnVisibility = State(
+        _columnVisibility = SwiftUI.State(
             initialValue: settings.layout == .oneByOne ? .doubleColumn : .all
         )
     }

@@ -213,8 +213,8 @@ private struct FatalErrorAlertModifier: ViewModifier {
     let onBeforePresent: @MainActor () -> Void
     let onDismiss: @MainActor () -> Void
 
-    @State private var presenter = FatalErrorAlertPresenter()
-    @State private var hostWindow: NSWindow?
+    @SwiftUI.State private var presenter = FatalErrorAlertPresenter()
+    @SwiftUI.State private var hostWindow: NSWindow?
 
     func body(content: Content) -> some View {
         content

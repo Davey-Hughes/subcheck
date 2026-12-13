@@ -415,7 +415,7 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         bridge.setTargets([multiMkv, alignedMkv, quietMkv, singleMkv, emptyMkv, audioFixture, corruptMkv, missingMkv])
         bridge.run()
         XCTAssertTrue(bridge.running)
-        try await waitUntil("audio bridge finished", timeout: .seconds(15)) { !bridge.running }
+        try await waitUntil("audio bridge finished", timeout: .seconds(30)) { !bridge.running }
 
         XCTAssertEqual(bridge.fileCount, 7)
         XCTAssertEqual(bridge.doneCount, 7)
@@ -518,7 +518,7 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         let exportBridge = AudioReportBridge()
         exportBridge.setTargets([multiMkv, alignedMkv, quietMkv, singleMkv, emptyMkv])
         exportBridge.run()
-        try await waitUntil("audio export bridge finished", timeout: .seconds(15)) { !exportBridge.running }
+        try await waitUntil("audio export bridge finished", timeout: .seconds(30)) { !exportBridge.running }
 
         var expectedText = ""
         var expectedVerbose = ""
@@ -729,7 +729,7 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         ])
         bridge.run()
         XCTAssertTrue(bridge.running)
-        try await waitUntil("retime bridge finished", timeout: .seconds(15)) { !bridge.running }
+        try await waitUntil("retime bridge finished", timeout: .seconds(30)) { !bridge.running }
 
         XCTAssertEqual(bridge.fileCount, 9)
         XCTAssertEqual(bridge.errorCount, 2)

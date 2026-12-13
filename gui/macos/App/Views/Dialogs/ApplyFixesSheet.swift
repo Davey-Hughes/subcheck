@@ -163,9 +163,9 @@ struct ApplyFixesSheet: View {
     let coordinator: MainSheetCoordinator
     let onClose: () -> Void
 
-    @State private var form = ApplyFixesFormModel()
-    @State private var hostWindow: NSWindow?
-    @State private var didLoad = false
+    @SwiftUI.State private var form = ApplyFixesFormModel()
+    @SwiftUI.State private var hostWindow: NSWindow?
+    @SwiftUI.State private var didLoad = false
 
     var body: some View {
         let baseFont = FindingRowFormatting.font(size: settings.windowTextSize)

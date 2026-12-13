@@ -8,8 +8,8 @@ struct SidebarView: View {
     let windowTextSize: Double?
     let onCheckFolder: () -> Void
 
-    @State private var totalHeight: CGFloat = 600
-    @State private var reviewsContentHeight: CGFloat = 0
+    @SwiftUI.State private var totalHeight: CGFloat = 600
+    @SwiftUI.State private var reviewsContentHeight: CGFloat = 0
 
     var body: some View {
         let baseFont = FindingRowFormatting.font(size: windowTextSize)
@@ -187,7 +187,7 @@ private struct SidebarRowView: View {
     let font: Font
     let action: () -> Void
 
-    @State private var isHovered = false
+    @SwiftUI.State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -254,7 +254,7 @@ private struct SidebarActionRow: View {
     let font: Font
     let action: () -> Void
 
-    @State private var isHovered = false
+    @SwiftUI.State private var isHovered = false
 
     var body: some View {
         Button(action: action) {

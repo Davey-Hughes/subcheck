@@ -9,8 +9,8 @@ struct FindingsListView: View {
     let onEditWording: () -> Void
     let onPageRowsChanged: (Int) -> Void
 
-    @State private var listViewportHeight: CGFloat = 400
-    @State private var sampleRowHeight: CGFloat = 40
+    @SwiftUI.State private var listViewportHeight: CGFloat = 400
+    @SwiftUI.State private var sampleRowHeight: CGFloat = 40
 
     private var isOneByOne: Bool {
         settings.layout == .oneByOne

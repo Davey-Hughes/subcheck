@@ -137,9 +137,9 @@ struct CheckFolderSheet: View {
     let loadConfig: () -> ScanConfig
     let onClose: () -> Void
 
-    @State private var form = CheckFolderFormModel()
-    @State private var hostWindow: NSWindow?
-    @State private var didLoadConfig = false
+    @SwiftUI.State private var form = CheckFolderFormModel()
+    @SwiftUI.State private var hostWindow: NSWindow?
+    @SwiftUI.State private var didLoadConfig = false
 
     init(
         bridge: SessionBridge,

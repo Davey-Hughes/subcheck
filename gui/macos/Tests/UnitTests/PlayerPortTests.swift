@@ -841,7 +841,10 @@ final class PlayerPortTests: XCTestCase {
             let mpv = FakeMpvBackend()
             port.attach(mpv)
             port.run(Self.openCmd("/m/a.mkv", at: 0, sid: nil))
-            try? await Task.sleep(for: .milliseconds(80))
+            let deadline = ContinuousClock.now + .seconds(2)
+            while reports.isEmpty && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
             XCTAssertEqual(reports, [.openFailed(error: .noVideo)])
         }
     }

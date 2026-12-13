@@ -54,10 +54,10 @@ struct ExtractSubtitleSheet: View {
     let coordinator: MainSheetCoordinator
     let onClose: () -> Void
 
-    @State private var extractBridge = ExtractBridge()
-    @State private var outputSync = ExtractOutputSync()
-    @State private var hostWindow: NSWindow?
-    @State private var didInitialize = false
+    @SwiftUI.State private var extractBridge = ExtractBridge()
+    @SwiftUI.State private var outputSync = ExtractOutputSync()
+    @SwiftUI.State private var hostWindow: NSWindow?
+    @SwiftUI.State private var didInitialize = false
     @FocusState private var isTrackListFocused: Bool
 
     private var selectedExtension: String {
