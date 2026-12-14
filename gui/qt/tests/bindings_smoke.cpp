@@ -613,9 +613,11 @@ void tools_cross_and_run_across_bindings() {
 
     // Audio tool free function and streaming runner.
     check(format_audio_sync_commands({}).empty(), "format_audio_sync_commands handles empty input");
-    const AudioWindowLag lagMatch{"0:30", "+26.70 ms", "0.96", "match"};
-    const AudioPairWindows pairWindows{1, 2, "Against Track 1 (Main)", {lagMatch}};
+    const AudioWindowLag lagMatch{"0:30", 30'000, "+26.70 ms", "0.96", "match"};
+    const AudioPairWindows pairWindows{
+        1, 2, 1, 2, "Track 1 (Main)", "Track 2 (AC-3)", "Against Track 1 (Main)", {lagMatch}};
     const AudioTrackReport refTrack{
+        1,
         1,
         "Main",
         AudioVerdictKind::kReference,
@@ -630,6 +632,7 @@ void tools_cross_and_run_across_bindings() {
         {pairWindows},
     };
     const AudioTrackReport offTrack{
+        2,
         2,
         "AC-3",
         AudioVerdictKind::kOff,

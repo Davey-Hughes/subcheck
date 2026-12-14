@@ -136,6 +136,8 @@ pub struct RetimeCueItem {
     pub cue_number: usize,
     pub old_range: String,
     pub new_range: String,
+    pub old_start_ms: i64,
+    pub new_start_ms: i64,
     pub move_ms: i64,
     pub reason: String,
     pub text_preview: String,
@@ -146,12 +148,14 @@ pub struct RetimeCueItem {
 pub struct TrackRetimeItem {
     pub track_id: usize,
     pub track_name: String,
+    pub sid: Option<usize>,
     pub verdict_kind: RetimeVerdictKind,
     pub verdict_label: String,
     pub is_issue: bool,
     pub detail: Option<String>,
     pub paired_tracks: Vec<RetimePairedTrack>,
     pub audio_track_id: Option<usize>,
+    pub audio_aid: Option<usize>,
     pub audio_name: Option<String>,
     pub word_match_pct: Option<u8>,
     pub matched_words: Option<usize>,
@@ -168,6 +172,7 @@ pub struct TrackRetimeItem {
     pub shifted: Option<usize>,
     pub sound: Option<usize>,
     pub flagged_count: usize,
+    pub sample_ms: Option<i64>,
     pub skip_reason: Option<String>,
     pub flagged_cues: Vec<RetimeCueItem>,
 }
@@ -251,6 +256,8 @@ fn flagged_cues_from_plan(kind: Kind, plan: &PlacePlan) -> Vec<RetimeCueItem> {
                 cue_number: cue.index + 1,
                 old_range: format!("{}–{}", fmt_ts(cue.old_start_ms), fmt_ts(cue.old_end_ms)),
                 new_range: format!("{}–{}", fmt_ts(cue.new_start_ms), fmt_ts(cue.new_end_ms)),
+                old_start_ms: cue.old_start_ms,
+                new_start_ms: cue.new_start_ms,
                 move_ms: cue.move_ms,
                 reason,
                 text_preview: cue.text_preview.clone(),
@@ -268,15 +275,21 @@ fn summary_track_item(
     s: &PlaceSummary,
     flagged_cues: Vec<RetimeCueItem>,
 ) -> TrackRetimeItem {
+    let sample_ms = flagged_cues
+        .first()
+        .map(|c| c.new_start_ms)
+        .or(t.first_cue_ms);
     TrackRetimeItem {
         track_id: t.track_id,
         track_name: t.track_name.clone(),
+        sid: t.sid,
         verdict_kind,
         verdict_label: verdict_label.to_string(),
         is_issue,
         detail: Some(detail),
         paired_tracks: map_paired_tracks(&t.paired_tracks),
         audio_track_id: Some(t.audio_track_id),
+        audio_aid: t.audio_aid,
         audio_name: Some(t.audio_name.clone()),
         word_match_pct: Some(s.word_match_pct),
         matched_words: Some(s.matched_words),
@@ -293,6 +306,7 @@ fn summary_track_item(
         shifted: Some(s.shifted),
         sound: Some(s.sound),
         flagged_count: s.flagged,
+        sample_ms,
         skip_reason: None,
         flagged_cues,
     }
@@ -338,6 +352,7 @@ fn track_item_from_report(t: &TrackRetimeReport) -> TrackRetimeItem {
         } => TrackRetimeItem {
             track_id: t.track_id,
             track_name: t.track_name.clone(),
+            sid: t.sid,
             verdict_kind: RetimeVerdictKind::Skipped,
             verdict_label: "skipped".to_string(),
             is_issue: true,
@@ -346,6 +361,7 @@ fn track_item_from_report(t: &TrackRetimeReport) -> TrackRetimeItem {
             )),
             paired_tracks: map_paired_tracks(&t.paired_tracks),
             audio_track_id: Some(t.audio_track_id),
+            audio_aid: t.audio_aid,
             audio_name: Some(t.audio_name.clone()),
             word_match_pct: Some(*word_match_pct),
             matched_words: Some(*matched_words),
@@ -362,6 +378,7 @@ fn track_item_from_report(t: &TrackRetimeReport) -> TrackRetimeItem {
             shifted: None,
             sound: None,
             flagged_count: 0,
+            sample_ms: t.first_cue_ms,
             skip_reason: Some(reason.clone()),
             flagged_cues: Vec::new(),
         },
@@ -420,12 +437,14 @@ fn track_item_from_note(note: &TrackNote) -> TrackRetimeItem {
     TrackRetimeItem {
         track_id,
         track_name,
+        sid: None,
         verdict_kind,
         verdict_label,
         is_issue,
         detail: Some(reason.clone()),
         paired_tracks: Vec::new(),
         audio_track_id: None,
+        audio_aid: None,
         audio_name: None,
         word_match_pct: None,
         matched_words: None,
@@ -442,6 +461,7 @@ fn track_item_from_note(note: &TrackNote) -> TrackRetimeItem {
         shifted: None,
         sound: None,
         flagged_count: 0,
+        sample_ms: None,
         skip_reason: Some(reason),
         flagged_cues: Vec::new(),
     }
@@ -603,6 +623,9 @@ mod tests {
                 TrackRetimeReport {
                     track_id: 3,
                     track_name: "Synced".into(),
+                    sid: None,
+                    audio_aid: None,
+                    first_cue_ms: None,
                     kind: Kind::Srt,
                     untouched_blocks: 0,
                     paired_tracks: Vec::new(),
@@ -613,6 +636,9 @@ mod tests {
                 TrackRetimeReport {
                     track_id: 2,
                     track_name: "English ASS".into(),
+                    sid: None,
+                    audio_aid: None,
+                    first_cue_ms: None,
                     kind: Kind::Ass,
                     untouched_blocks: 4,
                     paired_tracks: vec![(1, "English Signs".into())],
@@ -623,6 +649,9 @@ mod tests {
                 TrackRetimeReport {
                     track_id: 1,
                     track_name: "English SRT".into(),
+                    sid: None,
+                    audio_aid: None,
+                    first_cue_ms: None,
                     kind: Kind::Srt,
                     untouched_blocks: 0,
                     paired_tracks: Vec::new(),
@@ -633,6 +662,9 @@ mod tests {
                 TrackRetimeReport {
                     track_id: 4,
                     track_name: "Dub mismatch".into(),
+                    sid: None,
+                    audio_aid: None,
+                    first_cue_ms: None,
                     kind: Kind::Srt,
                     untouched_blocks: 0,
                     paired_tracks: Vec::new(),
@@ -1048,5 +1080,226 @@ mod tests {
         assert_eq!(res.unwrap(), None);
         assert!(cancel_at.elapsed() <= Duration::from_millis(500));
         t.join().unwrap();
+    }
+
+    fn build_pgs_before_srt_mkv(path: &Path, dialogue: &[(i64, i64, &str)]) {
+        let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        let info = el(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &el(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
+        );
+        let mk_entry = |num: u8, uid: u64, kind: u64, codec: &[u8], name: &[u8]| {
+            let mut e = Vec::new();
+            e.extend_from_slice(&el(&[0xD7], &[num]));
+            e.extend_from_slice(&el(&[0x73, 0xC5], &uid.to_be_bytes()));
+            e.extend_from_slice(&el(&[0x83], &[u8::try_from(kind).unwrap()]));
+            e.extend_from_slice(&el(&[0x86], codec));
+            e.extend_from_slice(&el(&[0x22, 0xB5, 0x9C], b"eng"));
+            e.extend_from_slice(&el(&[0x88], &[1]));
+            e.extend_from_slice(&el(&[0x53, 0x6E], name));
+            el(&[0xAE], &e)
+        };
+        let tracks = el(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &[
+                mk_entry(1, 100, crate::mkv::TRACK_TYPE_AUDIO, b"A_FLAC", b"English"),
+                mk_entry(
+                    2,
+                    200,
+                    crate::mkv::TRACK_TYPE_SUBTITLE,
+                    b"S_HDMV/PGS",
+                    b"English PGS",
+                ),
+                mk_entry(
+                    3,
+                    300,
+                    crate::mkv::TRACK_TYPE_SUBTITLE,
+                    b"S_TEXT/UTF8",
+                    b"English SRT",
+                ),
+            ]
+            .concat(),
+        );
+        let mut clusters = Vec::new();
+        for &(start_ms, end_ms, text) in dialogue {
+            let mut body = el(&[0xE7], &start_ms.to_be_bytes());
+            let mut block_body = vec![0x83, 0x00, 0x00, 0x00];
+            block_body.extend_from_slice(text.as_bytes());
+            let mut grp = el(&[0xA1], &block_body);
+            grp.extend_from_slice(&el(
+                &[0x9B],
+                &u64::try_from(end_ms - start_ms).unwrap().to_be_bytes(),
+            ));
+            body.extend_from_slice(&el(&[0xA0], &grp));
+            clusters.extend_from_slice(&el(&[0x1F, 0x43, 0xB6, 0x75], &body));
+        }
+        let seg = el(
+            &[0x18, 0x53, 0x80, 0x67],
+            &[info, tracks, clusters].concat(),
+        );
+        std::fs::write(path, [ebml, seg].concat()).unwrap();
+    }
+
+    fn assert_retime_fallback_sample_ms() {
+        let mut zero_flagged_plan = sample_ass_plan();
+        zero_flagged_plan.summary.flagged = 0;
+        zero_flagged_plan.flagged_order.clear();
+        let raw_fallback = RawFileRetimeReport {
+            truncated: None,
+            tracks: vec![
+                TrackRetimeReport {
+                    track_id: 2,
+                    track_name: "Retimed No Flags".into(),
+                    sid: Some(2),
+                    audio_aid: Some(1),
+                    first_cue_ms: Some(12_400),
+                    kind: Kind::Ass,
+                    untouched_blocks: 0,
+                    paired_tracks: Vec::new(),
+                    audio_track_id: 0,
+                    audio_name: "English".into(),
+                    outcome: PlaceOutcome::Retimed(zero_flagged_plan),
+                },
+                TrackRetimeReport {
+                    track_id: 3,
+                    track_name: "Aligned".into(),
+                    sid: Some(3),
+                    audio_aid: Some(1),
+                    first_cue_ms: Some(5_000),
+                    kind: Kind::Srt,
+                    untouched_blocks: 0,
+                    paired_tracks: Vec::new(),
+                    audio_track_id: 0,
+                    audio_name: "English".into(),
+                    outcome: PlaceOutcome::AlreadyAligned(PlaceSummary {
+                        total_cues: 10,
+                        total_words: 50,
+                        matched_words: 50,
+                        word_match_pct: 100,
+                        has_vad: true,
+                        median_move_ms: 10,
+                        p90_move_ms: 20,
+                        max_move_ms: 30,
+                        vad_confirmed: 10,
+                        word_only: 0,
+                        gap_filled: 0,
+                        shifted: 0,
+                        sound: 0,
+                        flagged: 0,
+                    }),
+                },
+                TrackRetimeReport {
+                    track_id: 4,
+                    track_name: "Skipped".into(),
+                    sid: Some(4),
+                    audio_aid: Some(1),
+                    first_cue_ms: Some(8_000),
+                    kind: Kind::Srt,
+                    untouched_blocks: 0,
+                    paired_tracks: Vec::new(),
+                    audio_track_id: 0,
+                    audio_name: "English".into(),
+                    outcome: PlaceOutcome::Skipped {
+                        word_match_pct: 10,
+                        matched_words: 2,
+                        reason: "low match".into(),
+                    },
+                },
+            ],
+            notes: vec![TrackNote::UnsupportedFormat {
+                track_id: 1,
+                track_name: "PGS".into(),
+            }],
+        };
+        let fallback_report = report_from_analyzed(Path::new("/m/fb.mkv"), "fb.mkv", &raw_fallback);
+        assert_eq!(fallback_report.tracks[0].sid, None);
+        assert_eq!(fallback_report.tracks[0].audio_aid, None);
+        assert_eq!(fallback_report.tracks[0].sample_ms, None);
+        assert_eq!(fallback_report.tracks[1].flagged_cues, vec![]);
+        assert_eq!(fallback_report.tracks[1].sample_ms, Some(12_400));
+        assert_eq!(fallback_report.tracks[1].sid, Some(2));
+        assert_eq!(fallback_report.tracks[1].audio_aid, Some(1));
+        assert_eq!(fallback_report.tracks[2].flagged_cues, vec![]);
+        assert_eq!(fallback_report.tracks[2].sample_ms, Some(5_000));
+        assert_eq!(fallback_report.tracks[2].sid, Some(3));
+        assert_eq!(fallback_report.tracks[2].audio_aid, Some(1));
+        assert_eq!(fallback_report.tracks[3].sample_ms, Some(8_000));
+        assert_eq!(fallback_report.tracks[3].sid, Some(4));
+        assert_eq!(fallback_report.tracks[3].audio_aid, Some(1));
+    }
+
+    #[test]
+    fn retime_report_populates_sid_audio_aid_cue_times_and_fallback_sample_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mkv_path = dir.path().join("pgs_before_srt.mkv");
+        let dialogue = [
+            (1_000i64, 2_500i64, "alpha bravo charlie delta"),
+            (4_000, 5_500, "echo foxtrot golf hotel"),
+            (7_000, 8_500, "india juliet kilo lima"),
+            (10_000, 11_500, "mike november oscar papa"),
+            (13_000, 14_500, "quebec romeo sierra tango"),
+            (16_000, 17_500, "uniform victor whiskey xray"),
+        ];
+        build_pgs_before_srt_mkv(&mkv_path, &dialogue);
+
+        let fake_ffmpeg = script(
+            dir.path(),
+            "ffmpeg",
+            "[ \"$1\" = -version ] && exit 0\nprintf '\\000\\000\\000\\000'\n",
+        );
+        let mut words = Vec::new();
+        let mut speech = Vec::new();
+        for (ci, &(start_ms, _end_ms, text)) in dialogue.iter().enumerate() {
+            let onset = start_ms + 1_500;
+            // Leave cue 0 without a VAD segment so it lands as WordOnly and triggers LargeMove.
+            if ci > 0 {
+                speech.push(serde_json::json!([onset, onset + 1_000]));
+            }
+            for (wi, w) in text.split_whitespace().enumerate() {
+                let ws = onset + i64::try_from(wi).unwrap() * 220;
+                words.push(serde_json::json!([ws, ws + 190, w, 0.95]));
+            }
+        }
+        let asr_json = serde_json::json!({ "words": words, "speech": speech }).to_string();
+        let asr_script = script(
+            dir.path(),
+            "asr.sh",
+            &format!("printf '%s\\n' '{}'\n", asr_json.replace('\'', "'\\''")),
+        );
+        let provider = CommandProvider::new(
+            CommandAsrEntry {
+                command: format!("'{}' \"$@\"", asr_script.display()),
+                vad_model: None,
+                vad_command: None,
+            },
+            "cmd:mock".into(),
+        )
+        .unwrap();
+
+        let raw = crate::asr::run::analyze_file_until(
+            &mkv_path,
+            &[],
+            fake_ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+            &group::CancelScope::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(raw.tracks.len(), 1);
+        assert_eq!(raw.tracks[0].sid, Some(2));
+        assert_eq!(raw.tracks[0].audio_aid, Some(1));
+        assert!(raw.tracks[0].first_cue_ms.is_some());
+
+        let report = report_from_analyzed(&mkv_path, "pgs_before_srt.mkv", &raw);
+        let srt = report.tracks.iter().find(|t| t.track_id == 2).unwrap();
+        assert_eq!(srt.sid, Some(2));
+        assert_eq!(srt.audio_aid, Some(1));
+        assert_ne!(srt.flagged_cues, [] as [RetimeCueItem; 0]);
+        assert_eq!(srt.sample_ms, Some(srt.flagged_cues[0].new_start_ms));
+        assert_eq!(srt.flagged_cues[0].old_start_ms, dialogue[0].0);
+        assert!(srt.flagged_cues[0].new_start_ms > dialogue[0].0);
+
+        assert_retime_fallback_sample_ms();
     }
 }

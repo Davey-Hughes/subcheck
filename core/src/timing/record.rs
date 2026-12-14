@@ -674,6 +674,25 @@ fn shown_frame_ms(video: &Video, time_ms: i64, frames: i64, centre: i64) -> i64 
     i64::try_from((ns + 500_000).div_euclid(1_000_000)).unwrap_or(i64::MAX)
 }
 
+/// The cut frame (in ms) that best demonstrates `stretch` across `events` within `[from_ms, to_ms]`.
+pub(crate) fn stretch_sample_frame(
+    video: &Video,
+    events: &[Event],
+    stretch: &Stretch,
+    centre: i64,
+) -> Option<i64> {
+    if stretch.frames == 0 {
+        return None;
+    }
+    let mine: Vec<&Event> = events
+        .iter()
+        .filter(|e| stretch.from_ms.is_none_or(|from| e.start_ms >= from))
+        .filter(|e| stretch.to_ms.is_none_or(|to| e.end_ms <= to))
+        .collect();
+    let (_, time) = evidence(video, &mine, stretch, centre)?;
+    Some(shown_frame_ms(video, time, stretch.frames, centre))
+}
+
 fn line_ref(e: &Event) -> LineRef {
     LineRef {
         raw: e.raw.clone(),

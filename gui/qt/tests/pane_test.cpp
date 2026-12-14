@@ -49,8 +49,11 @@ namespace {
 // With the options review gives every load (core's `player::load_options`).
 PlayerCommand open(const std::string &file, std::int64_t at, std::optional<std::uint64_t> sid,
                    How how = How::kLoad) {
-    return PlayerCommand(PlayerCommand::kOpen{
-        Moment{file, at, sid}, how, {{"hr-seek", "yes"}, {"rebase-start-time", "no"}}, false});
+    return PlayerCommand(PlayerCommand::kOpen{Moment{file, at, sid, std::nullopt},
+                                              how,
+                                              {{"hr-seek", "yes"}, {"rebase-start-time", "no"}},
+                                              false,
+                                              false});
 }
 
 PlayerCommand playback(Playback p) { return PlayerCommand(PlayerCommand::kPlayback{std::move(p)}); }

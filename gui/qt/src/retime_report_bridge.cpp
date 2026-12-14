@@ -65,6 +65,8 @@ QVariantList mapFlaggedCues(const std::vector<RetimeCueItem> &cues) {
             {QStringLiteral("cueNumber"), static_cast<int>(cue.cue_number)},
             {QStringLiteral("oldRange"), text(cue.old_range)},
             {QStringLiteral("newRange"), text(cue.new_range)},
+            {QStringLiteral("oldStartMs"), static_cast<qlonglong>(cue.old_start_ms)},
+            {QStringLiteral("newStartMs"), static_cast<qlonglong>(cue.new_start_ms)},
             {QStringLiteral("moveMs"), static_cast<qlonglong>(cue.move_ms)},
             {QStringLiteral("reason"), text(cue.reason)},
             {QStringLiteral("textPreview"), text(cue.text_preview)},
@@ -84,9 +86,12 @@ ToolTrackEntry toToolTrack(const RetimeTrackReport &track) {
         .detail = track.detail ? text(*track.detail) : QString(),
         .detailFields =
             {
+                {QStringLiteral("sid"), track.sid ? static_cast<int>(*track.sid) : 0},
                 {QStringLiteral("pairedTracks"), mapPairedTracks(track.paired_tracks)},
                 {QStringLiteral("audioTrackId"),
                  track.audio_track_id ? static_cast<int>(*track.audio_track_id) : -1},
+                {QStringLiteral("audioAid"),
+                 track.audio_aid ? static_cast<int>(*track.audio_aid) : 0},
                 {QStringLiteral("audioName"),
                  track.audio_name ? text(*track.audio_name) : QString()},
                 {QStringLiteral("wordMatchPct"),
@@ -105,6 +110,9 @@ ToolTrackEntry toToolTrack(const RetimeTrackReport &track) {
                 {QStringLiteral("shifted"), optionalU64OrNegOne(track.shifted)},
                 {QStringLiteral("sound"), optionalU64OrNegOne(track.sound)},
                 {QStringLiteral("flaggedCount"), static_cast<qlonglong>(track.flagged_count)},
+                {QStringLiteral("sampleMs"), track.sample_ms
+                                                 ? static_cast<qlonglong>(*track.sample_ms)
+                                                 : static_cast<qlonglong>(-1)},
                 {QStringLiteral("skipReason"),
                  track.skip_reason ? text(*track.skip_reason) : QString()},
                 {QStringLiteral("flaggedCues"), mapFlaggedCues(track.flagged_cues)},

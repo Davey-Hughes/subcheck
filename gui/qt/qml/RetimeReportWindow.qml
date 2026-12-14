@@ -12,6 +12,9 @@ import Subcheck
 ReportWindow {
     id: win
 
+    signal showInVideo(string file, double atMs, bool exactFrame, int sid, int aid, bool play,
+                       bool forcePause, string title, var audioChoices)
+
     function openTool() {
         retimeBridge.refreshPreflight();
         if (!retimeBridge.running && retimeBridge.targets.length === 0
@@ -308,7 +311,17 @@ ReportWindow {
                                                       && insp.sound >= 0
         readonly property int flaggedCount: Number(insp.detail?.flaggedCount ?? 0)
         readonly property string skipReason: String(insp.detail?.skipReason ?? "")
+        readonly property int sid: Number(insp.detail?.sid ?? 0)
+        readonly property int audioAid: Number(insp.detail?.audioAid ?? 0)
+        readonly property real sampleMs: Number(insp.detail?.sampleMs ?? -1)
         readonly property var flaggedCues: insp.detail?.flaggedCues ?? []
+
+        function videoTitle(): string {
+            return insp.trackName !== ""
+                   ? qsTr("%1 · Track %2 (%3)")
+                     .arg(insp.fileLabel, String(insp.trackId), insp.trackName)
+                   : qsTr("%1 · Track %2").arg(insp.fileLabel, String(insp.trackId));
+        }
 
         implicitHeight: inspBody.implicitHeight + 24
 
@@ -401,6 +414,16 @@ ReportWindow {
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
+                    }
+
+                    Button {
+                        objectName: "retimeShowVideoButton"
+                        text: qsTr("Show in Video")
+                        visible: insp.sampleMs >= 0 && insp.sid > 0
+                        focusPolicy: Qt.NoFocus
+                        onClicked: win.showInVideo(insp.filePath, insp.sampleMs, false, insp.sid,
+                                                   insp.audioAid, false, false, insp.videoTitle(),
+                                                   [])
                     }
 
                     VerdictPill {
@@ -573,6 +596,7 @@ ReportWindow {
                                 String(cueRow.modelData?.newRange ?? "")
                             readonly property int moveMs: Number(cueRow.modelData?.moveMs ?? 0)
                             readonly property string moveSign: cueRow.moveMs >= 0 ? "+" : ""
+                            readonly property real newStartMs: Number(cueRow.modelData?.newStartMs ?? -1)
                             readonly property string reason:
                                 String(cueRow.modelData?.reason ?? "")
                             readonly property string textPreview:
@@ -583,15 +607,31 @@ ReportWindow {
                             Layout.topMargin: 2
                             Layout.fillWidth: true
 
-                            Label {
-                                text: qsTr("#%1 · %2 → %3 (%4%5 ms)")
-                                      .arg(cueRow.cueNumber)
-                                      .arg(cueRow.oldRange, cueRow.newRange, cueRow.moveSign)
-                                      .arg(cueRow.moveMs)
-                                textFormat: Text.PlainText
-                                font.bold: true
-                                wrapMode: Text.Wrap
+                            RowLayout {
+                                spacing: 6
                                 Layout.fillWidth: true
+
+                                Label {
+                                    text: qsTr("#%1 · %2 → %3 (%4%5 ms)")
+                                          .arg(cueRow.cueNumber)
+                                          .arg(cueRow.oldRange, cueRow.newRange, cueRow.moveSign)
+                                          .arg(cueRow.moveMs)
+                                    textFormat: Text.PlainText
+                                    font.bold: true
+                                    wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                }
+
+                                Button {
+                                    objectName: "retimeCuePlayButton" + cueRow.index
+                                    text: qsTr("Play")
+                                    visible: insp.sid > 0 && cueRow.newStartMs >= 0
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: win.showInVideo(insp.filePath, cueRow.newStartMs,
+                                                               false, insp.sid, insp.audioAid,
+                                                               false, false, insp.videoTitle(), [])
+                                }
                             }
 
                             Label {

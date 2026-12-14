@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <functional>
+#include <vector>
 
 // Once review has let `player` go, which stopped mpv: waits up to `within` for mpv to end its file,
 // and ended, `exitNormally(status)`, else `exitHard(status)`, which ends the process with nothing
@@ -20,3 +21,13 @@ void endWindow(PlayerPort &player, std::chrono::milliseconds settle,
                std::chrono::milliseconds within, int status, std::function<void()> keepSettings,
                std::function<void()> hide, std::function<void(int)> exitNormally,
                std::function<void(int)> exitHard);
+
+// Multi-player counterpart of `endWindow`: waits for every non-null unique player in `players` to
+// end within `settle` before calling `exitNormally(status)`; if any remains open at `settle`, calls
+// `keepSettings()` and `hide()` once and waits the remaining time up to `within` for all unended
+// players, calling `exitNormally(status)` if all finish before `within`, or `exitHard(status)`
+// otherwise.
+void endWindows(std::vector<PlayerPort *> players, std::chrono::milliseconds settle,
+                std::chrono::milliseconds within, int status, std::function<void()> keepSettings,
+                std::function<void()> hide, std::function<void(int)> exitNormally,
+                std::function<void(int)> exitHard);

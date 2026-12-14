@@ -387,6 +387,7 @@ func formatAction(_ action: Action) -> String {
         case let .seek(seconds): return "Playback Seek \(seconds)"
         case .nextFrame: return "Playback NextFrame"
         case .previousFrame: return "Playback PreviousFrame"
+        case let .setAudio(aid): return "Playback SetAudio \(aid)"
         }
     case let .answer(yes): return yes ? "Answer yes" : "Answer no"
     case let .selectFile(path): return "SelectFile \(path)"

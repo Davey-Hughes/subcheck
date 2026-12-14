@@ -45,6 +45,7 @@ QVariantList mapPairWindows(const std::vector<AudioPairWindows> &pairs) {
         for (const AudioWindowLag &w : pair.windows) {
             windows << QVariantMap{
                 {QStringLiteral("time"), text(w.time)},
+                {QStringLiteral("startMs"), static_cast<qlonglong>(w.start_ms)},
                 {QStringLiteral("lagMs"), w.lag_ms ? text(*w.lag_ms) : QString()},
                 {QStringLiteral("score"), w.score ? text(*w.score) : QString()},
                 {QStringLiteral("status"), text(w.status)},
@@ -53,6 +54,10 @@ QVariantList mapPairWindows(const std::vector<AudioPairWindows> &pairs) {
         out << QVariantMap{
             {QStringLiteral("trackA"), static_cast<int>(pair.track_a)},
             {QStringLiteral("trackB"), static_cast<int>(pair.track_b)},
+            {QStringLiteral("aidA"), static_cast<int>(pair.aid_a)},
+            {QStringLiteral("aidB"), static_cast<int>(pair.aid_b)},
+            {QStringLiteral("labelA"), text(pair.label_a)},
+            {QStringLiteral("labelB"), text(pair.label_b)},
             {QStringLiteral("heading"), text(pair.heading)},
             {QStringLiteral("windows"), windows},
         };
@@ -71,6 +76,7 @@ ToolTrackEntry toToolTrack(const AudioTrackReport &track, const QStringList &unc
         .detail = QString(),
         .detailFields =
             {
+                {QStringLiteral("aid"), static_cast<int>(track.aid)},
                 {QStringLiteral("referenceTrackId"),
                  track.reference_track_id ? static_cast<int>(*track.reference_track_id) : -1},
                 {QStringLiteral("altSyncCommand"),

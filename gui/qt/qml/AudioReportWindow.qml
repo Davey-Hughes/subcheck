@@ -12,6 +12,9 @@ import Subcheck
 ReportWindow {
     id: win
 
+    signal showInVideo(string file, double atMs, bool exactFrame, int sid, int aid, bool play,
+                       bool forcePause, string title, var audioChoices)
+
     function openTool() {
         if (!audioBridge.running && audioBridge.targets.length === 0
                 && audioBridge.fileCount === 0) {
@@ -309,6 +312,45 @@ ReportWindow {
         readonly property string languageNote: String(insp.detail?.languageNote ?? "")
         readonly property list<string> unclearWindows: insp.detail?.unclearWindows ?? []
         readonly property var pairWindows: insp.detail?.pairWindows ?? []
+        readonly property int aid: Number(insp.detail?.aid ?? 0)
+        readonly property var firstJump: {
+            for (let i = 0; i < insp.pairWindows.length; ++i) {
+                const pair = insp.pairWindows[i];
+                const wins = pair?.windows ?? [];
+                if (wins.length > 0) {
+                    return {
+                        startMs: Number(wins[0]?.startMs ?? -1),
+                        choices: insp.audioChoicesFor(pair)
+                    };
+                }
+            }
+            return null;
+        }
+        readonly property real firstWindowMs:
+            insp.firstJump ? Number(insp.firstJump.startMs ?? -1) : -1
+
+        function videoTitle(): string {
+            return insp.trackName !== ""
+                   ? qsTr("%1 · Track %2 (%3)")
+                     .arg(insp.fileLabel, String(insp.trackId), insp.trackName)
+                   : qsTr("%1 · Track %2").arg(insp.fileLabel, String(insp.trackId));
+        }
+
+        function audioChoicesFor(pair: var): var {
+            if (!pair) {
+                return [];
+            }
+            return [
+                {
+                    aid: Number(pair.aidA ?? 0),
+                    label: String(pair.labelA ?? "")
+                },
+                {
+                    aid: Number(pair.aidB ?? 0),
+                    label: String(pair.labelB ?? "")
+                }
+            ];
+        }
 
         readonly property real timeColWidth:
             Math.max(52, Math.ceil(timeColMetrics.advanceWidth) + 8)
@@ -361,6 +403,14 @@ ReportWindow {
             id: statusColMetrics
 
             text: "unclear"
+        }
+
+        Button {
+            id: playColMeasure
+
+            text: qsTr("Play")
+            visible: false
+            Accessible.ignored: true
         }
 
         ColumnLayout {
@@ -452,6 +502,16 @@ ReportWindow {
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
+                    }
+
+                    Button {
+                        objectName: "audioShowVideoButton"
+                        text: qsTr("Show in Video")
+                        visible: insp.firstWindowMs >= 0 && insp.aid > 0
+                        focusPolicy: Qt.NoFocus
+                        onClicked: win.showInVideo(
+                            insp.filePath, insp.firstWindowMs, true, 0, insp.aid, true, false,
+                            insp.videoTitle(), insp.firstJump ? insp.firstJump.choices : [])
                     }
 
                     VerdictPill {
@@ -652,6 +712,10 @@ ReportWindow {
                                             Layout.minimumWidth: insp.statusColWidth
                                             Layout.fillWidth: true
                                         }
+                                        Item {
+                                            visible: insp.aid > 0
+                                            Layout.preferredWidth: playColMeasure.implicitWidth
+                                        }
                                     }
 
                                     Rectangle {
@@ -666,10 +730,13 @@ ReportWindow {
                                         RowLayout {
                                             id: winRow
 
+                                            required property int index
                                             required property var modelData
 
                                             readonly property string timeStr:
                                                 String(winRow.modelData?.time ?? "")
+                                            readonly property real startMs:
+                                                Number(winRow.modelData?.startMs ?? -1)
                                             readonly property string lagStr:
                                                 String(winRow.modelData?.lagMs ?? "")
                                             readonly property string scoreStr:
@@ -708,6 +775,17 @@ ReportWindow {
                                                 color: insp.windowStatusColor(winRow.statusStr)
                                                 Layout.minimumWidth: insp.statusColWidth
                                                 Layout.fillWidth: true
+                                            }
+                                            Button {
+                                                objectName: "audioWindowVideoButton_"
+                                                            + pairCard.index + "_" + winRow.index
+                                                text: qsTr("Play")
+                                                visible: winRow.startMs >= 0 && insp.aid > 0
+                                                focusPolicy: Qt.NoFocus
+                                                onClicked: win.showInVideo(
+                                                    insp.filePath, winRow.startMs, true, 0,
+                                                    insp.aid, true, false, insp.videoTitle(),
+                                                    insp.audioChoicesFor(pairCard.modelData))
                                             }
                                         }
                                     }

@@ -3017,10 +3017,12 @@ mod tests {
                     file,
                     start_us: 165_064_500,
                     sid: Some(1),
+                    aid: None,
                 },
                 how: How::Load,
                 options: player::load_options(),
                 play: false,
+                force_pause: false,
                 existing_only: false,
             }))
         );
@@ -3049,18 +3051,13 @@ mod tests {
             next(&s),
             Some(Event::Player(PlayerCommand::Playback(Playback::Pause)))
         );
-        s.report(PlayerReport::Played(Ok(PlayState {
+        let played = PlayState {
             paused: true,
             at_ms: 1000,
-        })));
+        };
+        s.report(PlayerReport::Played(Ok(played)));
         let (_, summary) = next_change(&s);
-        assert_eq!(
-            summary.status,
-            Some(Status::Played(PlayState {
-                paused: true,
-                at_ms: 1000,
-            }))
-        );
+        assert_eq!(summary.status, Some(Status::Played(played)));
         s.send(Action::ClosePlayer);
         next_change(&s);
         assert_eq!(next(&s), Some(Event::Player(PlayerCommand::Close)));
@@ -3996,10 +3993,12 @@ mod tests {
                 file: tests_support::path(1),
                 start_us: 0,
                 sid: None,
+                aid: None,
             },
             how: How::Seek,
             options: vec![],
             play: false,
+            force_pause: false,
             existing_only: false,
         });
         let others = [
@@ -4038,10 +4037,12 @@ mod tests {
                 file: tests_support::path(1),
                 start_us: 0,
                 sid: None,
+                aid: None,
             },
             how: How::Seek,
             options: vec![],
             play: false,
+            force_pause: false,
             existing_only: false,
         };
         let open = Effect::Player(command.clone());

@@ -1,5 +1,6 @@
 //! Timing analysis and structured report generation shared by CLI and GUI.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::subs::Kind;
@@ -8,6 +9,16 @@ use crate::timing::shared::Lines;
 use crate::timing::{self, Analysis, Stretch, TrackReport, Verdict, Video};
 use crate::{blocks, ebml, mkv, scan, text};
 
+/// Precomputed jump targets for one subtitle track, derived while `video` and `events` are in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrackTimingJump {
+    pub sid: Option<usize>,
+    pub first_event_ms: Option<i64>,
+    pub whole_sample_frame_ms: Option<i64>,
+    pub stretch_sample_frames: Vec<Option<i64>>,
+    pub stretch_first_events_ms: Vec<Option<i64>>,
+}
+
 /// Raw timing analysis of one MKV file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyzedTimingFile {
@@ -15,6 +26,7 @@ pub struct AnalyzedTimingFile {
     pub unread: bool,
     pub video: Option<Video>,
     pub truncated: Option<mkv::Truncated>,
+    pub track_jumps: BTreeMap<usize, TrackTimingJump>,
 }
 
 type Analysed<'a> = (&'a mkv::Track, Result<(Vec<text::Event>, Analysis), String>);
@@ -23,6 +35,7 @@ type Analysed<'a> = (&'a mkv::Track, Result<(Vec<text::Event>, Analysis), String
 pub fn analyze_file(file: &Path, langs: &[String]) -> anyhow::Result<AnalyzedTimingFile> {
     let (r, layout) = mkv::open(file)?;
     let truncated = layout.truncated;
+    let sid_map = mkv::mpv_sid_map(&layout.tracks);
     let chosen: Vec<(&mkv::Track, Kind)> = layout
         .tracks
         .iter()
@@ -43,11 +56,24 @@ pub fn analyze_file(file: &Path, langs: &[String]) -> anyhow::Result<AnalyzedTim
                     mixed: None,
                 })
                 .collect();
+            let track_jumps = chosen
+                .iter()
+                .map(|(t, _)| {
+                    (
+                        t.id,
+                        TrackTimingJump {
+                            sid: sid_map.get(&t.id).copied(),
+                            ..TrackTimingJump::default()
+                        },
+                    )
+                })
+                .collect();
             return Ok(AnalyzedTimingFile {
                 tracks,
                 unread: false,
                 video: None,
                 truncated,
+                track_jumps,
             });
         }
     };
@@ -85,12 +111,92 @@ pub fn analyze_file(file: &Path, langs: &[String]) -> anyhow::Result<AnalyzedTim
         .filter_map(|(t, r)| r.as_ref().ok().map(|(e, a)| (t.id, e.as_slice(), a)))
         .collect();
     let tracks = build_track_reports(&r, &layout, &video, file, &read, &analysed);
+    let track_jumps = read
+        .iter()
+        .zip(&tracks)
+        .map(|((t, res), report)| {
+            let sid = sid_map.get(&t.id).copied();
+            let jump = match res {
+                Ok((events, a)) => build_track_jump(&video, events, a, report, sid),
+                Err(_) => TrackTimingJump {
+                    sid,
+                    ..TrackTimingJump::default()
+                },
+            };
+            (t.id, jump)
+        })
+        .collect();
     Ok(AnalyzedTimingFile {
         tracks,
         unread,
         video: Some(video),
         truncated,
+        track_jumps,
     })
+}
+
+fn first_event_in_stretch(events: &[text::Event], s: &Stretch) -> Option<i64> {
+    events
+        .iter()
+        .filter(|e| s.from_ms.is_none_or(|from| e.start_ms >= from))
+        .filter(|e| s.to_ms.is_none_or(|to| e.end_ms <= to))
+        .map(|e| e.start_ms)
+        .min()
+        .or(s.from_ms)
+}
+
+fn build_track_jump(
+    video: &Video,
+    events: &[text::Event],
+    a: &Analysis,
+    report: &TrackReport,
+    sid: Option<usize>,
+) -> TrackTimingJump {
+    let first_event_ms = events.iter().map(|e| e.start_ms).min();
+    let (verdict, by_lines) = match &report.lines {
+        Some(Lines::Follows(f)) => (&f.verdict, true),
+        Some(Lines::Disagrees { .. }) => {
+            return TrackTimingJump {
+                sid,
+                first_event_ms,
+                ..TrackTimingJump::default()
+            };
+        }
+        None => (&a.verdict, false),
+    };
+    let mut whole_sample_frame_ms = None;
+    let mut stretch_sample_frames = Vec::new();
+    let mut stretch_first_events_ms = Vec::new();
+    match verdict {
+        Verdict::Shifted(frames) => {
+            let whole = Stretch {
+                from_ms: None,
+                to_ms: None,
+                frames: *frames,
+            };
+            // Followed tracks derive their shift from another track's cuts, so centre on that shift.
+            let centre = if by_lines { *frames } else { a.centre };
+            whole_sample_frame_ms =
+                timing::record::stretch_sample_frame(video, events, &whole, centre);
+        }
+        Verdict::Partial(stretches) => {
+            for s in stretches {
+                let centre = if by_lines { s.frames } else { a.centre };
+                stretch_sample_frames.push(timing::record::stretch_sample_frame(
+                    video, events, s, centre,
+                ));
+                stretch_first_events_ms.push(first_event_in_stretch(events, s));
+            }
+        }
+        Verdict::InSync | Verdict::TooFew | Verdict::Unclear => {}
+    }
+    TrackTimingJump {
+        sid,
+        first_event_ms,
+        whole_sample_frame_ms,
+        stretch_sample_frames,
+        stretch_first_events_ms,
+    }
 }
 
 fn build_track_reports(
@@ -154,6 +260,9 @@ pub struct TimingRangeRow {
     pub label: String,
     pub from: String,
     pub to: String,
+    pub start_ms: Option<i64>,
+    pub sample_ms: Option<i64>,
+    pub sample_exact_frame: bool,
 }
 
 /// One style row in the per-offset table.
@@ -169,6 +278,7 @@ pub struct TimingStyleRow {
 pub struct TrackTimingItem {
     pub track_id: usize,
     pub track_name: String,
+    pub sid: Option<usize>,
     pub verdict_kind: TimingVerdictKind,
     pub verdict_label: String,
     pub own_verdict_label: Option<String>,
@@ -176,6 +286,8 @@ pub struct TrackTimingItem {
     pub detail: Option<String>,
     pub sync_command: Option<String>,
     pub stretches: Vec<TimingRangeRow>,
+    pub sample_ms: Option<i64>,
+    pub sample_exact_frame: bool,
     pub rival_note: Option<String>,
     pub shared_note: Option<String>,
     pub mixed_note: Option<String>,
@@ -209,7 +321,11 @@ pub fn report_from_analyzed(
         .as_ref()
         .and_then(|v| format_fps(v.frame_ns()));
     let cuts_summary = analyzed.video.as_ref().map(timing::cuts_line);
-    let tracks = analyzed.tracks.iter().map(track_timing_item).collect();
+    let tracks = analyzed
+        .tracks
+        .iter()
+        .map(|t| track_timing_item(t, analyzed.track_jumps.get(&t.id)))
+        .collect();
     FileTimingReport {
         path: path.to_string_lossy().into_owned(),
         label: label.to_string(),
@@ -288,11 +404,14 @@ struct EffectiveVerdict {
     is_issue: bool,
     sync_command: Option<String>,
     stretches: Vec<TimingRangeRow>,
+    sample_ms: Option<i64>,
+    sample_exact_frame: bool,
     shared_note: Option<String>,
     mixed_note: Option<String>,
 }
 
-fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
+fn track_timing_item(t: &TrackReport, jump: Option<&TrackTimingJump>) -> TrackTimingItem {
+    let sid = jump.and_then(|j| j.sid);
     let a = match &t.result {
         Ok(a) => a,
         Err(err) => {
@@ -304,6 +423,7 @@ fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
             return TrackTimingItem {
                 track_id: t.id,
                 track_name: t.name.clone(),
+                sid,
                 verdict_kind,
                 verdict_label: err.clone(),
                 own_verdict_label: None,
@@ -311,6 +431,8 @@ fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
                 detail: None,
                 sync_command: None,
                 stretches: Vec::new(),
+                sample_ms: None,
+                sample_exact_frame: false,
                 rival_note: None,
                 shared_note: None,
                 mixed_note: None,
@@ -321,7 +443,7 @@ fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
         }
     };
 
-    let effective = resolve_effective(t, a);
+    let effective = resolve_effective(t, a, jump);
     let offset_headers = (0..timing::OFFSETS)
         .map(|slot| timing::signed(a.centre + timing::offset_at(slot)))
         .collect();
@@ -347,6 +469,7 @@ fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
     TrackTimingItem {
         track_id: t.id,
         track_name: t.name.clone(),
+        sid,
         verdict_kind: effective.kind,
         verdict_label: effective.label,
         own_verdict_label: effective.own_label,
@@ -354,6 +477,8 @@ fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
         detail: timing::detail(a),
         sync_command: effective.sync_command,
         stretches: effective.stretches,
+        sample_ms: effective.sample_ms,
+        sample_exact_frame: effective.sample_exact_frame,
         rival_note: (!a.rivals.is_empty()).then(|| {
             a.rivals
                 .iter()
@@ -369,11 +494,16 @@ fn track_timing_item(t: &TrackReport) -> TrackTimingItem {
     }
 }
 
-fn resolve_effective(t: &TrackReport, a: &Analysis) -> EffectiveVerdict {
+fn resolve_effective(
+    t: &TrackReport,
+    a: &Analysis,
+    jump: Option<&TrackTimingJump>,
+) -> EffectiveVerdict {
     match &t.lines {
         Some(Lines::Follows(f)) => {
             let (kind, is_issue) = verdict_meta(&f.verdict);
-            let (sync_command, stretches) = fix_fields(t.id, &f.verdict, a.frame_ns, &f.unshifted);
+            let (sync_command, stretches, sample_ms, sample_exact_frame) =
+                fix_fields(t.id, &f.verdict, a.frame_ns, &f.unshifted, jump);
             let shared_note = format!(
                 "timed {} ({} of {} shared times): {}",
                 timing::relation(f.gap, f.source),
@@ -388,6 +518,8 @@ fn resolve_effective(t: &TrackReport, a: &Analysis) -> EffectiveVerdict {
                 is_issue,
                 sync_command,
                 stretches,
+                sample_ms,
+                sample_exact_frame,
                 shared_note: Some(shared_note),
                 mixed_note: None,
             }
@@ -408,13 +540,16 @@ fn resolve_effective(t: &TrackReport, a: &Analysis) -> EffectiveVerdict {
                 is_issue: true,
                 sync_command: None,
                 stretches: Vec::new(),
+                sample_ms: jump.and_then(|j| j.first_event_ms),
+                sample_exact_frame: false,
                 shared_note: Some(shared_note),
                 mixed_note,
             }
         }
         None => {
             let (kind, is_issue) = verdict_meta(&a.verdict);
-            let (sync_command, stretches) = fix_fields(t.id, &a.verdict, a.frame_ns, &a.unshifted);
+            let (sync_command, stretches, sample_ms, sample_exact_frame) =
+                fix_fields(t.id, &a.verdict, a.frame_ns, &a.unshifted, jump);
             EffectiveVerdict {
                 kind,
                 label: timing::verdict_label(&a.verdict),
@@ -422,6 +557,8 @@ fn resolve_effective(t: &TrackReport, a: &Analysis) -> EffectiveVerdict {
                 is_issue,
                 sync_command,
                 stretches,
+                sample_ms,
+                sample_exact_frame,
                 shared_note: None,
                 mixed_note: None,
             }
@@ -439,38 +576,108 @@ fn verdict_meta(v: &Verdict) -> (TimingVerdictKind, bool) {
     }
 }
 
+fn whole_track_sample(jump: Option<&TrackTimingJump>) -> (Option<i64>, bool) {
+    match jump.and_then(|j| j.whole_sample_frame_ms) {
+        Some(ms) => (Some(ms), true),
+        None => (jump.and_then(|j| j.first_event_ms), false),
+    }
+}
+
+fn unshifted_range_rows(unshifted: &[(i64, i64)]) -> impl Iterator<Item = TimingRangeRow> + '_ {
+    unshifted.iter().map(|&(from, to)| TimingRangeRow {
+        label: "not shifted".to_string(),
+        from: text::timestamp(from),
+        to: text::timestamp(to),
+        start_ms: Some(from),
+        sample_ms: Some(from),
+        sample_exact_frame: false,
+    })
+}
+
 fn fix_fields(
     id: usize,
     verdict: &Verdict,
     frame_ns: u64,
     unshifted: &[(i64, i64)],
-) -> (Option<String>, Vec<TimingRangeRow>) {
+    jump: Option<&TrackTimingJump>,
+) -> (Option<String>, Vec<TimingRangeRow>, Option<i64>, bool) {
     match verdict {
         Verdict::Shifted(frames) if !unshifted.is_empty() => {
-            let whole = Stretch {
-                from_ms: None,
-                to_ms: None,
-                frames: *frames,
-            };
-            (None, to_range_rows(&[whole], unshifted))
+            let (sample_ms, sample_exact_frame) = whole_track_sample(jump);
+            let mut rows = vec![TimingRangeRow {
+                label: timing::shift_label(*frames),
+                from: "start".into(),
+                to: "end".into(),
+                start_ms: None,
+                sample_ms,
+                sample_exact_frame,
+            }];
+            rows.extend(unshifted_range_rows(unshifted));
+            (None, rows, sample_ms, sample_exact_frame)
         }
-        Verdict::Shifted(frames) => (
-            Some(format!(
-                "mkvmerge --sync {id}:{}",
-                timing::sync_ms(*frames, frame_ns)
-            )),
-            Vec::new(),
-        ),
-        Verdict::Partial(stretches) => (None, to_range_rows(stretches, unshifted)),
-        _ => (None, Vec::new()),
+        Verdict::Shifted(frames) => {
+            let (sample_ms, sample_exact_frame) = whole_track_sample(jump);
+            (
+                Some(format!(
+                    "mkvmerge --sync {id}:{}",
+                    timing::sync_ms(*frames, frame_ns)
+                )),
+                Vec::new(),
+                sample_ms,
+                sample_exact_frame,
+            )
+        }
+        Verdict::Partial(stretches) => {
+            let rows = partial_range_rows(stretches, unshifted, jump);
+            let (sample_ms, sample_exact_frame) = stretches
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| {
+                    (s.frames != 0)
+                        .then(|| rows.get(i))
+                        .flatten()
+                        .and_then(|r| r.sample_ms.map(|ms| (Some(ms), r.sample_exact_frame)))
+                })
+                .unwrap_or_else(|| (jump.and_then(|j| j.first_event_ms), false));
+            (None, rows, sample_ms, sample_exact_frame)
+        }
+        _ => (None, Vec::new(), jump.and_then(|j| j.first_event_ms), false),
     }
 }
 
-fn to_range_rows(stretches: &[Stretch], unshifted: &[(i64, i64)]) -> Vec<TimingRangeRow> {
-    timing::range_rows(stretches, unshifted)
-        .into_iter()
-        .map(|(label, from, to)| TimingRangeRow { label, from, to })
-        .collect()
+fn partial_range_rows(
+    stretches: &[Stretch],
+    unshifted: &[(i64, i64)],
+    jump: Option<&TrackTimingJump>,
+) -> Vec<TimingRangeRow> {
+    let mut rows: Vec<TimingRangeRow> = stretches
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let frame_ms = (s.frames != 0)
+                .then(|| jump.and_then(|j| j.stretch_sample_frames.get(i).copied().flatten()))
+                .flatten();
+            let (sample_ms, sample_exact_frame) = match frame_ms {
+                Some(ms) => (Some(ms), true),
+                None => (
+                    s.from_ms.or_else(|| {
+                        jump.and_then(|j| j.stretch_first_events_ms.get(i).copied().flatten())
+                    }),
+                    false,
+                ),
+            };
+            TimingRangeRow {
+                label: timing::shift_label(s.frames),
+                from: s.from_ms.map_or_else(|| "start".into(), text::timestamp),
+                to: s.to_ms.map_or_else(|| "end".into(), text::timestamp),
+                start_ms: s.from_ms,
+                sample_ms,
+                sample_exact_frame,
+            }
+        })
+        .collect();
+    rows.extend(unshifted_range_rows(unshifted));
+    rows
 }
 
 #[cfg(test)]
@@ -536,6 +743,7 @@ mod tests {
             unread: false,
             video: Some(Video::new(frame_ns, vec![0, 1_000_000_000])),
             truncated: None,
+            track_jumps: BTreeMap::new(),
         }
     }
 
@@ -601,11 +809,17 @@ mod tests {
                     label: "24 frames late".into(),
                     from: "start".into(),
                     to: "end".into(),
+                    start_ms: None,
+                    sample_ms: None,
+                    sample_exact_frame: false,
                 },
                 TimingRangeRow {
                     label: "not shifted".into(),
                     from: "0:09:00.00".into(),
                     to: "0:09:20.00".into(),
+                    start_ms: Some(540_000),
+                    sample_ms: Some(540_000),
+                    sample_exact_frame: false,
                 },
             ]
         );
@@ -962,5 +1176,351 @@ mod tests {
                 timing::rival_words(&r2)
             ))
         );
+    }
+
+    fn ebml_el(id: u32, body: &[u8]) -> Vec<u8> {
+        let id = id.to_be_bytes();
+        let size = (0x1000_0000 | u32::try_from(body.len()).unwrap()).to_be_bytes();
+        [&id[id.iter().position(|&b| b != 0).unwrap()..], &size, body].concat()
+    }
+
+    fn build_timing_clusters(
+        sub_nums: &[u64],
+        sub_tracks: &[(&str, &[text::Event], bool, bool)],
+    ) -> Vec<u8> {
+        use crate::mkv::*;
+        let uint = |id, n: u64| ebml_el(id, &n.to_be_bytes());
+        let mut clusters = Vec::new();
+        let mut read_order = 0usize;
+        for (i, &(_name, events, unsupported_enc, zlib_corrupt)) in sub_tracks.iter().enumerate() {
+            let track_num = u8::try_from(sub_nums[i]).unwrap();
+            if unsupported_enc || zlib_corrupt {
+                let time = uint(TIMESTAMP, 1_000);
+                let payload = format!("{read_order},0,D,,0,0,0,,bad");
+                read_order += 1;
+                let block = ebml_el(
+                    BLOCK,
+                    &[&[0x80 | track_num, 0, 0, 0], payload.as_bytes()].concat(),
+                );
+                let group = ebml_el(BLOCK_GROUP, &[block, uint(BLOCK_DURATION, 500)].concat());
+                clusters.extend_from_slice(&ebml_el(CLUSTER, &[time, group].concat()));
+                continue;
+            }
+            for e in events {
+                let start = u64::try_from(e.start_ms).unwrap();
+                let dur = u64::try_from((e.end_ms - e.start_ms).max(1)).unwrap();
+                let time = uint(TIMESTAMP, start);
+                let payload = format!("{read_order},{}", e.raw);
+                read_order += 1;
+                let block = ebml_el(
+                    BLOCK,
+                    &[&[0x80 | track_num, 0, 0, 0], payload.as_bytes()].concat(),
+                );
+                let group = ebml_el(BLOCK_GROUP, &[block, uint(BLOCK_DURATION, dur)].concat());
+                clusters.extend_from_slice(&ebml_el(CLUSTER, &[time, group].concat()));
+            }
+        }
+        clusters
+    }
+
+    fn build_timing_mkv(
+        path: &Path,
+        cuts: &[i64],
+        pgs_before: bool,
+        sub_tracks: &[(&str, &[text::Event], bool, bool)],
+    ) {
+        use crate::mkv::*;
+        let uint = |id, n: u64| ebml_el(id, &n.to_be_bytes());
+        let info = ebml_el(INFO, &uint(TIMESTAMP_SCALE, 1_000_000));
+
+        let mut track_entries = Vec::new();
+        let mut next_num = 1u64;
+        let video_num = next_num;
+        next_num += 1;
+        track_entries.push(ebml_el(
+            TRACK_ENTRY,
+            &[
+                uint(TRACK_NUMBER, video_num),
+                uint(TRACK_UID, video_num),
+                uint(TRACK_TYPE, TRACK_TYPE_VIDEO),
+                ebml_el(CODEC_ID, b"V_MPEG4/ISO/AVC"),
+                uint(DEFAULT_DURATION, crate::timing::synthetic::FRAME_NS),
+            ]
+            .concat(),
+        ));
+        if pgs_before {
+            let pgs_num = next_num;
+            next_num += 1;
+            track_entries.push(ebml_el(
+                TRACK_ENTRY,
+                &[
+                    uint(TRACK_NUMBER, pgs_num),
+                    uint(TRACK_UID, pgs_num),
+                    uint(TRACK_TYPE, TRACK_TYPE_SUBTITLE),
+                    ebml_el(CODEC_ID, b"S_HDMV/PGS"),
+                    ebml_el(LANGUAGE, b"eng"),
+                    ebml_el(NAME, b"English PGS"),
+                ]
+                .concat(),
+            ));
+        }
+        let mut sub_nums = Vec::new();
+        for &(name, _events, unsupported_enc, zlib_corrupt) in sub_tracks {
+            let n = next_num;
+            next_num += 1;
+            sub_nums.push(n);
+            let mut body = vec![
+                uint(TRACK_NUMBER, n),
+                uint(TRACK_UID, n),
+                uint(TRACK_TYPE, TRACK_TYPE_SUBTITLE),
+                ebml_el(CODEC_ID, b"S_TEXT/ASS"),
+                ebml_el(LANGUAGE, b"eng"),
+                ebml_el(NAME, name.as_bytes()),
+            ];
+            if unsupported_enc {
+                body.push(ebml_el(
+                    CONTENT_ENCODINGS,
+                    &ebml_el(
+                        CONTENT_ENCODING,
+                        &ebml_el(CONTENT_COMPRESSION, &uint(CONTENT_COMP_ALGO, 2)),
+                    ),
+                ));
+            } else if zlib_corrupt {
+                body.push(ebml_el(
+                    CONTENT_ENCODINGS,
+                    &ebml_el(CONTENT_ENCODING, &ebml_el(CONTENT_COMPRESSION, &[])),
+                ));
+            }
+            track_entries.push(ebml_el(TRACK_ENTRY, &body.concat()));
+        }
+        let tracks = ebml_el(TRACKS, &track_entries.concat());
+
+        let mut cue_points = Vec::new();
+        for &cut in cuts {
+            let ms = u64::try_from(crate::timing::synthetic::ms(cut)).unwrap();
+            let pos = ebml_el(
+                CUE_TRACK_POSITIONS,
+                &[uint(CUE_TRACK, video_num), uint(CUE_CLUSTER_POSITION, 0)].concat(),
+            );
+            cue_points.push(ebml_el(CUE_POINT, &[uint(CUE_TIME, ms), pos].concat()));
+        }
+        let cues_el = ebml_el(CUES, &cue_points.concat());
+        let clusters = build_timing_clusters(&sub_nums, sub_tracks);
+        let seg = ebml_el(SEGMENT, &[info, tracks, cues_el, clusters].concat());
+        std::fs::write(path, [ebml_el(EBML, b""), seg].concat()).unwrap();
+    }
+
+    #[test]
+    fn timing_report_populates_sid_with_preceding_pgs_and_cut_frame_sample() {
+        use crate::timing::synthetic;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timing_pgs.mkv");
+        let cuts = synthetic::cuts(24);
+        let shifted_events = synthetic::track(&cuts, 1);
+        let insync_events = synthetic::track(&cuts, 0);
+        // Alternating +1 and -1 frames on cuts produces an Unclear verdict.
+        let unclear_events: Vec<text::Event> = shifted_events
+            .iter()
+            .zip(&synthetic::track(&cuts, -1))
+            .enumerate()
+            .map(|(i, (late, early))| {
+                if i % 2 == 0 {
+                    late.clone()
+                } else {
+                    early.clone()
+                }
+            })
+            .collect();
+        build_timing_mkv(
+            &path,
+            &cuts,
+            true,
+            &[
+                ("Shifted", &shifted_events, false, false),
+                ("InSync", &insync_events, false, false),
+                ("Unclear", &unclear_events, false, false),
+                ("UnsupportedEnc", &[], true, false),
+                ("CorruptZlib", &[], false, true),
+            ],
+        );
+
+        let analyzed = analyze_file(&path, &[]).unwrap();
+        let report = report_from_analyzed(&path, "timing_pgs.mkv", &analyzed);
+        assert_eq!(report.tracks.len(), 5);
+
+        let video = analyzed.video.as_ref().unwrap();
+        let expected_shifted = crate::timing::record::stretch_sample_frame(
+            video,
+            &shifted_events,
+            &Stretch {
+                from_ms: None,
+                to_ms: None,
+                frames: 1,
+            },
+            0,
+        );
+        assert!(expected_shifted.is_some());
+
+        let t_shifted = &report.tracks[0];
+        assert_eq!(t_shifted.verdict_kind, TimingVerdictKind::Shifted);
+        assert_eq!(t_shifted.sid, Some(2));
+        assert_eq!(t_shifted.sample_ms, expected_shifted);
+        assert!(t_shifted.sample_exact_frame);
+
+        let t_insync = &report.tracks[1];
+        assert_eq!(t_insync.verdict_kind, TimingVerdictKind::InSync);
+        assert_eq!(t_insync.sid, Some(3));
+        assert_eq!(t_insync.sample_ms, Some(insync_events[0].start_ms));
+        assert!(!t_insync.sample_exact_frame);
+
+        let t_unclear = &report.tracks[2];
+        assert_eq!(t_unclear.verdict_kind, TimingVerdictKind::Unclear);
+        assert_eq!(t_unclear.sid, Some(4));
+        assert_eq!(t_unclear.sample_ms, Some(unclear_events[0].start_ms));
+        assert!(!t_unclear.sample_exact_frame);
+
+        let t_unsupported = &report.tracks[3];
+        assert_eq!(t_unsupported.verdict_kind, TimingVerdictKind::Unsupported);
+        assert_eq!(t_unsupported.sid, Some(5));
+        assert_eq!(t_unsupported.sample_ms, None);
+        assert!(!t_unsupported.sample_exact_frame);
+
+        let t_read_err = &report.tracks[4];
+        assert_eq!(t_read_err.verdict_kind, TimingVerdictKind::ReadError);
+        assert_eq!(t_read_err.sid, Some(6));
+        assert_eq!(t_read_err.sample_ms, None);
+        assert!(!t_read_err.sample_exact_frame);
+    }
+
+    #[test]
+    fn timing_report_populates_per_stretch_start_ms_and_sample_ms() {
+        use crate::timing::synthetic;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timing_partial.mkv");
+        // Build enough cuts spanning past 3 minutes so two 180s windows produce two stretches.
+        let cuts = synthetic::cuts(140);
+        let split_ms = 180_000;
+        let partial_events =
+            synthetic::track_by(&cuts, |cut| i64::from(synthetic::ms(cut) >= split_ms));
+        build_timing_mkv(
+            &path,
+            &cuts,
+            false,
+            &[("Partial", &partial_events, false, false)],
+        );
+
+        let analyzed = analyze_file(&path, &[]).unwrap();
+        let report = report_from_analyzed(&path, "timing_partial.mkv", &analyzed);
+        assert_eq!(report.tracks.len(), 1);
+        let t = &report.tracks[0];
+        assert_eq!(t.verdict_kind, TimingVerdictKind::Partial);
+        assert_eq!(t.sid, Some(1));
+        assert_eq!(t.stretches.len(), 2);
+
+        let s0 = &t.stretches[0];
+        assert_eq!(s0.start_ms, None);
+        assert_eq!(s0.sample_ms, Some(partial_events[0].start_ms));
+        assert!(!s0.sample_exact_frame);
+
+        let s1 = &t.stretches[1];
+        assert!(s1.start_ms.is_some());
+        assert!(s1.sample_ms.is_some());
+        assert!(s1.sample_exact_frame);
+
+        assert_eq!(t.sample_ms, s1.sample_ms);
+        assert!(t.sample_exact_frame);
+    }
+
+    #[test]
+    fn timing_report_populates_follows_and_conflict_sample_ms() {
+        use crate::timing::synthetic;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timing_follows_conflict.mkv");
+        let cuts = synthetic::cuts(24);
+        let full_shifted = synthetic::track(&cuts, 1);
+        // 6 lines = 12 times (< MANY_TIMES = 16 -> TooFew), exactly +1 frame after Full on the frame grid.
+        let signs_follows: Vec<text::Event> =
+            synthetic::track(&cuts, 2).into_iter().take(6).collect();
+        // 18 lines in sync with unique text (36 times at 0) + 6 shared lines at Full's timing
+        // (+1, 12 times at 0 gap) => own verdict InSync (36 >= 2*12), shared Shifted(1) => Conflict.
+        let conflict_events: Vec<text::Event> = synthetic::track(&cuts, 0)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut e)| {
+                if i < 6 {
+                    full_shifted[i].clone()
+                } else {
+                    e.raw = format!("0,D,,0,0,0,,Other {i}");
+                    e
+                }
+            })
+            .collect();
+        // Unrelated TooFew track (2 lines, no shared twins).
+        let too_few_events: Vec<text::Event> = synthetic::track(&cuts, 0)
+            .into_iter()
+            .take(2)
+            .enumerate()
+            .map(|(i, mut e)| {
+                e.raw = format!("0,D,,0,0,0,,Few {i}");
+                e
+            })
+            .collect();
+
+        build_timing_mkv(
+            &path,
+            &cuts,
+            false,
+            &[
+                ("Full", &full_shifted, false, false),
+                ("Signs", &signs_follows, false, false),
+                ("Conflict", &conflict_events, false, false),
+                ("TooFew", &too_few_events, false, false),
+            ],
+        );
+
+        let analyzed = analyze_file(&path, &[]).unwrap();
+        let report = report_from_analyzed(&path, "timing_follows_conflict.mkv", &analyzed);
+        assert_eq!(report.tracks.len(), 4);
+
+        let signs = &report.tracks[1];
+        assert_eq!(signs.verdict_kind, TimingVerdictKind::Shifted);
+        assert_eq!(signs.own_verdict_label.as_deref(), Some("too few lines"));
+        assert_eq!(signs.sid, Some(2));
+        assert!(signs.sample_ms.is_some());
+        assert!(signs.sample_exact_frame);
+
+        let conflict = &report.tracks[2];
+        assert_eq!(conflict.verdict_kind, TimingVerdictKind::Conflict);
+        assert_eq!(conflict.sid, Some(3));
+        assert_eq!(conflict.sample_ms, Some(conflict_events[0].start_ms));
+        assert!(!conflict.sample_exact_frame);
+
+        let too_few = &report.tracks[3];
+        assert_eq!(too_few.verdict_kind, TimingVerdictKind::TooFew);
+        assert_eq!(too_few.sid, Some(4));
+        assert_eq!(too_few.sample_ms, Some(too_few_events[0].start_ms));
+        assert!(!too_few.sample_exact_frame);
+
+        // MKV with too few video cues (unsupported) still records sid while keeping sample_ms None.
+        let no_video_path = dir.path().join("no_video.mkv");
+        build_timing_mkv(
+            &no_video_path,
+            &cuts[..2],
+            true,
+            &[("Ass", &too_few_events, false, false)],
+        );
+        let no_video_report = report_from_analyzed(
+            &no_video_path,
+            "no_video.mkv",
+            &analyze_file(&no_video_path, &[]).unwrap(),
+        );
+        assert_eq!(no_video_report.tracks.len(), 1);
+        assert_eq!(
+            no_video_report.tracks[0].verdict_kind,
+            TimingVerdictKind::Unsupported
+        );
+        assert_eq!(no_video_report.tracks[0].sid, Some(2));
+        assert_eq!(no_video_report.tracks[0].sample_ms, None);
+        assert!(!no_video_report.tracks[0].sample_exact_frame);
     }
 }

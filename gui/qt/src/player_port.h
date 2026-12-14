@@ -91,16 +91,17 @@ public:
 
     bool opening() const;
     // While an Open is under way, whether it will leave mpv playing, as far as the port can tell:
-    // the newest Open's, which lands last. One waiting for the pane, as its play says, turned by a
-    // Space made while it waits (`flipPlay`). Any other plays if its play says so or if mpv plays
-    // as it reads whether mpv does (`open`), which is as the Open ahead of it leaves mpv: an Open
-    // queued before it, the one running, or the late load, each turned by every Space queued
-    // between, as the Space toggles the video as it lands; a Close between leaves nothing playing.
-    // The one running lands so until it has read whether mpv plays, then as it says (`resumes`);
-    // the late load, as it was loaded, or as mpv said a Space sent to it since left it
-    // (`lateResumes`). With no Open ahead, an Open lands as its play says here: whether mpv plays
-    // then is mpv's own state, which the video item says. Each Space queued behind the newest turns
-    // it again, and a Close queued behind it stops the video. False while no Open is under way.
+    // the newest Open's, which lands last. One waiting for the pane lands playing when
+    // `!force_pause && play` unless turned by a Space made while it waits (`flipPlay`). Any other
+    // plays unless `force_pause` is set, if its play says so or if mpv plays as it reads whether
+    // mpv does (`open`), which is as the Open ahead of it leaves mpv: an Open queued before it, the
+    // one running, or the late load, each turned by every Space queued between, as the Space
+    // toggles the video as it lands; a Close between leaves nothing playing. The one running lands
+    // so until it has read whether mpv plays, then as it says (`resumes`); the late load, as it was
+    // loaded, or as mpv said a Space sent to it since left it (`lateResumes`). With no Open ahead,
+    // an Open lands as `!force_pause && play` says here: whether mpv plays then is mpv's own state,
+    // which the video item says. Each Space queued behind the newest turns it again, and a Close
+    // queued behind it stops the video. False while no Open is under way.
     bool landsPlaying() const;
 
 signals:
@@ -170,13 +171,11 @@ private:
     std::optional<subcheck_ffi::PlayerCommand> waiting;
     QTimer notShown;
     // A Space for the Open that waits, as there is nothing open to toggle: ready() hands it on
-    // inside that Open, which then lands the other way from its play. A newer Open in its place
-    // plays if it says play or if the one it replaces would have (its play turned by this Space),
-    // and this clears, as the newer Open's play now holds it. A Space is for whichever video
-    // arrives, as review keeps a held Space across a newer press, and an Open's play is such a
-    // Space, one review held; and an Open that says play is one review's line says "will play"
-    // for, which must not land paused. A Close, the end of `notShown` and the release forget it
-    // with the Open it was for.
+    // inside that Open, overriding a forced pause or turning its play. A newer Open in its place
+    // replaces cleanly when `force_pause` is set (so forced-pause previews never inherit an older
+    // play or Space); otherwise it plays if it says play or if the one it replaces would have
+    // (turned by this Space), and this clears. A Close, the end of `notShown` and the release
+    // forget it with the Open it was for.
     bool flipPlay = false;
     std::deque<subcheck_ffi::PlayerCommand> queue;
     // The command under way, until it reports, and the request of it that mpv has yet to answer.

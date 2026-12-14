@@ -200,6 +200,9 @@ pub struct TimingRangeRow {
     pub label: String,
     pub from: String,
     pub to: String,
+    pub start_ms: Option<i64>,
+    pub sample_ms: Option<i64>,
+    pub sample_exact_frame: bool,
 }
 
 /// One style row in the per-offset table ([`tools::timing::TimingStyleRow`]).
@@ -215,6 +218,7 @@ pub struct TimingStyleRow {
 pub struct TimingTrackReport {
     pub track_id: u64,
     pub track_name: String,
+    pub sid: Option<u64>,
     pub verdict_kind: TimingVerdictKind,
     pub verdict_label: String,
     pub own_verdict_label: Option<String>,
@@ -222,6 +226,8 @@ pub struct TimingTrackReport {
     pub detail: Option<String>,
     pub sync_command: Option<String>,
     pub stretches: Vec<TimingRangeRow>,
+    pub sample_ms: Option<i64>,
+    pub sample_exact_frame: bool,
     pub rival_note: Option<String>,
     pub shared_note: Option<String>,
     pub mixed_note: Option<String>,
@@ -262,6 +268,7 @@ pub enum AudioVerdictKind {
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct AudioWindowLag {
     pub time: String,
+    pub start_ms: i64,
     pub lag_ms: Option<String>,
     pub score: Option<String>,
     pub status: String,
@@ -273,6 +280,10 @@ pub struct AudioWindowLag {
 pub struct AudioPairWindows {
     pub track_a: u64,
     pub track_b: u64,
+    pub aid_a: u64,
+    pub aid_b: u64,
+    pub label_a: String,
+    pub label_b: String,
     pub heading: String,
     pub windows: Vec<AudioWindowLag>,
 }
@@ -281,6 +292,7 @@ pub struct AudioPairWindows {
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct AudioTrackReport {
     pub track_id: u64,
+    pub aid: u64,
     pub track_name: String,
     pub verdict_kind: AudioVerdictKind,
     pub verdict_label: String,
@@ -342,6 +354,8 @@ pub struct RetimeCueItem {
     pub cue_number: u64,
     pub old_range: String,
     pub new_range: String,
+    pub old_start_ms: i64,
+    pub new_start_ms: i64,
     pub move_ms: i64,
     pub reason: String,
     pub text_preview: String,
@@ -353,12 +367,14 @@ pub struct RetimeCueItem {
 pub struct RetimeTrackReport {
     pub track_id: u64,
     pub track_name: String,
+    pub sid: Option<u64>,
     pub verdict_kind: RetimeVerdictKind,
     pub verdict_label: String,
     pub is_issue: bool,
     pub detail: Option<String>,
     pub paired_tracks: Vec<RetimePairedTrack>,
     pub audio_track_id: Option<u64>,
+    pub audio_aid: Option<u64>,
     pub audio_name: Option<String>,
     pub word_match_pct: Option<u8>,
     pub matched_words: Option<u64>,
@@ -375,6 +391,7 @@ pub struct RetimeTrackReport {
     pub shifted: Option<u64>,
     pub sound: Option<u64>,
     pub flagged_count: u64,
+    pub sample_ms: Option<i64>,
     pub skip_reason: Option<String>,
     pub flagged_cues: Vec<RetimeCueItem>,
 }
@@ -690,6 +707,10 @@ pub enum Playback {
     /// One frame on, or back; the player pauses there.
     NextFrame,
     PreviousFrame,
+    /// Switch mpv's `--aid` on the currently open file without reloading.
+    SetAudio {
+        aid: u64,
+    },
 }
 
 /// Where playback is, as the player reports it ([`player::PlayState`]).
@@ -699,7 +720,7 @@ pub struct PlayState {
     pub at_ms: i64,
 }
 
-/// A moment to open ([`player::Moment`]): the file, where to seek, the subtitles to show.
+/// A moment to open ([`player::Moment`]): the file, where to seek, the subtitles and audio to show.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct Moment {
     pub file: String,
@@ -707,6 +728,8 @@ pub struct Moment {
     pub start_us: i64,
     /// mpv's `--sid`; none leaves the choice to the player.
     pub sid: Option<u64>,
+    /// mpv's `--aid`; none leaves the player's default or current audio track unchanged.
+    pub aid: Option<u64>,
 }
 
 /// How the player reaches a moment ([`player::How`]): in the file its mpv has open, or by loading
@@ -736,11 +759,39 @@ pub enum PlayerCommand {
         /// Space to toggle. Unset, the play state is mpv's own, a pause made in its window among
         /// it.
         play: bool,
+        /// Keep mpv paused after landing, overriding both mpv's prior state and `play`.
+        force_pause: bool,
     },
     /// Pause or seek the open player.
     Playback(Playback),
     /// Close the player, and leave review open.
     Close,
+}
+
+/// Build a [`PlayerCommand::Open`] for a tool-window video preview at `at_ms`.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+#[uniffi::export]
+pub fn tool_preview_open(
+    file: String,
+    at_ms: i64,
+    exact_frame: bool,
+    sid: Option<u64>,
+    aid: Option<u64>,
+    play: bool,
+    force_pause: bool,
+    same_file: bool,
+) -> PlayerCommand {
+    player::tool_preview_open(
+        file,
+        at_ms,
+        exact_frame,
+        sid.map(narrow),
+        aid.map(narrow),
+        play,
+        force_pause,
+        same_file,
+    )
+    .into()
 }
 
 /// One line of the list ([`session::EntryView`]), as a UI shows it: a row, or a member of an
@@ -2187,6 +2238,7 @@ impl From<player::Playback> for Playback {
             player::Playback::Seek(seconds) => Playback::Seek(seconds),
             player::Playback::NextFrame => Playback::NextFrame,
             player::Playback::PreviousFrame => Playback::PreviousFrame,
+            player::Playback::SetAudio(aid) => Playback::SetAudio { aid: wide(aid) },
         }
     }
 }
@@ -2198,6 +2250,7 @@ impl From<Playback> for player::Playback {
             Playback::Seek(seconds) => player::Playback::Seek(seconds),
             Playback::NextFrame => player::Playback::NextFrame,
             Playback::PreviousFrame => player::Playback::PreviousFrame,
+            Playback::SetAudio { aid } => player::Playback::SetAudio(narrow(aid)),
         }
     }
 }
@@ -2222,11 +2275,13 @@ impl From<player::Moment> for Moment {
             file,
             start_us,
             sid,
+            aid,
         } = moment;
         Moment {
             file,
             start_us,
             sid: sid.map(wide),
+            aid: aid.map(wide),
         }
     }
 }
@@ -2255,12 +2310,14 @@ impl From<player::PlayerCommand> for PlayerCommand {
                 how,
                 options,
                 play,
-                ..
+                force_pause,
+                existing_only: _,
             } => PlayerCommand::Open {
                 moment: moment.into(),
                 how: how.into(),
                 options: options.into_iter().map(FileOption::from).collect(),
                 play,
+                force_pause,
             },
             player::PlayerCommand::Playback(playback) => PlayerCommand::Playback(playback.into()),
             player::PlayerCommand::Close => PlayerCommand::Close,
@@ -3597,15 +3654,43 @@ impl From<TimingVerdictKind> for tools::timing::TimingVerdictKind {
 
 impl From<tools::timing::TimingRangeRow> for TimingRangeRow {
     fn from(row: tools::timing::TimingRangeRow) -> TimingRangeRow {
-        let tools::timing::TimingRangeRow { label, from, to } = row;
-        TimingRangeRow { label, from, to }
+        let tools::timing::TimingRangeRow {
+            label,
+            from,
+            to,
+            start_ms,
+            sample_ms,
+            sample_exact_frame,
+        } = row;
+        TimingRangeRow {
+            label,
+            from,
+            to,
+            start_ms,
+            sample_ms,
+            sample_exact_frame,
+        }
     }
 }
 
 impl From<TimingRangeRow> for tools::timing::TimingRangeRow {
     fn from(row: TimingRangeRow) -> tools::timing::TimingRangeRow {
-        let TimingRangeRow { label, from, to } = row;
-        tools::timing::TimingRangeRow { label, from, to }
+        let TimingRangeRow {
+            label,
+            from,
+            to,
+            start_ms,
+            sample_ms,
+            sample_exact_frame,
+        } = row;
+        tools::timing::TimingRangeRow {
+            label,
+            from,
+            to,
+            start_ms,
+            sample_ms,
+            sample_exact_frame,
+        }
     }
 }
 
@@ -3644,6 +3729,7 @@ impl From<tools::timing::TrackTimingItem> for TimingTrackReport {
         let tools::timing::TrackTimingItem {
             track_id,
             track_name,
+            sid,
             verdict_kind,
             verdict_label,
             own_verdict_label,
@@ -3651,6 +3737,8 @@ impl From<tools::timing::TrackTimingItem> for TimingTrackReport {
             detail,
             sync_command,
             stretches,
+            sample_ms,
+            sample_exact_frame,
             rival_note,
             shared_note,
             mixed_note,
@@ -3661,6 +3749,7 @@ impl From<tools::timing::TrackTimingItem> for TimingTrackReport {
         TimingTrackReport {
             track_id: wide(track_id),
             track_name,
+            sid: sid.map(wide),
             verdict_kind: verdict_kind.into(),
             verdict_label,
             own_verdict_label,
@@ -3668,6 +3757,8 @@ impl From<tools::timing::TrackTimingItem> for TimingTrackReport {
             detail,
             sync_command,
             stretches: stretches.into_iter().map(TimingRangeRow::from).collect(),
+            sample_ms,
+            sample_exact_frame,
             rival_note,
             shared_note,
             mixed_note,
@@ -3683,6 +3774,7 @@ impl From<TimingTrackReport> for tools::timing::TrackTimingItem {
         let TimingTrackReport {
             track_id,
             track_name,
+            sid,
             verdict_kind,
             verdict_label,
             own_verdict_label,
@@ -3690,6 +3782,8 @@ impl From<TimingTrackReport> for tools::timing::TrackTimingItem {
             detail,
             sync_command,
             stretches,
+            sample_ms,
+            sample_exact_frame,
             rival_note,
             shared_note,
             mixed_note,
@@ -3700,6 +3794,7 @@ impl From<TimingTrackReport> for tools::timing::TrackTimingItem {
         tools::timing::TrackTimingItem {
             track_id: narrow(track_id),
             track_name,
+            sid: sid.map(narrow),
             verdict_kind: verdict_kind.into(),
             verdict_label,
             own_verdict_label,
@@ -3710,6 +3805,8 @@ impl From<TimingTrackReport> for tools::timing::TrackTimingItem {
                 .into_iter()
                 .map(tools::timing::TimingRangeRow::from)
                 .collect(),
+            sample_ms,
+            sample_exact_frame,
             rival_note,
             shared_note,
             mixed_note,
@@ -4072,12 +4169,14 @@ impl From<tools::audio::AudioWindowLag> for AudioWindowLag {
     fn from(lag: tools::audio::AudioWindowLag) -> AudioWindowLag {
         let tools::audio::AudioWindowLag {
             time,
+            start_ms,
             lag_ms,
             score,
             status,
         } = lag;
         AudioWindowLag {
             time,
+            start_ms,
             lag_ms,
             score,
             status,
@@ -4089,12 +4188,14 @@ impl From<AudioWindowLag> for tools::audio::AudioWindowLag {
     fn from(lag: AudioWindowLag) -> tools::audio::AudioWindowLag {
         let AudioWindowLag {
             time,
+            start_ms,
             lag_ms,
             score,
             status,
         } = lag;
         tools::audio::AudioWindowLag {
             time,
+            start_ms,
             lag_ms,
             score,
             status,
@@ -4107,12 +4208,20 @@ impl From<tools::audio::AudioPairWindows> for AudioPairWindows {
         let tools::audio::AudioPairWindows {
             track_a,
             track_b,
+            aid_a,
+            aid_b,
+            label_a,
+            label_b,
             heading,
             windows,
         } = pair;
         AudioPairWindows {
             track_a: wide(track_a),
             track_b: wide(track_b),
+            aid_a: wide(aid_a),
+            aid_b: wide(aid_b),
+            label_a,
+            label_b,
             heading,
             windows: windows.into_iter().map(AudioWindowLag::from).collect(),
         }
@@ -4124,12 +4233,20 @@ impl From<AudioPairWindows> for tools::audio::AudioPairWindows {
         let AudioPairWindows {
             track_a,
             track_b,
+            aid_a,
+            aid_b,
+            label_a,
+            label_b,
             heading,
             windows,
         } = pair;
         tools::audio::AudioPairWindows {
             track_a: narrow(track_a),
             track_b: narrow(track_b),
+            aid_a: narrow(aid_a),
+            aid_b: narrow(aid_b),
+            label_a,
+            label_b,
             heading,
             windows: windows
                 .into_iter()
@@ -4143,6 +4260,7 @@ impl From<tools::audio::TrackAudioItem> for AudioTrackReport {
     fn from(item: tools::audio::TrackAudioItem) -> AudioTrackReport {
         let tools::audio::TrackAudioItem {
             track_id,
+            aid,
             track_name,
             verdict_kind,
             verdict_label,
@@ -4157,6 +4275,7 @@ impl From<tools::audio::TrackAudioItem> for AudioTrackReport {
         } = item;
         AudioTrackReport {
             track_id: wide(track_id),
+            aid: wide(aid),
             track_name,
             verdict_kind: verdict_kind.into(),
             verdict_label,
@@ -4179,6 +4298,7 @@ impl From<AudioTrackReport> for tools::audio::TrackAudioItem {
     fn from(report: AudioTrackReport) -> tools::audio::TrackAudioItem {
         let AudioTrackReport {
             track_id,
+            aid,
             track_name,
             verdict_kind,
             verdict_label,
@@ -4193,6 +4313,7 @@ impl From<AudioTrackReport> for tools::audio::TrackAudioItem {
         } = report;
         tools::audio::TrackAudioItem {
             track_id: narrow(track_id),
+            aid: narrow(aid),
             track_name,
             verdict_kind: verdict_kind.into(),
             verdict_label,
@@ -4358,6 +4479,8 @@ impl From<tools::retime::RetimeCueItem> for RetimeCueItem {
             cue_number,
             old_range,
             new_range,
+            old_start_ms,
+            new_start_ms,
             move_ms,
             reason,
             text_preview,
@@ -4366,6 +4489,8 @@ impl From<tools::retime::RetimeCueItem> for RetimeCueItem {
             cue_number: wide(cue_number),
             old_range,
             new_range,
+            old_start_ms,
+            new_start_ms,
             move_ms,
             reason,
             text_preview,
@@ -4379,6 +4504,8 @@ impl From<RetimeCueItem> for tools::retime::RetimeCueItem {
             cue_number,
             old_range,
             new_range,
+            old_start_ms,
+            new_start_ms,
             move_ms,
             reason,
             text_preview,
@@ -4387,6 +4514,8 @@ impl From<RetimeCueItem> for tools::retime::RetimeCueItem {
             cue_number: narrow(cue_number),
             old_range,
             new_range,
+            old_start_ms,
+            new_start_ms,
             move_ms,
             reason,
             text_preview,
@@ -4399,12 +4528,14 @@ impl From<tools::retime::TrackRetimeItem> for RetimeTrackReport {
         let tools::retime::TrackRetimeItem {
             track_id,
             track_name,
+            sid,
             verdict_kind,
             verdict_label,
             is_issue,
             detail,
             paired_tracks,
             audio_track_id,
+            audio_aid,
             audio_name,
             word_match_pct,
             matched_words,
@@ -4421,12 +4552,14 @@ impl From<tools::retime::TrackRetimeItem> for RetimeTrackReport {
             shifted,
             sound,
             flagged_count,
+            sample_ms,
             skip_reason,
             flagged_cues,
         } = item;
         RetimeTrackReport {
             track_id: wide(track_id),
             track_name,
+            sid: sid.map(wide),
             verdict_kind: verdict_kind.into(),
             verdict_label,
             is_issue,
@@ -4436,6 +4569,7 @@ impl From<tools::retime::TrackRetimeItem> for RetimeTrackReport {
                 .map(RetimePairedTrack::from)
                 .collect(),
             audio_track_id: audio_track_id.map(wide),
+            audio_aid: audio_aid.map(wide),
             audio_name,
             word_match_pct,
             matched_words: matched_words.map(wide),
@@ -4452,6 +4586,7 @@ impl From<tools::retime::TrackRetimeItem> for RetimeTrackReport {
             shifted: shifted.map(wide),
             sound: sound.map(wide),
             flagged_count: wide(flagged_count),
+            sample_ms,
             skip_reason,
             flagged_cues: flagged_cues.into_iter().map(RetimeCueItem::from).collect(),
         }
@@ -4463,12 +4598,14 @@ impl From<RetimeTrackReport> for tools::retime::TrackRetimeItem {
         let RetimeTrackReport {
             track_id,
             track_name,
+            sid,
             verdict_kind,
             verdict_label,
             is_issue,
             detail,
             paired_tracks,
             audio_track_id,
+            audio_aid,
             audio_name,
             word_match_pct,
             matched_words,
@@ -4485,12 +4622,14 @@ impl From<RetimeTrackReport> for tools::retime::TrackRetimeItem {
             shifted,
             sound,
             flagged_count,
+            sample_ms,
             skip_reason,
             flagged_cues,
         } = report;
         tools::retime::TrackRetimeItem {
             track_id: narrow(track_id),
             track_name,
+            sid: sid.map(narrow),
             verdict_kind: verdict_kind.into(),
             verdict_label,
             is_issue,
@@ -4500,6 +4639,7 @@ impl From<RetimeTrackReport> for tools::retime::TrackRetimeItem {
                 .map(tools::retime::RetimePairedTrack::from)
                 .collect(),
             audio_track_id: audio_track_id.map(narrow),
+            audio_aid: audio_aid.map(narrow),
             audio_name,
             word_match_pct,
             matched_words: matched_words.map(narrow),
@@ -4516,6 +4656,7 @@ impl From<RetimeTrackReport> for tools::retime::TrackRetimeItem {
             shifted: shifted.map(narrow),
             sound: sound.map(narrow),
             flagged_count: narrow(flagged_count),
+            sample_ms,
             skip_reason,
             flagged_cues: flagged_cues
                 .into_iter()
@@ -6285,9 +6426,11 @@ mod tests {
                 file: "/m/E01.mkv".into(),
                 start_us: 165_064_500,
                 sid: Some(2),
+                aid: Some(1),
             },
             how,
             play,
+            force_pause: false,
             existing_only: true,
             options: vec![
                 player::FileOption {
@@ -6306,9 +6449,11 @@ mod tests {
                     file: "/m/E01.mkv".into(),
                     start_us: 165_064_500,
                     sid: Some(2),
+                    aid: Some(1),
                 },
                 how,
                 play,
+                force_pause: false,
                 options: vec![
                     FileOption {
                         name: "a".into(),
@@ -6364,8 +6509,11 @@ mod tests {
             file: String::new(),
             start_us: -1,
             sid: None,
+            aid: None,
         };
-        assert_eq!(Moment::from(moment).sid, None);
+        let crossed_moment = Moment::from(moment);
+        assert_eq!(crossed_moment.sid, None);
+        assert_eq!(crossed_moment.aid, None);
     }
 
     #[test]
@@ -6378,6 +6526,7 @@ mod tests {
             (player::Playback::Seek(-5), Playback::Seek(-5)),
             (player::Playback::NextFrame, Playback::NextFrame),
             (player::Playback::PreviousFrame, Playback::PreviousFrame),
+            (player::Playback::SetAudio(3), Playback::SetAudio { aid: 3 }),
         ] {
             let command = player::PlayerCommand::Playback(core);
             let Event::Player(PlayerCommand::Playback(crossed)) =
@@ -6387,6 +6536,95 @@ mod tests {
             };
             assert_eq!(crossed, ffi);
             assert_eq!(player::Playback::from(ffi), core);
+        }
+    }
+
+    #[test]
+    fn moment_playback_and_tool_preview_open_round_trip() {
+        let core_moment = player::Moment {
+            file: "/m/Tool.mkv".into(),
+            start_us: 12_500_000,
+            sid: Some(3),
+            aid: Some(2),
+        };
+        assert_eq!(
+            Moment::from(core_moment),
+            Moment {
+                file: "/m/Tool.mkv".into(),
+                start_us: 12_500_000,
+                sid: Some(3),
+                aid: Some(2),
+            }
+        );
+
+        assert_eq!(
+            Playback::from(player::Playback::SetAudio(2)),
+            Playback::SetAudio { aid: 2 }
+        );
+        assert_eq!(
+            player::Playback::from(Playback::SetAudio { aid: 2 }),
+            player::Playback::SetAudio(2)
+        );
+
+        let forced = player::PlayerCommand::Open {
+            moment: player::Moment {
+                file: "/m/Tool.mkv".into(),
+                start_us: 5_000_000,
+                sid: Some(1),
+                aid: Some(2),
+            },
+            how: player::How::Seek,
+            options: player::load_options(),
+            play: false,
+            force_pause: true,
+            existing_only: false,
+        };
+        assert_eq!(
+            PlayerCommand::from(forced),
+            PlayerCommand::Open {
+                moment: Moment {
+                    file: "/m/Tool.mkv".into(),
+                    start_us: 5_000_000,
+                    sid: Some(1),
+                    aid: Some(2),
+                },
+                how: How::Seek,
+                options: player::load_options()
+                    .into_iter()
+                    .map(FileOption::from)
+                    .collect(),
+                play: false,
+                force_pause: true,
+            }
+        );
+
+        for (at_ms, exact_frame, sid, aid, play, force_pause, same_file) in [
+            (12_500, true, Some(3), Some(2), false, true, false),
+            (4_000, false, Some(1), None, true, false, true),
+            (-250, true, None, Some(4), true, true, false),
+        ] {
+            assert_eq!(
+                tool_preview_open(
+                    "/m/Tool.mkv".into(),
+                    at_ms,
+                    exact_frame,
+                    sid,
+                    aid,
+                    play,
+                    force_pause,
+                    same_file,
+                ),
+                PlayerCommand::from(player::tool_preview_open(
+                    "/m/Tool.mkv".into(),
+                    at_ms,
+                    exact_frame,
+                    sid.map(narrow),
+                    aid.map(narrow),
+                    play,
+                    force_pause,
+                    same_file,
+                ))
+            );
         }
     }
 
@@ -8050,11 +8288,17 @@ mod tests {
             label: "2 frames late".into(),
             from: "0:01:00.00".into(),
             to: "0:02:00.00".into(),
+            start_ms: Some(60_000),
+            sample_ms: Some(61_250),
+            sample_exact_frame: true,
         };
         let ffi_range = TimingRangeRow {
             label: "2 frames late".into(),
             from: "0:01:00.00".into(),
             to: "0:02:00.00".into(),
+            start_ms: Some(60_000),
+            sample_ms: Some(61_250),
+            sample_exact_frame: true,
         };
         assert_eq!(TimingRangeRow::from(core_range.clone()), ffi_range);
         assert_eq!(
@@ -8081,6 +8325,7 @@ mod tests {
         let core_track = tools::timing::TrackTimingItem {
             track_id: 4,
             track_name: "English Signs".into(),
+            sid: Some(2),
             verdict_kind: tools::timing::TimingVerdictKind::Shifted,
             verdict_label: "12 frames early".into(),
             own_verdict_label: Some("too few lines".into()),
@@ -8088,6 +8333,8 @@ mod tests {
             detail: Some("detail note".into()),
             sync_command: Some("mkvmerge --sync 4:-500".into()),
             stretches: vec![core_range.clone()],
+            sample_ms: Some(61_250),
+            sample_exact_frame: true,
             rival_note: Some("rival note".into()),
             shared_note: Some("shared note".into()),
             mixed_note: Some("mixed note".into()),
@@ -8106,6 +8353,7 @@ mod tests {
         let ffi_track = TimingTrackReport {
             track_id: 4,
             track_name: "English Signs".into(),
+            sid: Some(2),
             verdict_kind: TimingVerdictKind::Shifted,
             verdict_label: "12 frames early".into(),
             own_verdict_label: Some("too few lines".into()),
@@ -8113,6 +8361,8 @@ mod tests {
             detail: Some("detail note".into()),
             sync_command: Some("mkvmerge --sync 4:-500".into()),
             stretches: vec![ffi_range.clone()],
+            sample_ms: Some(61_250),
+            sample_exact_frame: true,
             rival_note: Some("rival note".into()),
             shared_note: Some("shared note".into()),
             mixed_note: Some("mixed note".into()),
@@ -8443,6 +8693,7 @@ mod tests {
                     TimingTrackReport {
                         track_id: 1,
                         track_name: "Dialogue".into(),
+                        sid: Some(1),
                         verdict_kind: TimingVerdictKind::InSync,
                         verdict_label: "in sync".into(),
                         own_verdict_label: None,
@@ -8450,6 +8701,8 @@ mod tests {
                         detail: None,
                         sync_command: None,
                         stretches: Vec::new(),
+                        sample_ms: Some(1_000),
+                        sample_exact_frame: false,
                         rival_note: None,
                         shared_note: None,
                         mixed_note: None,
@@ -8460,6 +8713,7 @@ mod tests {
                     TimingTrackReport {
                         track_id: 2,
                         track_name: "Signs".into(),
+                        sid: Some(2),
                         verdict_kind: TimingVerdictKind::Shifted,
                         verdict_label: "1 frame late".into(),
                         own_verdict_label: None,
@@ -8467,6 +8721,8 @@ mod tests {
                         detail: None,
                         sync_command: Some("mkvmerge --sync 2:-42".into()),
                         stretches: Vec::new(),
+                        sample_ms: Some(2_500),
+                        sample_exact_frame: true,
                         rival_note: None,
                         shared_note: None,
                         mixed_note: None,
@@ -8538,24 +8794,28 @@ mod tests {
 
         let core_lag_match = tools::audio::AudioWindowLag {
             time: "0:30".into(),
+            start_ms: 30_000,
             lag_ms: Some("+26.70 ms".into()),
             score: Some("0.96".into()),
             status: "match".into(),
         };
         let ffi_lag_match = AudioWindowLag {
             time: "0:30".into(),
+            start_ms: 30_000,
             lag_ms: Some("+26.70 ms".into()),
             score: Some("0.96".into()),
             status: "match".into(),
         };
         let core_lag_quiet = tools::audio::AudioWindowLag {
             time: "0:40".into(),
+            start_ms: 40_000,
             lag_ms: None,
             score: None,
             status: "quiet".into(),
         };
         let ffi_lag_quiet = AudioWindowLag {
             time: "0:40".into(),
+            start_ms: 40_000,
             lag_ms: None,
             score: None,
             status: "quiet".into(),
@@ -8574,12 +8834,20 @@ mod tests {
         let core_pair = tools::audio::AudioPairWindows {
             track_a: 1,
             track_b: 3,
+            aid_a: 1,
+            aid_b: 2,
+            label_a: "Track 1 (TrueHD)".into(),
+            label_b: "Track 3 (AC-3 Commentary)".into(),
             heading: "Against Track 1 (TrueHD)".into(),
             windows: vec![core_lag_match, core_lag_quiet],
         };
         let ffi_pair = AudioPairWindows {
             track_a: 1,
             track_b: 3,
+            aid_a: 1,
+            aid_b: 2,
+            label_a: "Track 1 (TrueHD)".into(),
+            label_b: "Track 3 (AC-3 Commentary)".into(),
             heading: "Against Track 1 (TrueHD)".into(),
             windows: vec![ffi_lag_match, ffi_lag_quiet],
         };
@@ -8591,6 +8859,7 @@ mod tests {
 
         let core_track = tools::audio::TrackAudioItem {
             track_id: 3,
+            aid: 2,
             track_name: "AC-3 Commentary".into(),
             verdict_kind: tools::audio::AudioVerdictKind::FollowsOff,
             verdict_label: "+27 ms vs track 1".into(),
@@ -8605,6 +8874,7 @@ mod tests {
         };
         let ffi_track = AudioTrackReport {
             track_id: 3,
+            aid: 2,
             track_name: "AC-3 Commentary".into(),
             verdict_kind: AudioVerdictKind::FollowsOff,
             verdict_label: "+27 ms vs track 1".into(),
@@ -8759,6 +9029,8 @@ mod tests {
             cue_number: 6,
             old_range: "0:00:12.00–0:00:13.50".into(),
             new_range: "0:00:11.60–0:00:13.10".into(),
+            old_start_ms: 12_000,
+            new_start_ms: 11_600,
             move_ms: -400,
             reason: "shifted (unanchored)".into(),
             text_preview: "Wait for me!".into(),
@@ -8767,6 +9039,8 @@ mod tests {
             cue_number: 6,
             old_range: "0:00:12.00–0:00:13.50".into(),
             new_range: "0:00:11.60–0:00:13.10".into(),
+            old_start_ms: 12_000,
+            new_start_ms: 11_600,
             move_ms: -400,
             reason: "shifted (unanchored)".into(),
             text_preview: "Wait for me!".into(),
@@ -8780,12 +9054,14 @@ mod tests {
         let core_retimed = tools::retime::TrackRetimeItem {
             track_id: 3,
             track_name: "English Full".into(),
+            sid: Some(3),
             verdict_kind: tools::retime::RetimeVerdictKind::Retimed,
             verdict_label: "retimed".into(),
             is_issue: true,
             detail: Some("96% word match, VAD · median -400 ms · 1 flagged".into()),
             paired_tracks: vec![core_paired],
             audio_track_id: Some(0),
+            audio_aid: Some(1),
             audio_name: Some("English Audio".into()),
             word_match_pct: Some(96),
             matched_words: Some(48),
@@ -8802,18 +9078,21 @@ mod tests {
             shifted: Some(3),
             sound: Some(4),
             flagged_count: 1,
+            sample_ms: Some(11_600),
             skip_reason: Some("retained for round-trip check".into()),
             flagged_cues: vec![core_cue],
         };
         let ffi_retimed = RetimeTrackReport {
             track_id: 3,
             track_name: "English Full".into(),
+            sid: Some(3),
             verdict_kind: RetimeVerdictKind::Retimed,
             verdict_label: "retimed".into(),
             is_issue: true,
             detail: Some("96% word match, VAD · median -400 ms · 1 flagged".into()),
             paired_tracks: vec![ffi_paired],
             audio_track_id: Some(0),
+            audio_aid: Some(1),
             audio_name: Some("English Audio".into()),
             word_match_pct: Some(96),
             matched_words: Some(48),
@@ -8830,6 +9109,7 @@ mod tests {
             shifted: Some(3),
             sound: Some(4),
             flagged_count: 1,
+            sample_ms: Some(11_600),
             skip_reason: Some("retained for round-trip check".into()),
             flagged_cues: vec![ffi_cue],
         };
@@ -8842,12 +9122,14 @@ mod tests {
         let core_skipped = tools::retime::TrackRetimeItem {
             track_id: 4,
             track_name: "Dub mismatch".into(),
+            sid: Some(4),
             verdict_kind: tools::retime::RetimeVerdictKind::Skipped,
             verdict_label: "skipped".into(),
             is_issue: true,
             detail: None,
             paired_tracks: Vec::new(),
             audio_track_id: None,
+            audio_aid: None,
             audio_name: None,
             word_match_pct: None,
             matched_words: None,
@@ -8864,18 +9146,21 @@ mod tests {
             shifted: None,
             sound: None,
             flagged_count: 0,
+            sample_ms: Some(8_000),
             skip_reason: Some("48% word match".into()),
             flagged_cues: Vec::new(),
         };
         let ffi_skipped = RetimeTrackReport {
             track_id: 4,
             track_name: "Dub mismatch".into(),
+            sid: Some(4),
             verdict_kind: RetimeVerdictKind::Skipped,
             verdict_label: "skipped".into(),
             is_issue: true,
             detail: None,
             paired_tracks: Vec::new(),
             audio_track_id: None,
+            audio_aid: None,
             audio_name: None,
             word_match_pct: None,
             matched_words: None,
@@ -8892,6 +9177,7 @@ mod tests {
             shifted: None,
             sound: None,
             flagged_count: 0,
+            sample_ms: Some(8_000),
             skip_reason: Some("48% word match".into()),
             flagged_cues: Vec::new(),
         };
@@ -8956,6 +9242,7 @@ mod tests {
 
         let empty_track = AudioTrackReport {
             track_id: 1,
+            aid: 1,
             track_name: "Main".into(),
             verdict_kind: AudioVerdictKind::Reference,
             verdict_label: "reference".into(),
@@ -8970,6 +9257,7 @@ mod tests {
         };
         let off_track = AudioTrackReport {
             track_id: 2,
+            aid: 2,
             track_name: "AC-3".into(),
             verdict_kind: AudioVerdictKind::Off,
             verdict_label: "+27 ms vs track 1".into(),

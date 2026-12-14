@@ -149,6 +149,7 @@ pub enum AudioVerdictKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioWindowLag {
     pub time: String,
+    pub start_ms: i64,
     pub lag_ms: Option<String>,
     pub score: Option<String>,
     pub status: String,
@@ -159,6 +160,10 @@ pub struct AudioWindowLag {
 pub struct AudioPairWindows {
     pub track_a: usize,
     pub track_b: usize,
+    pub aid_a: usize,
+    pub aid_b: usize,
+    pub label_a: String,
+    pub label_b: String,
     pub heading: String,
     pub windows: Vec<AudioWindowLag>,
 }
@@ -167,6 +172,7 @@ pub struct AudioPairWindows {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackAudioItem {
     pub track_id: usize,
+    pub aid: usize,
     pub track_name: String,
     pub verdict_kind: AudioVerdictKind,
     pub verdict_label: String,
@@ -273,6 +279,21 @@ pub fn format_all_sync_commands(files: &[FileAudioReport]) -> String {
     blocks.join("\n\n")
 }
 
+fn aid_of(tracks: &[audio::Track], track_id: usize) -> usize {
+    tracks
+        .iter()
+        .position(|t| t.id == track_id)
+        .map_or(0, |idx| idx + 1)
+}
+
+fn track_label(tracks: &[audio::Track], track_id: usize) -> String {
+    let name = tracks
+        .iter()
+        .find(|tr| tr.id == track_id)
+        .map_or("", |tr| tr.name.as_str());
+    format!("Track {track_id} ({name})")
+}
+
 fn track_audio_item(
     t: &audio::Track,
     said: &Said,
@@ -280,6 +301,7 @@ fn track_audio_item(
     windows: &[u64],
     pairs: &[audio::Pair],
 ) -> TrackAudioItem {
+    let aid = aid_of(tracks, t.id);
     let verdict_label = audio::verdict(said);
     let non_against = match said {
         Said::Reference => Some((AudioVerdictKind::Reference, false)),
@@ -291,6 +313,7 @@ fn track_audio_item(
     if let Some((verdict_kind, is_issue)) = non_against {
         return TrackAudioItem {
             track_id: t.id,
+            aid,
             track_name: t.name.clone(),
             verdict_kind,
             verdict_label,
@@ -332,6 +355,7 @@ fn track_audio_item(
         .map(|(mine, theirs)| format!("tagged {mine}, track {reference} {theirs}"));
     TrackAudioItem {
         track_id: t.id,
+        aid,
         track_name: t.name.clone(),
         verdict_kind,
         verdict_label,
@@ -451,43 +475,48 @@ fn build_pair_windows(
     tracks: &[audio::Track],
     windows: &[u64],
 ) -> AudioPairWindows {
-    let name_of = |id: usize| {
-        tracks
-            .iter()
-            .find(|tr| tr.id == id)
-            .map_or_else(String::new, |tr| tr.name.clone())
-    };
+    let label_a = track_label(tracks, p.a);
+    let label_b = track_label(tracks, p.b);
     let heading = if t.id == p.b {
-        format!("Against Track {} ({})", p.a, name_of(p.a))
+        format!("Against {label_a}")
     } else {
-        format!("Track {} ({}) against this track", p.b, name_of(p.b))
+        format!("{label_b} against this track")
     };
     let rows = windows
         .iter()
         .zip(&p.lags)
-        .map(|(&at, lag)| match lag {
-            None => AudioWindowLag {
-                time: audio::clock(at),
-                lag_ms: None,
-                score: None,
-                status: "quiet".to_string(),
-            },
-            Some(l) => AudioWindowLag {
-                time: audio::clock(at),
-                lag_ms: Some(format!("{} ms", audio::signed(l.ms, 2))),
-                score: Some(format!("{:.2}", l.score)),
-                status: if l.score >= audio::MATCH_SCORE {
-                    "match"
-                } else {
-                    "unclear"
-                }
-                .to_string(),
-            },
+        .map(|(&at, lag)| {
+            let start_ms = i64::try_from(at / 1_000_000).unwrap_or(i64::MAX);
+            match lag {
+                None => AudioWindowLag {
+                    time: audio::clock(at),
+                    start_ms,
+                    lag_ms: None,
+                    score: None,
+                    status: "quiet".to_string(),
+                },
+                Some(l) => AudioWindowLag {
+                    time: audio::clock(at),
+                    start_ms,
+                    lag_ms: Some(format!("{} ms", audio::signed(l.ms, 2))),
+                    score: Some(format!("{:.2}", l.score)),
+                    status: if l.score >= audio::MATCH_SCORE {
+                        "match"
+                    } else {
+                        "unclear"
+                    }
+                    .to_string(),
+                },
+            }
         })
         .collect();
     AudioPairWindows {
         track_a: p.a,
         track_b: p.b,
+        aid_a: aid_of(tracks, p.a),
+        aid_b: aid_of(tracks, p.b),
+        label_a,
+        label_b,
         heading,
         windows: rows,
     }
@@ -726,6 +755,7 @@ mod tests {
             ref_t.pair_windows[0].windows[0],
             AudioWindowLag {
                 time: "0:30".into(),
+                start_ms: 30_000,
                 lag_ms: Some("+26.70 ms".into()),
                 score: Some("0.96".into()),
                 status: "match".into(),
@@ -1020,5 +1050,36 @@ mod tests {
             assert_eq!(report.empty_reason, None);
             assert_eq!(report.tracks.len(), analyzed.tracks.len());
         }
+    }
+
+    #[test]
+    fn audio_report_populates_aids_pair_labels_and_window_start_ms() {
+        let windows = vec![30 * S, 120 * S];
+        let analyzed = AnalyzedAudioFile {
+            tracks: vec![track(2, "TrueHD", "eng"), track(5, "AC-3", "jpn")],
+            windows,
+            pairs: vec![pair(2, 5, &[lag(26.7, 0.96), lag(26.7, 0.97)])],
+            truncated: None,
+        };
+        let report = report_from_analyzed(Path::new("/m/aids.mkv"), "aids.mkv", &analyzed);
+        assert_eq!(report.tracks.len(), 2);
+
+        let t0 = &report.tracks[0];
+        assert_eq!(t0.aid, 1);
+        assert_eq!(t0.pair_windows.len(), 1);
+        let p0 = &t0.pair_windows[0];
+        assert_eq!(p0.aid_a, 1);
+        assert_eq!(p0.aid_b, 2);
+        assert_eq!(p0.label_a, "Track 2 (TrueHD)");
+        assert_eq!(p0.label_b, "Track 5 (AC-3)");
+        assert_eq!(p0.windows[0].start_ms, 30_000);
+        assert_eq!(p0.windows[1].start_ms, 120_000);
+
+        let t1 = &report.tracks[1];
+        assert_eq!(t1.aid, 2);
+        assert_eq!(t1.pair_windows[0].aid_a, 1);
+        assert_eq!(t1.pair_windows[0].aid_b, 2);
+        assert_eq!(t1.pair_windows[0].label_a, "Track 2 (TrueHD)");
+        assert_eq!(t1.pair_windows[0].label_b, "Track 5 (AC-3)");
     }
 }

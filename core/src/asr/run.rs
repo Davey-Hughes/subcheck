@@ -25,6 +25,9 @@ use crate::text::{self, Occurrence};
 pub struct TrackRetimeReport {
     pub track_id: usize,
     pub track_name: String,
+    pub sid: Option<usize>,
+    pub audio_aid: Option<usize>,
+    pub first_cue_ms: Option<i64>,
     pub kind: Kind,
     pub untouched_blocks: usize,
     pub paired_tracks: Vec<(usize, String)>,
@@ -895,21 +898,38 @@ pub fn analyze_file_until(
         return Ok(None);
     };
 
+    let sid_map = mkv::mpv_sid_map(&layout.tracks);
+    let aid_map = mkv::mpv_aid_map(&layout.tracks);
     let tracks = analyzed
         .into_iter()
-        .map(|item| TrackRetimeReport {
-            track_id: item.primary.track.id,
-            track_name: item.primary.name,
-            kind: item.primary.kind,
-            untouched_blocks: item.primary.untouched_blocks,
-            paired_tracks: item
-                .paired
-                .into_iter()
-                .map(|sub| (sub.track.id, sub.name))
-                .collect(),
-            audio_track_id: item.selected.track_id,
-            audio_name: item.selected.name,
-            outcome: item.outcome,
+        .map(|item| {
+            let first_cue_ms = match &item.outcome {
+                PlaceOutcome::Retimed(plan) => plan
+                    .cues
+                    .first()
+                    .map(|c| c.new_start_ms)
+                    .or_else(|| item.primary.cues.first().map(|c| c.start_ms)),
+                PlaceOutcome::AlreadyAligned(_) | PlaceOutcome::Skipped { .. } => {
+                    item.primary.cues.first().map(|c| c.start_ms)
+                }
+            };
+            TrackRetimeReport {
+                track_id: item.primary.track.id,
+                track_name: item.primary.name,
+                sid: sid_map.get(&item.primary.track.id).copied(),
+                audio_aid: aid_map.get(&item.selected.track_id).copied(),
+                first_cue_ms,
+                kind: item.primary.kind,
+                untouched_blocks: item.primary.untouched_blocks,
+                paired_tracks: item
+                    .paired
+                    .into_iter()
+                    .map(|sub| (sub.track.id, sub.name))
+                    .collect(),
+                audio_track_id: item.selected.track_id,
+                audio_name: item.selected.name,
+                outcome: item.outcome,
+            }
         })
         .collect();
     Ok(Some(FileRetimeReport {
@@ -1782,6 +1802,9 @@ mod tests {
         let track = |track_id: usize, track_name: &str, paired_tracks, outcome| TrackRetimeReport {
             track_id,
             track_name: track_name.to_owned(),
+            sid: None,
+            audio_aid: None,
+            first_cue_ms: None,
             kind: Kind::Srt,
             untouched_blocks: 0,
             paired_tracks,
@@ -1912,6 +1935,9 @@ mod tests {
             tracks: vec![TrackRetimeReport {
                 track_id: 1,
                 track_name: "Aligned ASS".to_owned(),
+                sid: None,
+                audio_aid: None,
+                first_cue_ms: None,
                 kind: Kind::Ass,
                 untouched_blocks: 4,
                 paired_tracks: Vec::new(),

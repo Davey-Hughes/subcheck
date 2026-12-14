@@ -12,6 +12,9 @@ import Subcheck
 ReportWindow {
     id: win
 
+    signal showInVideo(string file, double atMs, bool exactFrame, int sid, int aid, bool play,
+                       bool forcePause, string title, var audioChoices)
+
     function openTool() {
         if (!timingBridge.running && timingBridge.targets.length === 0
                 && timingBridge.fileCount === 0) {
@@ -289,7 +292,17 @@ ReportWindow {
         readonly property string ownVerdictLabel: String(insp.detail?.ownVerdictLabel ?? "")
         readonly property string detailLine: String(insp.detail?.detail ?? "")
         readonly property string syncCommand: String(insp.detail?.syncCommand ?? "")
+        readonly property int sid: Number(insp.detail?.sid ?? 0)
+        readonly property real sampleMs: Number(insp.detail?.sampleMs ?? -1)
+        readonly property bool sampleExactFrame: Boolean(insp.detail?.sampleExactFrame)
         readonly property var stretches: insp.detail?.stretches ?? []
+
+        function videoTitle(): string {
+            return insp.trackName !== ""
+                   ? qsTr("%1 · Track %2 (%3)")
+                     .arg(insp.fileLabel, String(insp.trackId), insp.trackName)
+                   : qsTr("%1 · Track %2").arg(insp.fileLabel, String(insp.trackId));
+        }
         readonly property string rivalNote: String(insp.detail?.rivalNote ?? "")
         readonly property string sharedNote: String(insp.detail?.sharedNote ?? "")
         readonly property string mixedNote: String(insp.detail?.mixedNote ?? "")
@@ -400,6 +413,16 @@ ReportWindow {
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
+                    }
+
+                    Button {
+                        objectName: "timingShowVideoButton"
+                        text: qsTr("Show in Video")
+                        visible: insp.sampleMs >= 0 && insp.sid > 0
+                        focusPolicy: Qt.NoFocus
+                        onClicked: win.showInVideo(insp.filePath, insp.sampleMs,
+                                                   insp.sampleExactFrame, insp.sid, 0, false, true,
+                                                   insp.videoTitle(), [])
                     }
 
                     VerdictPill {
@@ -539,7 +562,13 @@ ReportWindow {
                         RowLayout {
                             id: stretchRow
 
+                            required property int index
                             required property var modelData
+
+                            readonly property real rowSampleMs:
+                                Number(stretchRow.modelData?.sampleMs ?? -1)
+                            readonly property bool rowExactFrame:
+                                Boolean(stretchRow.modelData?.sampleExactFrame)
 
                             spacing: 8
                             Layout.fillWidth: true
@@ -558,6 +587,16 @@ ReportWindow {
                                 font.family: "monospace"
                                 wrapMode: Text.Wrap
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                            }
+                            Button {
+                                objectName: "timingStretchVideoButton" + stretchRow.index
+                                text: qsTr("Show in Video")
+                                visible: stretchRow.rowSampleMs >= 0 && insp.sid > 0
+                                focusPolicy: Qt.NoFocus
+                                onClicked: win.showInVideo(insp.filePath, stretchRow.rowSampleMs,
+                                                           stretchRow.rowExactFrame, insp.sid, 0,
+                                                           false, true, insp.videoTitle(), [])
                             }
                         }
                     }

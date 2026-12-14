@@ -500,6 +500,7 @@ mod tests {
             file: file.into(),
             start_us: 0,
             sid: None,
+            aid: None,
         }
     }
 

@@ -1906,6 +1906,7 @@ fn play_retime_cue(m: &mut Review, cue_index: usize) -> Vec<Effect> {
         file: f.file.clone(),
         start_us: player::line_start_us(at_ms).max(0),
         sid,
+        aid: None,
     };
     open_moment(m, moment, at_ms, false)
 }
@@ -2062,6 +2063,7 @@ fn moment_of(m: &Review, i: usize) -> Option<(Moment, i64)> {
         file: f.file.clone(),
         start_us: start_us.max(0),
         sid,
+        aid: None,
     };
     Some((moment, at_ms))
 }
@@ -2559,6 +2561,7 @@ fn stamped(
         how,
         options: player::load_options(),
         play,
+        force_pause: false,
         existing_only,
     })]
 }
@@ -5415,6 +5418,7 @@ mod tests {
             file: path(1),
             start_us: 165_064_500,
             sid: Some(1),
+            aid: None,
         };
         let effects = act(&mut m, Action::Play);
         assert_eq!(effects, [Effect::Task(Task::Stamp(moment.clone()))]);
@@ -5465,6 +5469,7 @@ mod tests {
             how,
             options: player::load_options(),
             play: false,
+            force_pause: false,
             existing_only: false,
         })]
     }
@@ -5476,6 +5481,7 @@ mod tests {
             how,
             options: player::load_options(),
             play: true,
+            force_pause: false,
             existing_only: false,
         })]
     }
@@ -5495,6 +5501,7 @@ mod tests {
                 file: path(1),
                 start_us: 763_763_000,
                 sid: Some(1),
+                aid: None,
             }))]
         );
         assert_eq!(m.status, Some(opening("E01", 763_763)));
@@ -5519,6 +5526,7 @@ mod tests {
                 file: path(1),
                 start_us: 1_004_500,
                 sid: Some(1),
+                aid: None,
             }))]
         );
         assert_eq!(m.status, Some(opening("E01", 1_000)));
@@ -5703,6 +5711,7 @@ mod tests {
             file: path(1),
             start_us: 165_064_500,
             sid: Some(1),
+            aid: None,
         };
         assert_eq!(
             act(&mut m, Action::Play),

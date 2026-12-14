@@ -1384,6 +1384,9 @@ mod tests {
         TrackRetimeReport {
             track_id,
             track_name: format!("Track {track_id}"),
+            sid: None,
+            audio_aid: None,
+            first_cue_ms: None,
             kind: subcheck_core::subs::Kind::Srt,
             untouched_blocks: 0,
             paired_tracks: Vec::new(),

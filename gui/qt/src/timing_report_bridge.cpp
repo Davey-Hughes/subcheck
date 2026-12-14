@@ -44,6 +44,11 @@ ToolTrackEntry toToolTrack(const TimingTrackReport &track, const QStringList &of
             {QStringLiteral("label"), text(range.label)},
             {QStringLiteral("from"), text(range.from)},
             {QStringLiteral("to"), text(range.to)},
+            {QStringLiteral("startMs"),
+             range.start_ms ? static_cast<qlonglong>(*range.start_ms) : static_cast<qlonglong>(-1)},
+            {QStringLiteral("sampleMs"), range.sample_ms ? static_cast<qlonglong>(*range.sample_ms)
+                                                         : static_cast<qlonglong>(-1)},
+            {QStringLiteral("sampleExactFrame"), range.sample_exact_frame},
         };
     }
 
@@ -78,6 +83,11 @@ ToolTrackEntry toToolTrack(const TimingTrackReport &track, const QStringList &of
         .detail = track.detail ? text(*track.detail) : QString(),
         .detailFields =
             {
+                {QStringLiteral("sid"), track.sid ? static_cast<int>(*track.sid) : 0},
+                {QStringLiteral("sampleMs"), track.sample_ms
+                                                 ? static_cast<qlonglong>(*track.sample_ms)
+                                                 : static_cast<qlonglong>(-1)},
+                {QStringLiteral("sampleExactFrame"), track.sample_exact_frame},
                 {QStringLiteral("ownVerdictLabel"),
                  track.own_verdict_label ? text(*track.own_verdict_label) : QString()},
                 {QStringLiteral("stretches"), stretches},

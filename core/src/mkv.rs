@@ -1,7 +1,7 @@
 //! Matroska layout: the parts of a file's header and index that subcheck needs, read without
 //! touching any Cluster data.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::ebml::{self, Error, Header, Reader, Result};
@@ -190,6 +190,29 @@ impl Track {
                 "S_TEXT/ASS" | "S_TEXT/SSA" | "S_TEXT/UTF8"
             )
     }
+}
+
+fn mpv_kind_map(tracks: &[Track], kind: u64) -> BTreeMap<usize, usize> {
+    let mut map = BTreeMap::new();
+    let mut index = 0;
+    for t in tracks {
+        if t.kind == kind {
+            index += 1;
+            map.insert(t.id, index);
+        }
+    }
+    map
+}
+
+/// Map each subtitle track's [`Track::id`] to mpv's 1-based `--sid`.
+pub fn mpv_sid_map(tracks: &[Track]) -> BTreeMap<usize, usize> {
+    // mpv numbers every subtitle track in file order, including image formats (PGS/VobSub).
+    mpv_kind_map(tracks, TRACK_TYPE_SUBTITLE)
+}
+
+/// Map each audio track's [`Track::id`] to mpv's 1-based `--aid`.
+pub fn mpv_aid_map(tracks: &[Track]) -> BTreeMap<usize, usize> {
+    mpv_kind_map(tracks, TRACK_TYPE_AUDIO)
 }
 
 /// One CueTrackPositions entry, flattened with its CuePoint's time.
@@ -972,6 +995,45 @@ mod tests {
                     relative: Some(60)
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn mpv_sid_and_aid_maps_count_all_tracks_of_type_including_pgs() {
+        let mk_track = |id: usize, kind: u64, codec: &str| Track {
+            id,
+            number: (id + 1) as u64,
+            uid: (id + 1) as u64,
+            kind,
+            codec: codec.into(),
+            name: None,
+            language: "eng".into(),
+            language_element: false,
+            language_bcp47: None,
+            default: false,
+            forced: false,
+            lacing_allowed: true,
+            default_duration: None,
+            codec_private: Vec::new(),
+            encodings: Vec::new(),
+            flags: Flags::default(),
+            video: None,
+            audio: None,
+        };
+        let tracks = vec![
+            mk_track(0, TRACK_TYPE_VIDEO, "V_MPEG4/ISO/AVC"),
+            mk_track(1, TRACK_TYPE_AUDIO, "A_FLAC"),
+            mk_track(2, TRACK_TYPE_AUDIO, "A_AAC"),
+            mk_track(3, TRACK_TYPE_SUBTITLE, "S_HDMV/PGS"),
+            mk_track(4, TRACK_TYPE_SUBTITLE, "S_TEXT/ASS"),
+        ];
+        assert_eq!(
+            mpv_aid_map(&tracks),
+            std::collections::BTreeMap::from([(1, 1), (2, 2)])
+        );
+        assert_eq!(
+            mpv_sid_map(&tracks),
+            std::collections::BTreeMap::from([(3, 1), (4, 2)])
         );
     }
 }

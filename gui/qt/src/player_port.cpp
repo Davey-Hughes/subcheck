@@ -60,6 +60,10 @@ bool playOf(const PlayerCommand &open) {
     return std::get<PlayerCommand::kOpen>(open.get_variant()).play;
 }
 
+bool forcePauseOf(const PlayerCommand &open) {
+    return std::get<PlayerCommand::kOpen>(open.get_variant()).force_pause;
+}
+
 } // namespace
 
 PlayerPort::PlayerPort(std::chrono::milliseconds settle, std::chrono::milliseconds answer,
@@ -148,12 +152,20 @@ void PlayerPort::take(const PlayerCommand &command) {
         std::visit(Overloaded{
                        [this, &command](const PlayerCommand::kOpen &newer) {
                            if (waiting) {
-                               const bool olderPlays =
-                                   std::get<PlayerCommand::kOpen>(waiting->get_variant()).play !=
-                                   std::exchange(flipPlay, false);
-                               PlayerCommand::kOpen folded = newer;
-                               folded.play = folded.play || olderPlays;
-                               waiting = PlayerCommand(std::move(folded));
+                               const bool flipped = std::exchange(flipPlay, false);
+                               if (newer.force_pause) {
+                                   // Forced-pause previews must not inherit prior play or Space
+                                   // state.
+                                   waiting = command;
+                               } else {
+                                   const auto &older =
+                                       std::get<PlayerCommand::kOpen>(waiting->get_variant());
+                                   const bool olderPlays =
+                                       (!older.force_pause && older.play) != flipped;
+                                   PlayerCommand::kOpen folded = newer;
+                                   folded.play = folded.play || olderPlays;
+                                   waiting = PlayerCommand(std::move(folded));
+                               }
                            } else {
                                waiting = command;
                            }
@@ -223,10 +235,15 @@ void PlayerPort::ready() {
     if (waiting) {
         PlayerCommand waited = *std::exchange(waiting, std::nullopt);
         // Nothing is open in a pane that was not ready, so the Open lands as its play says, and a
-        // Space made while it waited is that play turned the other way.
+        // Space made while it waited overrides even a forced-pause preview.
         if (std::exchange(flipPlay, false)) {
             PlayerCommand::kOpen flipped = std::get<PlayerCommand::kOpen>(waited.get_variant());
-            flipped.play = !flipped.play;
+            if (flipped.force_pause) {
+                flipped.force_pause = false;
+                flipped.play = true;
+            } else {
+                flipped.play = !flipped.play;
+            }
             waited = PlayerCommand(std::move(flipped));
         }
         queue.push_back(std::move(waited));
@@ -322,13 +339,13 @@ bool PlayerPort::opening() const {
 
 bool PlayerPort::landsPlaying() const {
     if (waiting) {
-        return playOf(*waiting) != flipPlay;
+        return (!forcePauseOf(*waiting) && playOf(*waiting)) != flipPlay;
     }
     // Whether mpv plays as the commands handed over leave it, from the first Open among them on:
     // before that, mpv's own state, which the video item says.
     std::optional<bool> plays;
     if (busy && isOpen(*busy)) {
-        plays = resumes.value_or(playOf(*busy) || (late && lateResumes));
+        plays = resumes.value_or(!forcePauseOf(*busy) && (playOf(*busy) || (late && lateResumes)));
     } else if (late) {
         plays = lateResumes != (busy && isPause(*busy));
     }
@@ -336,7 +353,7 @@ bool PlayerPort::landsPlaying() const {
         if (isClose(command)) {
             plays.reset();
         } else if (isOpen(command)) {
-            plays = playOf(command) || plays.value_or(false);
+            plays = forcePauseOf(command) ? false : (playOf(command) || plays.value_or(false));
         } else if (plays && isPause(command)) {
             plays = !*plays;
         }
@@ -416,7 +433,7 @@ void PlayerPort::next() {
 void PlayerPort::open(const PlayerCommand::kOpen &command) {
     resumes.reset();
     const auto go = [this, command](bool seek, bool playing) {
-        const bool resume = playing || command.play;
+        const bool resume = !command.force_pause && (playing || command.play);
         resumes = resume;
         noteLanding();
         askAll({setPause(true)}, [this, command, seek, resume] {
@@ -479,6 +496,9 @@ void PlayerPort::load(const PlayerCommand::kOpen &command, bool resume) {
     if (moment.sid) {
         options += QStringLiteral(",sid=") + QString::number(*moment.sid);
     }
+    if (moment.aid) {
+        options += QStringLiteral(",aid=") + QString::number(*moment.aid);
+    }
     options += QStringLiteral(",sub-visibility=yes");
     for (const FileOption &option : command.options) {
         options += QLatin1Char(',') + QString::fromStdString(option.name) + QLatin1Char('=') +
@@ -514,6 +534,10 @@ void PlayerPort::seekTo(const PlayerCommand::kOpen &command, bool resume) {
     if (moment.sid) {
         settings.push_back(
             {QStringLiteral("set"), QStringLiteral("sid"), QString::number(*moment.sid)});
+    }
+    if (moment.aid) {
+        settings.push_back(
+            {QStringLiteral("set"), QStringLiteral("aid"), QString::number(*moment.aid)});
     }
     settings.push_back(
         {QStringLiteral("set"), QStringLiteral("sub-visibility"), QStringLiteral("yes")});
@@ -562,6 +586,11 @@ void PlayerPort::playback(Playback playback) {
                                // A step back is a seek, and starts playback again.
                                land({QStringLiteral("frame-back-step")}, Landing::OnRestart, false,
                                     [this] { where(); });
+                           },
+                           [this](const Playback::kSetAudio &audio) {
+                               ask({QStringLiteral("set"), QStringLiteral("aid"),
+                                    QString::number(audio.aid)},
+                                   [this](const QVariant &) { where(); });
                            },
                        },
                        playback.get_variant());

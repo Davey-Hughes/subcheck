@@ -60,6 +60,9 @@ pub fn loadfile_command(m: &Moment, review: &[FileOption], playing: bool) -> Val
     if let Some(sid) = m.sid {
         options.insert("sid".into(), sid.to_string().into());
     }
+    if let Some(aid) = m.aid {
+        options.insert("aid".into(), aid.to_string().into());
+    }
     options.insert("sub-visibility".into(), "yes".into());
     for option in review {
         options.insert(option.name.clone(), option.value.clone().into());
@@ -109,8 +112,9 @@ impl Player {
         how: How,
         options: &[FileOption],
         play: bool,
+        force_pause: bool,
     ) -> Result<Opened, PlayerError> {
-        self.open_with_policy(m, how, options, play, false)
+        self.open_with_policy(m, how, options, play, force_pause, false)
     }
 
     /// Show `m` only in an mpv that already has a file open.
@@ -120,8 +124,9 @@ impl Player {
         how: How,
         options: &[FileOption],
         play: bool,
+        force_pause: bool,
     ) -> Result<Opened, PlayerError> {
-        self.open_with_policy(m, how, options, play, true)
+        self.open_with_policy(m, how, options, play, force_pause, true)
     }
 
     fn open_with_policy(
@@ -130,6 +135,7 @@ impl Player {
         how: How,
         options: &[FileOption],
         play: bool,
+        force_pause: bool,
         existing_only: bool,
     ) -> Result<Opened, PlayerError> {
         self.reap();
@@ -148,7 +154,7 @@ impl Player {
             Err(err) if existing_only => return Err(err.for_existing_open(&self.socket)),
             Err(_) => (self.start()?, None, false),
         };
-        let playing = playing || play;
+        let resume = !force_pause && (playing || play);
         // Before mpv gets there, or a playing mpv goes on past the frame.
         conn.request(&json!(["set_property", "pause", true]))?;
         // mpv may no longer have the file review loaded (its window closed by hand, another file
@@ -160,7 +166,7 @@ impl Player {
         {
             // After the seek, so that mpv plays on from the frame, not from where it was. Refused,
             // mpv stays paused on the frame, which is still the moment opened.
-            let resumed = playing
+            let resumed = resume
                 && unless_refused(conn.request(&json!(["set_property", "pause", false])))?
                     .is_some();
             return Ok(Opened { paused: !resumed });
@@ -169,8 +175,8 @@ impl Player {
         if existing_only {
             conn.current_path(true)?;
         }
-        conn.request(&loadfile_command(m, options, playing))?;
-        Ok(Opened { paused: !playing })
+        conn.request(&loadfile_command(m, options, resume))?;
+        Ok(Opened { paused: !resume })
     }
 
     /// Pause or seek the mpv on the socket, and say where it is now, or, for a pause while the file
@@ -206,6 +212,7 @@ impl Player {
             Playback::Seek(s) => json!(["seek", s, "relative+exact"]),
             Playback::NextFrame => json!(["frame-step"]),
             Playback::PreviousFrame => json!(["frame-back-step"]),
+            Playback::SetAudio(aid) => json!(["set_property", "aid", aid]),
         })?;
         let paused = conn.request(&json!(["get_property", "pause"]))?;
         // Read straight after an exact seek or a step on, this is already the new position; after
@@ -364,6 +371,9 @@ fn sought(conn: &mut Conn, m: &Moment) -> Result<bool, PlayerError> {
     if let Some(sid) = m.sid {
         steps.push(json!(["set_property", "sid", sid]));
     }
+    if let Some(aid) = m.aid {
+        steps.push(json!(["set_property", "aid", aid]));
+    }
     steps.push(json!(["set_property", "sub-visibility", true]));
     steps.push(json!(["seek", timestamp_us(m.start_us), "absolute+exact"]));
     for step in &steps {
@@ -518,6 +528,7 @@ mod tests {
             file: "/m/K-On! - E02.mkv".into(),
             start_us: 165_064_500,
             sid: Some(2),
+            aid: None,
         }
     }
 
@@ -681,7 +692,7 @@ mod tests {
                 }
             });
             let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-            assert_eq!(player.open(&moment(), how, &given(), false), PAUSED);
+            assert_eq!(player.open(&moment(), how, &given(), false, false), PAUSED);
             assert_eq!(
                 mpv.join().unwrap(),
                 [
@@ -716,7 +727,7 @@ mod tests {
             let socket = dir.path().join("mpv.sock");
             let mpv = fake_mpv(UnixListener::bind(&socket).unwrap(), answer);
             let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-            let opened = player.open(&moment(), how, &given(), true);
+            let opened = player.open(&moment(), how, &given(), true, false);
             (opened, mpv.join().unwrap())
         };
         let (opened, sent) = run(How::Load, Box::new(idle));
@@ -766,7 +777,10 @@ mod tests {
             has_open(&moment().file, true, ok(Value::Null)),
         );
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Seek, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Seek, &given(), false, false),
+            PAUSED
+        );
         assert_eq!(mpv.join().unwrap(), sought());
     }
 
@@ -781,7 +795,10 @@ mod tests {
             has_open(&moment().file, false, ok(Value::Null)),
         );
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Seek, &given(), false), PLAYING);
+        assert_eq!(
+            player.open(&moment(), How::Seek, &given(), false, false),
+            PLAYING
+        );
         let mut want = sought();
         want.push(unpause());
         assert_eq!(mpv.join().unwrap(), want);
@@ -798,7 +815,10 @@ mod tests {
             has_open("/m/K-On! - E01.mkv", false, ok(Value::Null)),
         );
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PLAYING);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PLAYING
+        );
         assert_eq!(
             mpv.join().unwrap(),
             [
@@ -820,7 +840,10 @@ mod tests {
             has_open("/m/K-On! - E01.mkv", true, ok(Value::Null)),
         );
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Seek, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Seek, &given(), false, false),
+            PAUSED
+        );
         assert_eq!(
             mpv.join().unwrap(),
             [
@@ -844,7 +867,10 @@ mod tests {
             has_open(&moment().file, true, ok(Value::Null)),
         );
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         assert_eq!(
             mpv.join().unwrap(),
             [
@@ -870,7 +896,10 @@ mod tests {
             }
         });
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         assert_eq!(
             mpv.join().unwrap(),
             [
@@ -896,7 +925,10 @@ mod tests {
                 }
             });
             let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-            assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+            assert_eq!(
+                player.open(&moment(), How::Load, &given(), false, false),
+                PAUSED
+            );
             assert_eq!(
                 mpv.join().unwrap(),
                 [
@@ -924,7 +956,10 @@ mod tests {
             }
         });
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Seek, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Seek, &given(), false, false),
+            PAUSED
+        );
         let mut want = sought();
         want.push(unpause());
         assert_eq!(mpv.join().unwrap(), want);
@@ -955,7 +990,7 @@ mod tests {
         });
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
         assert_eq!(
-            player.open(&moment(), How::Seek, &given(), false),
+            player.open(&moment(), How::Seek, &given(), false, false),
             Err(PlayerError::HungUp)
         );
         assert_eq!(mpv.join().unwrap().last(), Some(&unpause()));
@@ -972,7 +1007,7 @@ mod tests {
             let (program, argv) = fake_program(dir.path());
             let mut player = Player::new(program, socket);
             assert_eq!(
-                player.open_existing(&moment(), How::Load, &given(), false),
+                player.open_existing(&moment(), How::Load, &given(), false, false),
                 Err(PlayerError::NotOpen),
                 "stale socket: {stale}"
             );
@@ -987,7 +1022,7 @@ mod tests {
         let error = UnixStream::connect(&socket).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket.clone());
-        let result = player.open_existing(&moment(), How::Load, &given(), false);
+        let result = player.open_existing(&moment(), How::Load, &given(), false, false);
         assert!(
             matches!(&result, Err(PlayerError::Failed(message))
                 if message.contains(&socket.display().to_string()) && message.contains(&error.to_string())),
@@ -1002,7 +1037,7 @@ mod tests {
             let socket = dir.path().join("mpv.sock");
             let mpv = fake_mpv(UnixListener::bind(&socket).unwrap(), idle);
             let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-            let result = player.open_existing(&moment(), how, &given(), true);
+            let result = player.open_existing(&moment(), how, &given(), true, false);
             assert_eq!(mpv.join().unwrap(), [read("path")]);
             assert_eq!(result, Err(PlayerError::NoFile));
         }
@@ -1027,7 +1062,7 @@ mod tests {
                 loaded(c)
             });
             let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-            let result = player.open_existing(&moment(), how, &given(), false);
+            let result = player.open_existing(&moment(), how, &given(), false, false);
             (result, mpv.join().unwrap())
         });
         let mut seek = sought();
@@ -1066,7 +1101,7 @@ mod tests {
                 }
             });
             let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-            let result = player.open_existing(&moment(), How::Seek, &given(), false);
+            let result = player.open_existing(&moment(), How::Seek, &given(), false, false);
             mpv.join().unwrap();
             assert_eq!(result, Err(PlayerError::HungUp), "read all: {read_all}");
         }
@@ -1084,7 +1119,7 @@ mod tests {
                 );
                 let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
                 assert_eq!(
-                    player.open_existing(&moment(), how, &given(), false),
+                    player.open_existing(&moment(), how, &given(), false, false),
                     Ok(Opened { paused })
                 );
                 let want = match how {
@@ -1121,7 +1156,7 @@ mod tests {
         });
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
         assert_eq!(
-            player.open_existing(&moment(), How::Load, &given(), false),
+            player.open_existing(&moment(), How::Load, &given(), false, false),
             Err(PlayerError::Mpv("property not found".into()))
         );
         assert_eq!(mpv.join().unwrap(), [read("path")]);
@@ -1134,7 +1169,10 @@ mod tests {
         let mpv = fake_mpv(UnixListener::bind(&socket).unwrap(), idle);
         // A program that cannot start: reusing the window must not try.
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         assert_eq!(
             mpv.join().unwrap(),
             [
@@ -1171,7 +1209,10 @@ mod tests {
             has_open(&moment().file, false, error("error running command")),
         );
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Seek, &given(), false), PLAYING);
+        assert_eq!(
+            player.open(&moment(), How::Seek, &given(), false, false),
+            PLAYING
+        );
         let mut want = sought();
         want.push(loadfile_command(&moment(), &given(), true));
         assert_eq!(mpv.join().unwrap(), want);
@@ -1192,7 +1233,10 @@ mod tests {
             }
         });
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        assert_eq!(player.open(&moment(), How::Seek, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Seek, &given(), false, false),
+            PAUSED
+        );
         let mut want = sought()[..4].to_vec();
         want.push(loadfile_command(&moment(), &given(), false));
         assert_eq!(mpv.join().unwrap(), want);
@@ -1213,7 +1257,7 @@ mod tests {
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
         let asked = Instant::now();
         assert_eq!(
-            player.open(&moment(), How::Load, &given(), false),
+            player.open(&moment(), How::Load, &given(), false, false),
             Err(PlayerError::NoAnswer)
         );
         assert!(asked.elapsed() >= Duration::from_secs(2));
@@ -1267,7 +1311,10 @@ mod tests {
         let (program, argv, _) = older_mpv(dir.path(), "--focus-on=*");
         let server = mpv_once_started(&socket, &argv);
         let mut player = Player::new(&program, socket.clone());
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         // The app id stays, so the KWin rule still matches the window.
         assert_eq!(
@@ -1283,7 +1330,10 @@ mod tests {
         let (program, argv, starts) = older_mpv(dir.path(), "--focus-on=*|--wayland-app-id=*");
         let server = mpv_once_started(&socket, &argv);
         let mut player = Player::new(&program, socket.clone());
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         assert_eq!(std::fs::read_to_string(&argv).unwrap(), base_args(&socket));
         let count = || std::fs::read_to_string(&starts).unwrap().lines().count();
@@ -1293,7 +1343,10 @@ mod tests {
         std::fs::remove_file(&socket).unwrap();
         std::fs::remove_file(&argv).unwrap();
         let server = mpv_once_started(&socket, &argv);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         assert_eq!(count(), 4);
     }
@@ -1310,7 +1363,7 @@ mod tests {
             &format!("echo >> '{}'\nexit 0\n", starts.display()),
         );
         let mut player = Player::new(&program, dir.path().join("mpv.sock"));
-        let err = failed(player.open(&moment(), How::Load, &given(), false));
+        let err = failed(player.open(&moment(), How::Load, &given(), false, false));
         assert!(err.contains("exited before opening its socket"), "{err}");
         assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
     }
@@ -1320,11 +1373,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("mpv.sock");
         let mut player = Player::new(dir.path().join("fake-mpv"), socket.clone());
-        let err = failed(player.open(&moment(), How::Load, &given(), false));
+        let err = failed(player.open(&moment(), How::Load, &given(), false, false));
         assert!(err.contains("not found"), "{err}");
         let (_, argv) = fake_program(dir.path());
         let server = mpv_once_started(&socket, &argv);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         let argv = std::fs::read_to_string(&argv).unwrap();
         assert!(argv.ends_with("--focus-on=never\n"), "{argv}");
@@ -1338,7 +1394,10 @@ mod tests {
         let (program, argv) = fake_program(dir.path());
         let server = mpv_once_started(&socket, &argv);
         let mut player = Player::new(&program, socket.clone());
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         assert_eq!(
             server.join().unwrap(),
             [pause(), loadfile_command(&moment(), &given(), false)]
@@ -1398,7 +1457,10 @@ mod tests {
         let (program, argv) = fake_program(dir.path());
         let server = mpv_once_started(&socket, &argv);
         let mut player = Player::new(&program, socket);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         let pid = newest(&player);
         drop(player);
@@ -1412,14 +1474,20 @@ mod tests {
         let (program, argv) = fake_program(dir.path());
         let server = mpv_once_started(&socket, &argv);
         let mut player = Player::new(&program, socket.clone());
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         let first = newest(&player);
         // Its socket file gone, the next o cannot reach it and starts another.
         std::fs::remove_file(&socket).unwrap();
         std::fs::remove_file(&argv).unwrap();
         let server = mpv_once_started(&socket, &argv);
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         let second = newest(&player);
         assert_ne!(second, first);
@@ -1432,7 +1500,7 @@ mod tests {
     fn a_missing_program_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let mut player = Player::new(dir.path().join("no-such-mpv"), dir.path().join("mpv.sock"));
-        let err = failed(player.open(&moment(), How::Load, &given(), false));
+        let err = failed(player.open(&moment(), How::Load, &given(), false, false));
         assert!(err.contains("not found"), "{err}");
     }
 
@@ -1441,7 +1509,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "false-mpv", "exit 3\n");
         let mut player = Player::new(&program, dir.path().join("mpv.sock"));
-        let err = failed(player.open(&moment(), How::Load, &given(), false));
+        let err = failed(player.open(&moment(), How::Load, &given(), false, false));
         assert!(err.contains("exited before opening its socket"), "{err}");
     }
 
@@ -1458,7 +1526,7 @@ mod tests {
         });
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
         assert_eq!(
-            player.open(&moment(), How::Load, &given(), false),
+            player.open(&moment(), How::Load, &given(), false, false),
             Err(PlayerError::Mpv("invalid parameter".into()))
         );
         mpv.join().unwrap();
@@ -1474,7 +1542,7 @@ mod tests {
             }
         });
         let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
-        let err = failed(player.open(&moment(), How::Load, &given(), false));
+        let err = failed(player.open(&moment(), How::Load, &given(), false, false));
         assert!(err.starts_with("mpv: unexpected reply"), "{err}");
         assert_eq!(mpv.join().unwrap(), [read("path")]);
     }
@@ -1667,7 +1735,10 @@ mod tests {
         let (program, argv) = fake_program(dir.path());
         let server = mpv_once_started(&socket, &argv);
         let mut player = Player::new(&program, socket.clone());
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         let pid = newest(&player);
         // The socket answers `quit`, but the program (a `sleep`) stays up.
@@ -1688,7 +1759,10 @@ mod tests {
         let (program, argv) = fake_program(dir.path());
         let server = mpv_once_started(&socket, &argv);
         let mut player = Player::new(&program, socket.clone());
-        assert_eq!(player.open(&moment(), How::Load, &given(), false), PAUSED);
+        assert_eq!(
+            player.open(&moment(), How::Load, &given(), false, false),
+            PAUSED
+        );
         server.join().unwrap();
         let pid = newest(&player);
         std::fs::remove_file(&socket).unwrap();
@@ -1697,5 +1771,99 @@ mod tests {
         assert!(asked.elapsed() < QUIT_WAIT);
         assert!(gone(pid));
         assert!(player.children.is_empty());
+    }
+
+    #[test]
+    fn open_with_aid_and_force_pause_sends_aid_and_stays_paused() {
+        let with_aid = Moment {
+            aid: Some(2),
+            ..moment()
+        };
+        assert_eq!(
+            loadfile_command(&with_aid, &given(), false)["options"]["aid"],
+            "2"
+        );
+        assert!(
+            loadfile_command(&moment(), &given(), false)["options"]
+                .get("aid")
+                .is_none()
+        );
+
+        // Load with force_pause=true while mpv was previously playing and play=true: stays paused.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mpv-load.sock");
+        let mpv = fake_mpv(
+            UnixListener::bind(&socket).unwrap(),
+            has_open("/m/K-On! - E01.mkv", false, ok(Value::Null)),
+        );
+        let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
+        assert_eq!(
+            player.open(&with_aid, How::Load, &given(), true, true),
+            PAUSED
+        );
+        assert_eq!(
+            mpv.join().unwrap(),
+            [
+                read("path"),
+                read("pause"),
+                pause(),
+                loadfile_command(&with_aid, &given(), false)
+            ]
+        );
+
+        // Seek with aid=Some(2) and force_pause=true while mpv was previously playing: sends
+        // set_property aid=2 and never unpauses.
+        let socket = dir.path().join("mpv-seek.sock");
+        let mpv = fake_mpv(
+            UnixListener::bind(&socket).unwrap(),
+            has_open(&with_aid.file, false, ok(Value::Null)),
+        );
+        let mut player = Player::new(dir.path().join("no-such-mpv"), socket);
+        assert_eq!(
+            player.open(&with_aid, How::Seek, &given(), true, true),
+            PAUSED
+        );
+        assert_eq!(
+            mpv.join().unwrap(),
+            [
+                read("path"),
+                read("pause"),
+                pause(),
+                json!(["set_property", "sid", 2]),
+                json!(["set_property", "aid", 2]),
+                json!(["set_property", "sub-visibility", true]),
+                json!(["seek", "0:02:45.064500", "absolute+exact"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn playback_set_audio_sets_aid_property() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mpv.sock");
+        let playing = |c: &Value| match c[1].as_str() {
+            Some("path") => ok(moment().file),
+            Some("pause") if c[0] == "get_property" => ok(true),
+            Some("time-pos") => ok(12.5),
+            _ => ok(Value::Null),
+        };
+        let mut player = Player::new("mpv", socket.clone());
+        let mpv = fake_mpv(UnixListener::bind(&socket).unwrap(), playing);
+        assert_eq!(
+            player.playback(Playback::SetAudio(2)),
+            Ok(Played::At(PlayState {
+                paused: true,
+                at_ms: 12_500,
+            }))
+        );
+        assert_eq!(
+            mpv.join().unwrap(),
+            [
+                json!(["get_property", "time-pos"]),
+                json!(["set_property", "aid", 2]),
+                json!(["get_property", "pause"]),
+                json!(["get_property", "time-pos"]),
+            ]
+        );
     }
 }

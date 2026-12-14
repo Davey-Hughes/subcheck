@@ -196,6 +196,9 @@ inline QString told(const subcheck_ffi::Action &action) {
                         [](const Playback::kPreviousFrame &) {
                             return QStringLiteral("Playback PreviousFrame");
                         },
+                        [](const Playback::kSetAudio &audio) {
+                            return QStringLiteral("Playback SetAudio %1").arg(audio.aid);
+                        },
                     },
                     a.playback.get_variant());
             },

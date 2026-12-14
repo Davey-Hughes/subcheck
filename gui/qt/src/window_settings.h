@@ -159,11 +159,12 @@ public:
     // must run before the container first holds the window, and so before the main window first
     // shows.
     Q_INVOKABLE void prepareVideo(QQuickWindow *video);
-    // Shows `report`, a non-modal tool report window beside `main`, at its size from last time,
-    // else 960 by 620, centred on `main`'s screen on first show, Wayland-safe via `places()`.
-    // Geometry is tracked per `toolKey` ("timing" uses tools/reportSize & tools/reportPlace;
-    // other keys use tools/<toolKey>ReportSize & tools/<toolKey>ReportPlace). Already-visible
-    // report windows for the same tool are left untouched.
+    // Shows `report`, a non-modal tool window beside `main`, at its size from last time, else the
+    // tool's default (960 by 620 for report windows, 800 by 500 for "toolVideo"), centred on
+    // `main`'s screen on first show, Wayland-safe via `places()`. Geometry is tracked per `toolKey`
+    // ("timing" uses tools/reportSize & tools/reportPlace; "toolVideo" uses tools/videoSize &
+    // tools/videoPlace; other keys use tools/<toolKey>ReportSize & tools/<toolKey>ReportPlace).
+    // Already-visible windows for the same tool are left untouched.
     Q_INVOKABLE void showReportWindow(QQuickWindow *report, QQuickWindow *main,
                                       const QString &toolKey = QStringLiteral("timing"));
 

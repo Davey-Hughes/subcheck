@@ -419,6 +419,8 @@ final class ToolReportWindowsTests: IsolatedBridgeTestCase {
                     cueNumber: 1,
                     oldRange: "0:00:00.500 --> 0:00:00.900",
                     newRange: "0:00:00.400 --> 0:00:00.800",
+                    oldStartMs: 500,
+                    newStartMs: 400,
                     moveMs: -100,
                     reason: "large shift",
                     textPreview: "Hold on!"

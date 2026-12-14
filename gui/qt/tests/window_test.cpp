@@ -12,6 +12,7 @@
 #include "press_away.h"
 #include "said.h"
 #include "told.h"
+#include "tool_video_bridge.h"
 #include "window_settings.h"
 #include "words.h"
 
@@ -201,7 +202,10 @@ struct Shown {
     std::ostringstream out;
     std::ostringstream err;
     PlayerPort player{std::chrono::seconds(1), std::chrono::seconds(2), std::chrono::minutes(1)};
+    PlayerPort toolPlayer{std::chrono::seconds(1), std::chrono::seconds(2),
+                          std::chrono::minutes(1)};
     Holding bridge;
+    ToolVideoBridge toolVideo;
     QTemporaryDir own;
     WindowSettings settings;
     QQmlApplicationEngine engine;
@@ -242,12 +246,14 @@ struct Shown {
                    const QVariantMap &more = {},
                    const QString &platform = QGuiApplication::platformName())
         : bridge(std::move(selector), player, out, err, std::chrono::seconds(1)),
+          toolVideo(toolPlayer),
           settings(std::make_unique<QSettings>((kept.isEmpty() ? own.path() : kept) +
                                                    "/subcheck-qt.conf",
                                                QSettings::IniFormat),
                    platform) {
         QVariantMap properties{{QStringLiteral("bridge"), QVariant::fromValue(&bridge)},
-                               {QStringLiteral("settings"), QVariant::fromValue(&settings)}};
+                               {QStringLiteral("settings"), QVariant::fromValue(&settings)},
+                               {QStringLiteral("toolVideo"), QVariant::fromValue(&toolVideo)}};
         properties.insert(more);
         engine.setInitialProperties(properties);
         engine.loadFromModule("Subcheck", "Main");
@@ -286,6 +292,17 @@ struct Shown {
 
     QQuickWindow *settingsWindow() const {
         return qobject_cast<QQuickWindow *>(find("settingsWindow"));
+    }
+    QQuickWindow *toolVideoWindow() const {
+        return qobject_cast<QQuickWindow *>(find("toolVideoWindow"));
+    }
+    QQuickItem *toolVideoItem(const char *name) const {
+        QQuickWindow *toolWin = toolVideoWindow();
+        return toolWin ? item(toolWin->contentItem(), name) : nullptr;
+    }
+    void attachToolFake(FakeMpv &fake) {
+        toolPlayer.attach(&fake);
+        toolPlayer.ready();
     }
     // The item called `name` in the Settings window, which is not in the main window's scene.
     QQuickItem *settingsItem(const char *name) const {
@@ -2098,6 +2115,89 @@ bool buildSyntheticRetimeAssMkv(const QString &path, const std::vector<Synthetic
     }
 
     const QByteArray seg = ebmlEl(QByteArray::fromHex("18538067"), info + tracks + clusters);
+    return writeFileBytes(path, ebml + seg);
+}
+
+QByteArray ebmlEl32(const QByteArray &id, const QByteArray &data) {
+    QByteArray out = id;
+    out.append(u32Be(0x10000000U | static_cast<uint32_t>(data.size())));
+    out.append(data);
+    return out;
+}
+
+bool buildPartialTimingMkv(const QString &path) {
+    constexpr uint64_t kFrameNs = 41708333ULL;
+    const auto frameMs = [](int64_t n) -> int64_t {
+        return static_cast<int64_t>((static_cast<unsigned __int128>(n) * kFrameNs + 500000ULL) /
+                                    1000000ULL);
+    };
+
+    std::vector<int64_t> cuts;
+    cuts.reserve(140);
+    uint64_t seed = 0x2545f4914f6cdd1dULL;
+    int64_t at = 240;
+    for (int i = 0; i < 140; ++i) {
+        cuts.push_back(at);
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        at += 8 + static_cast<int64_t>((seed >> 33) % 112ULL);
+    }
+
+    const QByteArray info = ebmlEl32(QByteArray::fromHex("1549A966"),
+                                     ebmlEl32(QByteArray::fromHex("2AD7B1"), u64Be(1000000)));
+    const QByteArray videoEntry =
+        ebmlEl32(QByteArray::fromHex("D7"), u64Be(1)) +
+        ebmlEl32(QByteArray::fromHex("73C5"), u64Be(1)) +
+        ebmlEl32(QByteArray::fromHex("83"), u64Be(1)) +
+        ebmlEl32(QByteArray::fromHex("86"), QByteArrayLiteral("V_MPEG4/ISO/AVC")) +
+        ebmlEl32(QByteArray::fromHex("23E383"), u64Be(kFrameNs));
+    const QByteArray subEntry =
+        ebmlEl32(QByteArray::fromHex("D7"), u64Be(2)) +
+        ebmlEl32(QByteArray::fromHex("73C5"), u64Be(2)) +
+        ebmlEl32(QByteArray::fromHex("83"), u64Be(0x11)) +
+        ebmlEl32(QByteArray::fromHex("86"), QByteArrayLiteral("S_TEXT/ASS")) +
+        ebmlEl32(QByteArray::fromHex("22B59C"), QByteArrayLiteral("eng")) +
+        ebmlEl32(QByteArray::fromHex("536E"), QByteArrayLiteral("Partial"));
+    const QByteArray tracks = ebmlEl32(QByteArray::fromHex("1654AE6B"),
+                                       ebmlEl32(QByteArray::fromHex("AE"), videoEntry) +
+                                           ebmlEl32(QByteArray::fromHex("AE"), subEntry));
+
+    QByteArray cuePoints;
+    for (const int64_t cut : cuts) {
+        const QByteArray pos =
+            ebmlEl32(QByteArray::fromHex("B7"), ebmlEl32(QByteArray::fromHex("F7"), u64Be(1)) +
+                                                    ebmlEl32(QByteArray::fromHex("F1"), u64Be(0)));
+        cuePoints += ebmlEl32(
+            QByteArray::fromHex("BB"),
+            ebmlEl32(QByteArray::fromHex("B3"), u64Be(static_cast<uint64_t>(frameMs(cut)))) + pos);
+    }
+    const QByteArray cues = ebmlEl32(QByteArray::fromHex("1C53BB6B"), cuePoints);
+
+    QByteArray clusters;
+    int readOrder = 0;
+    const auto addLine = [&](int64_t startMs, int64_t endMs, const QString &lineText) {
+        const uint64_t dur = static_cast<uint64_t>(std::max<int64_t>(1, endMs - startMs));
+        const QByteArray payload =
+            QStringLiteral("%1,0,D,,0,0,0,,%2").arg(readOrder++).arg(lineText).toUtf8();
+        const QByteArray block =
+            ebmlEl32(QByteArray::fromHex("A1"), QByteArray::fromHex("82000000") + payload);
+        const QByteArray group = ebmlEl32(QByteArray::fromHex("A0"),
+                                          block + ebmlEl32(QByteArray::fromHex("9B"), u64Be(dur)));
+        clusters += ebmlEl32(
+            QByteArray::fromHex("1F43B675"),
+            ebmlEl32(QByteArray::fromHex("E7"), u64Be(static_cast<uint64_t>(startMs))) + group);
+    };
+    for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+        const int64_t cut = cuts[i];
+        const int64_t next = cuts[i + 1];
+        const int64_t late = frameMs(cut) >= 180000 ? 1 : 0;
+        const int64_t mid = cut + (next - cut) / 2;
+        addLine(frameMs(cut + late), frameMs(mid + late), QStringLiteral("Line %1a").arg(i));
+        addLine(frameMs(mid + 3 + late), frameMs(next + late), QStringLiteral("Line %1b").arg(i));
+    }
+
+    const QByteArray ebml = ebmlEl32(QByteArray::fromHex("1A45DFA3"), {});
+    const QByteArray seg =
+        ebmlEl32(QByteArray::fromHex("18538067"), info + tracks + cues + clusters);
     return writeFileBytes(path, ebml + seg);
 }
 
@@ -10925,7 +11025,11 @@ Window {
                 w.player.run(PlayerCommand(PlayerCommand::kClose{}));
                 if (outcome == "closes then opens") {
                     w.player.run(PlayerCommand(PlayerCommand::kOpen{
-                        Moment{first.toStdString(), 0, std::nullopt}, How::kLoad, {}, false}));
+                        Moment{first.toStdString(), 0, std::nullopt, std::nullopt},
+                        How::kLoad,
+                        {},
+                        false,
+                        false}));
                 }
                 w.player.restarted();
                 QCOMPARE(clocksSay(), before);
@@ -15348,10 +15452,17 @@ Window {
         QTRY_VERIFY(w.delegate(0));
         QQuickWindow *sw = w.settingsWindow();
         QVERIFY(sw);
-        // Every key of every menu item and shortcut the window has, but Settings' own: its menu
-        // item's, and those of its window, which is the window's child.
+        // Every key of every menu item and shortcut Review has, excluding Settings' own and the
+        // standalone tool windows parented to Main only as QObjects so their own shortcuts (such
+        // as ToolVideoWindow's Escape) are not treated as Review's keys.
         QList<QKeySequence> keys;
-        const QList<QObject *> own = sw->findChildren<QObject *>();
+        QList<QObject *> own = sw->findChildren<QObject *>();
+        for (const char *childWin :
+             {"timingWindow", "audioWindow", "retimeWindow", "toolVideoWindow"}) {
+            if (QObject *winObj = w.find(childWin)) {
+                own.append(winObj->findChildren<QObject *>());
+            }
+        }
         const QList<QObject *> all = w.window->findChildren<QObject *>();
         for (QObject *each : all) {
             if (own.contains(each)) {
@@ -20926,6 +21037,696 @@ Window {
         w.bridge.quit();
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
+    // On an empty launch (!bridge.hasReview), ToolVideoWindow keeps its lazy MpvItem uncreated
+    // until a report Show in Video button is clicked; clicking Timing's header or stretch jump
+    // buttons activates toolVideoLoader, opens ToolVideoWindow paused (force_pause: true) with sid
+    // without touching Review's player, surfaces open errors inline, and closes cleanly without
+    // quitting the main window.
+    void toolVideoWindowIsLazyAndWorksOnEmptyLaunch() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        const auto env = store.isolateEnv();
+
+        FakeMpv reviewFake;
+        FakeMpv toolFake;
+        Shown w({});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.canStartScan());
+        QVERIFY(!w.bridge.hasReview());
+
+        w.player.attach(&reviewFake);
+        w.player.ready();
+
+        QQuickWindow *toolWin = w.toolVideoWindow();
+        QQuickItem *toolLoader = w.toolVideoItem("toolVideoLoader");
+        QVERIFY(toolWin && toolLoader);
+        QVERIFY(!toolWin->isVisible());
+        QVERIFY(!toolLoader->property("active").toBool());
+        QVERIFY(toolLoader->property("item").isNull());
+        QVERIFY(!w.toolVideo.hasFile());
+
+        QObject *checkTiming = w.find("checkTimingAction");
+        QQuickWindow *timingWin = qobject_cast<QQuickWindow *>(w.find("timingWindow"));
+        QVERIFY(checkTiming && timingWin);
+        QVERIFY(QMetaObject::invokeMethod(checkTiming, "trigger"));
+        QTRY_VERIFY(timingWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(timingWin));
+
+        QVERIFY(!toolLoader->property("active").toBool());
+        QVERIFY(toolLoader->property("item").isNull());
+
+        QObject *timingBridge = timingWin->findChild<QObject *>("timingBridge");
+        QQuickItem *runBtn = Shown::item(timingWin->contentItem(), "reportRunButton");
+        QVERIFY(timingBridge && runBtn);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString fixturesDir =
+            QDir::cleanPath(QStringLiteral(QT_TESTCASE_SOURCEDIR "/../../core/tests/fixtures"));
+        const QString timingMkv = fixturesDir + QStringLiteral("/timing.mkv");
+        const QString partialMkv = dir.filePath(QStringLiteral("timing-partial.mkv"));
+        QVERIFY(buildPartialTimingMkv(partialMkv));
+
+        const QStringList targets{timingMkv, partialMkv};
+        QVERIFY(QMetaObject::invokeMethod(timingBridge, "setTargets", Q_ARG(QStringList, targets)));
+        w.click(timingWin, runBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!timingBridge->property("running").toBool() &&
+                                     timingBridge->property("fileCount").toInt() == 2,
+                                 15000);
+
+        auto selectTimingRow = [&](auto &&matches) -> bool {
+            auto *rows = timingBridge->property("rows").value<QAbstractItemModel *>();
+            if (!rows) {
+                return false;
+            }
+            for (int r = 0; r < rows->rowCount(); ++r) {
+                if (!QMetaObject::invokeMethod(timingBridge, "selectRow", Q_ARG(int, r))) {
+                    return false;
+                }
+                if (matches(timingBridge->property("selectedDetail").toMap())) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Scan by detail rather than stepping forward: discover_mkv_files sorts by full path, so
+        // /tmp/... (partialMkv) can sort either before or after the source tree (timingMkv).
+        QVERIFY(selectTimingRow([](const QVariantMap &d) {
+            return d.value("label").toString() == QStringLiteral("timing.mkv") &&
+                   d.value("trackId").toInt() == 2;
+        }));
+        const QVariantMap track2Detail = timingBridge->property("selectedDetail").toMap();
+        QCOMPARE(track2Detail.value("sid").toInt(), 2);
+        QCOMPARE(track2Detail.value("sampleExactFrame").toBool(), true);
+        QVERIFY(track2Detail.value("sampleMs").toLongLong() >= 0);
+
+        QQuickItem *showVideoBtn = Shown::item(timingWin->contentItem(), "timingShowVideoButton");
+        QVERIFY(showVideoBtn);
+        QTRY_VERIFY(showVideoBtn->isVisible());
+
+        w.click(timingWin, showVideoBtn);
+        QTRY_VERIFY(toolLoader->property("active").toBool());
+        QVERIFY(toolLoader->property("item").value<QObject *>() != nullptr);
+        QTRY_VERIFY(toolWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(toolWin));
+
+        w.attachToolFake(toolFake);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, {}, QStringLiteral("property unavailable"));
+        QCOMPARE(toolFake.last(), QStringLiteral("set pause yes"));
+        toolFake.answer(w.toolPlayer);
+        QVERIFY2(
+            toolFake.last().startsWith(QStringLiteral("loadfile %1 replace -1 ").arg(timingMkv)),
+            qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",sid=2,")), qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",pause=yes")),
+                 qPrintable(toolFake.last()));
+        QVERIFY(!toolFake.last().contains(QStringLiteral(",aid=")));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+
+        QTRY_VERIFY(w.toolVideo.showing());
+        QVERIFY(w.toolVideo.paused());
+        QVERIFY(w.toolVideo.showsPlay());
+        QVERIFY(toolWin->title().contains(QStringLiteral("timing.mkv")));
+        QVERIFY(toolWin->title().contains(QStringLiteral("Track 2")));
+        QVERIFY(reviewFake.requests.empty());
+        QVERIFY(!w.bridge.hasReview());
+        QQuickItem *audioCombo = w.toolVideoItem("toolAudioCombo");
+        QVERIFY(audioCombo && !audioCombo->isVisible());
+
+        // Start playback on ToolVideoWindow, then jump via a stretch button -> force_pause: true
+        // still lands paused.
+        toolWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(toolWin));
+        QTest::keyClick(toolWin, Qt::Key_Space);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 1.0);
+        QCOMPARE(toolFake.last(), QStringLiteral("cycle pause"));
+        toolFake.answer(w.toolPlayer);
+        QCOMPARE(toolFake.last(), QStringLiteral("get pause"));
+        toolFake.answer(w.toolPlayer, false);
+        QCOMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 1.0);
+        QTRY_VERIFY(!w.toolVideo.paused());
+
+        QVERIFY(selectTimingRow([](const QVariantMap &d) {
+            return d.value("label").toString() == QStringLiteral("timing-partial.mkv");
+        }));
+        QQuickItem *stretchBtn1 =
+            Shown::item(timingWin->contentItem(), "timingStretchVideoButton1");
+        QVERIFY(stretchBtn1);
+        QTRY_VERIFY(stretchBtn1->isVisible());
+        w.click(timingWin, stretchBtn1);
+
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, timingMkv);
+        QCOMPARE(toolFake.last(), QStringLiteral("get pause"));
+        toolFake.answer(w.toolPlayer, false);
+        QCOMPARE(toolFake.last(), QStringLiteral("set pause yes"));
+        toolFake.answer(w.toolPlayer);
+        QVERIFY2(
+            toolFake.last().startsWith(QStringLiteral("loadfile %1 replace -1 ").arg(partialMkv)),
+            qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",sid=1,")), qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",pause=yes")),
+                 qPrintable(toolFake.last()));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+        QTRY_VERIFY(w.toolVideo.paused());
+        QVERIFY(w.toolVideo.showsPlay());
+        QVERIFY(reviewFake.requests.empty());
+
+        // Closing ToolVideoWindow sends stop without quitting the main app.
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        toolWin->close();
+        QTRY_VERIFY(!toolWin->isVisible());
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, partialMkv);
+        QCOMPARE(toolFake.last(), QStringLiteral("stop"));
+        toolFake.answer(w.toolPlayer);
+        QTRY_VERIFY(!w.toolVideo.hasFile());
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(w.window->isVisible());
+
+        // Failed open surfaces inline error banner and Escape clears/closes cleanly.
+        w.click(timingWin, showVideoBtn);
+        QTRY_VERIFY(toolWin->isVisible());
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, {}, QStringLiteral("property unavailable"));
+        QCOMPARE(toolFake.last(), QStringLiteral("set pause yes"));
+        toolFake.answer(w.toolPlayer);
+        QVERIFY(toolFake.last().startsWith(QStringLiteral("loadfile ")));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.ended(PlayerPort::End::Failed);
+
+        QQuickItem *errorBanner = w.toolVideoItem("toolVideoError");
+        QVERIFY(errorBanner);
+        QTRY_VERIFY(errorBanner->isVisible());
+        QVERIFY(errorBanner->property("text").toString().contains(partialMkv));
+
+        toolWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(toolWin));
+        QTest::keyClick(toolWin, Qt::Key_Escape);
+        QTRY_VERIFY(!toolWin->isVisible());
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, {}, QStringLiteral("property unavailable"));
+        QVERIFY(!errorBanner->isVisible());
+        QCOMPARE(finished.count(), 0);
+
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+
+        // Fatal error also closes an open ToolVideoWindow cleanly.
+        {
+            FakeMpv fatalToolFake;
+            Shown wFatal({});
+            QVERIFY(wFatal.start());
+            QTRY_VERIFY(wFatal.bridge.canStartScan());
+
+            QQuickWindow *fatalToolWin = wFatal.toolVideoWindow();
+            QVERIFY(fatalToolWin);
+            QVERIFY(QMetaObject::invokeMethod(
+                fatalToolWin, "openPreview", Q_ARG(QString, timingMkv), Q_ARG(double, 0.0),
+                Q_ARG(bool, true), Q_ARG(int, 2), Q_ARG(int, 0), Q_ARG(bool, false),
+                Q_ARG(bool, true), Q_ARG(QString, QStringLiteral("timing.mkv · Track 2")),
+                Q_ARG(QVariant, QVariantList{})));
+            QTRY_VERIFY(fatalToolWin->isVisible());
+            wFatal.attachToolFake(fatalToolFake);
+            QTRY_COMPARE(fatalToolFake.last(), QStringLiteral("get path"));
+            fatalToolFake.answer(wFatal.toolPlayer, {}, QStringLiteral("property unavailable"));
+            QCOMPARE(fatalToolFake.last(), QStringLiteral("set pause yes"));
+            fatalToolFake.answer(wFatal.toolPlayer);
+            QVERIFY(fatalToolFake.last().startsWith(QStringLiteral("loadfile ")));
+            fatalToolFake.answer(wFatal.toolPlayer);
+            wFatal.toolPlayer.restarted();
+
+            emit wFatal.bridge.eventArrived(
+                subcheck_ffi::Event(subcheck_ffi::Event::kEnded{std::string("fatal failure"), {}}));
+            QTRY_VERIFY(!fatalToolWin->isVisible());
+            QTRY_COMPARE(fatalToolFake.last(), QStringLiteral("get path"));
+            fatalToolFake.answer(wFatal.toolPlayer, timingMkv);
+            QCOMPARE(fatalToolFake.last(), QStringLiteral("stop"));
+            fatalToolFake.answer(wFatal.toolPlayer);
+        }
+    }
+
+    // AudioReportWindow jumps playing with aid + populated toolAudioCombo and switches audio via
+    // set aid without reloading; RetimeReportWindow jumps to newStartMs (line_start_us) with sid
+    // and audioAid; shortcuts dispatch ToolVideoBridge actions unless combo popup is open; and
+    // main app quit (bridge.finished) closes ToolVideoWindow cleanly.
+    void audioAndRetimeReportWindowsJumpToVideoAndSwitchAudio() {
+        if (QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_FFMPEG").isEmpty()) {
+                QFAIL("ffmpeg not found, and SUBCHECK_NEED_FFMPEG is set");
+            }
+            QSKIP("ffmpeg is not on PATH");
+        }
+        if (QStandardPaths::findExecutable(QStringLiteral("mkvmerge")).isEmpty()) {
+            if (!qEnvironmentVariable("SUBCHECK_NEED_MKVMERGE").isEmpty()) {
+                QFAIL("mkvmerge not found, and SUBCHECK_NEED_MKVMERGE is set");
+            }
+            QSKIP("mkvmerge is not on PATH");
+        }
+
+        IsolatedStore store;
+        QVERIFY(store.init());
+        const auto env = store.isolateEnv();
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        constexpr uint32_t kRate = 48000;
+        constexpr double kDurationSec = 1.5;
+        const std::vector<float> mainSig = audioBurstSamples(1, kDurationSec, kRate, 0.0);
+        const std::vector<float> extraNoise = audioBurstSamples(2, kDurationSec, kRate, 0.0);
+        const std::vector<float> shiftedSig = audioBurstSamples(1, kDurationSec, kRate, 0.050);
+        std::vector<float> refSamples(mainSig.size());
+        std::vector<float> offSamples(shiftedSig.size());
+        for (size_t i = 0; i < refSamples.size(); ++i) {
+            refSamples[i] = 0.65F * mainSig[i] + 0.65F * extraNoise[i];
+            offSamples[i] = 0.85F * shiftedSig[i];
+        }
+        const QString refWav = dir.filePath("ref.wav");
+        const QString offWav = dir.filePath("off.wav");
+        const QString refFlac = dir.filePath("ref.flac");
+        const QString offFlac = dir.filePath("off.flac");
+        QVERIFY(writeMonoPcmWav(refWav, refSamples, kRate));
+        QVERIFY(writeMonoPcmWav(offWav, offSamples, kRate));
+        QVERIFY(runExternalProcess("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-i", refWav,
+                                              "-c:a", "flac", refFlac}));
+        QVERIFY(runExternalProcess("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-i", offWav,
+                                              "-c:a", "flac", offFlac}));
+
+        const QString multiMkv = dir.filePath("multi-audio.mkv");
+        QVERIFY(runExternalProcess(
+            "mkvmerge", {"--quiet", "--deterministic", "2026", "--timestamp-scale", "1000000", "-o",
+                         multiMkv, "--language", "0:eng", "--track-name", "0:Main", refFlac,
+                         "--language", "0:eng", "--track-name", "0:Delayed", offFlac}));
+
+        struct CueLine {
+            uint64_t startMs;
+            uint64_t endMs;
+            const char *text;
+        };
+        const std::vector<CueLine> matchedCues = {
+            {1000, 2500, "alpha bravo charlie delta"},
+            {4000, 5500, "echo foxtrot golf hotel"},
+            {7000, 8500, "india juliet kilo lima"},
+            {10000, 11500, "mike november oscar papa"},
+            {13000, 14500, "quebec romeo sierra tango"},
+            {16000, 17500, "uniform victor whiskey xray"},
+        };
+        QStringList words;
+        QStringList speech;
+        for (const CueLine &cue : matchedCues) {
+            const uint64_t onset = cue.startMs + 550;
+            speech << QStringLiteral("[%1, %2]").arg(onset).arg(onset + 1000);
+            const QStringList tokens =
+                QString::fromLatin1(cue.text).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            for (int wi = 0; wi < tokens.size(); ++wi) {
+                const uint64_t ws = onset + static_cast<uint64_t>(wi) * 220;
+                words << QStringLiteral("[%1, %2, \"%3\", 0.95]")
+                             .arg(ws)
+                             .arg(ws + 190)
+                             .arg(tokens[wi]);
+            }
+        }
+        const QString asrJson =
+            QStringLiteral("{\"words\": [%1], \"speech\": [%2]}")
+                .arg(words.join(QStringLiteral(", ")), speech.join(QStringLiteral(", ")));
+        const QString fakeFfmpeg = dir.filePath("fake-ffmpeg.sh");
+        QVERIFY(writeExecutableScript(fakeFfmpeg, "#!/bin/sh\n"
+                                                  "if [ \"$1\" = -version ]; then exit 0; fi\n"
+                                                  "printf '\\000\\000\\000\\000'\n"));
+        const QString realAsr = dir.filePath("real-asr.sh");
+        QVERIFY(writeExecutableScript(
+            realAsr, QStringLiteral("#!/bin/sh\nprintf '%s\\n' '%1'\n").arg(asrJson).toUtf8()));
+        QVERIFY(writeFileBytes(store.configPath(),
+                               QStringLiteral("[asr]\ncommand = \"'%1' \\\"$@\\\"\"\n"
+                                              "ffmpeg = \"%2\"\n")
+                                   .arg(realAsr, fakeFfmpeg)
+                                   .toUtf8()));
+
+        std::vector<SyntheticAssCue> assCues;
+        assCues.push_back({500, 400, "0,0,Default,,0,0,0,,{\\an8\\i1}Hold on!"});
+        assCues.push_back({1000, 1500, "1,0,Default,,0,0,0,,alpha bravo charlie delta"});
+        assCues.push_back({2000, 1500, "2,0,Default,,0,0,0,,{\\pos(320,240)}Store Sign"});
+        assCues.push_back({4000, 1500, "3,0,Default,,0,0,0,,echo foxtrot golf hotel"});
+        assCues.push_back({7000, 1500, "4,0,Default,,0,0,0,,india juliet kilo lima"});
+        assCues.push_back({10000, 1500, "5,0,Default,,0,0,0,,mike november oscar papa"});
+        assCues.push_back({13000, 1500, "6,0,Default,,0,0,0,,quebec romeo sierra tango"});
+        assCues.push_back({16000, 1500, "7,0,Default,,0,0,0,,uniform victor whiskey xray"});
+        const QString retimeMkv = dir.filePath("retime-ass.mkv");
+        QVERIFY(buildSyntheticRetimeAssMkv(retimeMkv, assCues));
+
+        FakeMpv toolFake;
+        Shown w({});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.canStartScan());
+
+        QQuickWindow *toolWin = w.toolVideoWindow();
+        QObject *checkAudio = w.find("checkAudioAction");
+        QQuickWindow *audioWin = qobject_cast<QQuickWindow *>(w.find("audioWindow"));
+        QVERIFY(toolWin && checkAudio && audioWin);
+
+        QVERIFY(QMetaObject::invokeMethod(checkAudio, "trigger"));
+        QTRY_VERIFY(audioWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(audioWin));
+
+        QObject *audioBridge = audioWin->findChild<QObject *>("audioBridge");
+        QQuickItem *audioRunBtn = Shown::item(audioWin->contentItem(), "reportRunButton");
+        QVERIFY(audioBridge && audioRunBtn);
+        const QStringList audioTargets{multiMkv};
+        QVERIFY(
+            QMetaObject::invokeMethod(audioBridge, "setTargets", Q_ARG(QStringList, audioTargets)));
+        w.click(audioWin, audioRunBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!audioBridge->property("running").toBool() &&
+                                     audioBridge->property("fileCount").toInt() == 1,
+                                 15000);
+
+        // Step to Track 1 (Delayed, aid = 2).
+        QVERIFY(QMetaObject::invokeMethod(audioBridge, "stepSelection", Q_ARG(int, 1)));
+        QTRY_COMPARE(audioBridge->property("selectedDetail").toMap().value("trackId").toInt(), 1);
+        QCOMPARE(audioBridge->property("selectedDetail").toMap().value("aid").toInt(), 2);
+        QQuickItem *pairHeading0 = Shown::item(audioWin->contentItem(), "audioPairHeading0");
+        QVERIFY(pairHeading0);
+        QTRY_COMPARE(pairHeading0->property("text").toString(),
+                     QStringLiteral("Against Track 0 (Main)"));
+
+        auto revealAndClick = [&](QQuickWindow *reportWin, QQuickItem *target) {
+            QQuickItem *scroll = Shown::item(reportWin->contentItem(), "reportInspectorScroll");
+            QVERIFY(scroll);
+            QQuickItem *flick = scroll->property("contentItem").value<QQuickItem *>();
+            QVERIFY(flick);
+            QQuickItem *content = flick->property("contentItem").value<QQuickItem *>();
+            QVERIFY(content);
+            QTRY_VERIFY(target->isVisible() && target->width() > 0 && target->height() > 0);
+            // Wait until any enclosing clipping ancestor (such as horizontal table Flickables)
+            // finishes layout polish and no longer clips the target horizontally.
+            QTRY_VERIFY([&] {
+                const QRectF sceneRect = target->mapRectToScene(target->boundingRect());
+                const QPointF center = sceneRect.center();
+                for (QQuickItem *p = target->parentItem(); p && p != content; p = p->parentItem()) {
+                    if (p->clip() && !p->mapRectToScene(p->boundingRect()).contains(center)) {
+                        return false;
+                    }
+                }
+                return true;
+            }());
+            const qreal y = target->mapToItem(content, QPointF(0, 0)).y();
+            const qreal h = target->height();
+            const qreal viewH = flick->height();
+            const qreal curY = flick->property("contentY").toReal();
+            if (y < curY || y + h > curY + viewH) {
+                const qreal maxY =
+                    std::max<qreal>(0, flick->property("contentHeight").toReal() - viewH);
+                flick->setProperty("contentY", std::clamp(y - viewH / 2 + h / 2, qreal(0), maxY));
+            }
+            QTRY_VERIFY(target->mapToItem(flick, QPointF(0, 0)).y() >= -0.5 &&
+                        target->mapToItem(flick, QPointF(0, h)).y() <= viewH + 0.5);
+            w.click(reportWin, target);
+        };
+
+        QQuickItem *audioHeaderBtn = Shown::item(audioWin->contentItem(), "audioShowVideoButton");
+        QQuickItem *audioWinBtn = nullptr;
+        QTRY_VERIFY((audioWinBtn = Shown::item(audioWin->contentItem(),
+                                               "audioWindowVideoButton_0_0")) != nullptr);
+        QVERIFY(audioHeaderBtn);
+        QTRY_VERIFY(audioHeaderBtn->isVisible() && audioWinBtn->isVisible());
+
+        // Header Show in Video button opens playing on the first window, and Ctrl+W closes it.
+        w.click(audioWin, audioHeaderBtn);
+        QTRY_VERIFY(toolWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(toolWin));
+
+        w.attachToolFake(toolFake);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, {}, QStringLiteral("property unavailable"));
+        QCOMPARE(toolFake.last(), QStringLiteral("set pause yes"));
+        toolFake.answer(w.toolPlayer);
+        QVERIFY2(
+            toolFake.last().startsWith(QStringLiteral("loadfile %1 replace -1 ").arg(multiMkv)),
+            qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",aid=2,")), qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",pause=no")),
+                 qPrintable(toolFake.last()));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+
+        toolWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(toolWin));
+        QTest::keyClick(toolWin, Qt::Key_W, Qt::ControlModifier);
+        QTRY_VERIFY(!toolWin->isVisible());
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, multiMkv);
+        QCOMPARE(toolFake.last(), QStringLiteral("stop"));
+        toolFake.answer(w.toolPlayer);
+        QTRY_VERIFY(!w.toolVideo.hasFile());
+
+        // Per-window Play button opens playing with aid and populated toolAudioCombo.
+        revealAndClick(audioWin, audioWinBtn);
+        QTRY_VERIFY(toolWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(toolWin));
+
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, {}, QStringLiteral("property unavailable"));
+        QCOMPARE(toolFake.last(), QStringLiteral("set pause yes"));
+        toolFake.answer(w.toolPlayer);
+        QVERIFY2(
+            toolFake.last().startsWith(QStringLiteral("loadfile %1 replace -1 ").arg(multiMkv)),
+            qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",aid=2,")), qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",pause=no")),
+                 qPrintable(toolFake.last()));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+
+        QTRY_VERIFY(w.toolVideo.showing());
+        QVERIFY(!w.toolVideo.paused());
+        QVERIFY(!w.toolVideo.showsPlay());
+        QCOMPARE(w.toolVideo.currentAid(), 2);
+
+        QQuickItem *audioCombo = w.toolVideoItem("toolAudioCombo");
+        QVERIFY(audioCombo && audioCombo->isVisible());
+        QCOMPARE(audioCombo->property("count").toInt(), 2);
+        QCOMPARE(audioCombo->property("currentIndex").toInt(), 1);
+        QCOMPARE(audioCombo->property("currentText").toString(),
+                 QStringLiteral("Track 1 (Delayed)"));
+        QString firstChoiceText;
+        QVERIFY(QMetaObject::invokeMethod(audioCombo, "textAt",
+                                          Q_RETURN_ARG(QString, firstChoiceText), Q_ARG(int, 0)));
+        QCOMPARE(firstChoiceText, QStringLiteral("Track 0 (Main)"));
+
+        // Open toolAudioCombo popup: Space shortcut must be suppressed while popup is visible, and
+        // activating the other track sends `set aid 1` without reloading.
+        toolWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(toolWin));
+        QObject *comboPopup = audioCombo->property("popup").value<QObject *>();
+        QVERIFY(comboPopup);
+        w.click(toolWin, audioCombo);
+        QTRY_VERIFY(comboPopup->property("visible").toBool());
+
+        const std::size_t beforePopupSpace = toolFake.requests.size();
+        QTest::keyClick(toolWin, Qt::Key_Space);
+        QTest::qWait(50);
+        QCOMPARE(toolFake.requests.size(), beforePopupSpace);
+
+        QQuickItem *popupList = comboPopup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(popupList);
+        QQuickItem *option0 = nullptr;
+        QTRY_VERIFY(QMetaObject::invokeMethod(popupList, "itemAtIndex",
+                                              Q_RETURN_ARG(QQuickItem *, option0), Q_ARG(int, 0)) &&
+                    option0 != nullptr);
+        w.click(option0->window(), option0);
+        QTRY_VERIFY(!comboPopup->property("visible").toBool());
+        QCOMPARE(w.toolVideo.currentAid(), 1);
+        QCOMPARE(audioCombo->property("currentIndex").toInt(), 0);
+
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 0.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("set aid 1"));
+        toolFake.answer(w.toolPlayer);
+        QCOMPARE(toolFake.last(), QStringLiteral("get pause"));
+        toolFake.answer(w.toolPlayer, false);
+        QCOMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 0.5);
+        QVERIFY(std::ranges::none_of(toolFake.requests.begin() +
+                                         static_cast<ptrdiff_t>(beforePopupSpace),
+                                     toolFake.requests.end(), [](const FakeMpv::Request &r) {
+                                         return r.text.startsWith(QStringLiteral("loadfile "));
+                                     }));
+
+        // Keyboard shortcuts on ToolVideoWindow dispatch matching ToolVideoBridge actions.
+        toolWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(toolWin));
+
+        const auto expectWhere = [&](bool pausedVal, double posVal) {
+            QCOMPARE(toolFake.last(), QStringLiteral("get pause"));
+            toolFake.answer(w.toolPlayer, pausedVal);
+            QCOMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+            toolFake.answer(w.toolPlayer, posVal);
+        };
+
+        // Transport button clicks and keyboard shortcuts dispatch ToolVideoBridge actions.
+        QQuickItem *toolPlayBtn = w.toolVideoItem("toolPlayButton");
+        QVERIFY(toolPlayBtn && toolPlayBtn->isEnabled());
+        QCOMPARE(toolPlayBtn->property("focusPolicy").toInt(), static_cast<int>(Qt::NoFocus));
+        w.click(toolWin, toolPlayBtn);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 0.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("cycle pause"));
+        toolFake.answer(w.toolPlayer);
+        expectWhere(true, 0.5);
+        QTRY_VERIFY(w.toolVideo.paused());
+
+        QTest::keyClick(toolWin, Qt::Key_Space);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 0.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("cycle pause"));
+        toolFake.answer(w.toolPlayer);
+        expectWhere(false, 0.5);
+        QTRY_VERIFY(!w.toolVideo.paused());
+
+        QTest::keyClick(toolWin, Qt::Key_Left);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 5.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("seek -5 relative+exact"));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+        expectWhere(true, 0.5);
+
+        QTest::keyClick(toolWin, Qt::Key_Right);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 0.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("seek 5 relative+exact"));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+        expectWhere(true, 5.5);
+
+        QTest::keyClick(toolWin, Qt::Key_Comma);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 5.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("seek -1 relative+exact"));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+        expectWhere(true, 4.5);
+
+        QTest::keyClick(toolWin, Qt::Key_Period);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 4.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("seek 1 relative+exact"));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+        expectWhere(true, 5.5);
+
+        QTest::keyClick(toolWin, Qt::Key_BracketLeft);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 5.5);
+        QCOMPARE(toolFake.last(), QStringLiteral("frame-back-step"));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+        expectWhere(true, 5.46);
+
+        QTest::keyClick(toolWin, Qt::Key_BracketRight);
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get time-pos"));
+        toolFake.answer(w.toolPlayer, 5.46);
+        QCOMPARE(toolFake.last(), QStringLiteral("frame-step"));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.moved();
+        expectWhere(true, 5.5);
+
+        QTest::keyClick(toolWin, Qt::Key_Escape);
+        QTRY_VERIFY(!toolWin->isVisible());
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, multiMkv);
+        QCOMPARE(toolFake.last(), QStringLiteral("stop"));
+        toolFake.answer(w.toolPlayer);
+        QTRY_VERIFY(!w.toolVideo.hasFile());
+
+        // RetimeReportWindow jumps to newStartMs (line_start_us) with sid and audioAid.
+        QObject *previewRetime = w.find("previewRetimeAction");
+        QQuickWindow *retimeWin = qobject_cast<QQuickWindow *>(w.find("retimeWindow"));
+        QVERIFY(previewRetime && retimeWin);
+        QVERIFY(QMetaObject::invokeMethod(previewRetime, "trigger"));
+        QTRY_VERIFY(retimeWin->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(retimeWin));
+
+        QObject *retimeBridge = retimeWin->findChild<QObject *>("retimeBridge");
+        QQuickItem *retimeRunBtn = Shown::item(retimeWin->contentItem(), "reportRunButton");
+        QVERIFY(retimeBridge && retimeRunBtn);
+        const QStringList retimeTargets{retimeMkv};
+        QVERIFY(QMetaObject::invokeMethod(retimeBridge, "setTargets",
+                                          Q_ARG(QStringList, retimeTargets)));
+        w.click(retimeWin, retimeRunBtn);
+        QTRY_VERIFY_WITH_TIMEOUT(!retimeBridge->property("running").toBool() &&
+                                     retimeBridge->property("fileCount").toInt() == 1,
+                                 15000);
+
+        const QVariantMap retimeDetail = retimeBridge->property("selectedDetail").toMap();
+        QCOMPARE(retimeDetail.value("verdictKind").toString(), QStringLiteral("retimed"));
+        QCOMPARE(retimeDetail.value("sid").toInt(), 1);
+        QCOMPARE(retimeDetail.value("audioAid").toInt(), 1);
+        const QVariantList flaggedCues = retimeDetail.value("flaggedCues").toList();
+        QVERIFY(!flaggedCues.isEmpty());
+        const qint64 cueNewStartMs = flaggedCues[0].toMap().value("newStartMs").toLongLong();
+        QVERIFY(cueNewStartMs > 0);
+        const qint64 expectedUs = cueNewStartMs * 1000 + 4500;
+        const QString expectedStart =
+            QStringLiteral("start=%1:%2:%3.%4")
+                .arg(expectedUs / 3'600'000'000)
+                .arg(expectedUs / 60'000'000 % 60, 2, 10, QLatin1Char('0'))
+                .arg(expectedUs / 1'000'000 % 60, 2, 10, QLatin1Char('0'))
+                .arg(expectedUs % 1'000'000, 6, 10, QLatin1Char('0'));
+
+        QQuickItem *retimeHeaderBtn =
+            Shown::item(retimeWin->contentItem(), "retimeShowVideoButton");
+        QQuickItem *retimeCueBtn0 = nullptr;
+        QTRY_VERIFY((retimeCueBtn0 =
+                         Shown::item(retimeWin->contentItem(), "retimeCuePlayButton0")) != nullptr);
+        QVERIFY(retimeHeaderBtn);
+        QTRY_VERIFY(retimeHeaderBtn->isVisible() && retimeCueBtn0->isVisible());
+
+        revealAndClick(retimeWin, retimeCueBtn0);
+        QTRY_VERIFY(toolWin->isVisible());
+        QTRY_COMPARE(toolFake.last(), QStringLiteral("get path"));
+        toolFake.answer(w.toolPlayer, {}, QStringLiteral("property unavailable"));
+        QCOMPARE(toolFake.last(), QStringLiteral("set pause yes"));
+        toolFake.answer(w.toolPlayer);
+        QVERIFY2(
+            toolFake.last().startsWith(QStringLiteral("loadfile %1 replace -1 ").arg(retimeMkv)),
+            qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(expectedStart), qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",sid=1,aid=1,")),
+                 qPrintable(toolFake.last()));
+        QVERIFY2(toolFake.last().contains(QStringLiteral(",pause=yes")),
+                 qPrintable(toolFake.last()));
+        toolFake.answer(w.toolPlayer);
+        w.toolPlayer.restarted();
+        QTRY_VERIFY(w.toolVideo.showing());
+        QVERIFY(w.toolVideo.paused());
+        QVERIFY(!audioCombo->isVisible());
+
+        // Main app quit (bridge.finished) closes ToolVideoWindow and all tool report windows
+        // cleanly.
+        toolFake.holds = FakeMpv::Holds::Loaded;
+        toolFake.held = retimeMkv;
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+        QTRY_VERIFY(!toolWin->isVisible() && !audioWin->isVisible() && !retimeWin->isVisible());
+        QVERIFY(toolFake.serveUntil(
+            w.toolPlayer,
+            [&] {
+                return std::ranges::any_of(toolFake.requests, [](const FakeMpv::Request &r) {
+                    return r.text == QStringLiteral("stop");
+                });
+            },
+            std::chrono::seconds(2)));
     }
 };
 

@@ -267,8 +267,8 @@ struct StandIn {
     // Review's Open of a made-up moment, which the player runs on the test's mpv, to land playing
     // with `play`.
     void open(bool play = false) {
-        emit bridge.eventArrived(Event(Event::kPlayer{PlayerCommand(
-            PlayerCommand::kOpen{Moment{"/m/a.mkv", 0, std::nullopt}, How::kLoad, {}, play})}));
+        emit bridge.eventArrived(Event(Event::kPlayer{PlayerCommand(PlayerCommand::kOpen{
+            Moment{"/m/a.mkv", 0, std::nullopt, std::nullopt}, How::kLoad, {}, play, false})}));
     }
 
     // Review's Close, which the player runs at once with no mpv ready, or after what it has under

@@ -13,6 +13,8 @@
 #include <QTest>
 
 #include <chrono>
+#include <functional>
+#include <vector>
 
 namespace {
 
@@ -39,6 +41,51 @@ struct Rig {
             [this] { note(QStringLiteral("hide")); },
             [this](int status) { note(QStringLiteral("exit %1").arg(status)); },
             [this](int status) { note(QStringLiteral("hard exit %1").arg(status)); });
+    }
+
+    void note(const QString &what) {
+        did << what;
+        at << since.elapsed();
+    }
+};
+
+struct MultiRig {
+    PlayerPort p1{std::chrono::seconds(10)};
+    PlayerPort p2{std::chrono::seconds(10)};
+    FakeMpv mpv1;
+    FakeMpv mpv2;
+    QStringList did;
+    QList<qint64> at;
+    QElapsedTimer since;
+
+    MultiRig(FakeMpv::Holds holds1, FakeMpv::Holds holds2) {
+        mpv1.holds = holds1;
+        mpv2.holds = holds2;
+        p1.attach(&mpv1);
+        p2.attach(&mpv2);
+        p1.ready();
+        p2.ready();
+        p1.release();
+        p2.release();
+    }
+
+    void end(std::chrono::milliseconds settle, std::chrono::milliseconds within) {
+        since.start();
+        endWindows(
+            {&p1, &p2}, settle, within, 3, [this] { note(QStringLiteral("keep settings")); },
+            [this] { note(QStringLiteral("hide")); },
+            [this](int status) { note(QStringLiteral("exit %1").arg(status)); },
+            [this](int status) { note(QStringLiteral("hard exit %1").arg(status)); });
+    }
+
+    bool serveUntil(const std::function<bool()> &done, std::chrono::milliseconds limit) {
+        return QTest::qWaitFor(
+            [&] {
+                mpv1.serve(p1);
+                mpv2.serve(p2);
+                return done();
+            },
+            QDeadlineTimer(limit));
     }
 
     void note(const QString &what) {
@@ -113,6 +160,77 @@ private slots:
         r.mpv.shareAnswers(r.player);
         QTest::qWait(100);
         QCOMPARE(r.did.size(), 3);
+    }
+
+    void endWindowsWaitsForAllPlayersAndHardExitsIfToolPlayerHangs() {
+        // Both players end before settle -> calls exitNormally without hiding or keeping settings.
+        {
+            MultiRig r(FakeMpv::Holds::Nothing, FakeMpv::Holds::Loaded);
+            r.end(std::chrono::seconds(10), std::chrono::seconds(20));
+            r.mpv1.serve(r.p1);
+            r.mpv2.serve(r.p2);
+            QCOMPARE(r.did, QStringList{"exit 3"});
+        }
+
+        // Player 1 has no file (ends immediately) and player 2 is stuck -> keeps + hides once at
+        // settle, then hard-exits at within.
+        {
+            MultiRig r(FakeMpv::Holds::Nothing, FakeMpv::Holds::Stuck);
+            r.end(std::chrono::milliseconds(100), std::chrono::milliseconds(500));
+            QVERIFY(r.serveUntil([&r] { return !r.did.isEmpty(); }, std::chrono::seconds(2)));
+            QCOMPARE(r.did, (QStringList{"keep settings", "hide"}));
+            QVERIFY2(r.at.first() >= 100, qPrintable(QString::number(r.at.first())));
+            QVERIFY(r.serveUntil([&r] { return r.did.size() == 3; }, std::chrono::seconds(2)));
+            QCOMPARE(r.did, (QStringList{"keep settings", "hide", "hard exit 3"}));
+            QVERIFY2(r.at.last() >= 500, qPrintable(QString::number(r.at.last())));
+            r.mpv2.shareAnswers(r.p2);
+            QTest::qWait(100);
+            QCOMPARE(r.did.size(), 3);
+        }
+
+        // Player 1 has no file and player 2 answers after settle but before within -> exits
+        // normally after hiding once.
+        {
+            MultiRig r(FakeMpv::Holds::Nothing, FakeMpv::Holds::Stuck);
+            r.end(std::chrono::milliseconds(100), std::chrono::milliseconds(1000));
+            QVERIFY(r.serveUntil([&r] { return !r.did.isEmpty(); }, std::chrono::seconds(2)));
+            QCOMPARE(r.did, (QStringList{"keep settings", "hide"}));
+            r.mpv2.serve(r.p2);
+            QTest::qWait(50);
+            QCOMPARE(r.did.size(), 2);
+            r.mpv2.shareAnswers(r.p2);
+            QCOMPARE(r.did, (QStringList{"keep settings", "hide", "exit 3"}));
+            QVERIFY2(r.at.last() < 1000, qPrintable(QString::number(r.at.last())));
+            QTest::qWait(1100);
+            QCOMPARE(r.did.size(), 3);
+        }
+
+        // Empty/null list exits normally immediately; duplicate pointers are deduplicated.
+        {
+            QStringList did;
+            endWindows(
+                {nullptr}, std::chrono::milliseconds(100), std::chrono::milliseconds(500), 7,
+                [&] { did << QStringLiteral("keep"); }, [&] { did << QStringLiteral("hide"); },
+                [&](int s) { did << QStringLiteral("exit %1").arg(s); },
+                [&](int s) { did << QStringLiteral("hard %1").arg(s); });
+            QCOMPARE(did, QStringList{"exit 7"});
+
+            PlayerPort p(std::chrono::seconds(10));
+            FakeMpv mpv;
+            mpv.holds = FakeMpv::Holds::Loaded;
+            p.attach(&mpv);
+            p.ready();
+            p.release();
+            QStringList dupDid;
+            endWindows(
+                {&p, nullptr, &p}, std::chrono::seconds(10), std::chrono::seconds(20), 4,
+                [&] { dupDid << QStringLiteral("keep"); },
+                [&] { dupDid << QStringLiteral("hide"); },
+                [&](int s) { dupDid << QStringLiteral("exit %1").arg(s); },
+                [&](int s) { dupDid << QStringLiteral("hard %1").arg(s); });
+            mpv.serve(p);
+            QCOMPARE(dupDid, QStringList{"exit 4"});
+        }
     }
 };
 

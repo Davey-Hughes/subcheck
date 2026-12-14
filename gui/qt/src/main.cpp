@@ -8,6 +8,7 @@
 #include "key_names.h"
 #include "player_port.h"
 #include "session_bridge.h"
+#include "tool_video_bridge.h"
 #include "window_settings.h"
 
 #include <QCoreApplication>
@@ -99,6 +100,7 @@ int run(int argc, char **argv) {
     // that cannot says so. Made before the bridge, which stops it as it goes: the player must
     // outlive the bridge, or the bridge's last release runs on a player already destroyed.
     PlayerPort player(1s, 2s, 10s);
+    PlayerPort toolPlayer(1s, 2s, 10s);
     // Before the engine, so that it outlives the window that shows it. The wait after a quit is
     // longer than the store waits for another process's write lock (core's BUSY_TIMEOUT), so that
     // review still ends on its own after one write that waits out a lock held elsewhere. It is
@@ -110,10 +112,12 @@ int run(int argc, char **argv) {
     if (launchNote) {
         bridge.setLaunchNote(QString::fromStdString(*launchNote));
     }
+    ToolVideoBridge toolVideo(toolPlayer);
     WindowSettings settings(WindowSettings::appStore(), QGuiApplication::platformName());
     QQmlApplicationEngine engine;
     engine.setInitialProperties({{QStringLiteral("bridge"), QVariant::fromValue(&bridge)},
-                                 {QStringLiteral("settings"), QVariant::fromValue(&settings)}});
+                                 {QStringLiteral("settings"), QVariant::fromValue(&settings)},
+                                 {QStringLiteral("toolVideo"), QVariant::fromValue(&toolVideo)}});
     engine.loadFromModule("Subcheck", "Main");
     auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
     if (!window) {
@@ -142,9 +146,10 @@ int run(int argc, char **argv) {
     // the window still goes at once to the eye. Past the 2 s the process ends without the window's
     // teardown, from here, before the event loop returns and anything is destroyed.
     QObject::connect(&bridge, &SessionBridge::finished, &app,
-                     [&player, keepSettings, hideWindows](int status) {
-                         endWindow(
-                             player, 200ms, 2s, status, keepSettings, hideWindows,
+                     [&player, &toolPlayer, &toolVideo, keepSettings, hideWindows](int status) {
+                         toolVideo.release();
+                         endWindows(
+                             {&player, &toolPlayer}, 200ms, 2s, status, keepSettings, hideWindows,
                              [](int code) { QCoreApplication::exit(code); }, exitHard);
                      });
     bridge.start();

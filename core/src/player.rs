@@ -14,6 +14,8 @@ pub struct Moment {
     pub start_us: i64,
     /// mpv's `--sid`.
     pub sid: Option<usize>,
+    /// mpv's `--aid`, if selected.
+    pub aid: Option<usize>,
 }
 
 /// How far past a line's start mpv seeks. Its exact seek shows the first frame it decodes from 5 ms
@@ -49,6 +51,8 @@ pub enum Playback {
     /// One frame on, or back; mpv pauses there.
     NextFrame,
     PreviousFrame,
+    /// Switch to this audio track (`--aid`).
+    SetAudio(usize),
 }
 
 /// Where playback is, as mpv reports it.
@@ -100,6 +104,8 @@ pub enum PlayerCommand {
         ///
         /// [`Review::held`]: crate::review::model::Review::held
         play: bool,
+        /// Keep mpv paused after landing, overriding both mpv's prior state and `play`.
+        force_pause: bool,
         /// Use only a player that already has a file open.
         existing_only: bool,
     },
@@ -107,6 +113,42 @@ pub enum PlayerCommand {
     Playback(Playback),
     /// Close mpv, and leave review open.
     Close,
+}
+
+/// Build a [`PlayerCommand::Open`] for a tool-window video preview at `at_ms`.
+///
+/// Clamps negative times to 0 so mpv does not seek from the end of the file, and lets
+/// `force_pause` override `play` so frame-accurate previews stay paused when requested.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn tool_preview_open(
+    file: String,
+    at_ms: i64,
+    exact_frame: bool,
+    sid: Option<usize>,
+    aid: Option<usize>,
+    play: bool,
+    force_pause: bool,
+    same_file: bool,
+) -> PlayerCommand {
+    let clamped_ms = at_ms.max(0);
+    let start_us = if exact_frame {
+        clamped_ms.saturating_mul(1000)
+    } else {
+        line_start_us(clamped_ms).max(0)
+    };
+    PlayerCommand::Open {
+        moment: Moment {
+            file,
+            start_us,
+            sid,
+            aid,
+        },
+        how: if same_file { How::Seek } else { How::Load },
+        options: load_options(),
+        play: play && !force_pause,
+        force_pause,
+        existing_only: false,
+    }
 }
 
 /// One of mpv's options for the one file a load opens, as `--name=value` names it. The name and
@@ -201,7 +243,7 @@ mod tests {
         for option in load_options() {
             assert!(plain(&option.name) && plain(&option.value), "{option:?}");
             assert!(
-                !["start", "sid", "sub-visibility", "pause"].contains(&option.name.as_str()),
+                !["start", "sid", "aid", "sub-visibility", "pause"].contains(&option.name.as_str()),
                 "{option:?}"
             );
         }
@@ -213,5 +255,86 @@ mod tests {
         assert_eq!(line_start_us(i64::MAX), i64::MAX);
         assert_eq!(line_start_us(i64::MIN), i64::MIN + 4_500);
         assert_eq!(line_start_us(41_250), 41_254_500);
+    }
+
+    #[test]
+    fn tool_preview_open_exact_frame_and_line_start_clamps_negative_and_sets_tracks() {
+        assert_eq!(
+            tool_preview_open(
+                "/m/E01.mkv".into(),
+                12_500,
+                true,
+                Some(2),
+                Some(1),
+                true,
+                false,
+                false,
+            ),
+            PlayerCommand::Open {
+                moment: Moment {
+                    file: "/m/E01.mkv".into(),
+                    start_us: 12_500_000,
+                    sid: Some(2),
+                    aid: Some(1),
+                },
+                how: How::Load,
+                options: load_options(),
+                play: true,
+                force_pause: false,
+                existing_only: false,
+            }
+        );
+
+        assert_eq!(
+            tool_preview_open(
+                "/m/E01.mkv".into(),
+                1_000,
+                false,
+                Some(1),
+                None,
+                false,
+                false,
+                true,
+            ),
+            PlayerCommand::Open {
+                moment: Moment {
+                    file: "/m/E01.mkv".into(),
+                    start_us: line_start_us(1_000),
+                    sid: Some(1),
+                    aid: None,
+                },
+                how: How::Seek,
+                options: load_options(),
+                play: false,
+                force_pause: false,
+                existing_only: false,
+            }
+        );
+
+        assert_eq!(
+            tool_preview_open(
+                "/m/E01.mkv".into(),
+                -500,
+                true,
+                None,
+                None,
+                true,
+                true,
+                false,
+            ),
+            PlayerCommand::Open {
+                moment: Moment {
+                    file: "/m/E01.mkv".into(),
+                    start_us: 0,
+                    sid: None,
+                    aid: None,
+                },
+                how: How::Load,
+                options: load_options(),
+                play: false,
+                force_pause: true,
+                existing_only: false,
+            }
+        );
     }
 }

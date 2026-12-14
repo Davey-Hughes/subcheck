@@ -138,17 +138,18 @@ pub fn run_effect(effect: Effect, runner: &mut Runner<Msg>, player: &mut Player)
             how,
             options,
             play,
+            force_pause,
             existing_only,
         }) => {
             if existing_only {
-                match player.open_existing(&moment, how, &options, play) {
+                match player.open_existing(&moment, how, &options, play, force_pause) {
                     Err(PlayerError::NotOpen | PlayerError::NoFile | PlayerError::HungUp) => {
                         Input::FollowFoundNoVideo
                     }
                     result => Input::Opened(result),
                 }
             } else {
-                Input::Opened(player.open(&moment, how, &options, play))
+                Input::Opened(player.open(&moment, how, &options, play, force_pause))
             }
         }
         Effect::Player(PlayerCommand::Playback(p)) => played(player.playback(p)),
@@ -761,6 +762,7 @@ mod tests {
                 how: How::Load,
                 options: subcheck_core::player::load_options(),
                 play,
+                force_pause: false,
                 existing_only: false,
             })]
         );
@@ -960,6 +962,7 @@ mod tests {
             file: "/m/E01.mkv".into(),
             start_us: 0,
             sid: None,
+            aid: None,
         };
         // No mpv to start, and none on the socket: each says so as its own input.
         let open = |existing_only| PlayerCommand::Open {
@@ -967,6 +970,7 @@ mod tests {
             how: How::Load,
             options: Vec::new(),
             play: false,
+            force_pause: false,
             existing_only,
         };
         let opened = ran(open(false));

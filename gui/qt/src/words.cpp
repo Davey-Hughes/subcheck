@@ -135,6 +135,38 @@ QString coloursLabel(Colours colours) {
 
 QString text(const std::string &s) { return QString::fromStdString(s); }
 
+QString playerError(const PlayerError &error) {
+    return std::visit(
+        Overloaded{
+            [](const PlayerError::kNotOpen &) { return QStringLiteral("No video is open"); },
+            [](const PlayerError::kNoFile &) {
+                return QStringLiteral("The video has no file open");
+            },
+            [](const PlayerError::kStillOpening &) {
+                return QStringLiteral("The video is still opening the file");
+            },
+            [](const PlayerError::kCouldNotOpen &e) {
+                return QStringLiteral("The video could not open %1").arg(text(e.file));
+            },
+            [](const PlayerError::kNoAnswer &) {
+                return QStringLiteral("The video did not answer");
+            },
+            [](const PlayerError::kHungUp &) {
+                return QStringLiteral("The video stopped without answering");
+            },
+            [](const PlayerError::kNoVideo &) {
+                return QStringLiteral("The video pane could not show video");
+            },
+            [](const PlayerError::kMpv &e) {
+                return QStringLiteral("The video refused: %1").arg(text(e.v1));
+            },
+            [](const PlayerError::kFailed &e) {
+                return QStringLiteral("The video failed: %1").arg(text(e.v1));
+            },
+        },
+        error.get_variant());
+}
+
 QString stateName(State state) {
     switch (state) {
     case State::kPending:

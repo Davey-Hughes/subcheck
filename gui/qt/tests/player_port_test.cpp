@@ -27,21 +27,25 @@ const QString unavailable = QStringLiteral("property unavailable");
 // mpv's text for a command it refuses, as a seek of a file it still loads.
 const QString refused = QStringLiteral("error running command");
 
-Moment moment(const std::string &file, std::int64_t at, std::optional<std::uint64_t> sid) {
-    return Moment{file, at, sid};
+Moment moment(const std::string &file, std::int64_t at, std::optional<std::uint64_t> sid,
+              std::optional<std::uint64_t> aid = std::nullopt) {
+    return Moment{file, at, sid, aid};
 }
 
 // Options core never gives: the port hands mpv whatever list review gives it, and names none
 // itself, which core's own pair would hide.
 const std::vector<FileOption> given = {{"title", "t"}, {"osd-level", "1"}};
 
-PlayerCommand open(const Moment &m, How how = How::kLoad, bool play = false) {
-    return PlayerCommand(PlayerCommand::kOpen{m, how, given, play});
+PlayerCommand open(const Moment &m, How how = How::kLoad, bool play = false,
+                   bool forcePause = false) {
+    return PlayerCommand(PlayerCommand::kOpen{m, how, given, play, forcePause});
 }
 
 PlayerCommand playback(Playback p) { return PlayerCommand(PlayerCommand::kPlayback{std::move(p)}); }
 
 PlayerCommand seek(std::int32_t by) { return playback(Playback(Playback::kSeek{by})); }
+
+PlayerCommand setAudio(std::uint64_t aid) { return playback(Playback(Playback::kSetAudio{aid})); }
 
 PlayerCommand close() { return PlayerCommand(PlayerCommand::kClose{}); }
 
@@ -52,13 +56,14 @@ PlayerCommand space() { return playback(Playback(Playback::kPause{})); }
 const QStringList firstWithNoFile = {"get path", "set pause yes"};
 const QStringList firstWithAFile = {"get path", "get pause", "set pause yes"};
 
-// The load of `file` at `start`, with its subtitle track if it has one and the options the tests
-// give, paused or playing.
+// The load of `file` at `start`, with its subtitle and audio tracks if given and the options the
+// tests give, paused or playing.
 QString loadOf(const QString &file, const QString &start, const QString &sid = {},
-               bool paused = true) {
-    return QStringLiteral("loadfile %1 replace -1 start=%2%3,sub-visibility=yes,title=t,"
-                          "osd-level=1,pause=%4")
+               bool paused = true, const QString &aid = {}) {
+    return QStringLiteral("loadfile %1 replace -1 start=%2%3%4,sub-visibility=yes,title=t,"
+                          "osd-level=1,pause=%5")
         .arg(file, start, sid.isEmpty() ? QString() : QStringLiteral(",sid=") + sid,
+             aid.isEmpty() ? QString() : QStringLiteral(",aid=") + aid,
              paused ? QStringLiteral("yes") : QStringLiteral("no"));
 }
 
@@ -1713,6 +1718,262 @@ private slots:
         QCOMPARE(r.reports, QStringList{"play failed: no file"});
         QTest::qWait(500);
         QCOMPARE(r.reports, QStringList{"play failed: no file"});
+    }
+
+    void openWithAidSendsAidOnLoadAndSeek() {
+        Rig r;
+        r.player.ready();
+
+        // Load with aid (and sid) sends ,aid=2; aid == nullopt omits aid.
+        r.player.run(open(moment("/m/a.mkv", 1'500'000, 1, 2)));
+        QCOMPARE(r.openWith(), firstWithNoFile);
+        QCOMPARE(r.mpv.last(), loadOf("/m/a.mkv", "0:00:01.500000", "1", true, "2"));
+        r.mpv.answer(r.player);
+        r.player.restarted();
+        QCOMPARE(r.reports, QStringList{"opened paused"});
+
+        r.player.run(open(moment("/m/a.mkv", 2'000'000, std::nullopt, 2)));
+        QCOMPARE(r.openWith("/m/a.mkv"), firstWithAFile);
+        QCOMPARE(r.mpv.last(), loadOf("/m/a.mkv", "0:00:02.000000", {}, true, "2"));
+        r.mpv.answer(r.player);
+        r.player.restarted();
+
+        r.player.run(open(moment("/m/a.mkv", 3'000'000, 1, std::nullopt)));
+        QCOMPARE(r.openWith("/m/a.mkv"), firstWithAFile);
+        QCOMPARE(r.mpv.last(), loadOf("/m/a.mkv", "0:00:03.000000", "1", true));
+        r.mpv.answer(r.player);
+        r.player.restarted();
+
+        // Seek with aid sends {"set", "aid", "2"} before sub-visibility; nullopt omits aid.
+        r.player.run(open(moment("/m/a.mkv", 5'000'000, 1, 2), How::kSeek));
+        QCOMPARE(r.openWith("/m/a.mkv"), firstWithAFile);
+        QCOMPARE(r.mpv.last(), "set sid 1");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "set aid 2");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "set sub-visibility yes");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "seek 0:00:05.000000 absolute+exact");
+        r.mpv.answer(r.player);
+        r.player.restarted();
+
+        r.player.run(open(moment("/m/a.mkv", 6'000'000, std::nullopt, 2), How::kSeek));
+        QCOMPARE(r.openWith("/m/a.mkv"), firstWithAFile);
+        QCOMPARE(r.mpv.last(), "set aid 2");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "set sub-visibility yes");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "seek 0:00:06.000000 absolute+exact");
+        r.mpv.answer(r.player);
+        r.player.restarted();
+
+        r.player.run(open(moment("/m/a.mkv", 7'000'000, 1, std::nullopt), How::kSeek));
+        QCOMPARE(r.openWith("/m/a.mkv"), firstWithAFile);
+        QCOMPARE(r.mpv.last(), "set sid 1");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "set sub-visibility yes");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "seek 0:00:07.000000 absolute+exact");
+        r.mpv.answer(r.player);
+        r.player.restarted();
+
+        // Refused set aid on seek falls back to load with aid preserved.
+        r.player.run(open(moment("/m/a.mkv", 8'000'000, 1, 2), How::kSeek));
+        QCOMPARE(r.openWith("/m/a.mkv"), firstWithAFile);
+        QCOMPARE(r.mpv.last(), "set sid 1");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "set aid 2");
+        r.mpv.answer(r.player, {}, refused);
+        QCOMPARE(r.mpv.last(), loadOf("/m/a.mkv", "0:00:08.000000", "1", true, "2"));
+        r.mpv.answer(r.player);
+        r.player.restarted();
+        QCOMPARE(r.reports.size(), 7);
+    }
+
+    void setAudioSwitchesTrackAndReportsPlayed() {
+        // Before ready: no file or still opening if waiting.
+        Rig unready;
+        unready.player.run(setAudio(2));
+        unready.player.run(open(moment("/m/a.mkv", 0, std::nullopt)));
+        unready.player.run(setAudio(2));
+        QCOMPARE(unready.reports,
+                 (QStringList{"play failed: no file", "play failed: still opening"}));
+
+        // Ready with no file or while opening: kPlayFailed.
+        Rig r;
+        r.player.ready();
+        r.player.run(setAudio(2));
+        QCOMPARE(r.mpv.last(), "get time-pos");
+        r.mpv.answer(r.player, {}, unavailable);
+        QCOMPARE(r.mpv.last(), "get path");
+        r.mpv.answer(r.player, {}, unavailable);
+        r.player.run(setAudio(2));
+        r.mpv.answer(r.player, {}, unavailable);
+        r.mpv.answer(r.player, QStringLiteral("/m/a.mkv"));
+        QCOMPARE(r.reports, (QStringList{"play failed: no file", "play failed: still opening"}));
+
+        // Open and paused: switches aid and reports played paused without touching pause.
+        r.reports.clear();
+        r.player.run(open(moment("/m/a.mkv", 0, std::nullopt)));
+        r.openWith();
+        r.mpv.answer(r.player);
+        r.player.restarted();
+        r.reports.clear();
+
+        r.player.run(setAudio(2));
+        QCOMPARE(r.mpv.last(), "get time-pos");
+        r.mpv.answer(r.player, 1.5);
+        QCOMPARE(r.mpv.last(), "set aid 2");
+        r.mpv.answer(r.player);
+        QCOMPARE(r.mpv.last(), "get pause");
+        r.mpv.answer(r.player, true);
+        QCOMPARE(r.mpv.last(), "get time-pos");
+        r.mpv.answer(r.player, 1.5);
+        QCOMPARE(r.reports, QStringList{"played paused 1500"});
+
+        // While playing: switches aid and reports played playing without touching pause.
+        r.player.run(setAudio(3));
+        r.mpv.answer(r.player, 3.25);
+        QCOMPARE(r.mpv.last(), "set aid 3");
+        r.mpv.answer(r.player);
+        r.mpv.answer(r.player, false);
+        r.mpv.answer(r.player, 3.25);
+        QCOMPARE(r.reports, (QStringList{"played paused 1500", "played playing 3250"}));
+
+        // Refused set aid reports play failed.
+        r.player.run(setAudio(99));
+        r.mpv.answer(r.player, 3.5);
+        QCOMPARE(r.mpv.last(), "set aid 99");
+        r.mpv.answer(r.player, {}, refused);
+        QCOMPARE(r.reports.last(), "play failed: mpv: " + refused);
+    }
+
+    void forcePauseLandsPausedBehindPlayingAndSpaceOverridesWhenWaiting() {
+        // (a) force_pause: true while mpv is playing lands paused and predicts landsPlaying() ==
+        // false.
+        {
+            Rig r;
+            r.loaded();
+            QSignalSpy landing(&r.player, &PlayerPort::pauseAtLanding);
+            r.player.run(open(moment("/m/b.mkv", 0, 1), How::kLoad, true, true));
+            QVERIFY(!r.player.landsPlaying());
+            QCOMPARE(r.openWith("/m/a.mkv", false), firstWithAFile);
+            QVERIFY(!r.player.landsPlaying());
+            QCOMPARE(r.mpv.last(), loadOf("/m/b.mkv", "0:00:00.000000", "1", true));
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, QStringList{"opened paused"});
+            QCOMPARE(landing.last()[0].toBool(), true);
+
+            // Same-file seek while mpv is playing also lands paused with force_pause: true.
+            r.reports.clear();
+            r.player.run(open(moment("/m/b.mkv", 5'000'000, 1), How::kSeek, false, true));
+            QVERIFY(!r.player.landsPlaying());
+            QCOMPARE(r.openWith("/m/b.mkv", false), firstWithAFile);
+            QCOMPARE(r.mpv.last(), "set sid 1");
+            r.mpv.answer(r.player);
+            QCOMPARE(r.mpv.last(), "set sub-visibility yes");
+            r.mpv.answer(r.player);
+            QCOMPARE(r.mpv.last(), "seek 0:00:05.000000 absolute+exact");
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, QStringList{"opened paused"});
+            QCOMPARE(landing.last()[0].toBool(), true);
+        }
+
+        // Queued force_pause: true behind a busy play: true open predicts false and lands paused.
+        {
+            Rig r;
+            r.loaded();
+            r.player.run(open(moment("/m/b.mkv", 0, std::nullopt), How::kLoad, true, false));
+            QVERIFY(r.player.landsPlaying());
+            r.player.run(open(moment("/m/c.mkv", 0, std::nullopt), How::kLoad, false, true));
+            QVERIFY(!r.player.landsPlaying());
+
+            QCOMPARE(r.openWith("/m/a.mkv", false), firstWithAFile);
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.openWith("/m/b.mkv", false), firstWithAFile);
+            QCOMPARE(r.mpv.last(), loadOf("/m/c.mkv", "0:00:00.000000", {}, true));
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, (QStringList{"opened playing", "opened paused"}));
+        }
+
+        // (b) Waiting play: true (or Space-flipped open) replaced by force_pause: true clears
+        // olderPlays and flipPlay and lands paused.
+        {
+            Rig r;
+            r.player.run(open(moment("/m/a.mkv", 0, std::nullopt), How::kLoad, true, false));
+            QVERIFY(r.player.landsPlaying());
+            r.player.run(open(moment("/m/b.mkv", 0, std::nullopt), How::kLoad, false, true));
+            QVERIFY(!r.player.landsPlaying());
+            r.player.ready();
+            QCOMPARE(r.openWith(), firstWithNoFile);
+            QCOMPARE(r.mpv.last(), loadOf("/m/b.mkv", "0:00:00.000000", {}, true));
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, QStringList{"opened paused"});
+        }
+        {
+            Rig r;
+            r.player.run(open(moment("/m/a.mkv", 0, std::nullopt), How::kLoad, false, false));
+            r.player.run(space());
+            QVERIFY(r.player.landsPlaying());
+            r.player.run(open(moment("/m/b.mkv", 0, std::nullopt), How::kLoad, false, true));
+            QVERIFY(!r.player.landsPlaying());
+            r.player.ready();
+            QCOMPARE(r.openWith(), firstWithNoFile);
+            QCOMPARE(r.mpv.last(), loadOf("/m/b.mkv", "0:00:00.000000", {}, true));
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, QStringList{"opened paused"});
+        }
+
+        // (c) Pressing Space while a force_pause: true open is waiting flips landsPlaying() to
+        // true and lands playing on ready(); two Spaces restore paused.
+        {
+            Rig r;
+            r.player.run(open(moment("/m/a.mkv", 0, std::nullopt), How::kLoad, false, true));
+            QVERIFY(!r.player.landsPlaying());
+            r.player.run(space());
+            QVERIFY(r.player.landsPlaying());
+            r.player.ready();
+            QVERIFY(r.player.landsPlaying());
+            QCOMPARE(r.openWith(), firstWithNoFile);
+            QCOMPARE(r.mpv.last(), loadOf("/m/a.mkv", "0:00:00.000000", {}, false));
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, QStringList{"opened playing"});
+        }
+        {
+            Rig r;
+            r.player.run(open(moment("/m/a.mkv", 0, std::nullopt), How::kLoad, false, true));
+            r.player.run(space());
+            r.player.run(space());
+            QVERIFY(!r.player.landsPlaying());
+            r.player.ready();
+            QCOMPARE(r.openWith(), firstWithNoFile);
+            QCOMPARE(r.mpv.last(), loadOf("/m/a.mkv", "0:00:00.000000", {}, true));
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, QStringList{"opened paused"});
+        }
+
+        // Waiting force_pause: true + Space replaced by force_pause: false keeps the user's Space.
+        {
+            Rig r;
+            r.player.run(open(moment("/m/a.mkv", 0, std::nullopt), How::kLoad, false, true));
+            r.player.run(space());
+            r.player.run(open(moment("/m/b.mkv", 0, std::nullopt), How::kLoad, false, false));
+            QVERIFY(r.player.landsPlaying());
+            r.player.ready();
+            QCOMPARE(r.openWith(), firstWithNoFile);
+            QCOMPARE(r.mpv.last(), loadOf("/m/b.mkv", "0:00:00.000000", {}, false));
+            r.mpv.answer(r.player);
+            r.player.restarted();
+            QCOMPARE(r.reports, QStringList{"opened playing"});
+        }
     }
 };
 

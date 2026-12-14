@@ -1692,6 +1692,116 @@ private slots:
         QVERIFY(!in(waylandDir)->contains("tools/audioReportPlace"));
         QVERIFY(!in(waylandDir)->contains("tools/retimeReportPlace"));
     }
+
+    void toolVideoGeometryPersistsIndependentlyFromReportWindows() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        {
+            WindowSettings settings(in(dir), "offscreen", std::chrono::hours(1));
+            QQuickWindow main;
+            settings.show(&main);
+
+            QQuickWindow timingWin;
+            QQuickWindow audioWin;
+            QQuickWindow retimeWin;
+            QQuickWindow toolVideoWin;
+            settings.showReportWindow(&timingWin, &main, QStringLiteral("timing"));
+            settings.showReportWindow(&audioWin, &main, QStringLiteral("audio"));
+            settings.showReportWindow(&retimeWin, &main, QStringLiteral("retime"));
+            settings.showReportWindow(&toolVideoWin, &main, QStringLiteral("toolVideo"));
+            QVERIFY(QTest::qWaitForWindowExposed(&toolVideoWin));
+
+            QCOMPARE(toolVideoWin.size(), QSize(800, 500));
+            QCOMPARE(toolVideoWin.framePosition(), QPoint(560, 290));
+
+            QVERIFY(move(timingWin, QSize(810, 510), QPoint(100, 80)));
+            QVERIFY(move(audioWin, QSize(860, 540), QPoint(220, 140)));
+            QVERIFY(move(retimeWin, QSize(920, 580), QPoint(340, 200)));
+            QVERIFY(move(toolVideoWin, QSize(740, 460), QPoint(420, 260)));
+
+            // Calling showReportWindow while visible does not clobber live geometry.
+            settings.showReportWindow(&toolVideoWin, &main, QStringLiteral("toolVideo"));
+            QCOMPARE(toolVideoWin.size(), QSize(740, 460));
+            QCOMPARE(toolVideoWin.position(), QPoint(420, 260));
+
+            // keepReportWindow("toolVideo") writes only tools/videoSize & tools/videoPlace.
+            settings.keepReportWindow(QStringLiteral("toolVideo"));
+            {
+                const auto kept = in(dir);
+                QCOMPARE(kept->value("tools/videoSize").toSize(), QSize(740, 460));
+                QCOMPARE(kept->value("tools/videoPlace").toPoint(), QPoint(420, 260) - frame);
+                QVERIFY(!kept->contains("tools/toolVideoReportSize"));
+                QVERIFY(!kept->contains("tools/toolVideoReportPlace"));
+                QVERIFY(!kept->contains("tools/reportSize"));
+                QVERIFY(!kept->contains("tools/audioReportSize"));
+                QVERIFY(!kept->contains("tools/retimeReportSize"));
+            }
+
+            QVERIFY(move(toolVideoWin, QSize(760, 480), QPoint(430, 270)));
+            settings.keep();
+            const auto kept = in(dir);
+            QCOMPARE(kept->value("tools/videoSize").toSize(), QSize(760, 480));
+            QCOMPARE(kept->value("tools/videoPlace").toPoint(), QPoint(430, 270) - frame);
+            QCOMPARE(kept->value("tools/reportSize").toSize(), QSize(810, 510));
+            QCOMPARE(kept->value("tools/audioReportSize").toSize(), QSize(860, 540));
+            QCOMPARE(kept->value("tools/retimeReportSize").toSize(), QSize(920, 580));
+        }
+
+        // Reopening restores toolVideo alongside timing, audio, and retime without interference.
+        {
+            WindowSettings reopened(in(dir), "offscreen");
+            QQuickWindow main;
+            reopened.show(&main);
+
+            QQuickWindow timingWin;
+            QQuickWindow audioWin;
+            QQuickWindow retimeWin;
+            QQuickWindow toolVideoWin;
+            reopened.showReportWindow(&timingWin, &main, QStringLiteral("timing"));
+            reopened.showReportWindow(&audioWin, &main, QStringLiteral("audio"));
+            reopened.showReportWindow(&retimeWin, &main, QStringLiteral("retime"));
+            reopened.showReportWindow(&toolVideoWin, &main, QStringLiteral("toolVideo"));
+
+            QCOMPARE(timingWin.size(), QSize(810, 510));
+            QCOMPARE(timingWin.position(), QPoint(100, 80));
+            QCOMPARE(audioWin.size(), QSize(860, 540));
+            QCOMPARE(audioWin.position(), QPoint(220, 140));
+            QCOMPARE(retimeWin.size(), QSize(920, 580));
+            QCOMPARE(retimeWin.position(), QPoint(340, 200));
+            QCOMPARE(toolVideoWin.size(), QSize(760, 480));
+            QCOMPARE(toolVideoWin.position(), QPoint(430, 270));
+        }
+
+        // Wayland persists tools/videoSize without writing or applying tools/videoPlace.
+        QTemporaryDir waylandDir;
+        QVERIFY(waylandDir.isValid());
+        {
+            WindowSettings settings(in(waylandDir), "wayland", std::chrono::milliseconds(1));
+            QQuickWindow main;
+            settings.show(&main);
+
+            QQuickWindow toolVideoWin;
+            toolVideoWin.setPosition(15, 16);
+            settings.showReportWindow(&toolVideoWin, &main, QStringLiteral("toolVideo"));
+            QCOMPARE(toolVideoWin.size(), QSize(800, 500));
+            QCOMPARE(toolVideoWin.position(), QPoint(15, 16));
+
+            QVERIFY(move(toolVideoWin, QSize(720, 440), QPoint(180, 190)));
+            QTRY_COMPARE(in(waylandDir)->value("tools/videoSize").toSize(), QSize(720, 440));
+        }
+        QVERIFY(!in(waylandDir)->contains("tools/videoPlace"));
+        {
+            WindowSettings reopened(in(waylandDir), "wayland");
+            QQuickWindow main;
+            reopened.show(&main);
+
+            QQuickWindow toolVideoWin;
+            toolVideoWin.setPosition(15, 16);
+            reopened.showReportWindow(&toolVideoWin, &main, QStringLiteral("toolVideo"));
+            QCOMPARE(toolVideoWin.size(), QSize(720, 440));
+            QCOMPARE(toolVideoWin.position(), QPoint(15, 16));
+        }
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(WindowSettingsTest)

@@ -189,12 +189,18 @@ public final class PlayerPort: MpvBackendDelegate {
     public func mpvReady() {
         isReady = true
         notShownTimer.cancel()
-        if case let .open(moment, how, options, play)? = waiting {
+        if case let .open(moment, how, options, play, forcePause)? = waiting {
             waiting = nil
             let flipped = flipPlay
             flipPlay = false
-            let finalPlay = flipped ? !play : play
-            queue.append(.open(moment: moment, how: how, options: options, play: finalPlay))
+            // Explicit Space on a forced-pause waiting open clears forcePause so the user wins.
+            let finalForcePause = flipped && forcePause ? false : forcePause
+            let finalPlay = if flipped {
+                forcePause ? true : !play
+            } else {
+                play
+            }
+            queue.append(.open(moment: moment, how: how, options: options, play: finalPlay, forcePause: finalForcePause))
         }
         next()
         noteOpening()
@@ -335,11 +341,22 @@ public final class PlayerPort: MpvBackendDelegate {
         }
         if !isReady {
             switch command {
-            case let .open(moment, how, options, play):
-                if case let .open(_, _, _, olderPlay)? = waiting {
-                    let olderPlays = olderPlay != flipPlay
+            case let .open(moment, how, options, play, forcePause):
+                if case let .open(_, _, _, olderPlay, olderForcePause)? = waiting {
+                    let flipped = flipPlay
                     flipPlay = false
-                    waiting = .open(moment: moment, how: how, options: options, play: play || olderPlays)
+                    if forcePause {
+                        waiting = command
+                    } else {
+                        let olderPlays = (!olderForcePause && olderPlay) != flipped
+                        waiting = .open(
+                            moment: moment,
+                            how: how,
+                            options: options,
+                            play: play || olderPlays,
+                            forcePause: false
+                        )
+                    }
                 } else {
                     waiting = command
                 }
@@ -387,12 +404,12 @@ public final class PlayerPort: MpvBackendDelegate {
     }
 
     private func computeLandsPlaying() -> Bool? {
-        if let waiting, case let .open(_, _, _, play) = waiting {
-            return play != flipPlay
+        if let waiting, case let .open(_, _, _, play, forcePause) = waiting {
+            return (!forcePause && play) != flipPlay
         }
         var plays: Bool?
-        if let busy, case let .open(_, _, _, play) = busy {
-            plays = resumes ?? (play || (late != nil && lateResumes))
+        if let busy, case let .open(_, _, _, play, forcePause) = busy {
+            plays = resumes ?? (!forcePause && (play || (late != nil && lateResumes)))
         } else if late != nil {
             let busyIsPause = busy.map(Self.isPause) ?? false
             plays = lateResumes != busyIsPause
@@ -401,8 +418,8 @@ public final class PlayerPort: MpvBackendDelegate {
             switch command {
             case .close:
                 plays = nil
-            case let .open(_, _, _, play):
-                plays = play || (plays ?? false)
+            case let .open(_, _, _, play, forcePause):
+                plays = forcePause ? false : (play || (plays ?? false))
             case .playback(.pause):
                 if let current = plays {
                     plays = !current
@@ -442,8 +459,8 @@ public final class PlayerPort: MpvBackendDelegate {
         let command = queue.removeFirst()
         busy = command
         switch command {
-        case let .open(moment, how, options, play):
-            open(moment: moment, how: how, options: options, play: play)
+        case let .open(moment, how, options, play, forcePause):
+            open(moment: moment, how: how, options: options, play: play, forcePause: forcePause)
         case let .playback(playback):
             runPlayback(playback)
         case .close:
@@ -451,11 +468,11 @@ public final class PlayerPort: MpvBackendDelegate {
         }
     }
 
-    private func open(moment: Moment, how: How, options: [FileOption], play: Bool) {
+    private func open(moment: Moment, how: How, options: [FileOption], play: Bool, forcePause: Bool) {
         resumes = nil
         let go: (Bool, Bool) -> Void = { [weak self] seek, playing in
             guard let self else { return }
-            let resume = playing || play
+            let resume = !forcePause && (playing || play)
             self.resumes = resume
             self.noteLanding()
             self.setProperty("pause", value: .bool(true)) { [weak self] _ in
@@ -508,6 +525,9 @@ public final class PlayerPort: MpvBackendDelegate {
         if let sid = moment.sid {
             parts.append("sid=\(sid)")
         }
+        if let aid = moment.aid {
+            parts.append("aid=\(aid)")
+        }
         parts.append("sub-visibility=yes")
         for option in options {
             parts.append("\(option.name)=\(option.value)")
@@ -536,6 +556,9 @@ public final class PlayerPort: MpvBackendDelegate {
         var settings: [(String, MpvValue)] = []
         if let sid = moment.sid {
             settings.append(("sid", .int(Int64(clamping: sid))))
+        }
+        if let aid = moment.aid {
+            settings.append(("aid", .int(Int64(clamping: aid))))
         }
         settings.append(("sub-visibility", .bool(true)))
         setProperties(settings, then: { [weak self] in
@@ -576,6 +599,10 @@ public final class PlayerPort: MpvBackendDelegate {
                 self.land(["frame-back-step"], on: .onRestart, loading: false) { [weak self] in
                     self?.wherePlayback()
                 }
+            case let .setAudio(aid):
+                self.setProperty("aid", value: .int(Int64(clamping: aid)), then: { [weak self] _ in
+                    self?.wherePlayback()
+                })
             }
         }, missing: { [weak self] in
             guard let self else { return }

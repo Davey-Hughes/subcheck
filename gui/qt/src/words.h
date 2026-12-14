@@ -49,6 +49,9 @@ QString coloursLabel(Colours colours);
 // Text as review sends it, in UTF-8, as the window holds it.
 QString text(const std::string &s);
 
+// Human-readable sentence for a player failure.
+QString playerError(const subcheck_ffi::PlayerError &error);
+
 // A decision in the window's words: "To review", "Accepted", "Rejected".
 QString stateName(subcheck_ffi::State state);
 

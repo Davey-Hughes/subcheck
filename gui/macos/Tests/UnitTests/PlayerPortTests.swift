@@ -71,15 +71,18 @@ final class PlayerPortTests: XCTestCase {
         _ file: String,
         at startUs: Int64,
         sid: UInt64?,
+        aid: UInt64? = nil,
         how: How = .load,
         options: [FileOption] = testOptions,
-        play: Bool = false
+        play: Bool = false,
+        forcePause: Bool = false
     ) -> PlayerCommand {
         .open(
-            moment: Moment(file: file, startUs: startUs, sid: sid),
+            moment: Moment(file: file, startUs: startUs, sid: sid, aid: aid),
             how: how,
             options: options,
-            play: play
+            play: play,
+            forcePause: forcePause
         )
     }
 
@@ -91,12 +94,14 @@ final class PlayerPortTests: XCTestCase {
         _ file: String,
         start: String,
         sid: String? = nil,
+        aid: String? = nil,
         options: String = "hr-seek=yes,rebase-start-time=no",
         paused: Bool = true
     ) -> String {
         let sidPart = sid.map { ",sid=\($0)" } ?? ""
+        let aidPart = aid.map { ",aid=\($0)" } ?? ""
         let pausePart = paused ? "yes" : "no"
-        return "loadfile \(file) replace -1 start=\(start)\(sidPart),sub-visibility=yes,\(options),pause=\(pausePart)"
+        return "loadfile \(file) replace -1 start=\(start)\(sidPart)\(aidPart),sub-visibility=yes,\(options),pause=\(pausePart)"
     }
 
     private static func describe(_ error: PlayerError) -> String {
@@ -1178,6 +1183,273 @@ final class PlayerPortTests: XCTestCase {
                 "closed: mpv: unknown error",
             ]
         )
+    }
+
+    @MainActor
+    func testAidOnLoadSeekAndSetAudio() async {
+        // 1. Load with aid (with and without sid) and toolPreviewOpen round-trip
+        do {
+            let preview = toolPreviewOpen(
+                file: "/m/tool.mkv",
+                atMs: 12_500,
+                exactFrame: true,
+                sid: 3,
+                aid: 2,
+                play: true,
+                forcePause: true,
+                sameFile: true
+            )
+            XCTAssertEqual(
+                preview,
+                .open(
+                    moment: Moment(file: "/m/tool.mkv", startUs: 12_500_000, sid: 3, aid: 2),
+                    how: .seek,
+                    options: Self.testOptions,
+                    play: false,
+                    forcePause: true
+                )
+            )
+
+            let r = Rig()
+            r.mpv.simulateReady()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 5_000_000, sid: 3, aid: 2))
+            r.mpv.answerOpening()
+            XCTAssertEqual(
+                r.mpv.last,
+                Self.loadOf("/m/a.mkv", start: "0:00:05.000000", sid: "3", aid: "2")
+            )
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened paused"])
+
+            r.reports.removeAll()
+            r.port.run(Self.openCmd("/m/b.mkv", at: 1_000_000, sid: nil, aid: 2))
+            r.mpv.answerOpening(path: "/m/a.mkv")
+            XCTAssertEqual(
+                r.mpv.last,
+                Self.loadOf("/m/b.mkv", start: "0:00:01.000000", aid: "2")
+            )
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened paused"])
+        }
+
+        // 2. Seek sends set aid before sub-visibility and falls back to loadfile with aid on refusal
+        do {
+            let r = Rig()
+            r.mpv.simulateReady()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 5_000_000, sid: 3, aid: 2, how: .seek))
+            r.mpv.answerOpening(path: "/m/a.mkv", paused: true)
+            XCTAssertEqual(r.mpv.last, "set sid 3")
+            r.mpv.answerLast()
+            XCTAssertEqual(r.mpv.last, "set aid 2")
+            r.mpv.answerLast()
+            XCTAssertEqual(r.mpv.last, "set sub-visibility yes")
+            r.mpv.answerLast()
+            XCTAssertEqual(r.mpv.last, "seek 0:00:05.000000 absolute+exact")
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened paused"])
+
+            r.reports.removeAll()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 6_000_000, sid: 3, aid: 2, how: .seek))
+            r.mpv.answerOpening(path: "/m/a.mkv", paused: false)
+            XCTAssertEqual(r.mpv.last, "set sid 3")
+            r.mpv.answerLast()
+            XCTAssertEqual(r.mpv.last, "set aid 2")
+            r.mpv.answerLast(error: FakeMpvBackend.refusedError)
+            XCTAssertEqual(
+                r.mpv.last,
+                Self.loadOf("/m/a.mkv", start: "0:00:06.000000", sid: "3", aid: "2", paused: false)
+            )
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened playing"])
+        }
+
+        // 3. Playback.setAudio switches aid in place, preserves pause state, and surfaces errors
+        do {
+            let r = Rig()
+            r.port.run(.playback(.setAudio(aid: 2)))
+            XCTAssertEqual(r.reports, ["play failed: no file"])
+
+            r.reports.removeAll()
+            r.port.run(Self.openCmd("/m/wait.mkv", at: 0, sid: nil))
+            r.port.run(.playback(.setAudio(aid: 2)))
+            XCTAssertEqual(r.reports, ["play failed: still opening"])
+
+            r.reports.removeAll()
+            r.mpv.simulateReady()
+            r.mpv.answerOpening()
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            r.reports.removeAll()
+
+            // setAudio while late opening (time-pos unavailable, path present) fails with .stillOpening
+            r.port.run(Self.openCmd("/m/late.mkv", at: 0, sid: nil))
+            r.mpv.answerOpening(path: "/m/wait.mkv")
+            r.mpv.answerLast() // loadfile answered, now settling
+            await r.clock.advance(by: .seconds(1)) // settle expires -> late open
+            XCTAssertEqual(r.reports, ["opened paused"])
+            r.reports.removeAll()
+            r.port.run(.playback(.setAudio(aid: 2)))
+            XCTAssertEqual(r.mpv.last, "get time-pos")
+            r.mpv.answerLast(error: FakeMpvBackend.unavailableError)
+            XCTAssertEqual(r.mpv.last, "get path")
+            r.mpv.answerLast(value: .string("/m/late.mkv"))
+            XCTAssertEqual(r.reports, ["play failed: still opening"])
+            r.port.mpvPlaybackRestart()
+            r.reports.removeAll()
+
+            r.port.run(.playback(.setAudio(aid: 2)))
+            XCTAssertEqual(r.mpv.last, "get time-pos")
+            r.mpv.answerLast(value: .double(12.5))
+            XCTAssertEqual(r.mpv.last, "set aid 2")
+            r.mpv.answerLast()
+            XCTAssertEqual(r.mpv.last, "get pause")
+            r.mpv.answerLast(value: .bool(false))
+            XCTAssertEqual(r.mpv.last, "get time-pos")
+            r.mpv.answerLast(value: .double(12.5))
+            XCTAssertEqual(r.reports, ["played playing 12500"])
+
+            r.reports.removeAll()
+            r.port.run(.playback(.setAudio(aid: 9)))
+            r.mpv.answerLast(value: .double(12.5))
+            XCTAssertEqual(r.mpv.last, "set aid 9")
+            r.mpv.answerLast(error: FakeMpvBackend.refusedError)
+            XCTAssertEqual(r.reports, ["play failed: mpv: \(FakeMpvBackend.refusedError)"])
+        }
+    }
+
+    @MainActor
+    func testForcePauseRules() async {
+        // 1. Landing paused behind a playing mpv (both load and seek), even when play is true
+        do {
+            let r = Rig()
+            r.loaded()
+
+            r.port.run(Self.openCmd("/m/b.mkv", at: 2_000_000, sid: 1, play: true, forcePause: true))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.mpv.answerOpening(path: "/m/a.mkv", paused: false)
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            XCTAssertEqual(
+                r.mpv.last,
+                Self.loadOf("/m/b.mkv", start: "0:00:02.000000", sid: "1", paused: true)
+            )
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened paused"])
+            XCTAssertTrue(r.port.isPaused)
+
+            r.reports.removeAll()
+            r.port.run(Self.openCmd("/m/b.mkv", at: 4_000_000, sid: 1, how: .seek, play: true, forcePause: true))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.mpv.answerOpening(path: "/m/b.mkv", paused: false)
+            r.mpv.answerLast() // sid
+            r.mpv.answerLast() // sub-visibility
+            r.mpv.answerLast() // seek
+            let requestsBeforeRestart = r.mpv.requests.count
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.mpv.requests.count, requestsBeforeRestart)
+            XCTAssertEqual(r.reports, ["opened paused"])
+            XCTAssertTrue(r.port.isPaused)
+        }
+
+        // 2. Queued forcePause open behind a playing busy open predicts paused and lands paused
+        do {
+            let r = Rig()
+            r.loaded()
+            r.port.run(Self.openCmd("/m/b.mkv", at: 0, sid: nil, play: true))
+            XCTAssertEqual(r.port.landsPlaying(), true)
+            r.port.run(Self.openCmd("/m/c.mkv", at: 0, sid: nil, play: false, forcePause: true))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+
+            r.mpv.answerOpening(path: "/m/a.mkv", paused: false)
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            r.mpv.answerOpening(path: "/m/b.mkv", paused: false)
+            XCTAssertEqual(r.mpv.last, Self.loadOf("/m/c.mkv", start: "0:00:00.000000", paused: true))
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened playing", "opened paused"])
+        }
+
+        // 3. Replacing a waiting play open (or flipped Space) with forcePause clears olderPlays and flipPlay
+        do {
+            let r = Rig()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 0, sid: nil, play: true))
+            XCTAssertEqual(r.port.landsPlaying(), true)
+            r.port.run(Self.openCmd("/m/b.mkv", at: 0, sid: nil, play: false, forcePause: true))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.mpv.simulateReady()
+            r.mpv.answerOpening()
+            XCTAssertEqual(r.mpv.last, Self.loadOf("/m/b.mkv", start: "0:00:00.000000", paused: true))
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened paused"])
+        }
+
+        do {
+            let r = Rig()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 0, sid: nil, play: false))
+            r.port.run(.playback(.pause))
+            XCTAssertEqual(r.port.landsPlaying(), true)
+            r.port.run(Self.openCmd("/m/b.mkv", at: 0, sid: nil, play: false, forcePause: true))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.mpv.simulateReady()
+            r.mpv.answerOpening()
+            XCTAssertEqual(r.mpv.last, Self.loadOf("/m/b.mkv", start: "0:00:00.000000", paused: true))
+        }
+
+        // 4. Explicit Space while waiting overrides forced pause to play (and two Spaces undo it)
+        do {
+            let r = Rig()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 0, sid: nil, play: false, forcePause: true))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.port.run(.playback(.pause))
+            XCTAssertEqual(r.port.landsPlaying(), true)
+            r.mpv.simulateReady()
+            r.mpv.answerOpening()
+            XCTAssertEqual(r.mpv.last, Self.loadOf("/m/a.mkv", start: "0:00:00.000000", paused: false))
+            r.mpv.answerLast()
+            r.port.mpvPlaybackRestart()
+            XCTAssertEqual(r.reports, ["opened playing"])
+        }
+
+        do {
+            let r = Rig()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 0, sid: nil, play: false, forcePause: true))
+            r.port.run(.playback(.pause))
+            r.port.run(.playback(.pause))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.mpv.simulateReady()
+            r.mpv.answerOpening()
+            XCTAssertEqual(r.mpv.last, Self.loadOf("/m/a.mkv", start: "0:00:00.000000", paused: true))
+        }
+
+        // 5. Replacing a waiting forcePause open preserves Space flipPlay (and stays paused without Space)
+        do {
+            let r = Rig()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 0, sid: nil, play: false, forcePause: true))
+            r.port.run(.playback(.pause))
+            XCTAssertEqual(r.port.landsPlaying(), true)
+            r.port.run(Self.openCmd("/m/b.mkv", at: 0, sid: nil, play: false, forcePause: false))
+            XCTAssertEqual(r.port.landsPlaying(), true)
+            r.mpv.simulateReady()
+            r.mpv.answerOpening()
+            XCTAssertEqual(r.mpv.last, Self.loadOf("/m/b.mkv", start: "0:00:00.000000", paused: false))
+        }
+
+        do {
+            let r = Rig()
+            r.port.run(Self.openCmd("/m/a.mkv", at: 0, sid: nil, play: true, forcePause: true))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.port.run(Self.openCmd("/m/b.mkv", at: 0, sid: nil, play: false, forcePause: false))
+            XCTAssertEqual(r.port.landsPlaying(), false)
+            r.mpv.simulateReady()
+            r.mpv.answerOpening()
+            XCTAssertEqual(r.mpv.last, Self.loadOf("/m/b.mkv", start: "0:00:00.000000", paused: true))
+        }
     }
 }
 

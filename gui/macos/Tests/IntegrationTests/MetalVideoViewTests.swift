@@ -96,10 +96,11 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
         )
         fallbackPlayer.attach(fallbackBackend)
         fallbackPlayer.run(.open(
-            moment: Moment(file: streamURL, startUs: 0, sid: nil),
+            moment: Moment(file: streamURL, startUs: 0, sid: nil, aid: nil),
             how: .load,
             options: [],
-            play: false
+            play: false,
+            forcePause: false
         ))
         try await waitUntil("vo=null opens test stream", timeout: .seconds(5)) {
             fallbackPlayer.isShowingVideo && !fallbackReports.isEmpty
@@ -181,10 +182,11 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
         player.attach(backend)
 
         player.run(.open(
-            moment: Moment(file: streamURL, startUs: 0, sid: nil),
+            moment: Moment(file: streamURL, startUs: 0, sid: nil, aid: nil),
             how: .load,
             options: [],
-            play: false
+            play: false,
+            forcePause: false
         ))
 
         try await waitUntil("open completes or reports failure", timeout: .seconds(5)) {

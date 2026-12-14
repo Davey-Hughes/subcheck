@@ -356,6 +356,89 @@ QByteArray u32Be(uint32_t value) {
     return out;
 }
 
+QByteArray ebmlEl32(const QByteArray &id, const QByteArray &data) {
+    QByteArray out = id;
+    out.append(u32Be(0x10000000U | static_cast<uint32_t>(data.size())));
+    out.append(data);
+    return out;
+}
+
+bool buildPartialTimingMkv(const QString &path) {
+    constexpr uint64_t kFrameNs = 41708333ULL;
+    const auto frameMs = [](int64_t n) -> int64_t {
+        return static_cast<int64_t>((static_cast<unsigned __int128>(n) * kFrameNs + 500000ULL) /
+                                    1000000ULL);
+    };
+
+    std::vector<int64_t> cuts;
+    cuts.reserve(140);
+    uint64_t seed = 0x2545f4914f6cdd1dULL;
+    int64_t at = 240;
+    for (int i = 0; i < 140; ++i) {
+        cuts.push_back(at);
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        at += 8 + static_cast<int64_t>((seed >> 33) % 112ULL);
+    }
+
+    const QByteArray info = ebmlEl32(QByteArray::fromHex("1549A966"),
+                                     ebmlEl32(QByteArray::fromHex("2AD7B1"), u64Be(1000000)));
+    const QByteArray videoEntry =
+        ebmlEl32(QByteArray::fromHex("D7"), u64Be(1)) +
+        ebmlEl32(QByteArray::fromHex("73C5"), u64Be(1)) +
+        ebmlEl32(QByteArray::fromHex("83"), u64Be(1)) +
+        ebmlEl32(QByteArray::fromHex("86"), QByteArrayLiteral("V_MPEG4/ISO/AVC")) +
+        ebmlEl32(QByteArray::fromHex("23E383"), u64Be(kFrameNs));
+    const QByteArray subEntry =
+        ebmlEl32(QByteArray::fromHex("D7"), u64Be(2)) +
+        ebmlEl32(QByteArray::fromHex("73C5"), u64Be(2)) +
+        ebmlEl32(QByteArray::fromHex("83"), u64Be(0x11)) +
+        ebmlEl32(QByteArray::fromHex("86"), QByteArrayLiteral("S_TEXT/ASS")) +
+        ebmlEl32(QByteArray::fromHex("22B59C"), QByteArrayLiteral("eng")) +
+        ebmlEl32(QByteArray::fromHex("536E"), QByteArrayLiteral("Partial"));
+    const QByteArray tracks = ebmlEl32(QByteArray::fromHex("1654AE6B"),
+                                       ebmlEl32(QByteArray::fromHex("AE"), videoEntry) +
+                                           ebmlEl32(QByteArray::fromHex("AE"), subEntry));
+
+    QByteArray cuePoints;
+    for (const int64_t cut : cuts) {
+        const QByteArray pos =
+            ebmlEl32(QByteArray::fromHex("B7"), ebmlEl32(QByteArray::fromHex("F7"), u64Be(1)) +
+                                                    ebmlEl32(QByteArray::fromHex("F1"), u64Be(0)));
+        cuePoints += ebmlEl32(
+            QByteArray::fromHex("BB"),
+            ebmlEl32(QByteArray::fromHex("B3"), u64Be(static_cast<uint64_t>(frameMs(cut)))) + pos);
+    }
+    const QByteArray cues = ebmlEl32(QByteArray::fromHex("1C53BB6B"), cuePoints);
+
+    QByteArray clusters;
+    int readOrder = 0;
+    const auto addLine = [&](int64_t startMs, int64_t endMs, const QString &lineText) {
+        const uint64_t dur = static_cast<uint64_t>(std::max<int64_t>(1, endMs - startMs));
+        const QByteArray payload =
+            QStringLiteral("%1,0,D,,0,0,0,,%2").arg(readOrder++).arg(lineText).toUtf8();
+        const QByteArray block =
+            ebmlEl32(QByteArray::fromHex("A1"), QByteArray::fromHex("82000000") + payload);
+        const QByteArray group = ebmlEl32(QByteArray::fromHex("A0"),
+                                          block + ebmlEl32(QByteArray::fromHex("9B"), u64Be(dur)));
+        clusters += ebmlEl32(
+            QByteArray::fromHex("1F43B675"),
+            ebmlEl32(QByteArray::fromHex("E7"), u64Be(static_cast<uint64_t>(startMs))) + group);
+    };
+    for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+        const int64_t cut = cuts[i];
+        const int64_t next = cuts[i + 1];
+        const int64_t late = frameMs(cut) >= 180000 ? 1 : 0;
+        const int64_t mid = cut + (next - cut) / 2;
+        addLine(frameMs(cut + late), frameMs(mid + late), QStringLiteral("Line %1a").arg(i));
+        addLine(frameMs(mid + 3 + late), frameMs(next + late), QStringLiteral("Line %1b").arg(i));
+    }
+
+    const QByteArray ebml = ebmlEl32(QByteArray::fromHex("1A45DFA3"), {});
+    const QByteArray seg =
+        ebmlEl32(QByteArray::fromHex("18538067"), info + tracks + cues + clusters);
+    return writeFileBytes(path, ebml + seg);
+}
+
 bool buildMinimalSrtMkv(const QString &path) {
     const QByteArray ebml = ebmlEl(QByteArray::fromHex("1A45DFA3"), {});
     const QByteArray info = ebmlEl(QByteArray::fromHex("1549A966"),
@@ -518,12 +601,19 @@ private slots:
         // Step across audio.mkv -> timing.mkv track 1 -> track 2 -> track 4.
         bridge.stepSelection(1);
         const int timingTrack1Row = bridge.selectedRow();
-        QCOMPARE(bridge.selectedDetail().value("trackId").toInt(), 1);
-        QCOMPARE(bridge.selectedDetail().value("verdictKind").toString(), "inSync");
+        const QVariantMap track1 = bridge.selectedDetail();
+        QCOMPARE(track1.value("trackId").toInt(), 1);
+        QCOMPARE(track1.value("verdictKind").toString(), "inSync");
+        QCOMPARE(track1.value("sid").toInt(), 1);
+        QVERIFY(track1.value("sampleMs").toLongLong() >= 0);
+        QCOMPARE(track1.value("sampleExactFrame").toBool(), false);
 
         bridge.stepSelection(1);
         const QVariantMap track2 = bridge.selectedDetail();
         QCOMPARE(track2.value("trackId").toInt(), 2);
+        QCOMPARE(track2.value("sid").toInt(), 2);
+        QVERIFY(track2.value("sampleMs").toLongLong() >= 0);
+        QCOMPARE(track2.value("sampleExactFrame").toBool(), true);
         QCOMPARE(track2.value("offsetHeaders").toStringList(),
                  (QStringList{"-3", "-2", "-1", "0", "+1", "+2", "+3"}));
         const QVariantList styleRows = track2.value("styleRows").toList();
@@ -536,6 +626,9 @@ private slots:
         bridge.stepSelection(2);
         const QVariantMap track4 = bridge.selectedDetail();
         QCOMPARE(track4.value("trackId").toInt(), 4);
+        QCOMPARE(track4.value("sid").toInt(), 4);
+        QVERIFY(track4.value("sampleMs").toLongLong() >= 0);
+        QCOMPARE(track4.value("sampleExactFrame").toBool(), false);
         QCOMPARE(track4.value("ownVerdictLabel").toString(), "too few lines");
         QVERIFY(track4.value("sharedNote").toString().contains("timed as track 2"));
         QCOMPARE(track4.value("syncCommand").toString(), "mkvmerge --sync 4:-500");
@@ -596,6 +689,30 @@ private slots:
         QVERIFY(bridge.statusText().contains("Failed to save report"));
         QVERIFY(!bridge.saveReport(QUrl(QStringLiteral("http://example.com/report.txt"))));
         QVERIFY(bridge.statusText().contains("Failed to save report"));
+
+        // Partial timing tracks carry per-stretch startMs, sampleMs, and sampleExactFrame.
+        const QString partialMkv = dir.filePath("timing-partial.mkv");
+        QVERIFY(buildPartialTimingMkv(partialMkv));
+        TimingReportBridge partialBridge;
+        partialBridge.setTargets({partialMkv});
+        partialBridge.start();
+        QVERIFY(QTest::qWaitFor([&] { return !partialBridge.running(); }, 10000));
+        const QVariantMap partialDetail = partialBridge.selectedDetail();
+        QCOMPARE(partialDetail.value("verdictKind").toString(), QStringLiteral("partial"));
+        QCOMPARE(partialDetail.value("sid").toInt(), 1);
+        QVERIFY(partialDetail.value("sampleMs").toLongLong() >= 0);
+        QCOMPARE(partialDetail.value("sampleExactFrame").toBool(), true);
+        const QVariantList partialStretches = partialDetail.value("stretches").toList();
+        QCOMPARE(partialStretches.size(), 2);
+        const QVariantMap s0 = partialStretches[0].toMap();
+        QCOMPARE(s0.value("startMs").toLongLong(), -1);
+        QVERIFY(s0.value("sampleMs").toLongLong() >= 0);
+        QCOMPARE(s0.value("sampleExactFrame").toBool(), false);
+        const QVariantMap s1 = partialStretches[1].toMap();
+        QVERIFY(s1.value("startMs").toLongLong() >= 0);
+        QVERIFY(s1.value("sampleMs").toLongLong() >= 0);
+        QCOMPARE(s1.value("sampleExactFrame").toBool(), true);
+        QCOMPARE(partialDetail.value("sampleMs").toLongLong(), s1.value("sampleMs").toLongLong());
     }
 
     // File-level errors stay visible under issuesOnly, while running with issuesOnly on a file
@@ -643,6 +760,9 @@ private slots:
         QCOMPARE(bridge.selectedRow(), bridge.rows()->firstSelectableRow());
         QCOMPARE(bridge.selectedDetail().value("verdictKind").toString(), "readError");
         QVERIFY(bridge.selectedDetail().value("verdictLabel").toString().contains("cannot read:"));
+        QCOMPARE(bridge.selectedDetail().value("sid").toInt(), 1);
+        QCOMPARE(bridge.selectedDetail().value("sampleMs").toLongLong(), -1);
+        QCOMPARE(bridge.selectedDetail().value("sampleExactFrame").toBool(), false);
 
         // Step to corrupt.mkv's file-level error row and confirm it stays visible under issuesOnly.
         bridge.stepSelection(3);
@@ -1105,16 +1225,22 @@ private slots:
         bridge.selectRow(refRow);
         const QVariantMap refDetail = bridge.selectedDetail();
         QCOMPARE(refDetail.value("verdictKind").toString(), QStringLiteral("reference"));
+        QCOMPARE(refDetail.value("aid").toInt(), 1);
         QCOMPARE(refDetail.value("referenceTrackId").toInt(), -1);
         const QVariantList refPairs = refDetail.value("pairWindows").toList();
         QCOMPARE(refPairs.size(), 2);
         const QVariantMap refPair0 = refPairs[0].toMap();
         QCOMPARE(refPair0.value("trackA").toInt(), 0);
         QCOMPARE(refPair0.value("trackB").toInt(), 1);
+        QCOMPARE(refPair0.value("aidA").toInt(), 1);
+        QCOMPARE(refPair0.value("aidB").toInt(), 2);
+        QCOMPARE(refPair0.value("labelA").toString(), QStringLiteral("Track 0 (Main)"));
+        QCOMPARE(refPair0.value("labelB").toString(), QStringLiteral("Track 1 (Delayed)"));
         QCOMPARE(refPair0.value("heading").toString(),
                  QStringLiteral("Track 1 (Delayed) against this track"));
-        const QString refLag =
-            refPair0.value("windows").toList()[0].toMap().value("lagMs").toString();
+        const QVariantMap refWin0 = refPair0.value("windows").toList()[0].toMap();
+        QCOMPARE(refWin0.value("startMs").toLongLong(), 0);
+        const QString refLag = refWin0.value("lagMs").toString();
         QCOMPARE(refLag, QStringLiteral("+50.00 ms"));
 
         const int offRow = findRowByLabelAndTrack("multi-audio.mkv", 1);
@@ -1122,6 +1248,7 @@ private slots:
         bridge.selectRow(offRow);
         const QVariantMap offDetail = bridge.selectedDetail();
         QCOMPARE(offDetail.value("verdictKind").toString(), QStringLiteral("off"));
+        QCOMPARE(offDetail.value("aid").toInt(), 2);
         QCOMPARE(offDetail.value("referenceTrackId").toInt(), 0);
         QCOMPARE(offDetail.value("syncCommand").toString(),
                  QStringLiteral("mkvmerge --sync 1:-50"));
@@ -1130,14 +1257,21 @@ private slots:
         const QVariantMap offPair0 = offPairs[0].toMap();
         QCOMPARE(offPair0.value("trackA").toInt(), 0);
         QCOMPARE(offPair0.value("trackB").toInt(), 1);
+        QCOMPARE(offPair0.value("aidA").toInt(), 1);
+        QCOMPARE(offPair0.value("aidB").toInt(), 2);
+        QCOMPARE(offPair0.value("labelA").toString(), QStringLiteral("Track 0 (Main)"));
+        QCOMPARE(offPair0.value("labelB").toString(), QStringLiteral("Track 1 (Delayed)"));
         QCOMPARE(offPair0.value("heading").toString(), QStringLiteral("Against Track 0 (Main)"));
-        QCOMPARE(offPair0.value("windows").toList()[0].toMap().value("lagMs").toString(), refLag);
+        const QVariantMap offWin0 = offPair0.value("windows").toList()[0].toMap();
+        QCOMPARE(offWin0.value("startMs").toLongLong(), 0);
+        QCOMPARE(offWin0.value("lagMs").toString(), refLag);
 
         const int followsRow = findRowByLabelAndTrack("multi-audio.mkv", 2);
         QVERIFY(followsRow >= 0);
         bridge.selectRow(followsRow);
         const QVariantMap followsDetail = bridge.selectedDetail();
         QCOMPARE(followsDetail.value("verdictKind").toString(), QStringLiteral("followsOff"));
+        QCOMPARE(followsDetail.value("aid").toInt(), 3);
         QCOMPARE(followsDetail.value("isIssue").toBool(), true);
         QCOMPARE(followsDetail.value("referenceTrackId").toInt(), 1);
         QCOMPARE(followsDetail.value("syncCommand").toString(),
@@ -1506,7 +1640,9 @@ private slots:
         const QVariantMap retimed = bridge.selectedDetail();
         QCOMPARE(retimed.value("verdictKind").toString(), QStringLiteral("retimed"));
         QCOMPARE(retimed.value("isIssue").toBool(), true);
+        QCOMPARE(retimed.value("sid").toInt(), 1);
         QCOMPARE(retimed.value("audioTrackId").toInt(), 0);
+        QCOMPARE(retimed.value("audioAid").toInt(), 1);
         QCOMPARE(retimed.value("audioName").toString(), QStringLiteral("English"));
         QCOMPARE(retimed.value("wordMatchPct").toInt(), 92);
         QCOMPARE(retimed.value("matchedWords").toLongLong(), 24);
@@ -1533,6 +1669,9 @@ private slots:
         QCOMPARE(cue0.value("cueNumber").toInt(), 1);
         QVERIFY(!cue0.value("oldRange").toString().isEmpty());
         QVERIFY(!cue0.value("newRange").toString().isEmpty());
+        QCOMPARE(cue0.value("oldStartMs").toLongLong(), 500);
+        QVERIFY(cue0.value("newStartMs").toLongLong() > 0);
+        QCOMPARE(retimed.value("sampleMs").toLongLong(), cue0.value("newStartMs").toLongLong());
         QVERIFY(!cue0.value("reason").toString().isEmpty());
         QCOMPARE(cue0.value("textPreview").toString(), QStringLiteral("Hold on!"));
 
@@ -1550,6 +1689,10 @@ private slots:
         QVERIFY(alignedRow >= 0);
         QCOMPARE(rows->index(alignedRow, 0).data(ToolReportModel::VerdictKindRole).toString(),
                  QStringLiteral("alreadyAligned"));
+        bridge.selectRow(alignedRow);
+        QCOMPARE(bridge.selectedDetail().value("sid").toInt(), 1);
+        QCOMPARE(bridge.selectedDetail().value("audioAid").toInt(), 1);
+        QCOMPARE(bridge.selectedDetail().value("sampleMs").toLongLong(), 1400);
 
         const int noMatchRow = findRetimeRow("srt.mkv", 0);
         QVERIFY(noMatchRow >= 0);
@@ -1565,12 +1708,19 @@ private slots:
         QVERIFY(pgsRow >= 0);
         QCOMPARE(rows->index(pgsRow, 0).data(ToolReportModel::VerdictKindRole).toString(),
                  QStringLiteral("unsupportedFormat"));
+        bridge.selectRow(pgsRow);
+        QCOMPARE(bridge.selectedDetail().value("sid").toInt(), 0);
+        QCOMPARE(bridge.selectedDetail().value("audioAid").toInt(), 0);
+        QCOMPARE(bridge.selectedDetail().value("sampleMs").toLongLong(), -1);
 
         const int skippedRow = findRetimeRow("skipped.mkv", 1);
         QVERIFY(skippedRow >= 0);
         bridge.selectRow(skippedRow);
         QCOMPARE(bridge.selectedDetail().value("verdictKind").toString(),
                  QStringLiteral("skipped"));
+        QCOMPARE(bridge.selectedDetail().value("sid").toInt(), 1);
+        QCOMPARE(bridge.selectedDetail().value("audioAid").toInt(), 1);
+        QCOMPARE(bridge.selectedDetail().value("sampleMs").toLongLong(), 1000);
         QVERIFY(!bridge.selectedDetail().value("skipReason").toString().isEmpty());
 
         const int readErrRow = findRetimeRow("badtrack-retime.mkv", 1);

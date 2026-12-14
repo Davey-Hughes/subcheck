@@ -53,24 +53,36 @@ const QString lastExtractDirKey = QStringLiteral("tools/lastExtractDir");
 const QString reportListWidthKey = QStringLiteral("tools/reportListWidth");
 const QString reportSizeKey = QStringLiteral("tools/reportSize");
 const QString reportPlaceKey = QStringLiteral("tools/reportPlace");
-
-QString normalizedReportKey(const QString &toolKey) {
-    return toolKey.isEmpty() ? QStringLiteral("timing") : toolKey;
-}
-
-std::pair<QString, QString> reportKeysFor(const QString &normalizedKey) {
-    if (normalizedKey == QLatin1String("timing")) {
-        return {reportSizeKey, reportPlaceKey};
-    }
-    return {QStringLiteral("tools/%1ReportSize").arg(normalizedKey),
-            QStringLiteral("tools/%1ReportPlace").arg(normalizedKey)};
-}
+const QString toolVideoSizeKey = QStringLiteral("tools/videoSize");
+const QString toolVideoPlaceKey = QStringLiteral("tools/videoPlace");
 const QString rowStyleKey = QStringLiteral("rows/style");
 const QString defaultRowStyle = QStringLiteral("twoLines");
 const QSize defaultSize(1280, 800);
 // The popped-out video's, until it has one of its own: the whole window, its control bar in it.
 const QSize defaultVideoSize(960, 540);
 const QSize defaultReportSize(960, 620);
+const QSize defaultToolVideoSize(800, 500);
+
+struct ReportWindowSpec {
+    QString sizeKey;
+    QString placeKey;
+    QSize defaultSize;
+};
+
+QString normalizedReportKey(const QString &toolKey) {
+    return toolKey.isEmpty() ? QStringLiteral("timing") : toolKey;
+}
+
+ReportWindowSpec reportSpecFor(const QString &normalizedKey) {
+    if (normalizedKey == QLatin1String("timing")) {
+        return {reportSizeKey, reportPlaceKey, defaultReportSize};
+    }
+    if (normalizedKey == QLatin1String("toolVideo")) {
+        return {toolVideoSizeKey, toolVideoPlaceKey, defaultToolVideoSize};
+    }
+    return {QStringLiteral("tools/%1ReportSize").arg(normalizedKey),
+            QStringLiteral("tools/%1ReportPlace").arg(normalizedKey), defaultReportSize};
+}
 const int defaultSidebar = 220;
 const int defaultDetails = 480;
 // One by One's slim list, until it has a width of its own: the list's least (Main.qml's listLeast),
@@ -317,8 +329,9 @@ WindowSettings::Watch &WindowSettings::reportWatchFor(const QString &toolKey) {
     const QString key = normalizedReportKey(toolKey);
     std::unique_ptr<Watch> &slot = reportWatches_[key];
     if (!slot) {
-        auto [size, place] = reportKeysFor(key);
-        slot = std::make_unique<Watch>(std::move(size), std::move(place), QString{});
+        ReportWindowSpec spec = reportSpecFor(key);
+        slot =
+            std::make_unique<Watch>(std::move(spec.sizeKey), std::move(spec.placeKey), QString{});
         initWatch(*slot);
     }
     return *slot;
@@ -343,7 +356,8 @@ void WindowSettings::showReportWindow(QQuickWindow *report, QQuickWindow *main,
         return;
     }
     keepSaid(targetWatch);
-    showAux(targetWatch, report, defaultReportSize, main);
+    const QSize defaultSize = reportSpecFor(normalizedReportKey(toolKey)).defaultSize;
+    showAux(targetWatch, report, defaultSize, main);
 }
 
 void WindowSettings::prepareVideo(QQuickWindow *video) {

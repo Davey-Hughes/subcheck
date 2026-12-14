@@ -352,6 +352,24 @@ private slots:
             QVERIFY2(in(false).contains(onLight.added.name()), qPrintable(in(false)));
         }
     }
+
+    void playerErrorFormatsEveryVariant() {
+        QCOMPARE(playerError(PlayerError(PlayerError::kNotOpen{})), "No video is open");
+        QCOMPARE(playerError(PlayerError(PlayerError::kNoFile{})), "The video has no file open");
+        QCOMPARE(playerError(PlayerError(PlayerError::kStillOpening{})),
+                 "The video is still opening the file");
+        QCOMPARE(playerError(PlayerError(PlayerError::kCouldNotOpen{"/m/ep1.mkv"})),
+                 "The video could not open /m/ep1.mkv");
+        QCOMPARE(playerError(PlayerError(PlayerError::kNoAnswer{})), "The video did not answer");
+        QCOMPARE(playerError(PlayerError(PlayerError::kHungUp{})),
+                 "The video stopped without answering");
+        QCOMPARE(playerError(PlayerError(PlayerError::kNoVideo{})),
+                 "The video pane could not show video");
+        QCOMPARE(playerError(PlayerError(PlayerError::kMpv{"invalid value"})),
+                 "The video refused: invalid value");
+        QCOMPARE(playerError(PlayerError(PlayerError::kFailed{"mpv exited"})),
+                 "The video failed: mpv exited");
+    }
 };
 
 SUBCHECK_OFFSCREEN_TEST_MAIN(WordsTest)

@@ -24,6 +24,7 @@ ApplicationWindow {
 
     required property SessionBridge bridge
     required property WindowSettings settings
+    required property ToolVideoBridge toolVideo
 
     // The width of a column handle's line, which the handles' room below and the window's least
     // width count, so that they follow it.
@@ -127,6 +128,7 @@ ApplicationWindow {
         timingWindow.closeTool();
         audioWindow.closeTool();
         retimeWindow.closeTool();
+        toolVideoWindow.closeTool();
     }
 
     // Takes the video's window out of the details panel, a window of its own beside this one. Its
@@ -1358,6 +1360,7 @@ ApplicationWindow {
                 timingWindow.closeTool();
                 audioWindow.closeTool();
                 retimeWindow.closeTool();
+                toolVideoWindow.closeTool();
                 videoWindow.visible = false;
                 // Out, this window takes the keys the pop-out had, so that Esc reaches the error's
                 // dialog: not every window manager gives a hidden window's keys to the window it
@@ -1371,6 +1374,7 @@ ApplicationWindow {
             timingWindow.closeTool();
             audioWindow.closeTool();
             retimeWindow.closeTool();
+            toolVideoWindow.closeTool();
         }
         // An edit opened while the video is out, by E typed in the pop-out say, gives this window
         // the keys, so that the edit's field has them: left with the pop-out, whose keys are this
@@ -1999,6 +2003,9 @@ ApplicationWindow {
         sessionBridge: window.bridge
         settings: window.settings
         parentWindow: window
+        onShowInVideo: (file, atMs, exactFrame, sid, aid, play, forcePause, title,
+                        audioChoices) => toolVideoWindow.openPreview(
+                           file, atMs, exactFrame, sid, aid, play, forcePause, title, audioChoices)
     }
 
     AudioReportWindow {
@@ -2008,6 +2015,9 @@ ApplicationWindow {
         sessionBridge: window.bridge
         settings: window.settings
         parentWindow: window
+        onShowInVideo: (file, atMs, exactFrame, sid, aid, play, forcePause, title,
+                        audioChoices) => toolVideoWindow.openPreview(
+                           file, atMs, exactFrame, sid, aid, play, forcePause, title, audioChoices)
     }
 
     RetimeReportWindow {
@@ -2015,6 +2025,18 @@ ApplicationWindow {
 
         objectName: "retimeWindow"
         sessionBridge: window.bridge
+        settings: window.settings
+        parentWindow: window
+        onShowInVideo: (file, atMs, exactFrame, sid, aid, play, forcePause, title,
+                        audioChoices) => toolVideoWindow.openPreview(
+                           file, atMs, exactFrame, sid, aid, play, forcePause, title, audioChoices)
+    }
+
+    ToolVideoWindow {
+        id: toolVideoWindow
+
+        objectName: "toolVideoWindow"
+        toolVideo: window.toolVideo
         settings: window.settings
         parentWindow: window
     }
