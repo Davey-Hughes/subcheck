@@ -661,6 +661,7 @@ final class MainWindowState {
     var keysToReview: Bool = true
     var isDropTargeted: Bool = false
     var externalEditRequestCount: Int = 0
+    var acceptEditRequestCount: Int = 0
     let sheetCoordinator = MainSheetCoordinator()
 
     var hasOpenSheet: Bool {

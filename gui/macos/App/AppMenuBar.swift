@@ -19,6 +19,7 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
         var popOutVideo: () -> Void = {}
         var popInVideo: () -> Void = {}
         var openEditWording: () -> Void = {}
+        var acceptEditWording: () -> Void = {}
         var openCheckTiming: () -> Void = {}
         var openCheckAudioSync: () -> Void = {}
         var openPreviewRetime: () -> Void = {}
@@ -192,7 +193,10 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
             return keysToReview && canPopOut
         }
 
-        if menuItem === acceptItem || menuItem === rejectItem || menuItem === backToUndecidedItem {
+        if menuItem === acceptItem {
+            return keysToReview && bridge.canAccept
+        }
+        if menuItem === rejectItem || menuItem === backToUndecidedItem {
             return keysToReview && bridge.canDecide
         }
         if menuItem === editWordingItem {
@@ -363,7 +367,11 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
 
     @objc private func acceptFinding(_ sender: Any?) {
-        bridge.accept()
+        if bridge.editing {
+            hooks.acceptEditWording()
+        } else {
+            bridge.accept()
+        }
     }
 
     @objc private func rejectFinding(_ sender: Any?) {

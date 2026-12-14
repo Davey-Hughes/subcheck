@@ -353,6 +353,17 @@ struct DetailsPanelView: View {
                 .onChange(of: state.externalEditRequestCount) { _, _ in
                     pendingCursorAt = -1
                 }
+                .onChange(of: state.acceptEditRequestCount) { _, _ in
+                    guard editingInBlock else {
+                        return
+                    }
+                    focusTargetCursorAt = draftWording.utf16.count
+                    focusRequestID += 1
+                    DispatchQueue.main.async {
+                        scrollProxy.scrollTo("fixedBlock", anchor: nil)
+                    }
+                    bridge.reword(draftWording)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -448,7 +459,7 @@ struct DetailsPanelView: View {
                     guard clickDebounce.shouldAccept(slot: .trailing) else {
                         return
                     }
-                    bridge.reword(draftWording)
+                    state.acceptEditRequestCount += 1
                 }
                 .font(font)
                 .buttonStyle(.borderedProminent)

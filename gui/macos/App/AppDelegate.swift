@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var openSettings: () -> Void = {}
         var focusFindBox: () -> Void = {}
         var openEditWording: () -> Void = {}
+        var acceptEditWording: () -> Void = {}
         var openCheckTiming: () -> Void = {}
         var openCheckAudioSync: () -> Void = {}
         var openPreviewRetime: () -> Void = {}
@@ -247,6 +248,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         uiHooks.openEditWording = { [weak self, weak bridge] in
             self?.mainWindowState.externalEditRequestCount += 1
             bridge?.edit()
+        }
+        uiHooks.acceptEditWording = { [weak self] in
+            self?.mainWindowState.acceptEditRequestCount += 1
         }
         uiHooks.pageRows = { [weak self] in
             self?.mainWindowState.pageRows ?? 10
@@ -726,6 +730,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             popOutVideo: { [weak self] in self?.popOutVideo() },
             popInVideo: { [weak self] in self?.popInVideo() },
             openEditWording: { [weak self] in self?.uiHooks.openEditWording() },
+            acceptEditWording: { [weak self] in self?.uiHooks.acceptEditWording() },
             openCheckTiming: { [weak self] in self?.uiHooks.openCheckTiming() },
             openCheckAudioSync: { [weak self] in self?.uiHooks.openCheckAudioSync() },
             openPreviewRetime: { [weak self] in self?.uiHooks.openPreviewRetime() },

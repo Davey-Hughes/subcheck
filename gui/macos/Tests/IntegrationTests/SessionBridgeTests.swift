@@ -42,6 +42,7 @@ final class SessionBridgeTests: IsolatedBridgeTestCase {
         XCTAssertFalse(bridge.canStartScan)
         XCTAssertFalse(bridge.canOpenApply)
         XCTAssertFalse(bridge.canPlayPause)
+        XCTAssertFalse(bridge.canAccept)
         XCTAssertFalse(bridge.canDecide)
         XCTAssertFalse(bridge.canEdit)
         XCTAssertFalse(bridge.canCopy)
@@ -71,6 +72,7 @@ final class SessionBridgeTests: IsolatedBridgeTestCase {
         XCTAssertEqual(bridge.toolbarSubtitle, "4 to review · 0 accepted · 0 rejected")
         XCTAssertEqual(bridge.selected, 0)
         XCTAssertEqual(bridge.findings.selectedIndex, 0)
+        XCTAssertTrue(bridge.canAccept)
         XCTAssertTrue(bridge.canDecide)
         XCTAssertTrue(bridge.canEdit)
         XCTAssertTrue(bridge.canExpand)
@@ -142,6 +144,7 @@ final class SessionBridgeTests: IsolatedBridgeTestCase {
         bridge.edit()
         try await waitUntil("editing opened") { bridge.editing }
         XCTAssertFalse(bridge.editText.isEmpty)
+        XCTAssertTrue(bridge.canAccept)
         XCTAssertFalse(bridge.canDecide)
         XCTAssertFalse(bridge.canOpenApply)
 
@@ -239,6 +242,7 @@ final class SessionBridgeTests: IsolatedBridgeTestCase {
         bridge.selectEpisode(path: cleanFile)
         try await waitUntil("showingEpisode true") { bridge.showingEpisode }
         XCTAssertTrue(bridge.detail.isShowingEpisodeAlone)
+        XCTAssertFalse(bridge.canAccept)
         XCTAssertFalse(bridge.canDecide)
         XCTAssertFalse(bridge.canPlayPause)
         XCTAssertEqual(bridge.currentEpisodePath(), cleanFile)
@@ -716,5 +720,546 @@ final class SessionBridgeTests: IsolatedBridgeTestCase {
             try await waitUntil("leakedBridge opened") { leakedBridge?.canStartScan == true }
             leakedBridge = nil
         }
+    }
+
+    private struct EpisodeSwitchStart {
+        let e01Path: String
+        let e02Path: String
+        let e01SourceIndex: UInt64
+        let e02SourceIndex: UInt64
+        let e01Log: [String]
+        let e02Detail: DetailNow
+        let baseCount: UInt64
+    }
+
+    private func makeUngroupedDetail(file: String, label: String) -> DetailNow {
+        DetailNow(
+            detail: Detail(
+                file: file,
+                label: label,
+                group: nil,
+                atMs: 1_000,
+                track: nil,
+                more: 0,
+                note: nil,
+                checking: nil,
+                truncated: nil,
+                state: .pending,
+                edited: false,
+                mark: nil,
+                original: "We should of left before it got dark.",
+                wording: "We should have left before it got dark.",
+                originalChanged: Span(start: 10, end: 12),
+                wordingChanged: Span(start: 10, end: 14),
+                reason: "Typo",
+                kind: .line(before: [], after: [])
+            )
+        )
+    }
+
+    private func currentSidebarLabels(_ bridge: SessionBridge) -> [String] {
+        bridge.sidebar.episodes.filter(\.isCurrent).map(\.label)
+    }
+
+    private func startUngroupedEpisodeSwitch(
+        bridge: SessionBridge,
+        mediaDir: String,
+        onAction: @escaping @MainActor (String) -> Void
+    ) async throws -> EpisodeSwitchStart {
+        let e01Path = "\(mediaDir)/typos - E01.mkv"
+        let e02Path = "\(mediaDir)/typos - E02.mkv"
+
+        bridge.start()
+        try await waitUntil("grouped findings loaded") { bridge.findings.rows.count == 2 }
+        bridge.selectEpisode(path: e01Path)
+        try await waitUntil("E01 episode log shown") { bridge.episodeName == "E01" }
+        bridge.toggle()
+        try await waitUntil("expanded to 4 rows") { bridge.findings.rows.count == 4 }
+        bridge.move(by: 1)
+        try await waitUntil("positioned on E01 ungrouped member") {
+            bridge.selected == 1
+                && bridge.episodeName == "E01"
+                && bridge.currentEpisodePath() == e01Path
+                && !bridge.episodeLog.isEmpty
+        }
+
+        let e01Item = try XCTUnwrap(bridge.sidebar.episodes.first { $0.path == e01Path })
+        let e02Item = try XCTUnwrap(bridge.sidebar.episodes.first { $0.path == e02Path })
+        let e01Log = bridge.episodeLog
+
+        bridge.actionInterceptor = { action in
+            onAction(formatAction(action))
+            return false
+        }
+        let baseCount = bridge.asked
+
+        return EpisodeSwitchStart(
+            e01Path: e01Path,
+            e02Path: e02Path,
+            e01SourceIndex: UInt64(e01Item.sourceIndex),
+            e02SourceIndex: UInt64(e02Item.sourceIndex),
+            e01Log: e01Log,
+            e02Detail: makeUngroupedDetail(file: e02Path, label: "E02"),
+            baseCount: baseCount
+        )
+    }
+
+    func testClickingAnotherEpisodeWithFindingsHoldsPreviousLogBetweenAnswers() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.cleanDir, seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        var recorded: [String] = []
+        let start = try await startUngroupedEpisodeSwitch(
+            bridge: bridge,
+            mediaDir: seeded.mediaDir,
+            onAction: { recorded.append($0) }
+        )
+
+        bridge.selectEpisode(path: start.e02Path)
+        XCTAssertEqual(Array(recorded.suffix(2)), ["SelectFile \(start.e02Path)", "ShowFileFindings"])
+
+        // Answer 1 (SelectFile E02): fileSelected & logs are E02's while detail is still E01; E01 holds.
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 1,
+                    pending: 4,
+                    fileSelected: start.e02SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount + 1
+                ),
+                detail: nil,
+                files: nil,
+                logs: LogsNow(logs: FileLogs(log: ["E02's log"], applyLog: [])),
+                folders: nil
+            )
+        )
+        XCTAssertFalse(bridge.showingEpisode)
+        XCTAssertEqual(bridge.episodeName, "E01")
+        XCTAssertEqual(bridge.episodeLog, start.e01Log)
+        XCTAssertEqual(bridge.detail.episodeLog, start.e01Log)
+        XCTAssertEqual(bridge.currentEpisodePath(), start.e01Path)
+        XCTAssertEqual(currentSidebarLabels(bridge), ["E01"])
+
+        // Unrelated update before ShowFileFindings settles keeps E01 held.
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 1,
+                    pending: 4,
+                    fileSelected: start.e02SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount + 1
+                ),
+                detail: nil,
+                files: nil,
+                logs: nil,
+                folders: nil
+            )
+        )
+        XCTAssertEqual(bridge.episodeName, "E01")
+        XCTAssertEqual(bridge.episodeLog, start.e01Log)
+        XCTAssertEqual(bridge.detail.episodeLog, start.e01Log)
+        XCTAssertEqual(bridge.currentEpisodePath(), start.e01Path)
+
+        // Answer 2 (ShowFileFindings): detail moves to E02, showing E02's log and highlight.
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 2,
+                    pending: 4,
+                    fileSelected: start.e02SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount + 2
+                ),
+                detail: start.e02Detail,
+                files: nil,
+                logs: nil,
+                folders: nil
+            )
+        )
+        XCTAssertFalse(bridge.showingEpisode)
+        XCTAssertEqual(bridge.episodeName, "E02")
+        XCTAssertEqual(bridge.episodeLog, ["E02's log"])
+        XCTAssertEqual(bridge.detail.episodeLog, ["E02's log"])
+        XCTAssertEqual(bridge.currentEpisodePath(), start.e02Path)
+        XCTAssertEqual(currentSidebarLabels(bridge), ["E02"])
+
+        bridge.actionInterceptor = nil
+        bridge.quit()
+        try await waitUntil("quit finished") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
+
+    func testFilteredOutEpisodeClickClearsHeldLogAtSecondAnswer() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+
+        // Subcase 1: ShowFileFindings leaves detail on E01 with Refusal.noFindingsShown.
+        do {
+            var exitStatus: Int32?
+            let bridge = SessionBridge(
+                selector: [seeded.cleanDir, seeded.mediaDir],
+                player: PlayerPort(onReport: { _ in }),
+                settings: settings,
+                quitWait: .seconds(1),
+                onStdout: { _ in },
+                onStderr: { _ in },
+                onFinished: { exitStatus = $0 }
+            )
+            var recorded: [String] = []
+            let start = try await startUngroupedEpisodeSwitch(
+                bridge: bridge,
+                mediaDir: seeded.mediaDir,
+                onAction: { recorded.append($0) }
+            )
+
+            bridge.selectEpisode(path: start.e02Path)
+            bridge.apply(
+                .changed(
+                    rows: nil,
+                    summary: makeTestSummary(
+                        hasReview: true,
+                        title: "media",
+                        selected: 1,
+                        pending: 4,
+                        fileSelected: start.e02SourceIndex,
+                        ofPaths: true,
+                        viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                        answered: start.baseCount + 1
+                    ),
+                    detail: nil,
+                    files: nil,
+                    logs: LogsNow(logs: FileLogs(log: ["E02's log"], applyLog: [])),
+                    folders: nil
+                )
+            )
+            XCTAssertEqual(bridge.episodeName, "E01")
+            XCTAssertEqual(bridge.episodeLog, start.e01Log)
+
+            bridge.apply(
+                .changed(
+                    rows: nil,
+                    summary: makeTestSummary(
+                        hasReview: true,
+                        title: "media",
+                        selected: 1,
+                        status: .refused(why: .noFindingsShown(label: "E02")),
+                        pending: 4,
+                        fileSelected: start.e02SourceIndex,
+                        ofPaths: true,
+                        viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                        answered: start.baseCount + 2
+                    ),
+                    detail: nil,
+                    files: nil,
+                    logs: nil,
+                    folders: nil
+                )
+            )
+            XCTAssertEqual(bridge.episodeName, "")
+            XCTAssertEqual(bridge.episodeLog, [])
+            XCTAssertEqual(bridge.detail.episodeLog, [])
+            XCTAssertEqual(bridge.currentEpisodePath(), start.e01Path)
+            XCTAssertEqual(currentSidebarLabels(bridge), ["E01"])
+            XCTAssertEqual(bridge.statusLine, "No findings of E02 are shown")
+
+            bridge.actionInterceptor = nil
+            bridge.quit()
+            try await waitUntil("subcase 1 quit") { exitStatus != nil }
+            XCTAssertEqual(exitStatus, 0)
+        }
+
+        // Subcase 2: ShowFileFindings finishes with Event.answered alone while holding E02 on a
+        // grouped row shared with E01 (detail.file is E01).
+        do {
+            let e01Path = "\(seeded.mediaDir)/typos - E01.mkv"
+            let e02Path = "\(seeded.mediaDir)/typos - E02.mkv"
+            let e03Path = "\(seeded.mediaDir)/typos - E03.mkv"
+
+            var exitStatus: Int32?
+            let bridge = SessionBridge(
+                selector: [seeded.cleanDir, seeded.mediaDir],
+                player: PlayerPort(onReport: { _ in }),
+                settings: settings,
+                quitWait: .seconds(1),
+                onStdout: { _ in },
+                onStderr: { _ in },
+                onFinished: { exitStatus = $0 }
+            )
+            bridge.start()
+            try await waitUntil("grouped findings loaded") { bridge.findings.rows.count == 2 }
+            bridge.selectEpisode(path: e02Path)
+            try await waitUntil("E02 shown on grouped row") {
+                bridge.episodeName == "E02" && bridge.currentEpisodePath() == e02Path && !bridge.episodeLog.isEmpty
+            }
+
+            bridge.actionInterceptor = { _ in false }
+            let e02SourceIndex = UInt64(try XCTUnwrap(bridge.sidebar.episodes.first { $0.path == e02Path }).sourceIndex)
+            let e03SourceIndex = UInt64(bridge.sidebar.episodes.count)
+            let e03File = FileView(
+                path: e03Path,
+                label: "E03",
+                stage: .done(findings: 1),
+                applying: nil,
+                lines: 1,
+                timingOnly: false
+            )
+            let count = bridge.asked
+            bridge.apply(
+                .changed(
+                    rows: nil,
+                    summary: makeTestSummary(
+                        hasReview: true,
+                        title: "media",
+                        selected: 0,
+                        pending: 4,
+                        fileSelected: e02SourceIndex,
+                        ofPaths: true,
+                        viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                        answered: count
+                    ),
+                    detail: nil,
+                    files: FilesSplice(at: e03SourceIndex, removed: 0, inserted: [e03File]),
+                    logs: nil,
+                    folders: nil
+                )
+            )
+            XCTAssertEqual(bridge.sidebar.episodes.count, 4)
+            let e02Log = bridge.episodeLog
+            XCTAssertFalse(e02Log.isEmpty)
+            XCTAssertEqual(bridge.currentEpisodePath(), e02Path)
+
+            bridge.selectEpisode(path: e03Path)
+            bridge.apply(
+                .changed(
+                    rows: nil,
+                    summary: makeTestSummary(
+                        hasReview: true,
+                        title: "media",
+                        selected: 0,
+                        pending: 4,
+                        fileSelected: e03SourceIndex,
+                        ofPaths: true,
+                        viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                        answered: count + 1
+                    ),
+                    detail: nil,
+                    files: nil,
+                    logs: LogsNow(logs: FileLogs(log: ["E03's log"], applyLog: [])),
+                    folders: nil
+                )
+            )
+            XCTAssertEqual(bridge.episodeName, "E02")
+            XCTAssertEqual(bridge.episodeLog, e02Log)
+            XCTAssertEqual(bridge.detail.episodeLog, e02Log)
+            XCTAssertEqual(bridge.currentEpisodePath(), e02Path)
+            XCTAssertEqual(currentSidebarLabels(bridge), ["E02"])
+
+            bridge.apply(.answered(answered: count + 2))
+            XCTAssertEqual(bridge.episodeName, "")
+            XCTAssertEqual(bridge.episodeLog, [])
+            XCTAssertEqual(bridge.detail.episodeLog, [])
+            XCTAssertEqual(bridge.currentEpisodePath(), e01Path)
+            XCTAssertEqual(currentSidebarLabels(bridge), ["E01"])
+
+            bridge.actionInterceptor = nil
+            bridge.quit()
+            try await waitUntil("subcase 2 quit") { exitStatus != nil }
+            XCTAssertEqual(exitStatus, 0)
+        }
+    }
+
+    func testRapidEpisodeClicksAdvanceHeldLogAcrossIntermediateShows() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        let e03Path = "\(seeded.mediaDir)/typos - E03.mkv"
+
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.cleanDir, seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        var recorded: [String] = []
+        let start = try await startUngroupedEpisodeSwitch(
+            bridge: bridge,
+            mediaDir: seeded.mediaDir,
+            onAction: { recorded.append($0) }
+        )
+        let e03SourceIndex = UInt64(bridge.sidebar.episodes.count)
+        let e03File = FileView(
+            path: e03Path,
+            label: "E03",
+            stage: .done(findings: 1),
+            applying: nil,
+            lines: 1,
+            timingOnly: false
+        )
+        let e03Detail = makeUngroupedDetail(file: e03Path, label: "E03")
+
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 1,
+                    pending: 4,
+                    fileSelected: start.e01SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount
+                ),
+                detail: nil,
+                files: FilesSplice(at: e03SourceIndex, removed: 0, inserted: [e03File]),
+                logs: nil,
+                folders: nil
+            )
+        )
+        XCTAssertEqual(bridge.sidebar.episodes.count, 4)
+
+        bridge.selectEpisode(path: start.e02Path)
+        bridge.selectEpisode(path: e03Path)
+        XCTAssertEqual(
+            Array(recorded.suffix(4)),
+            [
+                "SelectFile \(start.e02Path)",
+                "ShowFileFindings",
+                "SelectFile \(e03Path)",
+                "ShowFileFindings",
+            ]
+        )
+
+        // Answer 1 (SelectFile B): holds A (E01).
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 1,
+                    pending: 4,
+                    fileSelected: start.e02SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount + 1
+                ),
+                detail: nil,
+                files: nil,
+                logs: LogsNow(logs: FileLogs(log: ["E02's log"], applyLog: ["E02 apply"])),
+                folders: nil
+            )
+        )
+        XCTAssertEqual(bridge.episodeName, "E01")
+        XCTAssertEqual(bridge.episodeLog, start.e01Log)
+        XCTAssertEqual(bridge.detail.episodeLog, start.e01Log)
+        XCTAssertEqual(bridge.currentEpisodePath(), start.e01Path)
+        XCTAssertEqual(currentSidebarLabels(bridge), ["E01"])
+
+        // Answer 2 (ShowFileFindings for B): detail moves to B, so B shows (not stale A).
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 2,
+                    pending: 4,
+                    fileSelected: start.e02SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount + 2
+                ),
+                detail: start.e02Detail,
+                files: nil,
+                logs: nil,
+                folders: nil
+            )
+        )
+        XCTAssertEqual(bridge.episodeName, "E02")
+        XCTAssertEqual(bridge.episodeLog, ["E02's log", "", "E02 apply"])
+        XCTAssertEqual(bridge.detail.episodeLog, ["E02's log", "", "E02 apply"])
+        XCTAssertEqual(bridge.currentEpisodePath(), start.e02Path)
+        XCTAssertEqual(currentSidebarLabels(bridge), ["E02"])
+
+        // Answer 3 (SelectFile C): holds B (E02) until C's ShowFileFindings.
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 2,
+                    pending: 4,
+                    fileSelected: e03SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount + 3
+                ),
+                detail: nil,
+                files: nil,
+                logs: LogsNow(logs: FileLogs(log: ["E03's log"], applyLog: [])),
+                folders: nil
+            )
+        )
+        XCTAssertEqual(bridge.episodeName, "E02")
+        XCTAssertEqual(bridge.episodeLog, ["E02's log", "", "E02 apply"])
+        XCTAssertEqual(bridge.detail.episodeLog, ["E02's log", "", "E02 apply"])
+        XCTAssertEqual(bridge.currentEpisodePath(), start.e02Path)
+        XCTAssertEqual(currentSidebarLabels(bridge), ["E02"])
+
+        // Answer 4 (ShowFileFindings for C): detail moves to C, showing C.
+        bridge.apply(
+            .changed(
+                rows: nil,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: 2,
+                    pending: 4,
+                    fileSelected: e03SourceIndex,
+                    ofPaths: true,
+                    viewPaths: [seeded.cleanDir, seeded.mediaDir],
+                    answered: start.baseCount + 4
+                ),
+                detail: e03Detail,
+                files: nil,
+                logs: nil,
+                folders: nil
+            )
+        )
+        XCTAssertEqual(bridge.episodeName, "E03")
+        XCTAssertEqual(bridge.episodeLog, ["E03's log"])
+        XCTAssertEqual(bridge.detail.episodeLog, ["E03's log"])
+        XCTAssertEqual(bridge.currentEpisodePath(), e03Path)
+        XCTAssertEqual(currentSidebarLabels(bridge), ["E03"])
+
+        bridge.actionInterceptor = nil
+        bridge.quit()
+        try await waitUntil("rapid clicks quit") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
     }
 }

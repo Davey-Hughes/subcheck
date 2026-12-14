@@ -449,4 +449,225 @@ final class DetailsPanelTests: IsolatedBridgeTestCase {
         XCTAssertGreaterThanOrEqual(defaultMin, 340)
         XCTAssertEqual(systemMin, defaultMin, accuracy: 0.5)
     }
+
+    func testFindingAcceptMenuSavesOpenEditRefusesEmptyWordingSuppressesKeyAAndDisablesOnQuietEpisode() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        let cleanFile = "\(seeded.cleanDir)/typos.mkv"
+        let player = PlayerPort(onReport: { _ in })
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.cleanDir, seeded.mediaDir],
+            player: player,
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+
+        var recordedActions: [String] = []
+        bridge.actionInterceptor = { action in
+            recordedActions.append(formatAction(action))
+            return true
+        }
+
+        let metalVideoView = MetalVideoView(frame: .zero)
+        let windowState = MainWindowState()
+        let detailsView = DetailsPanelView(
+            bridge: bridge,
+            settings: settings,
+            metalVideoView: metalVideoView,
+            state: windowState,
+            onPopOut: {},
+            onOpenEditWording: {
+                windowState.externalEditRequestCount += 1
+                bridge.edit()
+            }
+        )
+
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 520, height: 760),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        mainWindow.isReleasedWhenClosed = false
+        mainWindow.contentViewController = NSHostingController(rootView: detailsView)
+        createdWindows.append(mainWindow)
+        mainWindow.makeKeyAndOrderFront(nil)
+
+        let menuBar = AppMenuBar(
+            bridge: bridge,
+            settings: settings,
+            hooks: AppMenuBar.Hooks(
+                mainWindow: { mainWindow },
+                openEditWording: {
+                    windowState.externalEditRequestCount += 1
+                    bridge.edit()
+                },
+                acceptEditWording: {
+                    windowState.acceptEditRequestCount += 1
+                }
+            )
+        )
+
+        let findingMenu = try XCTUnwrap(menuBar.mainMenu.item(withTitle: "Finding")?.submenu)
+        let acceptItem = try XCTUnwrap(findingMenu.item(withTitle: "Accept"))
+        let rejectItem = try XCTUnwrap(findingMenu.item(withTitle: "Reject"))
+        let editWordingItem = try XCTUnwrap(findingMenu.item(withTitle: "Edit Wording…"))
+        let keepLineBreakItem = try XCTUnwrap(findingMenu.item(withTitle: "Keep the line break…"))
+        let backToUndecidedItem = try XCTUnwrap(findingMenu.item(withTitle: "Back to Undecided"))
+
+        func triggerMenuItem(_ item: NSMenuItem) {
+            guard let action = item.action else {
+                XCTFail("Menu item \(item.title) has no action")
+                return
+            }
+            _ = (item.target as AnyObject?)?.perform(action, with: item)
+        }
+
+        bridge.start()
+        try await waitUntil("findings loaded") { bridge.findings.rows.count == 2 && bridge.detail.shown && bridge.canEdit }
+
+        XCTAssertTrue(menuBar.validateMenuItem(acceptItem))
+        XCTAssertTrue(menuBar.validateMenuItem(rejectItem))
+        XCTAssertTrue(menuBar.validateMenuItem(editWordingItem))
+        XCTAssertTrue(menuBar.validateMenuItem(backToUndecidedItem))
+        XCTAssertEqual(acceptItem.keyEquivalent, "")
+
+        // 0. Outside an edit, Finding ▸ Accept sends plain Accept.
+        let fromPlain = recordedActions.count
+        triggerMenuItem(acceptItem)
+        try await waitUntil("plain Finding ▸ Accept accepted row 0") {
+            bridge.findings.rows[0].stateWord == "Accepted"
+        }
+        XCTAssertEqual(Array(recordedActions.dropFirst(fromPlain)), ["Accept"])
+        bridge.undo()
+        try await waitUntil("undo restored row 0 after plain accept") {
+            bridge.selected == 0 && bridge.findings.rows[0].stateWord == "To review"
+        }
+
+        // 1. Triggering Finding ▸ Accept during an open edit saves the typed wording (not the plain
+        // suggestion) and closes the edit.
+        let fromEdit1 = recordedActions.count
+        bridge.edit()
+        try await waitUntil("edit 1 opened") { bridge.editing }
+        try await waitUntil("edit 1 field focused") { mainWindow.firstResponder is NSTextView }
+
+        XCTAssertTrue(menuBar.validateMenuItem(acceptItem))
+        XCTAssertFalse(menuBar.validateMenuItem(rejectItem))
+        XCTAssertFalse(menuBar.validateMenuItem(editWordingItem))
+        XCTAssertFalse(menuBar.validateMenuItem(keepLineBreakItem))
+        XCTAssertFalse(menuBar.validateMenuItem(backToUndecidedItem))
+        XCTAssertEqual(acceptItem.keyEquivalent, "")
+
+        let originalWording = bridge.editText
+        let editor1 = try XCTUnwrap(mainWindow.firstResponder as? NSTextView)
+        editor1.insertText("x", replacementRange: NSRange(location: (editor1.string as NSString).length, length: 0))
+        XCTAssertEqual(editor1.string, originalWording + "x")
+
+        triggerMenuItem(acceptItem)
+        try await waitUntil("Finding ▸ Accept saved edited wording") {
+            !bridge.editing
+                && bridge.findings.rows[0].stateWord == "Accepted"
+                && bridge.findings.rows[0].entry.wording == originalWording + "x"
+        }
+        XCTAssertEqual(Array(recordedActions.dropFirst(fromEdit1)), ["Edit", "Reword \(originalWording)x"])
+
+        bridge.undo()
+        try await waitUntil("undo restored row 0") {
+            bridge.selected == 0
+                && bridge.findings.rows[0].stateWord == "To review"
+                && bridge.findings.rows[0].entry.wording == originalWording
+        }
+
+        // 2. Empty wording is refused on status, the edit stays open, and the field keeps focus
+        // (and regains it if focus had moved off the field).
+        bridge.edit()
+        try await waitUntil("edit 2 opened") { bridge.editing }
+        try await waitUntil("edit 2 field focused") { mainWindow.firstResponder is NSTextView }
+
+        let editor2 = try XCTUnwrap(mainWindow.firstResponder as? NSTextView)
+        editor2.selectAll(nil)
+        editor2.deleteBackward(nil)
+        XCTAssertEqual(editor2.string, "")
+
+        let fromEmpty = recordedActions.count
+        triggerMenuItem(acceptItem)
+        try await waitUntil("empty wording refused") { bridge.statusLine == "The wording cannot be empty" }
+        XCTAssertTrue(bridge.editing)
+        XCTAssertTrue(mainWindow.firstResponder is NSTextView)
+
+        XCTAssertTrue(mainWindow.makeFirstResponder(nil))
+        XCTAssertFalse((mainWindow.firstResponder is NSText) || (mainWindow.firstResponder is NSTextField))
+        triggerMenuItem(acceptItem)
+        try await waitUntil("empty wording refusal restored field focus") {
+            mainWindow.firstResponder is NSTextView
+        }
+        XCTAssertTrue(bridge.editing)
+        XCTAssertEqual(Array(recordedActions.dropFirst(fromEmpty)), ["Reword ", "Reword "])
+
+        bridge.cancelEdit()
+        try await waitUntil("edit 2 cancelled") { !bridge.editing }
+
+        // 3. Moving focus off the edit field and pressing A leaves the edit open with nothing
+        // accepted (matching AppDelegate's KeyRouter suppression and empty NSMenuItem keyEquivalent).
+        bridge.edit()
+        try await waitUntil("edit 3 opened") { bridge.editing }
+        try await waitUntil("edit 3 field focused") { mainWindow.firstResponder is NSTextView }
+        XCTAssertEqual(acceptItem.keyEquivalent, "")
+
+        XCTAssertTrue(mainWindow.makeFirstResponder(nil))
+        XCTAssertFalse((mainWindow.firstResponder is NSText) || (mainWindow.firstResponder is NSTextField))
+        let keyA = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: mainWindow.windowNumber,
+                context: nil,
+                characters: "a",
+                charactersIgnoringModifiers: "a",
+                isARepeat: false,
+                keyCode: 0
+            )
+        )
+        let isEditingText = bridge.editing && !bridge.showingEpisode
+        XCTAssertTrue(isEditingText)
+        XCTAssertNil(
+            KeyRouter.shouldRouteKey(
+                event: keyA,
+                isEditingText: isEditingText,
+                hasOpenSheet: false,
+                isMenuOpen: false,
+                isMainOrPopOutKey: true
+            )
+        )
+        XCTAssertFalse(bridge.canDecide)
+        XCTAssertTrue(bridge.editing)
+        XCTAssertEqual(bridge.findings.rows[0].stateWord, "To review")
+
+        // 4. Clicking a greyed episode while an edit is open disables Finding ▸ Accept.
+        bridge.selectEpisode(path: cleanFile)
+        try await waitUntil("quiet episode shown over open edit") { bridge.showingEpisode }
+        XCTAssertTrue(bridge.editing)
+        XCTAssertFalse(menuBar.validateMenuItem(acceptItem))
+
+        bridge.select(index: 0)
+        try await waitUntil("returned to finding from quiet episode") { !bridge.showingEpisode }
+        XCTAssertTrue(menuBar.validateMenuItem(acceptItem))
+        try await waitUntil("edit field regained focus on return") { mainWindow.firstResponder is NSTextView }
+
+        bridge.cancelEdit()
+        try await waitUntil("edit 3 cancelled") { !bridge.editing }
+        XCTAssertTrue(menuBar.validateMenuItem(acceptItem))
+        XCTAssertTrue(menuBar.validateMenuItem(rejectItem))
+        XCTAssertTrue(menuBar.validateMenuItem(editWordingItem))
+        XCTAssertTrue(menuBar.validateMenuItem(backToUndecidedItem))
+
+        bridge.quit()
+        try await waitUntil("quit finished") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
 }

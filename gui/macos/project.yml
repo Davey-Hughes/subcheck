@@ -76,6 +76,7 @@ targets:
         excludes:
           - CLibMpvModule
       - path: App/Views
+      - path: App/AppMenuBar.swift
       - path: App/KeyRouter.swift
     dependencies:
       - target: SubcheckCore

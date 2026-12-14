@@ -171,6 +171,11 @@ public final class SessionBridge {
         var logs: FileLogs
     }
 
+    private struct HeldEpisode {
+        let path: String
+        let logs: FileLogs
+    }
+
     private static let noReason = "review ended on an error that gave no reason"
 
     private static let emptySummary = Summary(
@@ -241,6 +246,8 @@ public final class SessionBridge {
     private var logs: FileLogs?
     private var selectedEntry: EntryKey?
     private var quiet: QuietView?
+    private var heldEpisode: HeldEpisode?
+    private var episodeSwitchUntil: UInt64?
     private var viewChange: ViewChange?
     private var lastClick: UInt64 = 0
     private var beforeClick: BeforeClick?
@@ -422,21 +429,23 @@ public final class SessionBridge {
         if showsQuietEpisode(), let quiet {
             return sidebar.fileLabel(of: quiet.path) ?? ""
         }
-        guard let fileSelected = summary.fileSelected,
-              logs != nil,
-              let label = sidebar.fileLabel(atSourceIndex: Int(fileSelected)),
-              detail.isOf(label)
-        else {
-            return ""
+        if showsHeldEpisode(), let heldEpisode {
+            return sidebar.fileLabel(of: heldEpisode.path) ?? ""
         }
-        return label
+        return liveEpisodeName()
     }
 
     public var episodeLog: [String] {
         guard !episodeName.isEmpty else {
             return []
         }
-        let activeLogs = showsQuietEpisode() ? quiet?.logs : logs
+        let activeLogs: FileLogs? = if showsQuietEpisode() {
+            quiet?.logs
+        } else if showsHeldEpisode() {
+            heldEpisode?.logs
+        } else {
+            logs
+        }
         guard let activeLogs else {
             return []
         }
@@ -476,8 +485,12 @@ public final class SessionBridge {
         hasReview && (!showsQuietEpisode() || summary.videoOpen)
     }
 
+    public var canAccept: Bool {
+        hasReview && !quitting && !showsQuietEpisode() && detail.shown
+    }
+
     public var canDecide: Bool {
-        hasReview && !quitting && !showsQuietEpisode() && detail.shown && !editing
+        canAccept && !editing
     }
 
     public var canEdit: Bool {
@@ -873,6 +886,7 @@ public final class SessionBridge {
         if !sidebar.hasNoFindings(atSourceIndex: item.sourceIndex) {
             send(.selectFile(path: path))
             send(.showFileFindings)
+            episodeSwitchUntil = asked
             leaveQuietEpisode()
             return
         }
@@ -961,6 +975,13 @@ public final class SessionBridge {
         logsNow: LogsNow?,
         folders: [FolderView]?
     ) {
+        // Capture the live episode before `sidebar`, `logs`, `summary`, and `detail` advance so
+        // `SelectFile`'s intermediate answer can hold it while awaiting `ShowFileFindings`.
+        var prev: HeldEpisode?
+        if episodeSwitchUntil != nil, hasReview, !showsQuietEpisode(), let currentLogs = logs,
+           !liveEpisodeName().isEmpty, let file = selectedFile() {
+            prev = HeldEpisode(path: file, logs: currentLogs)
+        }
         if let rows {
             let nextKey = Self.postSpliceSelectedKey(
                 rows: findings.rows,
@@ -1041,6 +1062,18 @@ public final class SessionBridge {
         selectedEntry = nextEntry
 
         _ = settleView(moved: moved || findMatched, asking: asking)
+        if !hasReview || (episodeSwitchUntil.map { summary.answered >= $0 } ?? true) {
+            episodeSwitchUntil = nil
+            heldEpisode = nil
+        } else if showsQuietEpisode() || !liveEpisodeName().isEmpty {
+            heldEpisode = nil
+        } else if !(heldEpisode != nil && showsHeldEpisode()) {
+            if let prev, let label = sidebar.fileLabel(of: prev.path), detail.isOf(label) {
+                heldEpisode = prev
+            } else {
+                heldEpisode = nil
+            }
+        }
         detail.setApplyingMutating(jobMutatingApply)
         syncDetailEpisodeAndLogs()
         markEpisode()
@@ -1051,11 +1084,21 @@ public final class SessionBridge {
         let asking = summary.question != nil
         summary.answered = count
         clearAnsweredQuitAsk()
+        var clearedHeld = false
+        if let until = episodeSwitchUntil, summary.answered >= until {
+            episodeSwitchUntil = nil
+            if heldEpisode != nil {
+                heldEpisode = nil
+                clearedHeld = true
+            }
+        }
         let settled = settleView(moved: false, asking: asking)
-        if settled.changed {
+        if settled.changed || clearedHeld {
             syncDetailEpisodeAndLogs()
             markEpisode()
-            setWake()
+            if settled.changed {
+                setWake()
+            }
         }
     }
 
@@ -1134,7 +1177,13 @@ public final class SessionBridge {
             return
         }
         detail.clearEpisodeAlone()
-        let gatedLogs: FileLogs? = episodeName.isEmpty ? nil : logs
+        let gatedLogs: FileLogs? = if episodeName.isEmpty {
+            nil
+        } else if showsHeldEpisode() {
+            heldEpisode?.logs
+        } else {
+            logs
+        }
         detail.apply(detail: nil, logs: LogsNow(logs: gatedLogs))
     }
 
@@ -1145,7 +1194,10 @@ public final class SessionBridge {
         if showsQuietEpisode(), let quiet {
             return quiet.path
         }
-        if !episodeName.isEmpty, let file = selectedFile() {
+        if showsHeldEpisode(), let heldEpisode {
+            return heldEpisode.path
+        }
+        if !liveEpisodeName().isEmpty, let file = selectedFile() {
             return file
         }
         return detail.file
@@ -1174,6 +1226,27 @@ public final class SessionBridge {
             return false
         }
         return viewChange != nil || selectedFile() == quiet.path
+    }
+
+    private func showsHeldEpisode() -> Bool {
+        guard !showsQuietEpisode(), let heldEpisode else {
+            return false
+        }
+        guard let label = sidebar.fileLabel(of: heldEpisode.path) else {
+            return false
+        }
+        return detail.isOf(label)
+    }
+
+    private func liveEpisodeName() -> String {
+        guard let fileSelected = summary.fileSelected,
+              logs != nil,
+              let label = sidebar.fileLabel(atSourceIndex: Int(fileSelected)),
+              detail.isOf(label)
+        else {
+            return ""
+        }
+        return label
     }
 
     private func lineBreakFindingVisible() -> Bool {
