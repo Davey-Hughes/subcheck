@@ -49,7 +49,7 @@ final class CheckFolderFormModel {
         return !isOllama || !ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func load(from config: ScanConfig, settings: AppSettings) {
+    func load(from config: ScanConfig, settings: AppSettings, initialPaths: [String] = []) {
         var values: [String] = []
         var options: [LlmOption] = []
         let defaultLlm = config.defaultLlm
@@ -110,6 +110,25 @@ final class CheckFolderFormModel {
             } else {
                 selectedLlmValue = options.first?.value ?? Self.ollamaSentinel
             }
+        }
+
+        if !initialPaths.isEmpty {
+            addPaths(initialPaths)
+            if let first = paths.first,
+               let scanDir = SessionBridge.scanDirForPath(first)
+            {
+                settings.lastScanDir = scanDir
+            }
+        }
+    }
+
+    func applyDroppedPaths(_ droppedPaths: [String], settings: AppSettings) {
+        guard !droppedPaths.isEmpty else {
+            return
+        }
+        addPaths(droppedPaths)
+        if let scanDir = SessionBridge.scanDirForPath(droppedPaths[0]) {
+            settings.lastScanDir = scanDir
         }
     }
 
@@ -173,10 +192,12 @@ struct CheckFolderSheet: View {
     let coordinator: MainSheetCoordinator
     let loadConfig: () -> ScanConfig
     let onClose: () -> Void
+    let initialPaths: [String]
 
     @SwiftUI.State private var form: CheckFolderFormModel
     @SwiftUI.State private var hostWindow: NSWindow?
     @SwiftUI.State private var didLoadConfig = false
+    @SwiftUI.State private var isDropTargeted = false
 
     init(
         bridge: SessionBridge,
@@ -184,6 +205,7 @@ struct CheckFolderSheet: View {
         coordinator: MainSheetCoordinator,
         loadConfig: @escaping () -> ScanConfig = { SubcheckCore.scanConfig() },
         onClose: @escaping () -> Void,
+        initialPaths: [String] = [],
         form: CheckFolderFormModel = CheckFolderFormModel()
     ) {
         self.bridge = bridge
@@ -191,6 +213,7 @@ struct CheckFolderSheet: View {
         self.coordinator = coordinator
         self.loadConfig = loadConfig
         self.onClose = onClose
+        self.initialPaths = initialPaths
         _form = SwiftUI.State(initialValue: form)
     }
 
@@ -201,106 +224,117 @@ struct CheckFolderSheet: View {
         let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: NSFont.systemFont(ofSize: pointSize)))
         let listHeight = max(lineHeight + 24, min(CGFloat(max(form.paths.count, 1)) * (lineHeight + 14) + 12, 160))
 
-        DialogSheetScaffold(
-            title: "Check a Folder",
-            windowTextSize: settings.windowTextSize,
-            baseWidth: 540,
-            minContentHeight: 280,
-            maxContentHeight: 540,
-            scrollable: true
+        ScanDropHost(
+            canAcceptDrop: { coordinator.openFilePanelCount == 0 && bridge.fatalText.isEmpty },
+            onTargetedChange: { isDropTargeted = $0 },
+            onDropPaths: { form.applyDroppedPaths($0, settings: settings) }
         ) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Files or folders")
-                    .font(boldFont)
+            DialogSheetScaffold(
+                title: "Check a Folder",
+                windowTextSize: settings.windowTextSize,
+                baseWidth: 540,
+                minContentHeight: 280,
+                maxContentHeight: 540,
+                scrollable: true
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Files or folders")
+                        .font(boldFont)
 
-                pathListBox(baseFont: baseFont, height: listHeight)
+                    pathListBox(baseFont: baseFont, height: listHeight)
 
-                HStack(spacing: 8) {
-                    Button("Add Folder…") {
-                        pickFolders()
+                    HStack(spacing: 8) {
+                        Button("Add Folder…") {
+                            pickFolders()
+                        }
+                        .font(baseFont)
+
+                        Button("Add MKV Files…") {
+                            pickMKVFiles()
+                        }
+                        .font(baseFont)
                     }
-                    .font(baseFont)
 
-                    Button("Add MKV Files…") {
-                        pickMKVFiles()
+                    Text("LLM")
+                        .font(boldFont)
+                        .padding(.top, 4)
+
+                    Picker("LLM", selection: $form.selectedLlmValue) {
+                        ForEach(form.llmOptions) { option in
+                            Text(option.label).tag(option.value)
+                        }
                     }
-                    .font(baseFont)
-                }
+                    .labelsHidden()
+                    .disabled(form.effectiveAsrOnly)
 
-                Text("LLM")
-                    .font(boldFont)
-                    .padding(.top, 4)
-
-                Picker("LLM", selection: $form.selectedLlmValue) {
-                    ForEach(form.llmOptions) { option in
-                        Text(option.label).tag(option.value)
+                    if form.isOllama {
+                        TextField("e.g. qwen2.5:14b", text: $form.ollamaModel)
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(form.effectiveAsrOnly)
+                            .accessibilityLabel("Ollama model")
+                            .onSubmit {
+                                startCheckIfReady()
+                            }
                     }
-                }
-                .labelsHidden()
-                .disabled(form.effectiveAsrOnly)
 
-                if form.isOllama {
-                    TextField("e.g. qwen2.5:14b", text: $form.ollamaModel)
+                    if !form.configError.isEmpty {
+                        Text(form.configError)
+                            .font(baseFont)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Text("Languages")
+                        .font(boldFont)
+                        .padding(.top, 4)
+
+                    TextField("e.g. eng, und", text: $form.langsText)
                         .textFieldStyle(.roundedBorder)
-                        .disabled(form.effectiveAsrOnly)
-                        .accessibilityLabel("Ollama model")
+                        .accessibilityLabel("Languages")
                         .onSubmit {
                             startCheckIfReady()
                         }
-                }
 
-                if !form.configError.isEmpty {
-                    Text(form.configError)
+                    Text("ISO 639-2 codes, e.g. eng, und")
                         .font(baseFont)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                }
 
-                Text("Languages")
-                    .font(boldFont)
-                    .padding(.top, 4)
+                    Toggle("Recheck files unchanged since last scan", isOn: $form.force)
+                        .padding(.top, 4)
 
-                TextField("e.g. eng, und", text: $form.langsText)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Languages")
-                    .onSubmit {
-                        startCheckIfReady()
-                    }
-
-                Text("ISO 639-2 codes, e.g. eng, und")
-                    .font(baseFont)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Toggle("Recheck files unchanged since last scan", isOn: $form.force)
-                    .padding(.top, 4)
-
-                if form.asrConfigured {
-                    Toggle(
-                        "Run ASR subtitle retiming",
-                        isOn: Binding(
-                            get: { form.asrOnly || form.userAsrChecked },
-                            set: { form.userAsrChecked = $0 }
+                    if form.asrConfigured {
+                        Toggle(
+                            "Run ASR subtitle retiming",
+                            isOn: Binding(
+                                get: { form.asrOnly || form.userAsrChecked },
+                                set: { form.userAsrChecked = $0 }
+                            )
                         )
-                    )
-                    .disabled(form.asrOnly)
+                        .disabled(form.asrOnly)
 
-                    Toggle("ASR + timing only (skip LLM)", isOn: $form.asrOnly)
+                        Toggle("ASR + timing only (skip LLM)", isOn: $form.asrOnly)
+                    }
+                }
+            } footer: {
+                Spacer(minLength: 0)
+
+                Button("Cancel", role: .cancel) {
+                    onClose()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button("Start Check") {
+                    startCheckIfReady()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!form.canStart || !bridge.canStartScan)
+            }
+            .overlay {
+                if isDropTargeted {
+                    ScanDropHighlightOverlay()
                 }
             }
-        } footer: {
-            Spacer(minLength: 0)
-
-            Button("Cancel", role: .cancel) {
-                onClose()
-            }
-            .keyboardShortcut(.cancelAction)
-
-            Button("Start Check") {
-                startCheckIfReady()
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!form.canStart || !bridge.canStartScan)
         }
         .background(
             WindowReader { window in
@@ -310,7 +344,7 @@ struct CheckFolderSheet: View {
         .onAppear {
             if !didLoadConfig {
                 didLoadConfig = true
-                form.load(from: loadConfig(), settings: settings)
+                form.load(from: loadConfig(), settings: settings, initialPaths: initialPaths)
             }
         }
     }

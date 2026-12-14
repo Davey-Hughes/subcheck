@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var isToolWindowKey: () -> Bool = { false }
         var pageRows: () -> Int = { 10 }
         var openCheckFolder: () -> Void = {}
+        var openCheckFolderWithPaths: ([String]) -> Void = { _ in }
         var openReviewPicker: () -> Void = {}
         var openApplyDialog: () -> Void = {}
         var openSettings: () -> Void = {}
@@ -162,6 +163,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             overlayView: popOutOverlay,
             onPopIn: { [weak self] in
                 self?.isVideoOut = false
+            },
+            canAcceptDrop: { [weak self] in
+                self?.canAcceptScanDrop() ?? false
+            },
+            windowTextSize: { [weak settings] in
+                settings?.windowTextSize
+            },
+            onPathsDropped: { [weak self] paths in
+                self?.uiHooks.openCheckFolderWithPaths(paths)
             }
         )
 
@@ -197,6 +207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         uiHooks.openCheckFolder = { [weak self] in
             self?.presentLocalSheet(.checkFolder)
+        }
+        uiHooks.openCheckFolderWithPaths = { [weak self] paths in
+            self?.presentCheckFolder(initialPaths: paths)
         }
         uiHooks.openReviewPicker = { [weak self] in
             self?.presentLocalSheet(.openReview)
@@ -659,7 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hostingController.sizingOptions = []
 
         let initialMinSize = mainWindowMinContentSize(detailsLeastWidth: detailsLeastWidth)
-        let window = NSWindow(
+        let window = ScanDropWindow(
             contentRect: NSRect(origin: .zero, size: WindowGeometryStore.defaultMainSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -671,6 +684,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.contentMinSize = initialMinSize
         window.contentViewController = hostingController
+        window.dropHandler.canAcceptDrop = { [weak self] in
+            self?.canAcceptScanDrop() ?? false
+        }
+        window.dropHandler.onTargetedChange = { [weak self] targeted in
+            self?.mainWindowState.isDropTargeted = targeted
+        }
+        window.dropHandler.onDropPaths = { [weak self] paths in
+            self?.uiHooks.openCheckFolderWithPaths(paths)
+        }
 
         let minFrameSize = window.frameRect(
             forContentRect: NSRect(origin: .zero, size: initialMinSize)
@@ -752,6 +774,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return NSApp.windows.contains { window in
             window.isVisible && (window.attachedSheet != nil || window.sheetParent != nil)
         }
+    }
+
+    private func canAcceptScanDrop() -> Bool {
+        !isTerminating
+            && (bridge?.canStartScan ?? false)
+            && !hasOpenSheet()
+            && !(settingsWindowController?.isVisible ?? false)
+    }
+
+    private func presentCheckFolder(initialPaths: [String]) {
+        guard let bridge,
+              canAcceptScanDrop(),
+              !initialPaths.isEmpty
+        else {
+            return
+        }
+        mainWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        mainWindowState.sheetCoordinator.openCheckFolder(initialPaths: initialPaths, bridge: bridge)
+        syncKeysToReview()
     }
 
     private func presentLocalSheet(_ kind: LocalSheetKind) {

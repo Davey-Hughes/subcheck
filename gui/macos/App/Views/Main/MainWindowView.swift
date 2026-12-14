@@ -38,6 +38,7 @@ enum PresentedSheet: Identifiable, Equatable, Sendable {
 @Observable
 final class MainSheetCoordinator {
     private(set) var activeLocalSheet: LocalSheetKind?
+    private(set) var pendingCheckFolderPaths: [String] = []
     private(set) var activeQuestion: ActiveQuestion?
     private(set) var activeLineBreak: LineBreakPreviewState?
     var presentedSheet: PresentedSheet?
@@ -61,13 +62,28 @@ final class MainSheetCoordinator {
         guard bridge.fatalText.isEmpty, !hasOpenSheet else {
             return
         }
+        if !pendingCheckFolderPaths.isEmpty {
+            pendingCheckFolderPaths = []
+        }
         if activeLocalSheet != kind {
             activeLocalSheet = kind
         }
         reconcile(with: bridge)
     }
 
+    func openCheckFolder(initialPaths: [String], bridge: SessionBridge) {
+        guard bridge.fatalText.isEmpty, !hasOpenSheet else {
+            return
+        }
+        pendingCheckFolderPaths = initialPaths
+        activeLocalSheet = .checkFolder
+        reconcile(with: bridge)
+    }
+
     func dismissLocalSheet(bridge: SessionBridge) {
+        if !pendingCheckFolderPaths.isEmpty {
+            pendingCheckFolderPaths = []
+        }
         if activeLocalSheet != nil {
             activeLocalSheet = nil
         }
@@ -78,6 +94,9 @@ final class MainSheetCoordinator {
         if !bridge.fatalText.isEmpty {
             offeredQuestionId = nil
             offeredLineBreakId = nil
+            if !pendingCheckFolderPaths.isEmpty {
+                pendingCheckFolderPaths = []
+            }
             if activeLocalSheet != nil {
                 activeLocalSheet = nil
             }
@@ -330,6 +349,9 @@ final class MainSheetCoordinator {
     func closeAll(bridge: SessionBridge) {
         offeredQuestionId = nil
         offeredLineBreakId = nil
+        if !pendingCheckFolderPaths.isEmpty {
+            pendingCheckFolderPaths = []
+        }
         if activeLocalSheet != nil {
             activeLocalSheet = nil
         }
@@ -637,6 +659,7 @@ final class MainWindowState {
     var isVideoOut: Bool = false
     var pageRows: Int = 10
     var keysToReview: Bool = true
+    var isDropTargeted: Bool = false
     var externalEditRequestCount: Int = 0
     let sheetCoordinator = MainSheetCoordinator()
 
@@ -691,6 +714,18 @@ struct MainWindowView<DetailsContent: View>: View {
         _columnVisibility = SwiftUI.State(
             initialValue: settings.layout == .oneByOne ? .doubleColumn : .all
         )
+    }
+
+    static var emptyWelcomeDescription: String {
+        "Pick or drop a folder or MKV files to check their subtitles."
+    }
+
+    var showsEmptyWelcome: Bool {
+        !bridge.hasReview && bridge.fatalText.isEmpty
+    }
+
+    var showsDropOverlay: Bool {
+        state.isDropTargeted && state.keysToReview && bridge.canStartScan
     }
 
     private var isOneByOne: Bool {
@@ -789,7 +824,7 @@ struct MainWindowView<DetailsContent: View>: View {
             .sharedBackgroundVisibility(.hidden)
         }
         .overlay(alignment: .topLeading) {
-            if !bridge.hasReview && bridge.fatalText.isEmpty {
+            if showsEmptyWelcome {
                 emptyWelcomeOverlay
             }
         }
@@ -806,6 +841,11 @@ struct MainWindowView<DetailsContent: View>: View {
                 windowTextSize: settings.windowTextSize,
                 onViewCommands: onViewCommands
             )
+        }
+        .overlay {
+            if showsDropOverlay {
+                ScanDropOverlayView(windowTextSize: settings.windowTextSize)
+            }
         }
         .sheet(item: sheetBinding) { sheet in
             sheetView(for: sheet)
@@ -862,7 +902,8 @@ struct MainWindowView<DetailsContent: View>: View {
                 coordinator: state.sheetCoordinator,
                 onClose: {
                     state.sheetCoordinator.dismissLocalSheet(bridge: bridge)
-                }
+                },
+                initialPaths: state.sheetCoordinator.pendingCheckFolderPaths
             )
         case .local(.openReview):
             OpenReviewSheet(
@@ -995,7 +1036,7 @@ struct MainWindowView<DetailsContent: View>: View {
             ContentUnavailableView {
                 Label("No reviews yet", systemImage: "captions.bubble")
             } description: {
-                Text("Pick a folder or MKV files to check their subtitles.")
+                Text(Self.emptyWelcomeDescription)
             } actions: {
                 Button("Check a Folder…") {
                     onOpenCheckFolder()

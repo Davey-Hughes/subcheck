@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SubcheckCore
+import SwiftUI
 
 private final class PopOutWindow: NSWindow {
     var shouldAllowKey: (() -> Bool)?
@@ -33,12 +34,15 @@ final class PopOutVideoWindowController: NSWindowController, NSWindowDelegate {
     private let geometryStore: WindowGeometryStore
     private let isEditing: @MainActor () -> Bool
     private let onPopIn: (@MainActor () -> Void)?
+    private let windowTextSize: @MainActor () -> Double?
 
     private weak var mainWindow: NSWindow?
-    private let rootView = NSView(frame: .zero)
+    private let rootView = ScanDropContainerView(frame: .zero)
     private let videoSlot = NSView(frame: .zero)
     private let overlaySlot = NonHitTestingView(frame: .zero)
     private let controlBarSlot = NSView(frame: .zero)
+    private let dropOverlaySlot = NonHitTestingView(frame: .zero)
+    private let dropOverlayHostingView: NSHostingView<ScanDropOverlayView>
     private var emptyBarHeightConstraint: NSLayoutConstraint!
     private var controlBarView: NSView?
     private var overlayView: NSView?
@@ -46,18 +50,31 @@ final class PopOutVideoWindowController: NSWindowController, NSWindowDelegate {
 
     private(set) var isPoppedOut = false
 
+    var isDropTargeted: Bool {
+        rootView.dropHandler.isTargeted
+    }
+
+    internal var dropContainerView: ScanDropContainerView {
+        rootView
+    }
+
     init(
         videoView: MetalVideoView,
         geometryStore: WindowGeometryStore,
         isEditing: @escaping @MainActor () -> Bool = { false },
         controlBarView: NSView? = nil,
         overlayView: NSView? = nil,
-        onPopIn: (@MainActor () -> Void)? = nil
+        onPopIn: (@MainActor () -> Void)? = nil,
+        canAcceptDrop: @escaping @MainActor () -> Bool = { false },
+        windowTextSize: @escaping @MainActor () -> Double? = { nil },
+        onPathsDropped: (@MainActor ([String]) -> Void)? = nil
     ) {
         self.videoView = videoView
         self.geometryStore = geometryStore
         self.isEditing = isEditing
         self.onPopIn = onPopIn
+        self.windowTextSize = windowTextSize
+        self.dropOverlayHostingView = Self.makeDropOverlayHostingView(windowTextSize: windowTextSize())
 
         let initialRect = NSRect(origin: .zero, size: WindowGeometryStore.defaultPopOutSize)
         let window = PopOutWindow(
@@ -78,6 +95,15 @@ final class PopOutVideoWindowController: NSWindowController, NSWindowDelegate {
         }
         window.onPointerDown = { [weak self] in
             self?.returnActivationIfEditing()
+        }
+
+        rootView.dropHandler.canAcceptDrop = canAcceptDrop
+        rootView.dropHandler.onTargetedChange = { [weak self] targeted in
+            self?.updateDropOverlay(targeted: targeted)
+        }
+        rootView.dropHandler.onDropPaths = { [weak self] paths in
+            self?.mainWindow?.makeKeyAndOrderFront(nil)
+            onPathsDropped?(paths)
         }
 
         configureLayout(in: window)
@@ -180,6 +206,7 @@ final class PopOutVideoWindowController: NSWindowController, NSWindowDelegate {
     /// Persists geometry, hides the pop-out window, and invokes `onPopIn` to re-embed `MetalVideoView`.
     func popIn() {
         guard isPoppedOut else { return }
+        rootView.dropHandler.draggingExited(nil)
         if let window {
             if !window.isMiniaturized {
                 geometryStore.saveFrame(window.frame, for: .video)
@@ -198,6 +225,7 @@ final class PopOutVideoWindowController: NSWindowController, NSWindowDelegate {
 
     /// Hides the pop-out window unconditionally during fatal error or app termination.
     func hideWindow() {
+        rootView.dropHandler.draggingExited(nil)
         guard let window else { return }
         if isPoppedOut, !window.isMiniaturized {
             geometryStore.saveFrame(window.frame, for: .video)
@@ -260,9 +288,17 @@ final class PopOutVideoWindowController: NSWindowController, NSWindowDelegate {
 
         controlBarSlot.translatesAutoresizingMaskIntoConstraints = false
 
+        dropOverlaySlot.wantsLayer = true
+        dropOverlaySlot.translatesAutoresizingMaskIntoConstraints = false
+        dropOverlaySlot.isHidden = true
+
+        dropOverlayHostingView.translatesAutoresizingMaskIntoConstraints = false
+        dropOverlaySlot.addSubview(dropOverlayHostingView)
+
         rootView.addSubview(videoSlot)
         rootView.addSubview(overlaySlot)
         rootView.addSubview(controlBarSlot)
+        rootView.addSubview(dropOverlaySlot)
 
         emptyBarHeightConstraint = controlBarSlot.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
@@ -280,9 +316,38 @@ final class PopOutVideoWindowController: NSWindowController, NSWindowDelegate {
             controlBarSlot.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
             controlBarSlot.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             emptyBarHeightConstraint,
+
+            dropOverlaySlot.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            dropOverlaySlot.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            dropOverlaySlot.topAnchor.constraint(equalTo: rootView.topAnchor),
+            dropOverlaySlot.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+
+            dropOverlayHostingView.leadingAnchor.constraint(equalTo: dropOverlaySlot.leadingAnchor),
+            dropOverlayHostingView.trailingAnchor.constraint(equalTo: dropOverlaySlot.trailingAnchor),
+            dropOverlayHostingView.topAnchor.constraint(equalTo: dropOverlaySlot.topAnchor),
+            dropOverlayHostingView.bottomAnchor.constraint(equalTo: dropOverlaySlot.bottomAnchor),
         ])
 
         window.contentView = rootView
+    }
+
+    private func updateDropOverlay(targeted: Bool) {
+        if targeted {
+            dropOverlayHostingView.rootView = ScanDropOverlayView(windowTextSize: windowTextSize())
+        }
+        dropOverlaySlot.isHidden = !targeted
+    }
+
+    private static func makeDropOverlayHostingView(windowTextSize: Double?) -> NSHostingView<ScanDropOverlayView> {
+        let hostingView = NSHostingView(rootView: ScanDropOverlayView(windowTextSize: windowTextSize))
+        hostingView.sizingOptions = []
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        hostingView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        hostingView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hostingView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        return hostingView
     }
 
     private func focusAfterPopOut() {

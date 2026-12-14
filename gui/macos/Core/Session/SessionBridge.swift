@@ -1398,6 +1398,59 @@ public final class SessionBridge {
         settings.videoFollows
     }
 
+    /// Filters dropped URLs to existing directories and `.mkv` files, returning cleaned deduplicated paths in drop order.
+    public nonisolated static func filterDroppableScanPaths(_ urls: [URL]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        let fileManager = FileManager.default
+
+        for url in urls {
+            guard url.isFileURL else { continue }
+            let rawPath = url.path
+            guard !rawPath.isEmpty else { continue }
+
+            let cleaned = cleanPath(rawPath)
+            guard !cleaned.isEmpty, seen.insert(cleaned).inserted else { continue }
+
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: cleaned, isDirectory: &isDir) else { continue }
+
+            if isDir.boolValue {
+                result.append(cleaned)
+                continue
+            }
+
+            let fileURL = URL(fileURLWithPath: cleaned)
+            if fileURL.pathExtension.caseInsensitiveCompare("mkv") == .orderedSame,
+               fileURL.lastPathComponent.caseInsensitiveCompare(".mkv") != .orderedSame {
+                result.append(cleaned)
+            }
+        }
+
+        return result
+    }
+
+    /// Returns the cleaned directory path to seed the scan folder picker for an existing directory or file.
+    public nonisolated static func scanDirForPath(_ path: String) -> String? {
+        guard !path.isEmpty else { return nil }
+        let cleaned = cleanPath(path)
+        guard !cleaned.isEmpty else { return nil }
+
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: cleaned, isDirectory: &isDir) else {
+            return nil
+        }
+
+        if isDir.boolValue {
+            return cleaned
+        }
+        return cleanPath(URL(fileURLWithPath: cleaned).deletingLastPathComponent().path)
+    }
+
+    private nonisolated static func cleanPath(_ raw: String) -> String {
+        URL(fileURLWithPath: raw).standardized.path
+    }
+
     private static func msUntil(_ epochMs: Int64) -> Int64 {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         return max(0, epochMs - nowMs)
