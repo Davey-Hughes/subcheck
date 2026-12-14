@@ -37,7 +37,7 @@ final class DialogsAndSettingsTests: IsolatedBridgeTestCase {
             asrEnabled: true
         )
 
-        form.load(from: config)
+        form.load(from: config, settings: settings)
         XCTAssertEqual(
             form.llmOptions.map(\.value),
             ["claude", "ollama:qwen2.5:14b", "codex", "gemini", CheckFolderFormModel.ollamaSentinel]
@@ -100,9 +100,280 @@ final class DialogsAndSettingsTests: IsolatedBridgeTestCase {
             asrConfigured: false,
             asrEnabled: false
         )
-        form.load(from: simpleConfig)
+        form.load(from: simpleConfig, settings: settings)
         XCTAssertEqual(form.selectedLlmValue, "fake")
         XCTAssertFalse(form.asrConfigured)
+    }
+
+    func testCheckFolderRemembersLlmAndLanguagesAcrossOpensAndRestarts() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 1)
+        let player = PlayerPort(onReport: { _ in })
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.mediaDir],
+            player: player,
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+
+        var sentScans: [ScanRequest] = []
+        bridge.actionInterceptor = { action in
+            if case let .startScan(req) = action {
+                sentScans.append(req)
+                return false
+            }
+            return true
+        }
+
+        bridge.start()
+        try await waitUntil("bridge ready for scan") { bridge.hasReview && bridge.canStartScan }
+
+        let fullConfig = ScanConfig(
+            entries: ["alt", "fake"],
+            defaultLlm: "fake",
+            presets: ["claude", "gpt"],
+            configError: nil,
+            asrConfigured: true,
+            asrEnabled: true
+        )
+        let showPath = seeded.mediaDir
+
+        // 1. Default open via hosted CheckFolderSheet uses config default ("fake") and "eng";
+        // dismissing without submitting discards edits.
+        let coordinator = MainSheetCoordinator()
+        let hostWindow = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 640, height: 560),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.isReleasedWhenClosed = false
+        createdWindows.append(hostWindow)
+
+        var closeCount = 0
+        let firstForm = CheckFolderFormModel()
+        hostWindow.contentViewController = NSHostingController(
+            rootView: CheckFolderSheet(
+                bridge: bridge,
+                settings: settings,
+                coordinator: coordinator,
+                loadConfig: { fullConfig },
+                onClose: { closeCount += 1 },
+                form: firstForm
+            )
+        )
+        hostWindow.makeKeyAndOrderFront(nil)
+        hostWindow.layoutIfNeeded()
+
+        try await waitUntil("CheckFolderSheet onAppear seeded form") {
+            !firstForm.llmOptions.isEmpty
+        }
+        XCTAssertEqual(firstForm.selectedLlmValue, "fake")
+        XCTAssertFalse(firstForm.isOllama)
+        XCTAssertEqual(firstForm.ollamaModel, "")
+        XCTAssertEqual(firstForm.langsText, "eng")
+
+        firstForm.selectedLlmValue = "gpt"
+        firstForm.langsText = "eng, jpn"
+        hostWindow.contentViewController = NSViewController()
+        hostWindow.layoutIfNeeded()
+        XCTAssertEqual(closeCount, 0)
+        XCTAssertNil(settings.lastScanLlm)
+        XCTAssertNil(settings.lastScanLangs)
+        XCTAssertTrue(sentScans.isEmpty)
+
+        // 2. Starting a scan with named entry ("alt") and padded languages persists both,
+        // and reopening CheckFolderSheet seeds from the persisted preferences.
+        let secondForm = CheckFolderFormModel()
+        hostWindow.contentViewController = NSHostingController(
+            rootView: CheckFolderSheet(
+                bridge: bridge,
+                settings: settings,
+                coordinator: coordinator,
+                loadConfig: { fullConfig },
+                onClose: { closeCount += 1 },
+                form: secondForm
+            )
+        )
+        hostWindow.layoutIfNeeded()
+        try await waitUntil("second CheckFolderSheet seeded form") {
+            !secondForm.llmOptions.isEmpty
+        }
+        XCTAssertEqual(secondForm.selectedLlmValue, "fake")
+        XCTAssertEqual(secondForm.langsText, "eng")
+
+        // Submitting without paths fails without mutating saved preferences.
+        XCTAssertFalse(secondForm.submit(bridge: bridge, settings: settings))
+        XCTAssertNil(settings.lastScanLlm)
+        XCTAssertNil(settings.lastScanLangs)
+
+        secondForm.selectedLlmValue = "alt"
+        secondForm.langsText = "  eng, und  "
+        secondForm.addPaths([showPath])
+        XCTAssertTrue(secondForm.submit(bridge: bridge, settings: settings))
+        XCTAssertEqual(
+            sentScans.last,
+            ScanRequest(
+                paths: [showPath],
+                llm: "alt",
+                langs: ["eng", "und"],
+                force: false,
+                asrEnabled: true,
+                asrOnly: false
+            )
+        )
+        XCTAssertEqual(settings.lastScanLlm, "alt")
+        XCTAssertEqual(settings.lastScanLangs, "eng, und")
+
+        // Next hosted CheckFolderSheet open restores "alt" and "eng, und", keeping force/asrOnly unchecked.
+        let form = CheckFolderFormModel()
+        form.force = true
+        form.asrOnly = true
+        hostWindow.contentViewController = NSHostingController(
+            rootView: CheckFolderSheet(
+                bridge: bridge,
+                settings: settings,
+                coordinator: coordinator,
+                loadConfig: { fullConfig },
+                onClose: { closeCount += 1 },
+                form: form
+            )
+        )
+        hostWindow.layoutIfNeeded()
+        try await waitUntil("third CheckFolderSheet seeded from saved prefs") {
+            !form.llmOptions.isEmpty
+        }
+        XCTAssertEqual(form.selectedLlmValue, "alt")
+        XCTAssertFalse(form.isOllama)
+        XCTAssertEqual(form.ollamaModel, "")
+        XCTAssertEqual(form.langsText, "eng, und")
+        XCTAssertFalse(form.force)
+        XCTAssertFalse(form.asrOnly)
+
+        // 3. Preset ("gpt") persists and restores; switching to Ollama persists "ollama:<model>".
+        form.selectedLlmValue = "gpt"
+        form.addPaths([showPath])
+        XCTAssertTrue(form.submit(bridge: bridge, settings: settings))
+        XCTAssertEqual(settings.lastScanLlm, "gpt")
+
+        form.load(from: fullConfig, settings: settings)
+        XCTAssertEqual(form.selectedLlmValue, "gpt")
+        XCTAssertFalse(form.isOllama)
+
+        form.selectedLlmValue = CheckFolderFormModel.ollamaSentinel
+        form.ollamaModel = "  qwen2.5:14b  "
+        form.langsText = "jpn"
+        form.addPaths([showPath])
+        XCTAssertTrue(form.submit(bridge: bridge, settings: settings))
+        XCTAssertEqual(
+            sentScans.last,
+            ScanRequest(
+                paths: [showPath],
+                llm: "ollama:qwen2.5:14b",
+                langs: ["jpn"],
+                force: false,
+                asrEnabled: true,
+                asrOnly: false
+            )
+        )
+        XCTAssertEqual(settings.lastScanLlm, "ollama:qwen2.5:14b")
+        XCTAssertEqual(settings.lastScanLangs, "jpn")
+        settings.keep()
+
+        // 4. Across a restart (new AppSettings reading the same suite), Ollama model and languages restore.
+        let suite = try XCTUnwrap(UserDefaults(suiteName: defaultsSuiteName))
+        let restartedSettings = AppSettings(defaults: suite)
+        let restartedForm = CheckFolderFormModel()
+        restartedForm.load(from: fullConfig, settings: restartedSettings)
+        XCTAssertEqual(restartedForm.selectedLlmValue, CheckFolderFormModel.ollamaSentinel)
+        XCTAssertTrue(restartedForm.isOllama)
+        XCTAssertEqual(restartedForm.ollamaModel, "qwen2.5:14b")
+        XCTAssertEqual(restartedForm.langsText, "jpn")
+
+        // ASR-only run updates lastScanLangs without overwriting lastScanLlm.
+        restartedForm.asrOnly = true
+        restartedForm.langsText = "eng, fra"
+        restartedForm.addPaths([showPath])
+        XCTAssertTrue(restartedForm.submit(bridge: bridge, settings: restartedSettings))
+        XCTAssertEqual(
+            sentScans.last,
+            ScanRequest(
+                paths: [showPath],
+                llm: nil,
+                langs: ["eng", "fra"],
+                force: false,
+                asrEnabled: true,
+                asrOnly: true
+            )
+        )
+        XCTAssertEqual(restartedSettings.lastScanLlm, "ollama:qwen2.5:14b")
+        XCTAssertEqual(restartedSettings.lastScanLangs, "eng, fra")
+
+        restartedForm.load(from: fullConfig, settings: restartedSettings)
+        XCTAssertEqual(restartedForm.selectedLlmValue, CheckFolderFormModel.ollamaSentinel)
+        XCTAssertEqual(restartedForm.ollamaModel, "qwen2.5:14b")
+        XCTAssertEqual(restartedForm.langsText, "eng, fra")
+        XCTAssertFalse(restartedForm.asrOnly)
+
+        // Clearing languages during an ASR-only check removes lastScanLangs (reopen defaults to "eng")
+        // while keeping lastScanLlm intact.
+        restartedForm.asrOnly = true
+        restartedForm.langsText = "   "
+        restartedForm.addPaths([showPath])
+        XCTAssertTrue(restartedForm.submit(bridge: bridge, settings: restartedSettings))
+        XCTAssertEqual(restartedSettings.lastScanLlm, "ollama:qwen2.5:14b")
+        XCTAssertNil(restartedSettings.lastScanLangs)
+
+        restartedForm.load(from: fullConfig, settings: restartedSettings)
+        XCTAssertEqual(restartedForm.langsText, "eng")
+        XCTAssertEqual(restartedForm.selectedLlmValue, CheckFolderFormModel.ollamaSentinel)
+        XCTAssertEqual(restartedForm.ollamaModel, "qwen2.5:14b")
+
+        // 5. Unknown, removed, or invalid lastScanLlm falls back cleanly to defaultLlm ("fake").
+        for stale in ["removed-llm", "ollama:", "ollama:   ", CheckFolderFormModel.ollamaSentinel] {
+            restartedSettings.lastScanLlm = stale
+            restartedForm.load(from: fullConfig, settings: restartedSettings)
+            XCTAssertEqual(restartedForm.selectedLlmValue, "fake", "Failed fallback for stale value '\(stale)'")
+            XCTAssertFalse(restartedForm.isOllama)
+            XCTAssertEqual(restartedForm.ollamaModel, "")
+        }
+
+        // Invalid lastScanLlm also falls back cleanly when defaultLlm is an ollama:<model> spec.
+        let ollamaDefaultConfig = ScanConfig(
+            entries: ["fake"],
+            defaultLlm: "ollama:llama3",
+            presets: [],
+            configError: nil,
+            asrConfigured: false,
+            asrEnabled: false
+        )
+        restartedSettings.lastScanLlm = "ollama:   "
+        restartedForm.load(from: ollamaDefaultConfig, settings: restartedSettings)
+        XCTAssertEqual(restartedForm.selectedLlmValue, CheckFolderFormModel.ollamaSentinel)
+        XCTAssertEqual(restartedForm.ollamaModel, "llama3")
+
+        // Removing a previously saved named entry from config falls back to defaultLlm.
+        restartedSettings.lastScanLlm = "alt"
+        let trimmedConfig = ScanConfig(
+            entries: ["fake"],
+            defaultLlm: "fake",
+            presets: ["claude", "gpt"],
+            configError: nil,
+            asrConfigured: false,
+            asrEnabled: false
+        )
+        restartedForm.load(from: trimmedConfig, settings: restartedSettings)
+        XCTAssertEqual(restartedForm.selectedLlmValue, "fake")
+        XCTAssertFalse(restartedForm.isOllama)
+        XCTAssertEqual(restartedForm.ollamaModel, "")
+
+        bridge.actionInterceptor = nil
+        bridge.quit()
+        try await waitUntil("quit") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
     }
 
     func testApplyFixesFormModelDefaultsValidationPersistenceAndRequests() async throws {

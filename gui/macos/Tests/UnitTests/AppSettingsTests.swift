@@ -135,6 +135,8 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertFalse(settings.applyFullCheck)
         XCTAssertFalse(settings.applyKaraoke)
         XCTAssertNil(settings.lastScanDir)
+        XCTAssertNil(settings.lastScanLlm)
+        XCTAssertNil(settings.lastScanLangs)
         XCTAssertNil(settings.lastTracksDir)
         XCTAssertNil(settings.lastToolDir)
         XCTAssertNil(settings.lastExtractDir)
@@ -151,6 +153,8 @@ final class AppSettingsTests: XCTestCase {
         settings.applyFullCheck = true
         settings.applyKaraoke = true
         settings.lastScanDir = "/tmp/scan"
+        settings.lastScanLlm = "claude"
+        settings.lastScanLangs = "eng, jpn"
         settings.lastTracksDir = "/tmp/tracks"
         settings.lastToolDir = "/tmp/tool"
         settings.lastExtractDir = "/tmp/extract"
@@ -169,9 +173,100 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertTrue(reopened.applyFullCheck)
         XCTAssertTrue(reopened.applyKaraoke)
         XCTAssertEqual(reopened.lastScanDir, "/tmp/scan")
+        XCTAssertEqual(reopened.lastScanLlm, "claude")
+        XCTAssertEqual(reopened.lastScanLangs, "eng, jpn")
         XCTAssertEqual(reopened.lastTracksDir, "/tmp/tracks")
         XCTAssertEqual(reopened.lastToolDir, "/tmp/tool")
         XCTAssertEqual(reopened.lastExtractDir, "/tmp/extract")
+    }
+
+    @MainActor
+    func testLastScanLlmAndLangsPersistTrimRemoveAndNotifyOnChange() {
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertNil(settings.lastScanLlm)
+        XCTAssertNil(settings.lastScanLangs)
+        XCTAssertNil(defaults.object(forKey: "scan/lastLlm"))
+        XCTAssertNil(defaults.object(forKey: "scan/lastLangs"))
+
+        func countObservationChanges(on target: AppSettings, _ body: () -> Void) -> Int {
+            let changes = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = target.lastScanLlm
+                _ = target.lastScanLangs
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+            body()
+            return changes.withLock { $0 }
+        }
+
+        // Writing nil, empty, or whitespace-only to unset keys does nothing and creates no keys.
+        XCTAssertEqual(
+            countObservationChanges(on: settings) {
+                settings.lastScanLlm = nil
+                settings.lastScanLlm = ""
+                settings.lastScanLlm = "   \t "
+                settings.lastScanLangs = nil
+                settings.lastScanLangs = ""
+                settings.lastScanLangs = " \n "
+            },
+            0
+        )
+        XCTAssertNil(settings.lastScanLlm)
+        XCTAssertNil(settings.lastScanLangs)
+        XCTAssertNil(defaults.object(forKey: "scan/lastLlm"))
+        XCTAssertNil(defaults.object(forKey: "scan/lastLangs"))
+
+        // Setting trimmed values notifies once per real change and persists trimmed values.
+        XCTAssertEqual(countObservationChanges(on: settings) { settings.lastScanLlm = "  gpt  " }, 1)
+        XCTAssertEqual(settings.lastScanLlm, "gpt")
+        XCTAssertEqual(countObservationChanges(on: settings) { settings.lastScanLangs = "  eng, jpn\t" }, 1)
+        XCTAssertEqual(settings.lastScanLangs, "eng, jpn")
+
+        // Writing the same normalized values again does not notify.
+        XCTAssertEqual(
+            countObservationChanges(on: settings) {
+                settings.lastScanLlm = "gpt"
+                settings.lastScanLlm = "  gpt\n"
+                settings.lastScanLangs = "eng, jpn"
+                settings.lastScanLangs = "\teng, jpn "
+            },
+            0
+        )
+
+        XCTAssertEqual(countObservationChanges(on: settings) { settings.lastScanLlm = "ollama:qwen2.5:14b" }, 1)
+        XCTAssertEqual(settings.lastScanLlm, "ollama:qwen2.5:14b")
+
+        let reopened = AppSettings(defaults: defaults)
+        XCTAssertEqual(reopened.lastScanLlm, "ollama:qwen2.5:14b")
+        XCTAssertEqual(reopened.lastScanLangs, "eng, jpn")
+        XCTAssertEqual(defaults.string(forKey: "scan/lastLlm"), "ollama:qwen2.5:14b")
+        XCTAssertEqual(defaults.string(forKey: "scan/lastLangs"), "eng, jpn")
+
+        // Clearing removes keys from UserDefaults and notifies only when value actually changes.
+        XCTAssertEqual(countObservationChanges(on: reopened) { reopened.lastScanLlm = "   " }, 1)
+        XCTAssertNil(reopened.lastScanLlm)
+        XCTAssertNil(defaults.object(forKey: "scan/lastLlm"))
+
+        XCTAssertEqual(countObservationChanges(on: reopened) { reopened.lastScanLangs = "" }, 1)
+        XCTAssertNil(reopened.lastScanLangs)
+        XCTAssertNil(defaults.object(forKey: "scan/lastLangs"))
+
+        XCTAssertEqual(
+            countObservationChanges(on: reopened) {
+                reopened.lastScanLlm = nil
+                reopened.lastScanLlm = ""
+                reopened.lastScanLangs = "  "
+            },
+            0
+        )
+
+        // Pre-existing padded or blank values in UserDefaults are normalized on init.
+        defaults.set("  alt\n", forKey: "scan/lastLlm")
+        defaults.set("   \t ", forKey: "scan/lastLangs")
+        let normalizedOnLoad = AppSettings(defaults: defaults)
+        XCTAssertEqual(normalizedOnLoad.lastScanLlm, "alt")
+        XCTAssertNil(normalizedOnLoad.lastScanLangs)
     }
 
     @MainActor

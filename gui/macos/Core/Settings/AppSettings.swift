@@ -35,6 +35,8 @@ public final class AppSettings {
         static let applyFullCheck = "apply/fullCheck"
         static let applyKaraoke = "apply/karaoke"
         static let lastScanDir = "scan/lastDir"
+        static let lastScanLlm = "scan/lastLlm"
+        static let lastScanLangs = "scan/lastLangs"
         static let lastTracksDir = "apply/lastTracksDir"
         static let lastToolDir = "tools/lastDir"
         static let lastExtractDir = "tools/lastExtractDir"
@@ -99,6 +101,28 @@ public final class AppSettings {
         set { setDir(&_lastScanDir, to: newValue, forKey: Key.lastScanDir) }
     }
 
+    private var _lastScanLlm: String?
+    public var lastScanLlm: String? {
+        get { _lastScanLlm }
+        set {
+            let normalized = Self.normalizeTrimmedString(newValue)
+            guard normalized != _lastScanLlm else { return }
+            _lastScanLlm = normalized
+            persistOptionalString(normalized, forKey: Key.lastScanLlm)
+        }
+    }
+
+    private var _lastScanLangs: String?
+    public var lastScanLangs: String? {
+        get { _lastScanLangs }
+        set {
+            let normalized = Self.normalizeTrimmedString(newValue)
+            guard normalized != _lastScanLangs else { return }
+            _lastScanLangs = normalized
+            persistOptionalString(normalized, forKey: Key.lastScanLangs)
+        }
+    }
+
     private var _lastTracksDir: String?
     public var lastTracksDir: String? {
         get { _lastTracksDir }
@@ -131,6 +155,8 @@ public final class AppSettings {
         self.applyFullCheck = Self.readBool(forKey: Key.applyFullCheck, default: false, from: defaults)
         self.applyKaraoke = Self.readBool(forKey: Key.applyKaraoke, default: false, from: defaults)
         self._lastScanDir = Self.normalizeDir(defaults.string(forKey: Key.lastScanDir))
+        self._lastScanLlm = Self.normalizeTrimmedString(defaults.string(forKey: Key.lastScanLlm))
+        self._lastScanLangs = Self.normalizeTrimmedString(defaults.string(forKey: Key.lastScanLangs))
         self._lastTracksDir = Self.normalizeDir(defaults.string(forKey: Key.lastTracksDir))
         self._lastToolDir = Self.normalizeDir(defaults.string(forKey: Key.lastToolDir))
         self._lastExtractDir = Self.normalizeDir(defaults.string(forKey: Key.lastExtractDir))
@@ -206,8 +232,12 @@ public final class AppSettings {
         let normalized = Self.normalizeDir(newValue)
         guard normalized != slot else { return }
         slot = normalized
-        if let normalized {
-            defaults.set(normalized, forKey: key)
+        persistOptionalString(normalized, forKey: key)
+    }
+
+    private func persistOptionalString(_ value: String?, forKey key: String) {
+        if let value {
+            defaults.set(value, forKey: key)
         } else {
             defaults.removeObject(forKey: key)
         }
@@ -252,6 +282,14 @@ public final class AppSettings {
             return nil
         }
         return dir
+    }
+
+    private static func normalizeTrimmedString(_ value: String?) -> String? {
+        guard let value else {
+            return nil
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func existingDirURL(_ path: String?) -> URL? {

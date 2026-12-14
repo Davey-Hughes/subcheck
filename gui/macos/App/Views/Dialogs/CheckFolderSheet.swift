@@ -49,7 +49,7 @@ final class CheckFolderFormModel {
         return !isOllama || !ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func load(from config: ScanConfig) {
+    func load(from config: ScanConfig, settings: AppSettings) {
         var values: [String] = []
         var options: [LlmOption] = []
         let defaultLlm = config.defaultLlm
@@ -76,18 +76,40 @@ final class CheckFolderFormModel {
         asrConfigured = config.asrConfigured
         paths = []
         ollamaModel = ""
-        langsText = "eng"
+        let savedLangs = settings.lastScanLangs?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        langsText = savedLangs.isEmpty ? "eng" : savedLangs
         force = false
         userAsrChecked = config.asrEnabled
         asrOnly = false
 
-        if defaultLlm.hasPrefix("ollama:") {
-            selectedLlmValue = Self.ollamaSentinel
-            ollamaModel = String(defaultLlm.dropFirst("ollama:".count))
-        } else if values.contains(defaultLlm) {
-            selectedLlmValue = defaultLlm
-        } else {
-            selectedLlmValue = options.first?.value ?? Self.ollamaSentinel
+        var selected = false
+        if let savedLlm = settings.lastScanLlm?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedLlm.isEmpty
+        {
+            if savedLlm.hasPrefix("ollama:") {
+                let savedModel = savedLlm
+                    .dropFirst("ollama:".count)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !savedModel.isEmpty {
+                    selectedLlmValue = Self.ollamaSentinel
+                    ollamaModel = savedModel
+                    selected = true
+                }
+            } else if savedLlm != Self.ollamaSentinel, values.contains(savedLlm) {
+                selectedLlmValue = savedLlm
+                selected = true
+            }
+        }
+
+        if !selected {
+            if defaultLlm.hasPrefix("ollama:") {
+                selectedLlmValue = Self.ollamaSentinel
+                ollamaModel = String(defaultLlm.dropFirst("ollama:".count))
+            } else if values.contains(defaultLlm) {
+                selectedLlmValue = defaultLlm
+            } else {
+                selectedLlmValue = options.first?.value ?? Self.ollamaSentinel
+            }
         }
     }
 
@@ -127,6 +149,21 @@ final class CheckFolderFormModel {
             asrOnly: effectiveAsrOnly
         )
     }
+
+    @discardableResult
+    func submit(bridge: SessionBridge, settings: AppSettings) -> Bool {
+        guard canStart, bridge.canStartScan else {
+            return false
+        }
+        let request = buildRequest()
+        settings.lastScanLangs = langsText
+        // Keep the remembered LLM across ASR-only runs so switching back restores it.
+        if !request.asrOnly, let llm = request.llm, !llm.isEmpty {
+            settings.lastScanLlm = llm
+        }
+        bridge.startScan(request)
+        return true
+    }
 }
 
 /// Native modal sheet for File ▸ Check a Folder… (`⌘N`).
@@ -137,7 +174,7 @@ struct CheckFolderSheet: View {
     let loadConfig: () -> ScanConfig
     let onClose: () -> Void
 
-    @SwiftUI.State private var form = CheckFolderFormModel()
+    @SwiftUI.State private var form: CheckFolderFormModel
     @SwiftUI.State private var hostWindow: NSWindow?
     @SwiftUI.State private var didLoadConfig = false
 
@@ -146,13 +183,15 @@ struct CheckFolderSheet: View {
         settings: AppSettings,
         coordinator: MainSheetCoordinator,
         loadConfig: @escaping () -> ScanConfig = { SubcheckCore.scanConfig() },
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void,
+        form: CheckFolderFormModel = CheckFolderFormModel()
     ) {
         self.bridge = bridge
         self.settings = settings
         self.coordinator = coordinator
         self.loadConfig = loadConfig
         self.onClose = onClose
+        _form = SwiftUI.State(initialValue: form)
     }
 
     var body: some View {
@@ -271,7 +310,7 @@ struct CheckFolderSheet: View {
         .onAppear {
             if !didLoadConfig {
                 didLoadConfig = true
-                form.load(from: loadConfig())
+                form.load(from: loadConfig(), settings: settings)
             }
         }
     }
@@ -369,10 +408,8 @@ struct CheckFolderSheet: View {
     }
 
     private func startCheckIfReady() {
-        guard form.canStart, bridge.canStartScan else {
-            return
+        if form.submit(bridge: bridge, settings: settings) {
+            onClose()
         }
-        bridge.startScan(form.buildRequest())
-        onClose()
     }
 }
