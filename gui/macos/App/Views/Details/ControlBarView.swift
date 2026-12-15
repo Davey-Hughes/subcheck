@@ -166,7 +166,7 @@ struct FlowGroupsLayout: Layout {
 }
 
 /// Compact hover-highlighted button style matching Qt's `ToolButton` in the video control bar.
-private struct ControlBarButtonStyle: ButtonStyle {
+struct ControlBarButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @SwiftUI.State private var isHovered = false
 
@@ -315,7 +315,7 @@ struct ControlBarView: View {
 
 /// AppKit container sizing an `NSHostingController` to `bounds.width` so wrapped SwiftUI control bars shrink and grow vertically.
 @MainActor
-private final class WrappingHostingView<Content: View>: NSView {
+final class WrappingHostingView<Content: View>: NSView {
     private let controller: NSHostingController<Content>
     private var lastLayoutWidth: CGFloat = -1
     private var lastMeasuredHeight: CGFloat = -1

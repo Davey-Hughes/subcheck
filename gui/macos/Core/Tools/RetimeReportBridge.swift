@@ -163,7 +163,10 @@ public final class RetimeReportBridge: ToolReportBridge {
                     sound: track.sound,
                     flaggedCount: track.flaggedCount,
                     skipReason: track.skipReason,
-                    flaggedCues: track.flaggedCues
+                    flaggedCues: track.flaggedCues,
+                    sid: track.sid,
+                    audioAid: track.audioAid,
+                    sampleMs: track.sampleMs
                 )
             )
         )

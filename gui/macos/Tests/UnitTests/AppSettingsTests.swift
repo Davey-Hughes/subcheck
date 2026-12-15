@@ -511,6 +511,44 @@ final class AppSettingsTests: XCTestCase {
         _ = WindowGeometryStore.systemVisibleScreens()
     }
 
+    @MainActor
+    func testToolVideoWindowGeometryDefaultsAndRoundTrip() {
+        XCTAssertEqual(WindowGeometryStore.defaultToolVideoSize, CGSize(width: 800, height: 500))
+
+        let store = WindowGeometryStore(defaults: defaults)
+        let primary = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let secondary = CGRect(x: 1920, y: 0, width: 1024, height: 600)
+        let screens = [primary, secondary]
+
+        let defaultOnPrimary = store.restoreFrame(
+            for: .toolVideo,
+            mainFrame: CGRect(x: 100, y: 100, width: 1280, height: 800),
+            visibleScreens: screens
+        )
+        XCTAssertEqual(defaultOnPrimary, CGRect(x: 560, y: 290, width: 800, height: 500))
+
+        let defaultOnSecondary = store.restoreFrame(
+            for: .toolVideo,
+            mainFrame: CGRect(x: 1950, y: 50, width: 900, height: 500),
+            visibleScreens: screens
+        )
+        XCTAssertEqual(defaultOnSecondary, CGRect(x: 2032, y: 50, width: 800, height: 500))
+
+        let customVideo = CGRect(x: 200, y: 150, width: 960, height: 540)
+        let customTiming = CGRect(x: 300, y: 120, width: 900, height: 600)
+        let customToolVideo = CGRect(x: 240, y: 180, width: 840, height: 520)
+        store.saveFrame(customVideo, for: .video)
+        store.saveFrame(customTiming, for: .report("timing"))
+        store.saveFrame(customToolVideo, for: .toolVideo)
+
+        XCTAssertEqual(defaults.string(forKey: "tools/videoFrame").map(NSRectFromString), customToolVideo)
+
+        let reopened = WindowGeometryStore(defaults: defaults)
+        XCTAssertEqual(reopened.restoreFrame(for: .toolVideo, visibleScreens: screens), customToolVideo)
+        XCTAssertEqual(reopened.restoreFrame(for: .video, visibleScreens: screens), customVideo)
+        XCTAssertEqual(reopened.restoreFrame(for: .report("timing"), visibleScreens: screens), customTiming)
+    }
+
     private func hex(_ color: Color) -> String {
         let nsColor = NSColor(color).usingColorSpace(.sRGB)!
         let r = Int((nsColor.redComponent * 255.0).rounded())

@@ -8,6 +8,7 @@ public final class WindowGeometryStore {
     public enum WindowKind: Equatable, Hashable, Sendable {
         case main
         case video
+        case toolVideo
         case report(String)
 
         fileprivate var frameKey: String {
@@ -16,6 +17,8 @@ public final class WindowGeometryStore {
                 return "window/frame"
             case .video:
                 return "video/frame"
+            case .toolVideo:
+                return "tools/videoFrame"
             case let .report(toolKey):
                 let normalized = toolKey.isEmpty ? "timing" : toolKey
                 return normalized == "timing"
@@ -27,6 +30,7 @@ public final class WindowGeometryStore {
 
     public static let defaultMainSize = CGSize(width: 1280, height: 800)
     public static let defaultPopOutSize = CGSize(width: 960, height: 540)
+    public static let defaultToolVideoSize = CGSize(width: 800, height: 500)
     public static let defaultReportSize = CGSize(width: 960, height: 620)
 
     public static let defaultSidebarWidth: CGFloat = 220
@@ -170,6 +174,8 @@ public final class WindowGeometryStore {
             defaultMainSize
         case .video:
             defaultPopOutSize
+        case .toolVideo:
+            defaultToolVideoSize
         case .report:
             defaultReportSize
         }

@@ -11,6 +11,8 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
         var hasOpenSheet: () -> Bool = { false }
         var isSettingsKey: () -> Bool = { false }
         var isToolWindowKey: () -> Bool = { false }
+        var isToolVideoKey: () -> Bool = { false }
+        var toolVideoHasFile: () -> Bool = { false }
         var openCheckFolder: () -> Void = {}
         var openReviewPicker: () -> Void = {}
         var openApplyDialog: () -> Void = {}
@@ -18,6 +20,10 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
         var focusFindBox: () -> Void = {}
         var popOutVideo: () -> Void = {}
         var popInVideo: () -> Void = {}
+        var toolVideoPlayPause: () -> Void = {}
+        var toolVideoSeek: (Int32) -> Void = { _ in }
+        var toolVideoStepFrame: (Int) -> Void = { _ in }
+        var toolVideoClose: () -> Void = {}
         var openEditWording: () -> Void = {}
         var acceptEditWording: () -> Void = {}
         var openCheckTiming: () -> Void = {}
@@ -216,13 +222,15 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
         }
 
         if menuItem === playPauseItem {
-            return keysToReview && bridge.canPlayPause
+            return videoTargetsTool ? hooks.toolVideoHasFile() : (keysToReview && bridge.canPlayPause)
         }
         if menuItem === back5Item || menuItem === forward5Item
             || menuItem === back1Item || menuItem === forward1Item
-            || menuItem === previousFrameItem || menuItem === nextFrameItem
-            || menuItem === closeVideoItem {
-            return keysToReview && bridge.hasReview
+            || menuItem === previousFrameItem || menuItem === nextFrameItem {
+            return videoTargetsTool ? hooks.toolVideoHasFile() : (keysToReview && bridge.hasReview)
+        }
+        if menuItem === closeVideoItem {
+            return videoTargetsTool ? true : (keysToReview && bridge.hasReview)
         }
 
         if menuItem === checkTimingItem || menuItem === checkAudioSyncItem || menuItem === previewRetimeItem {
@@ -407,35 +415,67 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
 
     @objc private func playPause(_ sender: Any?) {
-        bridge.playPause()
+        if videoTargetsTool {
+            hooks.toolVideoPlayPause()
+        } else {
+            bridge.playPause()
+        }
     }
 
     @objc private func back5Seconds(_ sender: Any?) {
-        bridge.seek(seconds: -5)
+        if videoTargetsTool {
+            hooks.toolVideoSeek(-5)
+        } else {
+            bridge.seek(seconds: -5)
+        }
     }
 
     @objc private func forward5Seconds(_ sender: Any?) {
-        bridge.seek(seconds: 5)
+        if videoTargetsTool {
+            hooks.toolVideoSeek(5)
+        } else {
+            bridge.seek(seconds: 5)
+        }
     }
 
     @objc private func back1Second(_ sender: Any?) {
-        bridge.seek(seconds: -1)
+        if videoTargetsTool {
+            hooks.toolVideoSeek(-1)
+        } else {
+            bridge.seek(seconds: -1)
+        }
     }
 
     @objc private func forward1Second(_ sender: Any?) {
-        bridge.seek(seconds: 1)
+        if videoTargetsTool {
+            hooks.toolVideoSeek(1)
+        } else {
+            bridge.seek(seconds: 1)
+        }
     }
 
     @objc private func previousFrame(_ sender: Any?) {
-        bridge.previousFrame()
+        if videoTargetsTool {
+            hooks.toolVideoStepFrame(-1)
+        } else {
+            bridge.previousFrame()
+        }
     }
 
     @objc private func nextFrame(_ sender: Any?) {
-        bridge.nextFrame()
+        if videoTargetsTool {
+            hooks.toolVideoStepFrame(1)
+        } else {
+            bridge.nextFrame()
+        }
     }
 
     @objc private func closeVideo(_ sender: Any?) {
-        bridge.closePlayer()
+        if videoTargetsTool {
+            hooks.toolVideoClose()
+        } else {
+            bridge.closePlayer()
+        }
     }
 
     @objc private func openCheckTiming(_ sender: Any?) {
@@ -480,7 +520,11 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
 
     private var keysToReview: Bool {
-        !systemHasModal && !hooks.isSettingsKey() && !hooks.isToolWindowKey() && bridge.fatalText.isEmpty
+        !systemHasModal && !hooks.isSettingsKey() && !hooks.isToolWindowKey() && !hooks.isToolVideoKey() && bridge.fatalText.isEmpty
+    }
+
+    private var videoTargetsTool: Bool {
+        !systemHasModal && !hooks.isSettingsKey() && bridge.fatalText.isEmpty && hooks.isToolVideoKey()
     }
 
     private var canPopOut: Bool {
@@ -492,7 +536,7 @@ final class AppMenuBar: NSObject, NSMenuDelegate, NSMenuItemValidation {
             return false
         }
         let key = NSApp.keyWindow
-        if hooks.isSettingsKey() || hooks.isToolWindowKey() {
+        if hooks.isSettingsKey() || hooks.isToolWindowKey() || hooks.isToolVideoKey() {
             return key?.styleMask.contains(.closable) ?? false
         }
         return keysToReview || !bridge.fatalText.isEmpty

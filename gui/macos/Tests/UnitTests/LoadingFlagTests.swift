@@ -120,7 +120,7 @@ final class LoadingFlagTests: XCTestCase {
     }
 }
 
-private final class ManualClock: Clock, @unchecked Sendable {
+final class ManualClock: Clock, @unchecked Sendable {
     struct Instant: InstantProtocol {
         var offset: Duration
 

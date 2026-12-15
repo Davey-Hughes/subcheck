@@ -150,7 +150,8 @@ public final class AudioReportBridge: ToolReportBridge {
                     adviceNote: track.adviceNote,
                     languageNote: track.languageNote,
                     unclearWindows: track.unclearWindows,
-                    pairWindows: track.pairWindows
+                    pairWindows: track.pairWindows,
+                    aid: track.aid
                 )
             )
         )

@@ -46,30 +46,83 @@ final class ReportShellState {
     }
 }
 
+/// Tracks currently tracking `NSMenu` instances so window-local shortcuts stay silent while a menu is open.
+@MainActor
+final class OpenMenuTracker {
+    private var openMenuIDs: Set<ObjectIdentifier> = []
+    private var observers: [any NSObjectProtocol] = []
+
+    init() {
+        let center = NotificationCenter.default
+        let beginObserver = center.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let id = (notification.object as? NSMenu).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                if let id {
+                    self?.openMenuIDs.insert(id)
+                }
+            }
+        }
+        let endObserver = center.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let id = (notification.object as? NSMenu).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                if let id {
+                    self?.openMenuIDs.remove(id)
+                } else {
+                    self?.openMenuIDs.removeAll()
+                }
+            }
+        }
+        let resignObserver = center.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.openMenuIDs.removeAll()
+            }
+        }
+        observers = [beginObserver, endObserver, resignObserver]
+    }
+
+    isolated deinit {
+        stop()
+    }
+
+    var isMenuOpen: Bool {
+        !openMenuIDs.isEmpty
+    }
+
+    func stop() {
+        let center = NotificationCenter.default
+        for observer in observers {
+            center.removeObserver(observer)
+        }
+        observers.removeAll()
+        openMenuIDs.removeAll()
+    }
+}
+
 /// Non-modal tool report `NSWindow` handling `J`/`K`/`↑`/`↓` list navigation outside text fields, sheets, and menus.
 final class ReportShellWindow: NSWindow {
     var hasSelectableRows: @MainActor () -> Bool = { false }
     var onStepSelection: @MainActor (Int) -> Void = { _ in }
 
-    private var openMenuIDs: Set<ObjectIdentifier> = []
-    private var menuObservers: [any NSObjectProtocol] = []
-
-    override init(
-        contentRect: NSRect,
-        styleMask style: NSWindow.StyleMask,
-        backing backingStoreType: NSWindow.BackingStoreType,
-        defer flag: Bool
-    ) {
-        super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
-        installMenuObservers()
-    }
+    private let menuTracker = OpenMenuTracker()
 
     isolated deinit {
-        removeMenuObservers()
+        menuTracker.stop()
     }
 
     var isMenuOpen: Bool {
-        !openMenuIDs.isEmpty
+        menuTracker.isMenuOpen
     }
 
     /// Maps `J`/`↓` (`+1`) and `K`/`↑` (`-1`) when no text field, sheet, or menu is active.
@@ -124,55 +177,6 @@ final class ReportShellWindow: NSWindow {
             }
         }
         super.sendEvent(event)
-    }
-
-    private func installMenuObservers() {
-        let center = NotificationCenter.default
-        let beginObserver = center.addObserver(
-            forName: NSMenu.didBeginTrackingNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            let id = (notification.object as? NSMenu).map(ObjectIdentifier.init)
-            MainActor.assumeIsolated {
-                if let id {
-                    self?.openMenuIDs.insert(id)
-                }
-            }
-        }
-        let endObserver = center.addObserver(
-            forName: NSMenu.didEndTrackingNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            let id = (notification.object as? NSMenu).map(ObjectIdentifier.init)
-            MainActor.assumeIsolated {
-                if let id {
-                    self?.openMenuIDs.remove(id)
-                } else {
-                    self?.openMenuIDs.removeAll()
-                }
-            }
-        }
-        let resignObserver = center.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.openMenuIDs.removeAll()
-            }
-        }
-        menuObservers = [beginObserver, endObserver, resignObserver]
-    }
-
-    private func removeMenuObservers() {
-        let center = NotificationCenter.default
-        for observer in menuObservers {
-            center.removeObserver(observer)
-        }
-        menuObservers.removeAll()
-        openMenuIDs.removeAll()
     }
 }
 

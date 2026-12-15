@@ -49,6 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private(set) var timingReportShell: ReportWindowShell!
     private(set) var audioReportShell: ReportWindowShell!
     private(set) var retimeReportShell: ReportWindowShell!
+    private(set) var toolVideoPlayer: PlayerPort!
+    private(set) var toolVideoBridge: ToolVideoBridge!
+    private(set) var toolVideoWindowController: ToolVideoWindowController!
     private(set) var mainWindow: NSWindow!
     private(set) var menuBar: AppMenuBar!
     private(set) var keyRouter: KeyRouter!
@@ -184,9 +187,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.mpvBackend = mpvBackend
         self.popOutController = popOutController
         self.settingsWindowController = SettingsWindowController(settings: settings, bridge: bridge)
-        self.timingReportShell = TimingReportWindow.makeShell(settings: settings, geometryStore: geometryStore)
-        self.audioReportShell = AudioReportWindow.makeShell(settings: settings, geometryStore: geometryStore)
-        self.retimeReportShell = RetimeReportWindow.makeShell(settings: settings, geometryStore: geometryStore)
+
+        let toolVideoPlayer = PlayerPort(
+            settle: .seconds(1),
+            answer: .seconds(2),
+            ready: .seconds(10),
+            onReport: { _ in }
+        )
+        let toolVideoBridge = ToolVideoBridge(player: toolVideoPlayer)
+        let toolVideoWindowController = ToolVideoWindowController(
+            bridge: toolVideoBridge,
+            settings: settings,
+            geometryStore: geometryStore
+        )
+        self.toolVideoPlayer = toolVideoPlayer
+        self.toolVideoBridge = toolVideoBridge
+        self.toolVideoWindowController = toolVideoWindowController
+
+        let openToolVideoHandler: @MainActor (ToolVideoRequest) -> Void = { [weak self] request in
+            self?.openToolVideo(request)
+        }
+        self.timingReportShell = TimingReportWindow.makeShell(
+            settings: settings,
+            geometryStore: geometryStore,
+            onShowInVideo: openToolVideoHandler
+        )
+        self.audioReportShell = AudioReportWindow.makeShell(
+            settings: settings,
+            geometryStore: geometryStore,
+            onShowInVideo: openToolVideoHandler
+        )
+        self.retimeReportShell = RetimeReportWindow.makeShell(
+            settings: settings,
+            geometryStore: geometryStore,
+            onShowInVideo: openToolVideoHandler
+        )
         updatePopOutMinimumSize()
 
         let mainWindow = buildMainWindow(
@@ -204,7 +239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.settingsWindowController?.isKeyWindow ?? false
         }
         uiHooks.isToolWindowKey = { [weak self] in
-            self?.allToolShells.contains(where: \.isKeyWindow) ?? false
+            (self?.allToolShells.contains(where: \.isKeyWindow) ?? false)
+                || (self?.toolVideoWindowController?.isKeyWindow ?? false)
         }
         uiHooks.openCheckFolder = { [weak self] in
             self?.presentLocalSheet(.checkFolder)
@@ -313,6 +349,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         closeAllToolWindows()
         removeSheetObservers()
         keyRouter?.uninstall()
+        toolVideoWindowController?.shutdown()
+        toolVideoWindowController = nil
+        toolVideoBridge = nil
+        toolVideoPlayer = nil
         mpvBackend?.shutdown()
         bridge = nil
         player = nil
@@ -543,16 +583,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Darwin._exit(code)
         }
 
-        endWindow(
-            waitForFileEnd: { [weak self] duration, completion in
-                MainActor.assumeIsolated {
-                    guard let player = self?.player else {
-                        completion(true)
-                        return
-                    }
-                    player.whenFileEnds(within: duration, completion: completion)
-                }
-            },
+        toolVideoWindowController?.releasePlayer()
+
+        var playersToWait: [PlayerPort] = []
+        if let player {
+            playersToWait.append(player)
+        }
+        // Only await the dedicated tool player if a preview opened it and attached a backend.
+        if toolVideoWindowController?.hasInitializedPlayer == true, let toolVideoPlayer {
+            playersToWait.append(toolVideoPlayer)
+        }
+
+        endWindows(
+            players: playersToWait,
             grace: .milliseconds(200),
             total: .seconds(2),
             status: status,
@@ -570,6 +613,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hideAllWindows()
         removeSheetObservers()
         keyRouter?.uninstall()
+        toolVideoWindowController?.shutdown()
+        toolVideoWindowController = nil
+        toolVideoBridge = nil
+        toolVideoPlayer = nil
         mpvBackend?.shutdown()
         bridge = nil
         player = nil
@@ -614,6 +661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for shell in allToolShells {
             shell.saveFrameIfVisible()
         }
+        toolVideoWindowController?.saveFrameIfVisible()
         settings?.keep()
     }
 
@@ -719,6 +767,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             hasOpenSheet: { [weak self] in self?.hasOpenSheet() ?? false },
             isSettingsKey: { [weak self] in self?.uiHooks.isSettingsKey() ?? false },
             isToolWindowKey: { [weak self] in self?.uiHooks.isToolWindowKey() ?? false },
+            isToolVideoKey: { [weak self] in self?.toolVideoWindowController?.isKeyWindow ?? false },
+            toolVideoHasFile: { [weak self] in self?.toolVideoBridge?.hasFile ?? false },
             openCheckFolder: { [weak self] in self?.uiHooks.openCheckFolder() },
             openReviewPicker: { [weak self] in self?.uiHooks.openReviewPicker() },
             openApplyDialog: { [weak self] in self?.uiHooks.openApplyDialog() },
@@ -729,6 +779,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             popOutVideo: { [weak self] in self?.popOutVideo() },
             popInVideo: { [weak self] in self?.popInVideo() },
+            toolVideoPlayPause: { [weak self] in self?.toolVideoBridge?.togglePlayPause() },
+            toolVideoSeek: { [weak self] seconds in self?.toolVideoBridge?.seek(by: seconds) },
+            toolVideoStepFrame: { [weak self] delta in self?.toolVideoBridge?.stepFrame(delta) },
+            toolVideoClose: { [weak self] in self?.toolVideoWindowController?.performCloseWindow() },
             openEditWording: { [weak self] in self?.uiHooks.openEditWording() },
             acceptEditWording: { [weak self] in self?.uiHooks.acceptEditWording() },
             openCheckTiming: { [weak self] in self?.uiHooks.openCheckTiming() },
@@ -852,10 +906,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         shell?.openTool(reviewPaths: bridge.currentReviewPaths(), relativeTo: mainWindow)
     }
 
+    private func openToolVideo(_ request: ToolVideoRequest) {
+        guard !isTerminating,
+              bridge?.fatalText.isEmpty == true,
+              !hasOpenSheet()
+        else {
+            return
+        }
+        toolVideoWindowController?.openPreview(request, relativeTo: mainWindow)
+    }
+
     private func closeAllToolWindows() {
         for shell in allToolShells {
             shell.closeTool()
         }
+        toolVideoWindowController?.closeTool()
     }
 
     private func closeAuxiliaryWindows() {

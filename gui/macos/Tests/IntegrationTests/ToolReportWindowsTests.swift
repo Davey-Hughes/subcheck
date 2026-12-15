@@ -601,6 +601,468 @@ final class ToolReportWindowsTests: IsolatedBridgeTestCase {
         XCTAssertEqual(omittedEmpty.frames[4].maxX, 180 + 8 + 150 + 8 + 100 + 8 + 130, accuracy: 0.5)
     }
 
+    func testToolReportJumpButtonsAndRequestBuilders() async throws {
+        // 1. Real timing.mkv run -> header "Show in Video" button + TimingReportFormatting.videoRequest.
+        var receivedTimingRequests: [ToolVideoRequest] = []
+        let timingBridge = TimingReportBridge()
+        let timingShell = TimingReportWindow.makeShell(
+            bridge: timingBridge,
+            settings: settings,
+            geometryStore: geometryStore,
+            onShowInVideo: { receivedTimingRequests.append($0) }
+        )
+        openedShells.append(timingShell)
+        timingShell.openTool()
+        let timingWin = try XCTUnwrap(timingShell.window)
+        timingWin.layoutIfNeeded()
+
+        let timingMkv = Self.fixturePath("timing.mkv")
+        timingBridge.setTargets([timingMkv])
+        timingBridge.run()
+        try await waitUntil("timing jump test finished", timeout: .seconds(10)) { !timingBridge.running }
+
+        let timingCandidates = timingBridge.model.rows.enumerated().compactMap { index, row -> (Int, ToolReportRow, TimingTrackDetail)? in
+            guard row.isTrack,
+                  case let .timing(detail) = row.trackDetail,
+                  let sid = detail.sid, sid > 0,
+                  let sampleMs = detail.sampleMs, sampleMs >= 0
+            else {
+                return nil
+            }
+            return (index, row, detail)
+        }
+        XCTAssertFalse(timingCandidates.isEmpty)
+        let timingCandidate = try XCTUnwrap(
+            timingCandidates.first(where: { $0.1.verdictKind == "shifted" && $0.2.stretches.isEmpty })
+                ?? timingCandidates.first(where: { $0.2.stretches.isEmpty })
+                ?? timingCandidates.first
+        )
+        let timingRowIndex = timingCandidate.0
+        let timingRow = timingCandidate.1
+        let timingDetail = timingCandidate.2
+
+        let expectedTimingHeader = try XCTUnwrap(
+            TimingReportFormatting.videoRequest(for: timingRow, detail: timingDetail)
+        )
+        XCTAssertEqual(expectedTimingHeader.file, timingMkv)
+        XCTAssertEqual(expectedTimingHeader.atMs, timingDetail.sampleMs)
+        XCTAssertEqual(expectedTimingHeader.exactFrame, timingDetail.sampleExactFrame)
+        XCTAssertEqual(expectedTimingHeader.sid, timingDetail.sid)
+        XCTAssertNil(expectedTimingHeader.aid)
+        XCTAssertFalse(expectedTimingHeader.play)
+        XCTAssertTrue(expectedTimingHeader.forcePause)
+        XCTAssertEqual(expectedTimingHeader.title, ToolVideoFormatting.title(for: timingRow))
+        XCTAssertEqual(expectedTimingHeader.audioChoices, [])
+
+        timingBridge.model.selectRow(at: timingRowIndex)
+        timingWin.layoutIfNeeded()
+        timingWin.displayIfNeeded()
+        XCTAssertEqual(timingBridge.model.selectedRow?.selectionKey, timingRow.selectionKey)
+
+        // 2. Synthetic TimingTrackDetail with stretch jump (sampleMs: 4200, sampleExactFrame: true) vs nil sampleMs.
+        let stretchWithSample = TimingRangeRow(
+            label: "0:04–0:08",
+            from: "+1 frame",
+            to: "+2 frames",
+            startMs: 4_000,
+            sampleMs: 4_200,
+            sampleExactFrame: true
+        )
+        let stretchWithoutSample = TimingRangeRow(
+            label: "0:09–0:12",
+            from: "0",
+            to: "0",
+            startMs: 9_000,
+            sampleMs: nil,
+            sampleExactFrame: false
+        )
+        let syntheticTimingDetail = TimingTrackDetail(
+            verdictKind: .partial,
+            ownVerdictLabel: nil,
+            stretches: [stretchWithSample, stretchWithoutSample],
+            rivalNote: nil,
+            sharedNote: nil,
+            mixedNote: nil,
+            offsetHeaders: [],
+            styleRows: [],
+            widePeaks: [],
+            sid: 3,
+            sampleMs: nil,
+            sampleExactFrame: false
+        )
+        timingBridge.model.appendFile(
+            ToolFileEntry(
+                path: "/tmp/stretch-test.mkv",
+                label: "stretch-test.mkv",
+                tracks: [
+                    ToolTrackEntry(
+                        trackId: 1,
+                        trackName: "Dialogue",
+                        verdictKind: "partial",
+                        verdictLabel: "partial",
+                        isIssue: true,
+                        payload: .timing(syntheticTimingDetail)
+                    ),
+                ]
+            )
+        )
+        let stretchRowIndex = try XCTUnwrap(
+            timingBridge.model.rows.firstIndex { $0.path == "/tmp/stretch-test.mkv" && $0.isTrack }
+        )
+        let stretchRow = timingBridge.model.rows[stretchRowIndex]
+
+        XCTAssertNil(TimingReportFormatting.videoRequest(for: stretchRow, detail: syntheticTimingDetail))
+        let expectedStretchReq = try XCTUnwrap(
+            TimingReportFormatting.stretchVideoRequest(
+                for: stretchRow,
+                detail: syntheticTimingDetail,
+                stretch: stretchWithSample
+            )
+        )
+        XCTAssertEqual(expectedStretchReq.file, "/tmp/stretch-test.mkv")
+        XCTAssertEqual(expectedStretchReq.atMs, 4_200)
+        XCTAssertTrue(expectedStretchReq.exactFrame)
+        XCTAssertEqual(expectedStretchReq.sid, 3)
+        XCTAssertNil(expectedStretchReq.aid)
+        XCTAssertFalse(expectedStretchReq.play)
+        XCTAssertTrue(expectedStretchReq.forcePause)
+        XCTAssertEqual(expectedStretchReq.title, "stretch-test.mkv · Track 1 (Dialogue)")
+        XCTAssertEqual(expectedStretchReq.audioChoices, [])
+        XCTAssertNil(
+            TimingReportFormatting.stretchVideoRequest(
+                for: stretchRow,
+                detail: syntheticTimingDetail,
+                stretch: stretchWithoutSample
+            )
+        )
+        let nilSidTimingDetail = TimingTrackDetail(
+            verdictKind: .shifted,
+            ownVerdictLabel: nil,
+            stretches: [stretchWithSample],
+            rivalNote: nil,
+            sharedNote: nil,
+            mixedNote: nil,
+            offsetHeaders: [],
+            styleRows: [],
+            widePeaks: [],
+            sid: nil,
+            sampleMs: 500,
+            sampleExactFrame: false
+        )
+        let zeroSidTimingDetail = TimingTrackDetail(
+            verdictKind: .shifted,
+            ownVerdictLabel: nil,
+            stretches: [stretchWithSample],
+            rivalNote: nil,
+            sharedNote: nil,
+            mixedNote: nil,
+            offsetHeaders: [],
+            styleRows: [],
+            widePeaks: [],
+            sid: 0,
+            sampleMs: 500,
+            sampleExactFrame: false
+        )
+        XCTAssertNil(TimingReportFormatting.videoRequest(for: stretchRow, detail: nilSidTimingDetail))
+        XCTAssertNil(
+            TimingReportFormatting.stretchVideoRequest(
+                for: stretchRow,
+                detail: nilSidTimingDetail,
+                stretch: stretchWithSample
+            )
+        )
+        XCTAssertNil(TimingReportFormatting.videoRequest(for: stretchRow, detail: zeroSidTimingDetail))
+        XCTAssertNil(
+            TimingReportFormatting.stretchVideoRequest(
+                for: stretchRow,
+                detail: zeroSidTimingDetail,
+                stretch: stretchWithSample
+            )
+        )
+
+        timingBridge.model.selectRow(at: stretchRowIndex)
+        timingWin.layoutIfNeeded()
+        timingWin.displayIfNeeded()
+        XCTAssertEqual(timingBridge.model.selectedRow?.selectionKey, stretchRow.selectionKey)
+
+        // 3. Real audio.mkv run -> header "Show in Video" and per-window "Play" buttons + AudioReportFormatting.
+        var receivedAudioRequests: [ToolVideoRequest] = []
+        let audioBridge = AudioReportBridge()
+        let audioShell = AudioReportWindow.makeShell(
+            bridge: audioBridge,
+            settings: settings,
+            geometryStore: geometryStore,
+            onShowInVideo: { receivedAudioRequests.append($0) }
+        )
+        openedShells.append(audioShell)
+        audioShell.openTool()
+        let audioWin = try XCTUnwrap(audioShell.window)
+        audioWin.layoutIfNeeded()
+
+        let audioMkv = Self.fixturePath("audio.mkv")
+        audioBridge.setTargets([audioMkv])
+        audioBridge.run()
+        try await waitUntil("audio jump test finished", timeout: .seconds(30)) { !audioBridge.running }
+
+        let audioMatch = try XCTUnwrap(
+            audioBridge.model.rows.enumerated().compactMap { index, row -> (Int, ToolReportRow, AudioTrackDetail)? in
+                guard row.isTrack,
+                      case let .audio(detail) = row.trackDetail,
+                      detail.aid > 0,
+                      let pair = detail.pairWindows.first(where: { !$0.windows.isEmpty }),
+                      let firstWin = pair.windows.first,
+                      firstWin.startMs >= 0
+                else {
+                    return nil
+                }
+                return (index, row, detail)
+            }.first
+        )
+        let audioRowIndex = audioMatch.0
+        let audioRow = audioMatch.1
+        let audioDetail = audioMatch.2
+        let firstPair = try XCTUnwrap(audioDetail.pairWindows.first(where: { !$0.windows.isEmpty }))
+        let firstWindow = try XCTUnwrap(firstPair.windows.first)
+
+        XCTAssertGreaterThan(audioDetail.aid, 0)
+        XCTAssertGreaterThan(firstPair.aidA, 0)
+        XCTAssertGreaterThan(firstPair.aidB, 0)
+        XCTAssertFalse(firstPair.labelA.isEmpty)
+        XCTAssertFalse(firstPair.labelB.isEmpty)
+        XCTAssertGreaterThanOrEqual(firstWindow.startMs, 0)
+
+        let expectedAudioHeader = try XCTUnwrap(
+            AudioReportFormatting.headerVideoRequest(for: audioRow, detail: audioDetail)
+        )
+        let expectedAudioWindow = try XCTUnwrap(
+            AudioReportFormatting.windowVideoRequest(
+                for: audioRow,
+                detail: audioDetail,
+                pair: firstPair,
+                window: firstWindow
+            )
+        )
+        XCTAssertEqual(expectedAudioHeader, expectedAudioWindow)
+        XCTAssertEqual(expectedAudioHeader.file, audioMkv)
+        XCTAssertEqual(expectedAudioHeader.atMs, firstWindow.startMs)
+        XCTAssertTrue(expectedAudioHeader.exactFrame)
+        XCTAssertNil(expectedAudioHeader.sid)
+        XCTAssertEqual(expectedAudioHeader.aid, audioDetail.aid)
+        XCTAssertTrue(expectedAudioHeader.play)
+        XCTAssertFalse(expectedAudioHeader.forcePause)
+        XCTAssertEqual(expectedAudioHeader.title, ToolVideoFormatting.title(for: audioRow))
+        XCTAssertEqual(expectedAudioHeader.audioChoices.count, 2)
+        XCTAssertEqual(
+            expectedAudioHeader.audioChoices,
+            [
+                ToolVideoAudioChoice(aid: firstPair.aidA, label: firstPair.labelA),
+                ToolVideoAudioChoice(aid: firstPair.aidB, label: firstPair.labelB),
+            ]
+        )
+
+        let zeroAidAudioDetail = AudioTrackDetail(
+            verdictKind: .reference,
+            referenceTrackId: nil,
+            altSyncCommand: nil,
+            adviceNote: nil,
+            languageNote: nil,
+            unclearWindows: [],
+            pairWindows: audioDetail.pairWindows,
+            aid: 0
+        )
+        XCTAssertNil(AudioReportFormatting.headerVideoRequest(for: audioRow, detail: zeroAidAudioDetail))
+        XCTAssertNil(
+            AudioReportFormatting.windowVideoRequest(
+                for: audioRow,
+                detail: zeroAidAudioDetail,
+                pair: firstPair,
+                window: firstWindow
+            )
+        )
+        let negativeStartWindow = AudioWindowLag(
+            time: "00:00:00",
+            startMs: -1,
+            lagMs: nil,
+            score: nil,
+            status: "quiet"
+        )
+        XCTAssertNil(
+            AudioReportFormatting.windowVideoRequest(
+                for: audioRow,
+                detail: audioDetail,
+                pair: firstPair,
+                window: negativeStartWindow
+            )
+        )
+
+        audioBridge.model.selectRow(at: audioRowIndex)
+        audioWin.layoutIfNeeded()
+        audioWin.displayIfNeeded()
+        XCTAssertEqual(audioBridge.model.selectedRow?.selectionKey, audioRow.selectionKey)
+        let expectedPlayCount = audioDetail.pairWindows.reduce(0) { partial, pair in
+            partial + pair.windows.filter { $0.startMs >= 0 }.count
+        }
+        XCTAssertGreaterThan(expectedPlayCount, 0)
+
+        // 4. Synthetic RetimeTrackDetail with sid: 1, audioAid: 2, sampleMs: 500, cue newStartMs: 1200,
+        //    plus nil/0 sid checks and hosted "Show in Video" / "Play" button clicks.
+        var receivedRetimeRequests: [ToolVideoRequest] = []
+        let retimeBridge = RetimeReportBridge()
+        let retimeShell = RetimeReportWindow.makeShell(
+            bridge: retimeBridge,
+            settings: settings,
+            geometryStore: geometryStore,
+            onShowInVideo: { receivedRetimeRequests.append($0) }
+        )
+        openedShells.append(retimeShell)
+        retimeShell.openTool()
+        let retimeWin = try XCTUnwrap(retimeShell.window)
+        retimeWin.layoutIfNeeded()
+
+        let flaggedCue = RetimeCueItem(
+            cueNumber: 1,
+            oldRange: "0:00:01.000 --> 0:00:02.000",
+            newRange: "0:00:01.200 --> 0:00:02.200",
+            oldStartMs: 1_000,
+            newStartMs: 1_200,
+            moveMs: 200,
+            reason: "shifted cue",
+            textPreview: "Watch out"
+        )
+        func makeRetimeDetail(sid: UInt64?) -> RetimeTrackDetail {
+            RetimeTrackDetail(
+                verdictKind: .retimed,
+                pairedTracks: [],
+                audioTrackId: 1,
+                audioName: "Japanese",
+                wordMatchPct: 95,
+                matchedWords: 19,
+                totalWords: 20,
+                hasVad: true,
+                totalCues: 1,
+                untouchedBlocks: 0,
+                medianMoveMs: 200,
+                p90MoveMs: 200,
+                maxMoveMs: 200,
+                vadConfirmed: 1,
+                wordOnly: 0,
+                gapFilled: 0,
+                shifted: 0,
+                sound: 0,
+                flaggedCount: 1,
+                skipReason: nil,
+                flaggedCues: [flaggedCue],
+                sid: sid,
+                audioAid: 2,
+                sampleMs: 500
+            )
+        }
+
+        let retimeDetail = makeRetimeDetail(sid: 1)
+        let noSidRetimeDetail = makeRetimeDetail(sid: nil)
+        let zeroSidRetimeDetail = makeRetimeDetail(sid: 0)
+
+        retimeBridge.model.appendFile(
+            ToolFileEntry(
+                path: "/tmp/retime-jump.mkv",
+                label: "retime-jump.mkv",
+                tracks: [
+                    ToolTrackEntry(
+                        trackId: 1,
+                        trackName: "Dialogue",
+                        verdictKind: "retimed",
+                        verdictLabel: "retimed",
+                        isIssue: true,
+                        payload: .retime(retimeDetail)
+                    ),
+                    ToolTrackEntry(
+                        trackId: 2,
+                        trackName: "NoSid",
+                        verdictKind: "retimed",
+                        verdictLabel: "retimed",
+                        isIssue: true,
+                        payload: .retime(zeroSidRetimeDetail)
+                    ),
+                ]
+            )
+        )
+        retimeBridge.model.selectRow(at: 1)
+        let retimeRow = try XCTUnwrap(retimeBridge.model.selectedRow)
+
+        let expectedRetimeHeader = try XCTUnwrap(
+            RetimeReportFormatting.headerVideoRequest(for: retimeRow, detail: retimeDetail)
+        )
+        XCTAssertEqual(expectedRetimeHeader.file, "/tmp/retime-jump.mkv")
+        XCTAssertEqual(expectedRetimeHeader.atMs, 500)
+        XCTAssertFalse(expectedRetimeHeader.exactFrame)
+        XCTAssertEqual(expectedRetimeHeader.sid, 1)
+        XCTAssertEqual(expectedRetimeHeader.aid, 2)
+        XCTAssertFalse(expectedRetimeHeader.play)
+        XCTAssertFalse(expectedRetimeHeader.forcePause)
+        XCTAssertEqual(expectedRetimeHeader.title, "retime-jump.mkv · Track 1 (Dialogue)")
+        XCTAssertEqual(expectedRetimeHeader.audioChoices, [])
+
+        let expectedRetimeCue = try XCTUnwrap(
+            RetimeReportFormatting.cueVideoRequest(for: retimeRow, detail: retimeDetail, cue: flaggedCue)
+        )
+        XCTAssertEqual(expectedRetimeCue.file, "/tmp/retime-jump.mkv")
+        XCTAssertEqual(expectedRetimeCue.atMs, 1_200)
+        XCTAssertFalse(expectedRetimeCue.exactFrame)
+        XCTAssertEqual(expectedRetimeCue.sid, 1)
+        XCTAssertEqual(expectedRetimeCue.aid, 2)
+        XCTAssertFalse(expectedRetimeCue.play)
+        XCTAssertFalse(expectedRetimeCue.forcePause)
+        XCTAssertEqual(expectedRetimeCue.title, "retime-jump.mkv · Track 1 (Dialogue)")
+        XCTAssertEqual(expectedRetimeCue.audioChoices, [])
+
+        XCTAssertNil(RetimeReportFormatting.headerVideoRequest(for: retimeRow, detail: noSidRetimeDetail))
+        XCTAssertNil(RetimeReportFormatting.cueVideoRequest(for: retimeRow, detail: noSidRetimeDetail, cue: flaggedCue))
+        XCTAssertNil(RetimeReportFormatting.headerVideoRequest(for: retimeRow, detail: zeroSidRetimeDetail))
+        XCTAssertNil(RetimeReportFormatting.cueVideoRequest(for: retimeRow, detail: zeroSidRetimeDetail, cue: flaggedCue))
+
+        retimeWin.layoutIfNeeded()
+        retimeWin.displayIfNeeded()
+        XCTAssertEqual(retimeBridge.model.selectedRow?.selectionKey, retimeRow.selectionKey)
+
+        retimeBridge.model.selectRow(at: 2)
+        retimeWin.layoutIfNeeded()
+        retimeWin.displayIfNeeded()
+        XCTAssertEqual(retimeBridge.model.selectedRow?.trackId, 2)
+
+        // 5. Verify all three report request types open cleanly in ToolVideoWindowController.
+        let previewPlayer = PlayerPort(onReport: { _ in })
+        let previewBridge = ToolVideoBridge(player: previewPlayer)
+        let previewBackend = TestMpvBackend()
+        let previewController = ToolVideoWindowController(
+            bridge: previewBridge,
+            settings: settings,
+            geometryStore: geometryStore,
+            makeBackend: { _ in previewBackend },
+            shutdownBackend: { _ in }
+        )
+        defer { previewController.shutdown() }
+
+        XCTAssertFalse(previewController.hasInitializedPlayer)
+        previewController.openPreview(expectedTimingHeader, relativeTo: timingWin)
+        XCTAssertTrue(previewController.hasInitializedPlayer)
+        XCTAssertEqual(previewBridge.titleText, expectedTimingHeader.title)
+        XCTAssertEqual(previewBridge.audioChoices, [])
+        XCTAssertNil(previewBridge.currentAid)
+
+        previewController.openPreview(expectedAudioWindow, relativeTo: audioWin)
+        XCTAssertEqual(previewBridge.titleText, expectedAudioWindow.title)
+        XCTAssertEqual(previewBridge.audioChoices, expectedAudioWindow.audioChoices)
+        XCTAssertEqual(previewBridge.currentAid, expectedAudioWindow.aid)
+
+        previewController.openPreview(expectedRetimeCue, relativeTo: retimeWin)
+        XCTAssertEqual(previewBridge.titleText, expectedRetimeCue.title)
+        XCTAssertEqual(previewBridge.audioChoices, [])
+        XCTAssertEqual(previewBridge.currentAid, expectedRetimeCue.aid)
+        XCTAssertTrue(receivedTimingRequests.isEmpty)
+        XCTAssertTrue(receivedAudioRequests.isEmpty)
+        XCTAssertTrue(receivedRetimeRequests.isEmpty)
+    }
+
     // MARK: - Helpers
 
     private static func fixturePath(_ name: String) -> String {

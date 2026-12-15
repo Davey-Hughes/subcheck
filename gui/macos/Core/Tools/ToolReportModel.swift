@@ -44,6 +44,9 @@ public struct TimingTrackDetail: Equatable, Hashable, Sendable {
     public let offsetHeaders: [String]
     public let styleRows: [TimingStyleRow]
     public let widePeaks: [String]
+    public let sid: UInt64?
+    public let sampleMs: Int64?
+    public let sampleExactFrame: Bool
 
     public init(
         verdictKind: TimingVerdictKind,
@@ -54,7 +57,10 @@ public struct TimingTrackDetail: Equatable, Hashable, Sendable {
         mixedNote: String?,
         offsetHeaders: [String],
         styleRows: [TimingStyleRow],
-        widePeaks: [String]
+        widePeaks: [String],
+        sid: UInt64? = nil,
+        sampleMs: Int64? = nil,
+        sampleExactFrame: Bool = false
     ) {
         self.verdictKind = verdictKind
         self.ownVerdictLabel = ownVerdictLabel
@@ -65,6 +71,9 @@ public struct TimingTrackDetail: Equatable, Hashable, Sendable {
         self.offsetHeaders = offsetHeaders
         self.styleRows = styleRows
         self.widePeaks = widePeaks
+        self.sid = sid
+        self.sampleMs = sampleMs
+        self.sampleExactFrame = sampleExactFrame
     }
 }
 
@@ -77,6 +86,7 @@ public struct AudioTrackDetail: Equatable, Hashable, Sendable {
     public let languageNote: String?
     public let unclearWindows: [String]
     public let pairWindows: [AudioPairWindows]
+    public let aid: UInt64
 
     public init(
         verdictKind: AudioVerdictKind,
@@ -85,7 +95,8 @@ public struct AudioTrackDetail: Equatable, Hashable, Sendable {
         adviceNote: String?,
         languageNote: String?,
         unclearWindows: [String],
-        pairWindows: [AudioPairWindows]
+        pairWindows: [AudioPairWindows],
+        aid: UInt64 = 0
     ) {
         self.verdictKind = verdictKind
         self.referenceTrackId = referenceTrackId
@@ -94,6 +105,7 @@ public struct AudioTrackDetail: Equatable, Hashable, Sendable {
         self.languageNote = languageNote
         self.unclearWindows = unclearWindows
         self.pairWindows = pairWindows
+        self.aid = aid
     }
 }
 
@@ -120,6 +132,9 @@ public struct RetimeTrackDetail: Equatable, Hashable, Sendable {
     public let flaggedCount: UInt64
     public let skipReason: String?
     public let flaggedCues: [RetimeCueItem]
+    public let sid: UInt64?
+    public let audioAid: UInt64?
+    public let sampleMs: Int64?
 
     public init(
         verdictKind: RetimeVerdictKind,
@@ -142,7 +157,10 @@ public struct RetimeTrackDetail: Equatable, Hashable, Sendable {
         sound: UInt64?,
         flaggedCount: UInt64,
         skipReason: String?,
-        flaggedCues: [RetimeCueItem]
+        flaggedCues: [RetimeCueItem],
+        sid: UInt64? = nil,
+        audioAid: UInt64? = nil,
+        sampleMs: Int64? = nil
     ) {
         self.verdictKind = verdictKind
         self.pairedTracks = pairedTracks
@@ -165,6 +183,9 @@ public struct RetimeTrackDetail: Equatable, Hashable, Sendable {
         self.flaggedCount = flaggedCount
         self.skipReason = skipReason
         self.flaggedCues = flaggedCues
+        self.sid = sid
+        self.audioAid = audioAid
+        self.sampleMs = sampleMs
     }
 }
 

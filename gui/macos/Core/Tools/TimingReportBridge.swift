@@ -147,7 +147,10 @@ public final class TimingReportBridge: ToolReportBridge {
                     mixedNote: track.mixedNote,
                     offsetHeaders: track.offsetHeaders,
                     styleRows: track.styleRows,
-                    widePeaks: track.widePeaks
+                    widePeaks: track.widePeaks,
+                    sid: track.sid,
+                    sampleMs: track.sampleMs,
+                    sampleExactFrame: track.sampleExactFrame
                 )
             )
         )

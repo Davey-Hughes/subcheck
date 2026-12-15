@@ -110,6 +110,52 @@ enum RetimeReportFormatting {
         let sign = cue.moveMs >= 0 ? "+" : ""
         return "#\(cue.cueNumber) · \(cue.oldRange) → \(cue.newRange) (\(sign)\(cue.moveMs) ms)"
     }
+
+    static func headerVideoRequest(for row: ToolReportRow, detail: RetimeTrackDetail) -> ToolVideoRequest? {
+        makeVideoRequest(
+            for: row,
+            sid: detail.sid,
+            aid: detail.audioAid,
+            atMs: detail.sampleMs
+        )
+    }
+
+    static func cueVideoRequest(
+        for row: ToolReportRow,
+        detail: RetimeTrackDetail,
+        cue: RetimeCueItem
+    ) -> ToolVideoRequest? {
+        makeVideoRequest(
+            for: row,
+            sid: detail.sid,
+            aid: detail.audioAid,
+            atMs: cue.newStartMs
+        )
+    }
+
+    private static func makeVideoRequest(
+        for row: ToolReportRow,
+        sid: UInt64?,
+        aid: UInt64?,
+        atMs: Int64?
+    ) -> ToolVideoRequest? {
+        guard let sid, sid > 0,
+              let atMs, atMs >= 0
+        else {
+            return nil
+        }
+        return ToolVideoRequest(
+            file: row.path,
+            atMs: atMs,
+            exactFrame: false,
+            sid: sid,
+            aid: aid,
+            play: false,
+            forcePause: false,
+            title: ToolVideoFormatting.title(for: row),
+            audioChoices: []
+        )
+    }
 }
 
 /// Factory creating the non-modal Preview ASR Retime… `ReportWindowShell`.
@@ -118,7 +164,8 @@ enum RetimeReportWindow {
     static func makeShell(
         bridge: RetimeReportBridge = RetimeReportBridge(),
         settings: AppSettings,
-        geometryStore: WindowGeometryStore
+        geometryStore: WindowGeometryStore,
+        onShowInVideo: @escaping @MainActor (ToolVideoRequest) -> Void = { _ in }
     ) -> ReportWindowShell {
         ReportWindowShell(
             toolKey: "retime",
@@ -144,7 +191,11 @@ enum RetimeReportWindow {
                 RetimeReportRowView(row: row, settings: settings)
             },
             inspectorContent: { row in
-                RetimeReportInspectorView(row: row, settings: settings)
+                RetimeReportInspectorView(
+                    row: row,
+                    settings: settings,
+                    onShowInVideo: onShowInVideo
+                )
             }
         )
     }
@@ -224,6 +275,17 @@ struct RetimeReportRowView: View {
 struct RetimeReportInspectorView: View {
     let row: ToolReportRow?
     let settings: AppSettings
+    let onShowInVideo: @MainActor (ToolVideoRequest) -> Void
+
+    init(
+        row: ToolReportRow?,
+        settings: AppSettings,
+        onShowInVideo: @escaping @MainActor (ToolVideoRequest) -> Void = { _ in }
+    ) {
+        self.row = row
+        self.settings = settings
+        self.onShowInVideo = onShowInVideo
+    }
 
     var body: some View {
         let pointSize = settings.windowTextSize ?? Double(NSFont.systemFontSize)
@@ -257,6 +319,7 @@ struct RetimeReportInspectorView: View {
                     let matchLine = RetimeReportFormatting.matchSummaryLine(detail)
                     let movesLine = RetimeReportFormatting.moveStatsLine(detail)
                     let breakdownLine = RetimeReportFormatting.placementBreakdownLine(detail)
+                    let headerRequest = RetimeReportFormatting.headerVideoRequest(for: row, detail: detail)
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 8) {
@@ -264,6 +327,16 @@ struct RetimeReportInspectorView: View {
                                 .font(titleFont)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if let headerRequest {
+                                Button("Show in Video") {
+                                    onShowInVideo(headerRequest)
+                                }
+                                .buttonStyle(.bordered)
+                                .font(bodyFont)
+                                .fixedSize()
+                                .focusable(false)
+                            }
 
                             ToolVerdictPill(text: row.verdictLabel, tone: pillTone, font: bodyFont)
                                 .fixedSize()
@@ -327,11 +400,32 @@ struct RetimeReportInspectorView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
                                 ForEach(Array(detail.flaggedCues.enumerated()), id: \.offset) { _, cue in
+                                    let cueRequest = RetimeReportFormatting.cueVideoRequest(
+                                        for: row,
+                                        detail: detail,
+                                        cue: cue
+                                    )
+                                    let cueHeader = Text(RetimeReportFormatting.cueHeaderLine(cue))
+                                        .font(bodyFont.bold())
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(RetimeReportFormatting.cueHeaderLine(cue))
-                                            .font(bodyFont.bold())
-                                            .fixedSize(horizontal: false, vertical: true)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        if let cueRequest {
+                                            HStack(alignment: .top, spacing: 6) {
+                                                cueHeader
+
+                                                Button("Play") {
+                                                    onShowInVideo(cueRequest)
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .font(bodyFont)
+                                                .fixedSize()
+                                                .focusable(false)
+                                            }
+                                        } else {
+                                            cueHeader
+                                        }
 
                                         if !cue.reason.isEmpty {
                                             Text(cue.reason)

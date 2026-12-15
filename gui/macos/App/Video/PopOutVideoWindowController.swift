@@ -19,7 +19,7 @@ private final class PopOutWindow: NSWindow {
     }
 }
 
-private final class NonHitTestingView: NSView {
+final class NonHitTestingView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
     }

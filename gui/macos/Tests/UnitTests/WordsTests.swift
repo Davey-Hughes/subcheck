@@ -128,6 +128,18 @@ final class WordsTests: XCTestCase {
         XCTAssertEqual(Words.fixWords(.partial), "partly off")
     }
 
+    func testPlayerErrorMessages() {
+        XCTAssertEqual(Words.playerError(.notOpen), "No video is open")
+        XCTAssertEqual(Words.playerError(.noFile), "The video has no file open")
+        XCTAssertEqual(Words.playerError(.stillOpening), "The video is still opening the file")
+        XCTAssertEqual(Words.playerError(.couldNotOpen(file: "/a.mkv")), "The video could not open /a.mkv")
+        XCTAssertEqual(Words.playerError(.noAnswer), "The video did not answer")
+        XCTAssertEqual(Words.playerError(.hungUp), "The video stopped without answering")
+        XCTAssertEqual(Words.playerError(.noVideo), "The video pane could not show video")
+        XCTAssertEqual(Words.playerError(.mpv("invalid")), "The video refused: invalid")
+        XCTAssertEqual(Words.playerError(.failed("boom")), "The video failed: boom")
+    }
+
     func testKeyFormattingNativeShortcutsAndGroups() {
         XCTAssertEqual(KeyFormatting.nativeShortcut("Ctrl+F"), "⌘F")
         XCTAssertEqual(KeyFormatting.nativeShortcut("Cmd+F"), "⌘F")

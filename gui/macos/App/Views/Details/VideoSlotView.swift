@@ -66,7 +66,7 @@ struct VideoOverlayView: View {
 
 /// Non-hit-testing `NSHostingView` sized passively so pop-out overlays never capture clicks or constrain window size.
 @MainActor
-private final class NonHitTestingOverlayHostingView<Content: View>: NSHostingView<Content> {
+final class NonHitTestingOverlayHostingView<Content: View>: NSHostingView<Content> {
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
     }

@@ -155,6 +155,30 @@ public enum Words {
         }
     }
 
+    /// Returns the user-facing error message for a `PlayerError`.
+    public static func playerError(_ error: PlayerError) -> String {
+        switch error {
+        case .notOpen:
+            "No video is open"
+        case .noFile:
+            "The video has no file open"
+        case .stillOpening:
+            "The video is still opening the file"
+        case let .couldNotOpen(file):
+            "The video could not open \(file)"
+        case .noAnswer:
+            "The video did not answer"
+        case .hungUp:
+            "The video stopped without answering"
+        case .noVideo:
+            "The video pane could not show video"
+        case let .mpv(text):
+            "The video refused: \(text)"
+        case let .failed(text):
+            "The video failed: \(text)"
+        }
+    }
+
     private static func padded(_ value: Int64, width: Int) -> String {
         let digits = String(value)
         if digits.count >= width {

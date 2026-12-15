@@ -89,6 +89,52 @@ enum TimingReportFormatting {
             return note
         }
     }
+
+    static func videoRequest(for row: ToolReportRow, detail: TimingTrackDetail) -> ToolVideoRequest? {
+        makeVideoRequest(
+            for: row,
+            sid: detail.sid,
+            sampleMs: detail.sampleMs,
+            exactFrame: detail.sampleExactFrame
+        )
+    }
+
+    static func stretchVideoRequest(
+        for row: ToolReportRow,
+        detail: TimingTrackDetail,
+        stretch: TimingRangeRow
+    ) -> ToolVideoRequest? {
+        makeVideoRequest(
+            for: row,
+            sid: detail.sid,
+            sampleMs: stretch.sampleMs,
+            exactFrame: stretch.sampleExactFrame
+        )
+    }
+
+    private static func makeVideoRequest(
+        for row: ToolReportRow,
+        sid: UInt64?,
+        sampleMs: Int64?,
+        exactFrame: Bool
+    ) -> ToolVideoRequest? {
+        guard let sid, sid > 0,
+              let sampleMs, sampleMs >= 0
+        else {
+            return nil
+        }
+        return ToolVideoRequest(
+            file: row.path,
+            atMs: sampleMs,
+            exactFrame: exactFrame,
+            sid: sid,
+            aid: nil,
+            play: false,
+            forcePause: true,
+            title: ToolVideoFormatting.title(for: row),
+            audioChoices: []
+        )
+    }
 }
 
 /// Factory creating the non-modal Check Timing… `ReportWindowShell`.
@@ -97,7 +143,8 @@ enum TimingReportWindow {
     static func makeShell(
         bridge: TimingReportBridge = TimingReportBridge(),
         settings: AppSettings,
-        geometryStore: WindowGeometryStore
+        geometryStore: WindowGeometryStore,
+        onShowInVideo: @escaping @MainActor (ToolVideoRequest) -> Void = { _ in }
     ) -> ReportWindowShell {
         ReportWindowShell(
             toolKey: "timing",
@@ -114,7 +161,11 @@ enum TimingReportWindow {
                 TimingReportRowView(row: row, settings: settings)
             },
             inspectorContent: { row in
-                TimingReportInspectorView(row: row, settings: settings)
+                TimingReportInspectorView(
+                    row: row,
+                    settings: settings,
+                    onShowInVideo: onShowInVideo
+                )
             }
         )
     }
@@ -182,8 +233,19 @@ struct TimingReportRowView: View {
 struct TimingReportInspectorView: View {
     let row: ToolReportRow?
     let settings: AppSettings
+    let onShowInVideo: @MainActor (ToolVideoRequest) -> Void
 
     @SwiftUI.State private var containerWidth: CGFloat = 0
+
+    init(
+        row: ToolReportRow?,
+        settings: AppSettings,
+        onShowInVideo: @escaping @MainActor (ToolVideoRequest) -> Void = { _ in }
+    ) {
+        self.row = row
+        self.settings = settings
+        self.onShowInVideo = onShowInVideo
+    }
 
     var body: some View {
         let pointSize = settings.windowTextSize ?? Double(NSFont.systemFontSize)
@@ -225,6 +287,7 @@ struct TimingReportInspectorView: View {
                     )
                     let videoLine = TimingReportFormatting.videoSummaryText(fileDetail: row.fileDetail)
                     let notes = TimingReportFormatting.notes(from: detail)
+                    let headerRequest = TimingReportFormatting.videoRequest(for: row, detail: detail)
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 8) {
@@ -232,6 +295,8 @@ struct TimingReportInspectorView: View {
                                 .font(titleFont)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                            showInVideoButton(for: headerRequest, font: bodyFont)
 
                             ToolVerdictPill(text: pillText, tone: pillTone, font: bodyFont)
                                 .fixedSize()
@@ -276,6 +341,11 @@ struct TimingReportInspectorView: View {
                                     .opacity(0.8)
 
                                 ForEach(Array(detail.stretches.enumerated()), id: \.offset) { _, stretch in
+                                    let stretchRequest = TimingReportFormatting.stretchVideoRequest(
+                                        for: row,
+                                        detail: detail,
+                                        stretch: stretch
+                                    )
                                     HStack(alignment: .top, spacing: 8) {
                                         Text(stretch.label)
                                             .font(bodyFont.bold())
@@ -285,6 +355,8 @@ struct TimingReportInspectorView: View {
                                             .font(monoFont)
                                             .fixedSize(horizontal: false, vertical: true)
                                             .frame(maxWidth: .infinity, alignment: .leading)
+
+                                        showInVideoButton(for: stretchRequest, font: bodyFont)
                                     }
                                 }
                             }
@@ -341,6 +413,19 @@ struct TimingReportInspectorView: View {
             if abs(newWidth - containerWidth) > 0.5 {
                 containerWidth = newWidth
             }
+        }
+    }
+
+    @ViewBuilder
+    private func showInVideoButton(for request: ToolVideoRequest?, font: Font) -> some View {
+        if let request {
+            Button("Show in Video") {
+                onShowInVideo(request)
+            }
+            .buttonStyle(.bordered)
+            .font(font)
+            .fixedSize()
+            .focusable(false)
         }
     }
 

@@ -71,6 +71,45 @@ enum AudioReportFormatting {
         }
         return value
     }
+
+    static func audioChoices(for pair: AudioPairWindows) -> [ToolVideoAudioChoice] {
+        [
+            ToolVideoAudioChoice(aid: pair.aidA, label: pair.labelA),
+            ToolVideoAudioChoice(aid: pair.aidB, label: pair.labelB),
+        ]
+    }
+
+    static func headerVideoRequest(for row: ToolReportRow, detail: AudioTrackDetail) -> ToolVideoRequest? {
+        guard detail.aid > 0,
+              let firstPair = detail.pairWindows.first(where: { !$0.windows.isEmpty }),
+              let firstWindow = firstPair.windows.first
+        else {
+            return nil
+        }
+        return windowVideoRequest(for: row, detail: detail, pair: firstPair, window: firstWindow)
+    }
+
+    static func windowVideoRequest(
+        for row: ToolReportRow,
+        detail: AudioTrackDetail,
+        pair: AudioPairWindows,
+        window: AudioWindowLag
+    ) -> ToolVideoRequest? {
+        guard detail.aid > 0, window.startMs >= 0 else {
+            return nil
+        }
+        return ToolVideoRequest(
+            file: row.path,
+            atMs: window.startMs,
+            exactFrame: true,
+            sid: nil,
+            aid: detail.aid,
+            play: true,
+            forcePause: false,
+            title: ToolVideoFormatting.title(for: row),
+            audioChoices: audioChoices(for: pair)
+        )
+    }
 }
 
 /// Factory creating the non-modal Check Audio Sync… `ReportWindowShell`.
@@ -79,7 +118,8 @@ enum AudioReportWindow {
     static func makeShell(
         bridge: AudioReportBridge = AudioReportBridge(),
         settings: AppSettings,
-        geometryStore: WindowGeometryStore
+        geometryStore: WindowGeometryStore,
+        onShowInVideo: @escaping @MainActor (ToolVideoRequest) -> Void = { _ in }
     ) -> ReportWindowShell {
         ReportWindowShell(
             toolKey: "audio",
@@ -96,7 +136,11 @@ enum AudioReportWindow {
                 AudioReportRowView(row: row, settings: settings)
             },
             inspectorContent: { row in
-                AudioReportInspectorView(row: row, settings: settings)
+                AudioReportInspectorView(
+                    row: row,
+                    settings: settings,
+                    onShowInVideo: onShowInVideo
+                )
             }
         )
     }
@@ -132,8 +176,19 @@ struct AudioReportRowView: View {
 struct AudioReportInspectorView: View {
     let row: ToolReportRow?
     let settings: AppSettings
+    let onShowInVideo: @MainActor (ToolVideoRequest) -> Void
 
     @SwiftUI.State private var containerWidth: CGFloat = 0
+
+    init(
+        row: ToolReportRow?,
+        settings: AppSettings,
+        onShowInVideo: @escaping @MainActor (ToolVideoRequest) -> Void = { _ in }
+    ) {
+        self.row = row
+        self.settings = settings
+        self.onShowInVideo = onShowInVideo
+    }
 
     var body: some View {
         let pointSize = settings.windowTextSize ?? Double(NSFont.systemFontSize)
@@ -171,6 +226,7 @@ struct AudioReportInspectorView: View {
                     let hasNotes = !(detail.adviceNote ?? "").isEmpty
                         || !(detail.languageNote ?? "").isEmpty
                         || !detail.unclearWindows.isEmpty
+                    let headerRequest = AudioReportFormatting.headerVideoRequest(for: row, detail: detail)
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 8) {
@@ -178,6 +234,16 @@ struct AudioReportInspectorView: View {
                                 .font(titleFont)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if let headerRequest {
+                                Button("Show in Video") {
+                                    onShowInVideo(headerRequest)
+                                }
+                                .buttonStyle(.bordered)
+                                .font(bodyFont)
+                                .fixedSize()
+                                .focusable(false)
+                            }
 
                             ToolVerdictPill(text: row.verdictLabel, tone: pillTone, font: bodyFont)
                                 .fixedSize()
@@ -240,14 +306,20 @@ struct AudioReportInspectorView: View {
                         }
 
                         if !detail.pairWindows.isEmpty {
+                            let playColWidth = detail.aid > 0
+                                ? Self.measuredPlayColumnWidth(pointSize: pointSize)
+                                : 0
                             VStack(alignment: .leading, spacing: 12) {
                                 ForEach(Array(detail.pairWindows.enumerated()), id: \.offset) { _, pair in
                                     pairWindowsTable(
+                                        row: row,
+                                        detail: detail,
                                         pair: pair,
                                         pointSize: pointSize,
                                         bodyFont: bodyFont,
                                         monoFont: monoFont,
-                                        palette: palette
+                                        palette: palette,
+                                        playColWidth: playColWidth
                                     )
                                 }
                             }
@@ -274,19 +346,23 @@ struct AudioReportInspectorView: View {
     }
 
     private func pairWindowsTable(
+        row: ToolReportRow,
+        detail: AudioTrackDetail,
         pair: AudioPairWindows,
         pointSize: Double,
         bodyFont: Font,
         monoFont: Font,
-        palette: PaletteColors
+        palette: PaletteColors,
+        playColWidth: CGFloat
     ) -> some View {
         let nsMono = NSFont.monospacedSystemFont(ofSize: pointSize, weight: .regular)
         let nsBody = NSFont.systemFont(ofSize: pointSize, weight: .bold)
+        let showPlayColumn = detail.aid > 0
         let timeColWidth = max(52, ceil(("00:00:00" as NSString).size(withAttributes: [.font: nsMono]).width) + 8)
         let lagColWidth = max(96, ceil(("+9999.99 ms" as NSString).size(withAttributes: [.font: nsMono]).width) + 8)
         let scoreColWidth = max(52, ceil(("Score" as NSString).size(withAttributes: [.font: nsBody]).width) + 8)
         let minStatusWidth = max(64, ceil(("unclear" as NSString).size(withAttributes: [.font: nsMono]).width) + 8)
-        let fixedLeadWidth = timeColWidth + lagColWidth + scoreColWidth + 24
+        let fixedLeadWidth = timeColWidth + lagColWidth + scoreColWidth + 24 + (showPlayColumn ? playColWidth + 8 : 0)
         let statusColWidth = max(minStatusWidth, containerWidth - fixedLeadWidth)
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -319,11 +395,22 @@ struct AudioReportInspectorView: View {
                                 .font(bodyFont.bold())
                                 .opacity(0.75)
                                 .frame(width: statusColWidth, alignment: .leading)
+
+                            if showPlayColumn {
+                                Color.clear
+                                    .frame(width: playColWidth, height: 1)
+                            }
                         }
 
                         Divider()
 
                         ForEach(Array(pair.windows.enumerated()), id: \.offset) { _, window in
+                            let windowRequest = AudioReportFormatting.windowVideoRequest(
+                                for: row,
+                                detail: detail,
+                                pair: pair,
+                                window: window
+                            )
                             HStack(spacing: 8) {
                                 Text(window.time)
                                     .font(monoFont)
@@ -346,6 +433,20 @@ struct AudioReportInspectorView: View {
                                         )
                                     )
                                     .frame(width: statusColWidth, alignment: .leading)
+
+                                if let windowRequest {
+                                    Button("Play") {
+                                        onShowInVideo(windowRequest)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .font(bodyFont)
+                                    .fixedSize()
+                                    .focusable(false)
+                                    .frame(width: playColWidth, alignment: .trailing)
+                                } else if showPlayColumn {
+                                    Color.clear
+                                        .frame(width: playColWidth, height: 1)
+                                }
                             }
                             .opacity(window.status == "quiet" ? 0.65 : 1.0)
                         }
@@ -355,5 +456,16 @@ struct AudioReportInspectorView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static func measuredPlayColumnWidth(pointSize: Double) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: pointSize)
+        let button = NSButton(title: "Play", target: nil, action: nil)
+        button.bezelStyle = .push
+        button.controlSize = .regular
+        button.font = font
+        button.sizeToFit()
+        let textWidth = ceil(("Play" as NSString).size(withAttributes: [.font: font]).width)
+        return max(ceil(button.fittingSize.width), textWidth + 22) + 8
     }
 }

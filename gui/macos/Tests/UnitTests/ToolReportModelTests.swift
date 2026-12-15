@@ -400,6 +400,167 @@ final class ToolReportModelTests: XCTestCase {
         XCTAssertEqual(model.issuesCount, 0)
     }
 
+    @MainActor
+    func testTrackDetailJumpMetadataPreserved() {
+        let timingDetail = TimingTrackDetail(
+            verdictKind: .shifted,
+            ownVerdictLabel: nil,
+            stretches: [],
+            rivalNote: nil,
+            sharedNote: nil,
+            mixedNote: nil,
+            offsetHeaders: [],
+            styleRows: [],
+            widePeaks: [],
+            sid: 2,
+            sampleMs: 12_340,
+            sampleExactFrame: true
+        )
+        let defaultTimingDetail = TimingTrackDetail(
+            verdictKind: .inSync,
+            ownVerdictLabel: nil,
+            stretches: [],
+            rivalNote: nil,
+            sharedNote: nil,
+            mixedNote: nil,
+            offsetHeaders: [],
+            styleRows: [],
+            widePeaks: []
+        )
+        XCTAssertNil(defaultTimingDetail.sid)
+        XCTAssertNil(defaultTimingDetail.sampleMs)
+        XCTAssertFalse(defaultTimingDetail.sampleExactFrame)
+
+        let audioDetail = AudioTrackDetail(
+            verdictKind: .off,
+            referenceTrackId: 0,
+            altSyncCommand: nil,
+            adviceNote: nil,
+            languageNote: nil,
+            unclearWindows: [],
+            pairWindows: [],
+            aid: 3
+        )
+        let defaultAudioDetail = AudioTrackDetail(
+            verdictKind: .reference,
+            referenceTrackId: nil,
+            altSyncCommand: nil,
+            adviceNote: nil,
+            languageNote: nil,
+            unclearWindows: [],
+            pairWindows: []
+        )
+        XCTAssertEqual(defaultAudioDetail.aid, 0)
+
+        let retimeDetail = RetimeTrackDetail(
+            verdictKind: .retimed,
+            pairedTracks: [],
+            audioTrackId: 1,
+            audioName: "Japanese",
+            wordMatchPct: nil,
+            matchedWords: nil,
+            totalWords: nil,
+            hasVad: nil,
+            totalCues: nil,
+            untouchedBlocks: 0,
+            medianMoveMs: nil,
+            p90MoveMs: nil,
+            maxMoveMs: nil,
+            vadConfirmed: nil,
+            wordOnly: nil,
+            gapFilled: nil,
+            shifted: nil,
+            sound: nil,
+            flaggedCount: 0,
+            skipReason: nil,
+            flaggedCues: [],
+            sid: 1,
+            audioAid: 2,
+            sampleMs: 5_000
+        )
+        let defaultRetimeDetail = RetimeTrackDetail(
+            verdictKind: .alreadyAligned,
+            pairedTracks: [],
+            audioTrackId: nil,
+            audioName: nil,
+            wordMatchPct: nil,
+            matchedWords: nil,
+            totalWords: nil,
+            hasVad: nil,
+            totalCues: nil,
+            untouchedBlocks: 0,
+            medianMoveMs: nil,
+            p90MoveMs: nil,
+            maxMoveMs: nil,
+            vadConfirmed: nil,
+            wordOnly: nil,
+            gapFilled: nil,
+            shifted: nil,
+            sound: nil,
+            flaggedCount: 0,
+            skipReason: nil,
+            flaggedCues: []
+        )
+        XCTAssertNil(defaultRetimeDetail.sid)
+        XCTAssertNil(defaultRetimeDetail.audioAid)
+        XCTAssertNil(defaultRetimeDetail.sampleMs)
+
+        let model = ToolReportModel()
+        model.appendFile(
+            Self.makeFile(
+                path: "/media/jump.mkv",
+                label: "jump.mkv",
+                tracks: [
+                    Self.makeTrack(
+                        id: 1,
+                        name: "Timing",
+                        verdictKind: "shifted",
+                        verdictLabel: "2 frames late",
+                        isIssue: true,
+                        payload: .timing(timingDetail)
+                    ),
+                    Self.makeTrack(
+                        id: 2,
+                        name: "Audio",
+                        verdictKind: "off",
+                        verdictLabel: "50 ms late",
+                        isIssue: true,
+                        payload: .audio(audioDetail)
+                    ),
+                    Self.makeTrack(
+                        id: 3,
+                        name: "Retime",
+                        verdictKind: "retimed",
+                        verdictLabel: "retimed",
+                        isIssue: true,
+                        payload: .retime(retimeDetail)
+                    ),
+                ]
+            )
+        )
+
+        XCTAssertEqual(model.rows.count, 4)
+
+        guard case let .timing(roundTrippedTiming) = model.rows[1].trackDetail else {
+            return XCTFail("Expected .timing detail")
+        }
+        XCTAssertEqual(roundTrippedTiming.sid, 2)
+        XCTAssertEqual(roundTrippedTiming.sampleMs, 12_340)
+        XCTAssertTrue(roundTrippedTiming.sampleExactFrame)
+
+        guard case let .audio(roundTrippedAudio) = model.rows[2].trackDetail else {
+            return XCTFail("Expected .audio detail")
+        }
+        XCTAssertEqual(roundTrippedAudio.aid, 3)
+
+        guard case let .retime(roundTrippedRetime) = model.rows[3].trackDetail else {
+            return XCTFail("Expected .retime detail")
+        }
+        XCTAssertEqual(roundTrippedRetime.sid, 1)
+        XCTAssertEqual(roundTrippedRetime.audioAid, 2)
+        XCTAssertEqual(roundTrippedRetime.sampleMs, 5_000)
+    }
+
     private static func makeTrack(
         id: UInt64,
         name: String,
