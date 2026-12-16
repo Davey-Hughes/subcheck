@@ -866,7 +866,7 @@ pub(crate) fn dialogue_scope(
         return Err(unsafe_scope());
     }
     let moved = p.times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
-    super::exact::writable_guarded(track, &moved, Ok(())).map_err(|_| unsafe_scope())?;
+    super::exact::candidate_guarded(track, &moved, Ok(())).map_err(|_| unsafe_scope())?;
     rows.sort_unstable();
     Ok((TimingScope { events: rows }, p))
 }
@@ -1282,7 +1282,11 @@ mod tests {
             scale: 1_000_000,
             default_duration: None,
             timing: crate::apply::patch::Timing::AsScanned,
-            writable: Ok(crate::apply::exact::Early::NONE),
+            encodings: &[],
+            exact_source: None,
+            writable: Ok(crate::apply::exact::Output::Text(
+                crate::apply::exact::Early::NONE,
+            )),
         }
     }
 
@@ -1503,6 +1507,7 @@ mod tests {
             refused: BTreeSet::new(),
             guarded: BTreeSet::from([1]),
             scopes: BTreeMap::new(),
+            exact_proofs: BTreeMap::new(),
         }
     }
 

@@ -35,6 +35,9 @@ pub const FLAG_COMMENTARY: u32 = 0x55AF;
 pub const VIDEO: u32 = 0xE0;
 pub const AUDIO: u32 = 0xE1;
 pub const DEFAULT_DURATION: u32 = 0x0023_E383;
+const TRACK_TIMESTAMP_SCALE: u32 = 0x0023_314F;
+const CODEC_DELAY: u32 = 0x56AA;
+const TRACK_OFFSET: u32 = 0x537F;
 pub const NAME: u32 = 0x536E;
 pub const LANGUAGE: u32 = 0x0022_B59C;
 pub const LANGUAGE_BCP47: u32 = 0x0022_B59D;
@@ -79,6 +82,7 @@ pub const SIMPLE_BLOCK: u32 = 0xA3;
 pub const BLOCK_GROUP: u32 = 0xA0;
 pub const BLOCK: u32 = 0xA1;
 pub const BLOCK_DURATION: u32 = 0x9B;
+pub(crate) const CODEC_STATE: u32 = 0xA4;
 
 pub const TRACK_TYPE_VIDEO: u64 = 0x01;
 pub const TRACK_TYPE_AUDIO: u64 = 0x02;
@@ -127,6 +131,7 @@ pub struct Track {
     pub lacing_allowed: bool,
     /// Nanoseconds.
     pub default_duration: Option<u64>,
+    pub exact_timing: ExactTiming,
     pub codec_private: Vec<u8>,
     /// Highest ContentEncodingOrder first: the order to undo them in.
     pub encodings: Vec<ContentEncoding>,
@@ -134,6 +139,13 @@ pub struct Track {
     /// The Video and Audio elements' data, as stored: compared whole, never parsed.
     pub video: Option<Vec<u8>>,
     pub audio: Option<Vec<u8>>,
+}
+
+/// TrackEntry timing properties an exact subtitle replacement cannot silently discard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExactTiming {
+    pub(crate) ambiguous_default: bool,
+    pub(crate) unsupported_modifier: Option<&'static str>,
 }
 
 /// The track flags mkvmerge sets with `--<name>-flag`, other than default and forced: `None` when
@@ -235,6 +247,9 @@ pub struct Layout {
     pub segment_end: u64,
     /// Nanoseconds per timestamp unit.
     pub timestamp_scale: u64,
+    pub(crate) ambiguous_timestamp_scale: bool,
+    /// Data offset of the Info used by the index.
+    pub(crate) info_data: Option<u64>,
     /// The Segment's Duration, in nanoseconds.
     pub duration_ns: Option<u64>,
     pub tracks: Vec<Track>,
@@ -328,6 +343,8 @@ pub fn read_layout(r: &Reader) -> Result<Layout> {
         segment_data: seg.data_start,
         segment_end,
         timestamp_scale: 1_000_000,
+        ambiguous_timestamp_scale: false,
+        info_data: None,
         duration_ns: None,
         tracks: Vec::new(),
         cues: Vec::new(),
@@ -470,11 +487,17 @@ fn parse_seek_head(data: &[u8], base: u64, segment_data: u64) -> Result<Vec<u64>
 }
 
 fn parse_info(data: &[u8], base: u64, layout: &mut Layout) -> Result<()> {
-    let mut scale = 1_000_000;
+    let mut scale = None;
     let mut duration = None;
     for (id, _, v) in ebml::children(data, base)? {
         match id {
-            TIMESTAMP_SCALE => scale = ebml::uint(v),
+            TIMESTAMP_SCALE => {
+                let ns = ebml::uint(v);
+                layout.ambiguous_timestamp_scale |= v.len() > 8
+                    || !(1..=1 << 62).contains(&ns)
+                    || scale.is_some_and(|previous| previous != ns);
+                scale = Some(ns);
+            }
             DURATION => duration = ebml::float(v),
             SEGMENT_UID => layout.segment_uid = Some(v.to_vec()),
             TITLE => layout.title = Some(ebml::string(v)),
@@ -482,6 +505,9 @@ fn parse_info(data: &[u8], base: u64, layout: &mut Layout) -> Result<()> {
             _ => {}
         }
     }
+    // Info is a singleton. Keep the index's last-value behavior for ordinary reads.
+    layout.ambiguous_timestamp_scale |= layout.info_data.replace(base).is_some();
+    let scale = scale.unwrap_or(1_000_000);
     // Nanoseconds per tick, a second's worth being 10^9. Past 2^62 a time (a u64) times the scale
     // could run past the i128 that times in nanoseconds are reckoned in.
     if scale == 0 || scale > 1 << 62 {
@@ -527,6 +553,7 @@ fn parse_track(id: usize, data: &[u8], base: u64) -> Result<Track> {
         forced: false,
         lacing_allowed: true,
         default_duration: None,
+        exact_timing: ExactTiming::default(),
         codec_private: Vec::new(),
         encodings: Vec::new(),
         flags: Flags::default(),
@@ -534,6 +561,7 @@ fn parse_track(id: usize, data: &[u8], base: u64) -> Result<Track> {
         audio: None,
     };
     let flag = |v: &[u8]| Some(ebml::uint(v) != 0);
+    let (mut seen_scale, mut seen_delay, mut seen_offset) = (false, false, false);
     for (cid, at, v) in ebml::children(data, base)? {
         match cid {
             TRACK_NUMBER => t.number = ebml::uint(v),
@@ -542,7 +570,37 @@ fn parse_track(id: usize, data: &[u8], base: u64) -> Result<Track> {
             FLAG_DEFAULT => t.default = ebml::uint(v) != 0,
             FLAG_FORCED => t.forced = ebml::uint(v) != 0,
             FLAG_LACING if !v.is_empty() => t.lacing_allowed = ebml::uint(v) != 0,
-            DEFAULT_DURATION => t.default_duration = Some(ebml::uint(v)),
+            DEFAULT_DURATION => {
+                let ns = ebml::uint(v);
+                t.exact_timing.ambiguous_default |= v.len() > 8
+                    || ns == 0
+                    || t.default_duration.is_some_and(|previous| previous != ns);
+                t.default_duration = Some(ns);
+            }
+            TRACK_TIMESTAMP_SCALE | CODEC_DELAY | TRACK_OFFSET => {
+                let zero = || v.len() <= 8 && v.iter().all(|&b| b == 0);
+                let (seen, neutral, reason) = match cid {
+                    TRACK_TIMESTAMP_SCALE => (
+                        &mut seen_scale,
+                        ebml::float(v) == Some(1.0),
+                        "unsupported or ambiguous TrackTimestampScale",
+                    ),
+                    CODEC_DELAY => (
+                        &mut seen_delay,
+                        zero(),
+                        "unsupported or ambiguous CodecDelay",
+                    ),
+                    _ => (
+                        &mut seen_offset,
+                        !v.is_empty() && zero(),
+                        "unsupported or ambiguous TrackOffset",
+                    ),
+                };
+                if *seen || !neutral {
+                    t.exact_timing.unsupported_modifier.get_or_insert(reason);
+                }
+                *seen = true;
+            }
             // Spaces and tabs around a name are not part of it, and an empty or blank one is none:
             // mkvmerge trims those from a name it is given (`--track-name`), and leaves an empty
             // one out of a remux.
@@ -1014,6 +1072,7 @@ mod tests {
             forced: false,
             lacing_allowed: true,
             default_duration: None,
+            exact_timing: ExactTiming::default(),
             codec_private: Vec::new(),
             encodings: Vec::new(),
             flags: Flags::default(),

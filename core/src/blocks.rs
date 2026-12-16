@@ -98,13 +98,46 @@ pub fn read_tracks(
     Ok(out)
 }
 
+#[derive(Debug)]
+pub(crate) struct CompleteTrack {
+    pub(crate) track: u64,
+    pub(crate) blocks: Vec<Block>,
+    /// A BlockGroup supplies replacement codec initialization data.
+    pub(crate) has_codec_state: bool,
+    /// A Block or SimpleBlock carries the Invisible flag.
+    pub(crate) has_invisible: bool,
+    pub(crate) ambiguous_timestamp_scale: bool,
+}
+
 /// Chronological proofs need every block, even when Cues or statistics claim to cover the track.
 pub(crate) fn read_complete_subtitles(
     r: &Reader,
     layout: &Layout,
     numbers: &[u64],
-) -> Result<Vec<TrackBlocks>> {
-    let (tracks, refused) = complete_subtitles(r, layout, numbers)?;
+) -> Result<Vec<CompleteTrack>> {
+    read_complete(r, layout, numbers, GUARDED_WALK)
+}
+
+/// Exact ASS uses the strict parser with a separate packet budget for each replacement.
+pub(crate) fn read_exact_ass(r: &Reader, layout: &Layout, number: u64) -> Result<CompleteTrack> {
+    // The strict walk reads disjoint headers and skips unrelated payloads. Each element has
+    // at least two header bytes, so the file itself bounds traversal independently of its media.
+    let size = r.file_size();
+    let walk = WalkBudget {
+        read: size,
+        elements: size / 2,
+    };
+    read_complete(r, layout, &[number], walk)
+        .map(|mut tracks| tracks.pop().expect("the requested track was proved"))
+}
+
+fn read_complete(
+    r: &Reader,
+    layout: &Layout,
+    numbers: &[u64],
+    walk: WalkBudget,
+) -> Result<Vec<CompleteTrack>> {
+    let (tracks, refused) = complete_subtitles(r, layout, numbers, walk)?;
     match refused.into_values().next() {
         Some(error) => Err(error),
         None => Ok(tracks),
@@ -116,15 +149,21 @@ pub(crate) fn read_complete_subtitles_independently(
     r: &Reader,
     layout: &Layout,
     numbers: &[u64],
-) -> Result<Vec<TrackBlocks>> {
-    complete_subtitles(r, layout, numbers).map(|(tracks, _)| tracks)
+) -> Result<Vec<CompleteTrack>> {
+    complete_subtitles(r, layout, numbers, GUARDED_WALK).map(|(tracks, _)| tracks)
 }
+
+const GUARDED_WALK: WalkBudget = WalkBudget {
+    read: 64 << 20,
+    elements: 1_000_000,
+};
 
 fn complete_subtitles(
     r: &Reader,
     layout: &Layout,
     numbers: &[u64],
-) -> Result<(Vec<TrackBlocks>, BTreeMap<u64, Error>)> {
+    walk: WalkBudget,
+) -> Result<(Vec<CompleteTrack>, BTreeMap<u64, Error>)> {
     if layout.truncated.is_some() || layout.segment_end > r.file_size() {
         return ebml::parse_err(layout.segment_end, "incomplete Segment");
     }
@@ -151,11 +190,13 @@ fn complete_subtitles(
     let mut complete = Complete {
         encodings,
         refused,
-        read: 64 << 20,
-        elements: 1_000_000,
+        codec_state: HashSet::new(),
+        invisible: HashSet::new(),
+        ambiguous_timestamp_scale: layout.ambiguous_timestamp_scale,
+        walk,
         payload: COMPLETE_SUBTITLE_BYTES,
         decode_work: 64 << 20,
-        blocks: 20_000,
+        blocks: COMPLETE_SUBTITLE_BLOCKS,
     };
     let tracks = numbers.iter().copied().collect();
     let mut all = walk_clusters(r, layout, &tracks, Some(&mut complete))?;
@@ -164,10 +205,12 @@ fn complete_subtitles(
         .iter()
         .copied()
         .filter(|n| !complete.refused.contains_key(n) && seen.insert(*n))
-        .map(|track| TrackBlocks {
+        .map(|track| CompleteTrack {
             track,
-            path: ReadPath::Walk,
             blocks: all.remove(&track).unwrap_or_default(),
+            has_codec_state: complete.codec_state.contains(&track),
+            has_invisible: complete.invisible.contains(&track),
+            ambiguous_timestamp_scale: complete.ambiguous_timestamp_scale,
         })
         .collect();
     Ok((tracks, complete.refused))
@@ -239,7 +282,8 @@ pub fn decode(data: Vec<u8>, encodings: &[ContentEncoding], scope: u64) -> Resul
     decode_bounded(data, encodings, scope, None)
 }
 
-const COMPLETE_SUBTITLE_BYTES: usize = 4 << 20;
+pub(crate) const COMPLETE_SUBTITLE_BYTES: usize = 4 << 20;
+pub(crate) const COMPLETE_SUBTITLE_BLOCKS: usize = 20_000;
 
 #[cfg(test)]
 pub(crate) fn with_codec_private_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
@@ -550,7 +594,7 @@ fn parse_block_element(buf: &[u8], offset: u64) -> Result<Parsed> {
 
 /// A Block or SimpleBlock body: track number, 16-bit relative timestamp, flags, frame.
 fn parse_block(data: &[u8], at: u64, duration: Option<u64>) -> Result<Parsed> {
-    let (track, relative, start) = parse_block_header(data, at)?;
+    let (track, relative, start, _) = parse_block_header(data, at)?;
     Ok(Parsed {
         track,
         relative,
@@ -559,7 +603,7 @@ fn parse_block(data: &[u8], at: u64, duration: Option<u64>) -> Result<Parsed> {
     })
 }
 
-fn parse_block_header(data: &[u8], at: u64) -> Result<(u64, i16, usize)> {
+fn parse_block_header(data: &[u8], at: u64) -> Result<(u64, i16, usize, u8)> {
     let Some((track, n, _)) = ebml::read_vint(data) else {
         return ebml::parse_err(at, "bad block track number");
     };
@@ -571,14 +615,21 @@ fn parse_block_header(data: &[u8], at: u64) -> Result<(u64, i16, usize)> {
             "laced subtitle block at byte {at}"
         )));
     }
-    Ok((track, i16::from_be_bytes([hi, lo]), n + 3))
+    Ok((track, i16::from_be_bytes([hi, lo]), n + 3, flags))
+}
+
+struct WalkBudget {
+    read: u64,
+    elements: u64,
 }
 
 struct Complete<'a> {
     encodings: HashMap<u64, &'a [ContentEncoding]>,
     refused: BTreeMap<u64, Error>,
-    read: usize,
-    elements: usize,
+    codec_state: HashSet<u64>,
+    invisible: HashSet<u64>,
+    ambiguous_timestamp_scale: bool,
+    walk: WalkBudget,
     payload: usize,
     decode_work: usize,
     blocks: usize,
@@ -598,15 +649,17 @@ fn complete_limit(what: &str) -> Error {
 
 impl Complete<'_> {
     fn read(&mut self, r: &Reader, at: u64, n: usize) -> Result<Vec<u8>> {
-        self.read = self
+        self.walk.read = self
+            .walk
             .read
-            .checked_sub(n)
+            .checked_sub(n as u64)
             .ok_or_else(|| complete_limit("bytes read"))?;
         r.read_exact(at, n)
     }
 
     fn header(&mut self, r: &Reader, at: u64, end: u64) -> Result<Header> {
-        self.elements = self
+        self.walk.elements = self
+            .walk
             .elements
             .checked_sub(1)
             .ok_or_else(|| complete_limit("elements"))?;
@@ -633,34 +686,10 @@ impl Complete<'_> {
     }
 
     fn block(&mut self, r: &Reader, h: &Header) -> Result<CompleteBlock> {
-        let mut body = Some(*h);
-        let mut duration = None;
-        if h.id == mkv::BLOCK_GROUP {
-            body = None;
-            let end = h.end().expect("bounded by the Cluster");
-            let mut pos = h.data_start;
-            while pos < end {
-                let child = self.header(r, pos, end)?;
-                let next = bounded_end(&child, end)?;
-                match child.id {
-                    mkv::BLOCK => {
-                        if body.replace(child).is_some() {
-                            return ebml::parse_err(pos, "multiple Blocks in a BlockGroup");
-                        }
-                    }
-                    mkv::BLOCK_DURATION => {
-                        let d = self.uint(r, &child)?;
-                        if duration.replace(d).is_some() {
-                            return ebml::parse_err(pos, "multiple durations in a BlockGroup");
-                        }
-                    }
-                    _ => {}
-                }
-                pos = next;
-            }
-        }
-        let Some(body) = body else {
-            return ebml::parse_err(h.offset, "BlockGroup without a Block");
+        let (body, duration, has_codec_state) = if h.id == mkv::BLOCK_GROUP {
+            self.block_group(r, h)?
+        } else {
+            (*h, None, false)
         };
         let end = body.end().expect("bounded by its parent");
         if end == body.data_start {
@@ -684,6 +713,9 @@ impl Complete<'_> {
                 CompleteBlock::Skipped
             });
         };
+        if has_codec_state {
+            self.codec_state.insert(track);
+        }
         if (n + 3) as u64 > end - body.data_start {
             return Ok(self.refuse(
                 track,
@@ -694,10 +726,13 @@ impl Complete<'_> {
             ));
         }
         bytes.extend(self.read(r, body.data_start + n as u64, 3)?);
-        let (_, relative, prefix) = match parse_block_header(&bytes, body.data_start) {
+        let (_, relative, prefix, flags) = match parse_block_header(&bytes, body.data_start) {
             Ok(header) => header,
             Err(error) => return Ok(self.refuse(track, error)),
         };
+        if flags & 0x08 != 0 {
+            self.invisible.insert(track);
+        }
         let at = body.data_start + prefix as u64;
         let size = usize::try_from(end - at).unwrap_or(usize::MAX);
         self.blocks = self
@@ -733,6 +768,38 @@ impl Complete<'_> {
             duration,
             payload,
         }))
+    }
+
+    fn block_group(&mut self, r: &Reader, group: &Header) -> Result<(Header, Option<u64>, bool)> {
+        let mut body = None;
+        let mut duration = None;
+        let mut has_codec_state = false;
+        let end = group.end().expect("bounded by the Cluster");
+        let mut pos = group.data_start;
+        while pos < end {
+            let child = self.header(r, pos, end)?;
+            let next = bounded_end(&child, end)?;
+            match child.id {
+                mkv::BLOCK => {
+                    if body.replace(child).is_some() {
+                        return ebml::parse_err(pos, "multiple Blocks in a BlockGroup");
+                    }
+                }
+                mkv::BLOCK_DURATION => {
+                    let d = self.uint(r, &child)?;
+                    if duration.replace(d).is_some() {
+                        return ebml::parse_err(pos, "multiple durations in a BlockGroup");
+                    }
+                }
+                mkv::CODEC_STATE => has_codec_state = true,
+                _ => {}
+            }
+            pos = next;
+        }
+        let Some(body) = body else {
+            return ebml::parse_err(group.offset, "BlockGroup without a Block");
+        };
+        Ok((body, duration, has_codec_state))
     }
 
     fn refuse(&mut self, track: u64, error: Error) -> CompleteBlock {
@@ -799,8 +866,12 @@ fn walk_clusters(
                 h.id
             )));
         };
-        if complete.is_some() {
+        if let Some(proof) = &mut complete {
             bounded_end(&h, layout.segment_end)?;
+            if h.id == mkv::INFO && layout.info_data != Some(h.data_start) {
+                // A late Info not reached by the index may give a different scale.
+                proof.ambiguous_timestamp_scale = true;
+            }
         }
         if h.id == mkv::CLUSTER {
             // The Cluster the cut falls in is read up to the cut.
@@ -1783,6 +1854,23 @@ mod tests {
     }
 
     #[test]
+    fn exact_walk_reaches_the_ass_track_after_the_guarded_element_budget_runs_out() {
+        let peer = cluster([0; 8], &[simple_block(2, 0x80, &[b'x'; 100])]);
+        let packet = b"1,0,D,,0,0,0,,Marker";
+        let ass = cluster([0; 8], &[simple_block(1, 0x80, packet)]);
+        let (_dir, r, layout) = clusters_file(&[peer, ass]);
+        let limited = WalkBudget {
+            read: r.file_size(),
+            elements: 3,
+        };
+        let err = read_complete(&r, &layout, &[1], limited).unwrap_err();
+        assert!(err.to_string().contains("limit for elements"), "{err}");
+        let exact = read_exact_ass(&r, &layout, 1).unwrap();
+        assert_eq!(exact.blocks.len(), 1);
+        assert_eq!(exact.blocks[0].payload, packet);
+    }
+
+    #[test]
     fn complete_subtitle_read_refuses_ambiguous_or_oversized_data() {
         let first = vec![0xa1, 0x85, 0x82, 0, 0, 0, b'x'];
         let second = vec![0xa1, 0x85, 0x81, 0, 0, 0, b'y'];
@@ -1825,8 +1913,13 @@ mod tests {
             let mut proof = Complete {
                 encodings: HashMap::from([(1, layout.tracks[0].encodings.as_slice()), (2, &[])]),
                 refused: BTreeMap::new(),
-                read: 4096,
-                elements: 100,
+                codec_state: HashSet::new(),
+                invisible: HashSet::new(),
+                ambiguous_timestamp_scale: false,
+                walk: WalkBudget {
+                    read: 4096,
+                    elements: 100,
+                },
                 payload: 100,
                 decode_work: 1000,
                 blocks: 10,

@@ -1342,6 +1342,7 @@ mod tests {
             forced: false,
             lacing_allowed: true,
             default_duration: None,
+            exact_timing: mkv::ExactTiming::default(),
             codec_private: Vec::new(),
             encodings: Vec::new(),
             flags: Flags::default(),

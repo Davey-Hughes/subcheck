@@ -4,14 +4,15 @@
 //! a hand fix before any remux, rather than refused by the check after one.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::patch;
 use super::remux;
 use super::shift;
 use super::verify;
-use crate::blocks::Block;
+use super::{mks, patch};
+use crate::blocks::{self, Block};
 use crate::mkv;
 use crate::subs::{self, Kind};
 use crate::text::timestamp_ms;
@@ -35,6 +36,114 @@ impl Early {
 
 const MS: i128 = 1_000_000;
 
+/// The replacement format and how its timestamps reach the remux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Text(Early),
+    Mks,
+}
+
+/// The original packet stream behind an apply view. Only an exact replacement needs this proof.
+#[derive(Debug, Clone, Copy)]
+pub struct AssSource<'a> {
+    pub(super) reader: &'a crate::ebml::Reader,
+    pub(super) layout: &'a mkv::Layout,
+    pub(super) track: &'a mkv::Track,
+    pub(super) original: &'a [Block],
+    pub(super) proof: &'a OnceCell<Result<(), Unwritable>>,
+}
+
+impl AssSource<'_> {
+    fn prove(self) -> Result<(), Unwritable> {
+        *self.proof.get_or_init(|| {
+            let unproven = |reason| source_refusal(self.track.id, reason);
+            if let Some(reason) = self.track.exact_timing.unsupported_modifier {
+                return Err(unproven(reason));
+            }
+            blocks::decode_codec_private(self.track, true)
+                .map_err(|_| unproven("cannot prove the original ASS header"))?;
+            let mut read = blocks::read_exact_ass(self.reader, self.layout, self.track.number)
+                .map_err(|_| unproven("cannot prove the original ASS packets"))?;
+            check_source_packets(self.track, &read)?;
+            preserve_lavf_ass_zeroes(
+                self.layout.writing_app.as_deref(),
+                self.track,
+                &mut read.blocks,
+            );
+            if read.blocks != self.original {
+                return Err(unproven(
+                    "the complete ASS packets differ from the planning read",
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DEFAULT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn track_timing_problem(track: &mkv::Track, blocks: &[Block]) -> Option<&'static str> {
+    track.exact_timing.unsupported_modifier.or_else(|| {
+        #[cfg(test)]
+        if track.exact_timing.ambiguous_default {
+            DEFAULT_SCANS.set(DEFAULT_SCANS.get() + 1);
+        }
+        (track.exact_timing.ambiguous_default && blocks.iter().any(|b| b.duration.is_none()))
+            .then_some("implicit ASS duration depends on an ambiguous DefaultDuration")
+    })
+}
+
+/// Use the strict read only after this candidate is selected for an edit or preservation.
+pub(super) fn prove_output(track: &patch::Track, output: Output) -> Result<Output, Unwritable> {
+    if output == Output::Mks
+        && let Some(source) = track.exact_source
+    {
+        source.prove()?;
+    }
+    Ok(output)
+}
+
+/// Reuse a guarded source read when it already proved the header and complete packet stream.
+pub(super) fn source_proof(
+    track: &mkv::Track,
+    guarded: Option<&blocks::CompleteTrack>,
+) -> OnceCell<Result<(), Unwritable>> {
+    match guarded {
+        Some(packets) => OnceCell::from(check_source_packets(track, packets)),
+        None => OnceCell::new(),
+    }
+}
+
+fn source_refusal(track: usize, reason: &'static str) -> Unwritable {
+    Unwritable::Mks {
+        track,
+        block: None,
+        reason: MksReason::Invalid(reason),
+    }
+}
+
+fn check_source_packets(
+    track: &mkv::Track,
+    packets: &blocks::CompleteTrack,
+) -> Result<(), Unwritable> {
+    playback_problem(track, packets).map_or(Ok(()), |reason| Err(source_refusal(track.id, reason)))
+}
+
+pub(super) fn playback_problem(
+    track: &mkv::Track,
+    packets: &blocks::CompleteTrack,
+) -> Option<&'static str> {
+    packets
+        .ambiguous_timestamp_scale
+        .then_some("ambiguous TimestampScale")
+        .or(packets.has_codec_state.then_some("CodecState"))
+        .or(packets.has_invisible.then_some("an Invisible ASS packet"))
+        .or_else(|| track_timing_problem(track, &packets.blocks))
+}
+
 /// Why a track cannot be written out exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unwritable {
@@ -46,6 +155,42 @@ pub enum Unwritable {
     HeaderNotUtf8 { track: usize },
     /// A line's times, as written, do not read back as the check expects.
     Times { track: usize, kind: Kind, why: Why },
+    /// The packet representation cannot preserve this ASS track.
+    Mks {
+        track: usize,
+        block: Option<usize>,
+        reason: MksReason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MksReason {
+    Invalid(&'static str),
+    FractionalStart(u64),
+    FractionalDuration { ns: u64, from_default: bool },
+}
+
+impl fmt::Display for MksReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::FractionalStart(ns) => {
+                write!(
+                    f,
+                    "start {} is finer than milliseconds",
+                    exact(i128::from(ns))
+                )
+            }
+            Self::FractionalDuration { ns, from_default } => {
+                let field = if from_default {
+                    "DefaultDuration"
+                } else {
+                    "duration"
+                };
+                write!(f, "{field} {} ms is not a whole millisecond", millis(ns))
+            }
+        }
+    }
 }
 
 /// The first line whose times do not read back, and what about them.
@@ -60,6 +205,8 @@ pub enum Why {
     NoDuration(i128),
     /// A line (its start, ns) the writer does not write on its own.
     NotWritten(i128),
+    /// A line (its start, ns) whose end or duration overflows.
+    Overflow(i128),
     /// A start or end (ns) not as far past the centisecond as most lines' starts, which a `--sync`
     /// putting that back would move.
     Past(i128, Early),
@@ -78,6 +225,17 @@ impl fmt::Display for Unwritable {
                 return write!(f, "track {track}'s header is not all UTF-8");
             }
             Unwritable::Times { track, kind, why } => (track, kind, why),
+            Unwritable::Mks {
+                track,
+                block,
+                reason,
+            } => {
+                let invalid = mks::Invalid {
+                    block: *block,
+                    reason: *reason,
+                };
+                return write!(f, "track {track} cannot use exact .mks ({invalid})");
+            }
         };
         let ext = kind.extension();
         write!(f, "track {track}'s .{ext} file cannot keep its times (")?;
@@ -100,6 +258,7 @@ impl fmt::Display for Unwritable {
                     exact(*ns)
                 )
             }
+            Why::Overflow(ns) => write!(f, "timestamp arithmetic overflow at {}", exact(*ns)),
             Why::Past(ns, early) => write!(
                 f,
                 "{} is not {} ms past the centisecond, as most lines' starts are",
@@ -121,7 +280,15 @@ pub fn writable(
     track: &patch::Track,
     moved: &BTreeMap<usize, (i64, Option<u64>)>,
     file: Result<(), Unwritable>,
-) -> Result<Early, Unwritable> {
+) -> Result<Output, Unwritable> {
+    prove_output(track, candidate(track, moved, file)?)
+}
+
+pub(super) fn candidate(
+    track: &patch::Track,
+    moved: &BTreeMap<usize, (i64, Option<u64>)>,
+    file: Result<(), Unwritable>,
+) -> Result<Output, Unwritable> {
     let default = verify::as_remuxed(track.default_duration, remux::SCALE);
     writable_with_default(track, moved, file, default)
 }
@@ -130,7 +297,15 @@ pub(super) fn writable_guarded(
     track: &patch::Track,
     moved: &BTreeMap<usize, (i64, Option<u64>)>,
     file: Result<(), Unwritable>,
-) -> Result<Early, Unwritable> {
+) -> Result<Output, Unwritable> {
+    prove_output(track, candidate_guarded(track, moved, file)?)
+}
+
+pub(super) fn candidate_guarded(
+    track: &patch::Track,
+    moved: &BTreeMap<usize, (i64, Option<u64>)>,
+    file: Result<(), Unwritable>,
+) -> Result<Output, Unwritable> {
     // A guarded destination must retain the effective duration in its scope on the next read.
     writable_with_default(track, moved, file, track.default_duration.map(i128::from))
 }
@@ -140,7 +315,7 @@ fn writable_with_default(
     moved: &BTreeMap<usize, (i64, Option<u64>)>,
     file: Result<(), Unwritable>,
     default: Option<i128>,
-) -> Result<Early, Unwritable> {
+) -> Result<Output, Unwritable> {
     if !utf8(track.header) {
         return Err(Unwritable::HeaderNotUtf8 { track: track.id });
     }
@@ -154,37 +329,126 @@ fn writable_with_default(
         };
         Cow::Owned(patch::edited(track.kind, track.blocks, &edits))
     };
+    match text_output(track, &blocks, default) {
+        Ok(early) => file.map(|()| Output::Text(early)),
+        Err(Why::Finer(_) | Why::Past(..) | Why::DefaultDuration(_)) if track.kind == Kind::Ass => {
+            mks_output(track, &blocks).map_err(|invalid| mks_refusal(track, invalid))?;
+            file?;
+            Ok(Output::Mks)
+        }
+        Err(why) => Err(text_refusal(track, why)),
+    }
+}
+
+fn text_output(
+    track: &patch::Track,
+    blocks: &[Block],
+    default: Option<i128>,
+) -> Result<Early, Why> {
     let exact = |early| {
         blocks
             .iter()
             .try_for_each(|b| times(track, b, default, early))
     };
-    let early = exact(Early::NONE).map(|()| Early::NONE).or_else(|why| {
-        match remainder(track, &blocks, default) {
+    exact(Early::NONE).map(|()| Early::NONE).or_else(|why| {
+        match remainder_of(track.kind, blocks, track.scale) {
             Some(early) => exact(early).map(|()| early),
             None => Err(why),
         }
-    });
-    let early = early.map_err(|why| Unwritable::Times {
+    })
+}
+
+fn text_refusal(track: &patch::Track, why: Why) -> Unwritable {
+    Unwritable::Times {
         track: track.id,
         kind: track.kind,
         why,
-    })?;
-    file.map(|()| early)
+    }
+}
+
+fn mks_refusal(track: &patch::Track, invalid: mks::Invalid) -> Unwritable {
+    Unwritable::Mks {
+        track: track.id,
+        block: invalid.block,
+        reason: invalid.reason,
+    }
+}
+
+fn mks_output(track: &patch::Track, blocks: &[Block]) -> Result<(), mks::Invalid> {
+    if remux::copied_compression(track.encodings).is_none() {
+        return Err(mks::Invalid {
+            block: None,
+            reason: MksReason::Invalid("unsupported ASS compression"),
+        });
+    }
+    mks::validate(track.header, blocks, track.scale, track.default_duration)
+}
+
+#[derive(Debug)]
+pub(super) struct PayloadDelta {
+    old: usize,
+    new: usize,
+}
+
+impl PayloadDelta {
+    pub(super) fn remaining(&self, track: usize, remaining: usize) -> Result<usize, Unwritable> {
+        (remaining + self.old)
+            .checked_sub(self.new)
+            .ok_or(Unwritable::Mks {
+                track,
+                block: None,
+                reason: MksReason::Invalid(mks::PAYLOAD_LIMIT),
+            })
+    }
+}
+
+/// The timing baseline already passed full validation. Removing packets or changing their
+/// wording without changing ReadOrder preserves chronological order and uniqueness, regardless
+/// of whether we write in source order or sort by the new times.
+pub(super) fn wording_delta(
+    track: &patch::Track,
+    edits: &patch::Edits,
+) -> Result<PayloadDelta, Unwritable> {
+    let bad = |block, reason| Unwritable::Mks {
+        track: track.id,
+        block: Some(block + 1),
+        reason: MksReason::Invalid(reason),
+    };
+    // Karaoke insertions clone the ReadOrder of a letter that the edit keeps.
+    if let Some((&i, _)) = edits.added.first_key_value() {
+        return Err(bad(i, "duplicate ReadOrder"));
+    }
+    let mut delta = PayloadDelta {
+        old: edits
+            .removed
+            .iter()
+            .map(|&i| track.blocks[i].payload.len())
+            .sum(),
+        new: 0,
+    };
+    for (&i, payload) in &edits.changed {
+        if edits.removed.contains(&i) {
+            continue;
+        }
+        let old = &track.blocks[i].payload;
+        let order = mks::packet_order(payload).ok_or_else(|| bad(i, "malformed ASS packet"))?;
+        if Some(order) != subs::read_order(old) {
+            return Err(bad(i, "wording edits change ReadOrder"));
+        }
+        delta.old += old.len();
+        delta.new += payload.len();
+    }
+    Ok(delta)
 }
 
 /// The whole milliseconds (`--sync` takes no less) past what the format holds that more than half
 /// of `blocks` start, where that is not none: the one offset every line could share, which the
 /// others break. An SRT track, which holds milliseconds, has none.
-fn remainder(track: &patch::Track, blocks: &[Block], default: Option<i128>) -> Option<Early> {
-    remainder_of(track.kind, blocks, track.scale, default)
-}
-
-fn remainder_of(kind: Kind, blocks: &[Block], scale: u64, default: Option<i128>) -> Option<Early> {
+fn remainder_of(kind: Kind, blocks: &[Block], scale: u64) -> Option<Early> {
     let precision = shift::precision(kind);
     let mut starts = [0_usize; 10];
     for b in blocks {
-        let past = verify::expected(b, scale, default).0.rem_euclid(precision);
+        let past = (i128::from(b.timestamp) * i128::from(scale)).rem_euclid(precision);
         if past % MS == 0 {
             starts[usize::try_from(past / MS).expect("under 10")] += 1;
         }
@@ -199,10 +463,9 @@ pub(crate) fn track_early_ms(
     kind: Kind,
     blocks: &[Block],
     scale: u64,
-    default_duration: Option<u64>,
+    _default_duration: Option<u64>,
 ) -> i64 {
-    let default = verify::as_remuxed(default_duration, remux::SCALE);
-    remainder_of(kind, blocks, scale, default).map_or(0, |early| early.ms)
+    remainder_of(kind, blocks, scale).map_or(0, |early| early.ms)
 }
 
 /// Whether mkvmerge rewrites `track`'s lines that are not UTF-8 in a remux: any `S_TEXT` subtitle
@@ -267,23 +530,27 @@ fn utf8(bytes: &[u8]) -> bool {
 /// One block's times, as written and put back `early`, against what the check expects of them.
 /// `default`: the track's DefaultDuration as a remux writes it.
 fn times(track: &patch::Track, b: &Block, default: Option<i128>, early: Early) -> Result<(), Why> {
-    let (start, duration) = verify::expected(b, track.scale, default);
-    let Some(duration) = duration else {
-        return Err(Why::NoDuration(start));
+    let scale = i128::from(track.scale);
+    let start = i128::from(b.timestamp) * scale;
+    let duration = match b.duration {
+        Some(d) => i128::from(d)
+            .checked_mul(scale)
+            .ok_or(Why::Overflow(start))?,
+        None => default.ok_or(Why::NoDuration(start))?,
     };
+    let end = start.checked_add(duration).ok_or(Why::Overflow(start))?;
     let Some((at, lasts)) = subs::written_times(track.kind, b, track.scale, track.default_duration)
     else {
         return Err(Why::NotWritten(start));
     };
-    let written = (at + early.ns(), lasts);
+    let written = (
+        at.checked_add(early.ns()).ok_or(Why::Overflow(start))?,
+        lasts,
+    );
     if written == (start, duration) {
         return Ok(());
     }
-    let off = if written.0 == start {
-        start + duration
-    } else {
-        start
-    };
+    let off = if written.0 == start { end } else { start };
     Err(match track.default_duration {
         Some(dd) if b.duration.is_none() && written.0 == start => Why::DefaultDuration(dd),
         _ if early == Early::NONE => Why::Finer(off),
@@ -293,7 +560,7 @@ fn times(track: &patch::Track, b: &Block, default: Option<i128>, early: Early) -
 
 /// A time (ns) as `h:mm:ss.mmm`, and the digits past the millisecond where it has any; one before 0
 /// with a minus sign.
-fn exact(ns: i128) -> String {
+pub(super) fn exact(ns: i128) -> String {
     let sign = if ns < 0 { "-" } else { "" };
     let ns = ns.abs();
     let ms = i64::try_from(ns / 1_000_000).unwrap_or(i64::MAX);
@@ -337,8 +604,10 @@ mod tests {
             header: b"[Script Info]\n",
             scale: 1_000_000,
             default_duration,
+            encodings: &[],
+            exact_source: None,
             timing: patch::Timing::AsScanned,
-            writable: Ok(Early::NONE),
+            writable: Ok(Output::Text(Early::NONE)),
         }
     }
 
@@ -349,16 +618,143 @@ mod tests {
 
     /// The verdict on a track of `blocks`, as [`verdict`] gives it.
     fn lines(kind: Kind, blocks: &[Block], default_duration: Option<u64>) -> Result<i64, String> {
-        writable(
-            &track(kind, blocks, default_duration),
-            &BTreeMap::new(),
-            Ok(()),
+        let track = track(kind, blocks, default_duration);
+        text_output(
+            &track,
+            blocks,
+            verify::as_remuxed(default_duration, remux::SCALE),
         )
         .map(|e| e.ms)
-        .map_err(|e| e.to_string())
+        .map_err(|why| text_refusal(&track, why).to_string())
     }
 
     const FRAME: Option<u64> = Some(41_708_333);
+
+    const EXACT_HEADER: &[u8] = b"[Script Info]\nScriptType: v4.00+\n[Events]\n\
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    #[test]
+    fn a_guarded_mixed_destination_keeps_the_original_default_duration() {
+        let mut blocks = [
+            block(252, None),
+            block(502, Some(200)),
+            block(502, Some(200)),
+        ];
+        blocks[1].payload[0] = b'2';
+        blocks[2].payload[0] = b'1';
+        let t = patch::Track {
+            header: EXACT_HEADER,
+            ..track(Kind::Ass, &blocks, Some(40_000_000))
+        };
+        let moved = BTreeMap::from([(1, (460, Some(200))), (2, (460, Some(200)))]);
+        assert_eq!(writable_guarded(&t, &moved, Ok(())), Ok(Output::Mks));
+        let other = Unwritable::NotUtf8 { track: 3 };
+        assert_eq!(writable_guarded(&t, &moved, Err(other)), Err(other));
+        for default_duration in [None, FRAME] {
+            let t = patch::Track {
+                default_duration,
+                ..t
+            };
+            assert!(writable_guarded(&t, &moved, Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn a_precision_mismatch_does_not_mask_an_unsafe_event() {
+        let mut safe = block(252, Some(40));
+        safe.payload[0] = b'1';
+        let mut other = block(460, Some(200));
+        other.payload.extend_from_slice(b" \t");
+        let check = |blocks: &[Block]| {
+            let t = patch::Track {
+                header: EXACT_HEADER,
+                ..track(Kind::Ass, blocks, None)
+            };
+            writable(&t, &BTreeMap::new(), Ok(())).map_err(|e| e.to_string())
+        };
+        assert!(check(&[safe.clone(), other.clone()]).is_ok());
+        for (unsafe_block, reason) in [
+            (
+                Block {
+                    duration: None,
+                    ..other.clone()
+                },
+                "missing duration",
+            ),
+            (
+                Block {
+                    payload: b"1,0,D,,0,0,0,,duplicate".to_vec(),
+                    ..other.clone()
+                },
+                "duplicate ReadOrder",
+            ),
+            (
+                Block {
+                    payload: b"2,0,truncated".to_vec(),
+                    ..other.clone()
+                },
+                "malformed ASS packet",
+            ),
+            (
+                Block {
+                    payload: [other.payload.as_slice(), b"\0tail"].concat(),
+                    ..other.clone()
+                },
+                "malformed ASS packet",
+            ),
+            (
+                Block {
+                    timestamp: -1,
+                    ..other
+                },
+                "negative start",
+            ),
+        ] {
+            assert!(
+                check(&[safe.clone(), unsafe_block])
+                    .unwrap_err()
+                    .contains(reason)
+            );
+        }
+    }
+
+    #[test]
+    fn exact_refusal_names_the_later_fractional_duration() {
+        let mut second = block(4600, Some(2001));
+        second.payload[0] = b'1';
+        let blocks = [block(2520, Some(410)), second];
+        let t = patch::Track {
+            header: EXACT_HEADER,
+            scale: 100_000,
+            ..track(Kind::Ass, &blocks, None)
+        };
+        let reason = writable(&t, &BTreeMap::new(), Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            reason.contains("ASS block 2")
+                && reason.contains("duration")
+                && reason.contains("200.1"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_duration_that_overflows_is_refused_before_text_or_mks_export() {
+        let blocks = [block(1, Some(u64::MAX))];
+        let t = patch::Track {
+            scale: u64::MAX,
+            header: EXACT_HEADER,
+            ..track(Kind::Ass, &blocks, None)
+        };
+        assert!(matches!(
+            writable(&t, &BTreeMap::new(), Ok(())),
+            Err(Unwritable::Times {
+                why: Why::Overflow(_),
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn times_the_format_keeps_pass() {
@@ -468,7 +864,7 @@ mod tests {
         let blocks = [block(0, Some(1000)), cafe];
         assert_eq!(
             writable(&track(Kind::Ass, &blocks, None), &BTreeMap::new(), Ok(())),
-            Ok(Early::NONE)
+            Ok(Output::Text(Early::NONE))
         );
     }
 
@@ -488,6 +884,7 @@ mod tests {
             forced: false,
             lacing_allowed: true,
             default_duration: None,
+            exact_timing: mkv::ExactTiming::default(),
             codec_private: Vec::new(),
             encodings: Vec::new(),
             flags: mkv::Flags::default(),
@@ -604,7 +1001,7 @@ mod tests {
         let t = track(Kind::Ass, &fine, None);
         assert_eq!(writable(&t, &BTreeMap::new(), Err(other)), Err(other));
         let finer = [block(1007, Some(1000)), block(2003, Some(1000))];
-        let t = track(Kind::Ass, &finer, None);
+        let t = track(Kind::Ssa, &finer, None);
         assert!(matches!(
             writable(&t, &BTreeMap::new(), Err(other)),
             Err(Unwritable::Times { .. })
@@ -621,7 +1018,7 @@ mod tests {
         let blocks = [block(1000, Some(1000)), block(2047, Some(1000))];
         let t = track(Kind::Ass, &blocks, None);
         let moved = BTreeMap::from([(1, (2000, Some(1000)))]);
-        assert_eq!(writable(&t, &moved, Ok(())), Ok(Early::NONE));
+        assert_eq!(writable(&t, &moved, Ok(())), Ok(Output::Text(Early::NONE)));
         let moved = BTreeMap::from([(0, (960, Some(1000)))]);
         assert!(writable(&t, &moved, Ok(())).is_err());
     }
@@ -643,7 +1040,10 @@ mod tests {
             scale: 100_000,
             ..track(Kind::Ass, &blocks, None)
         };
-        assert_eq!(writable(&t, &BTreeMap::new(), Ok(())), Ok(Early { ms: 3 }));
+        assert_eq!(
+            writable(&t, &BTreeMap::new(), Ok(())),
+            Ok(Output::Text(Early { ms: 3 }))
+        );
     }
 
     #[test]
@@ -706,13 +1106,14 @@ mod tests {
         let blocks = [block(10_074, Some(15_000))];
         let t = patch::Track {
             scale: 100_000,
+            header: EXACT_HEADER,
             ..track(Kind::Ass, &blocks, None)
         };
         assert_eq!(
             writable(&t, &BTreeMap::new(), Ok(()))
-                .map(|e| e.ms)
-                .map_err(|e| e.to_string()),
-            finer("ass", "0:00:01.0074", "centiseconds")
+                .unwrap_err()
+                .to_string(),
+            "track 1 cannot use exact .mks (ASS block 1: start 0:00:01.0074 is finer than milliseconds)"
         );
         // SRT holds milliseconds: no whole-ms offset is any use to it.
         assert_eq!(
@@ -723,39 +1124,37 @@ mod tests {
 
     #[test]
     fn a_timing_fix_moving_some_lines_of_a_track_written_early_leaves_two_offsets() {
-        let blocks = [block(1007, Some(1000)), block(2007, Some(1000))];
-        let t = track(Kind::Ass, &blocks, None);
+        let mut blocks = [block(1007, Some(1000)), block(2007, Some(1000))];
+        blocks[1].payload[0] = b'1';
+        let t = patch::Track {
+            header: EXACT_HEADER,
+            ..track(Kind::Ass, &blocks, None)
+        };
         // Moved onto the centisecond, one line: the other is still 7 ms past.
         let moved = BTreeMap::from([(1, (1960, Some(1000)))]);
-        assert!(matches!(
-            writable(&t, &moved, Ok(())),
-            Err(Unwritable::Times { .. })
-        ));
+        assert_eq!(writable(&t, &moved, Ok(())), Ok(Output::Mks));
         // Every line: none is past.
         let moved = BTreeMap::from([(0, (960, Some(1000))), (1, (1960, Some(1000)))]);
-        assert_eq!(writable(&t, &moved, Ok(())), Ok(Early::NONE));
+        assert_eq!(writable(&t, &moved, Ok(())), Ok(Output::Text(Early::NONE)));
         // Two of four: half are on it, so the track is held to no offset, judged at its moved times.
-        let blocks = [
+        let mut blocks = [
             block(1007, Some(1000)),
             block(2007, Some(1000)),
             block(3007, Some(1000)),
             block(4007, Some(1000)),
         ];
-        let t = track(Kind::Ass, &blocks, None);
+        for (i, block) in blocks.iter_mut().enumerate() {
+            block.payload[0] = b"0123"[i];
+        }
+        let t = patch::Track {
+            header: EXACT_HEADER,
+            ..track(Kind::Ass, &blocks, None)
+        };
         let moved = BTreeMap::from([(2, (2460, Some(1000))), (3, (960, Some(1000)))]);
-        assert_eq!(
-            writable(&t, &moved, Ok(())).map_err(|e| e.to_string()),
-            Err(
-                "track 1's .ass file cannot keep its times (0:00:01.007 is finer than centiseconds)"
-                    .into()
-            )
-        );
+        assert_eq!(writable(&t, &moved, Ok(())), Ok(Output::Mks));
         // Three of four 7 ms past: held to that, the moved line breaks it.
         let moved = BTreeMap::from([(3, (960, Some(1000)))]);
-        assert_eq!(
-            writable(&t, &moved, Ok(())).map_err(|e| e.to_string()),
-            Err("track 1's .ass file cannot keep its times (0:00:00.960 is not 7 ms past the centisecond, as most lines' starts are)".into())
-        );
+        assert_eq!(writable(&t, &moved, Ok(())), Ok(Output::Mks));
     }
 
     #[test]

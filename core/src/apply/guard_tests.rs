@@ -16,6 +16,16 @@ fn master(id: u32, parts: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn track(number: u64, kind: u64, codec: &[u8], default: Option<u64>) -> Vec<u8> {
+    track_with_private(number, kind, codec, default, None)
+}
+
+fn track_with_private(
+    number: u64,
+    kind: u64,
+    codec: &[u8],
+    default: Option<u64>,
+    private: Option<&[u8]>,
+) -> Vec<u8> {
     let mut fields = vec![
         uint(mkv::TRACK_NUMBER, number),
         uint(mkv::TRACK_UID, number),
@@ -24,6 +34,9 @@ fn track(number: u64, kind: u64, codec: &[u8], default: Option<u64>) -> Vec<u8> 
     ];
     if let Some(ns) = default {
         fields.push(uint(mkv::DEFAULT_DURATION, ns));
+    }
+    if let Some(private) = private {
+        fields.push(element(mkv::CODEC_PRIVATE, private));
     }
     master(mkv::TRACK_ENTRY, &fields)
 }
@@ -109,19 +122,39 @@ fn write_fixture(
     tracks: &[Vec<u8>],
     duplicate_timestamp: bool,
 ) {
+    write_fixture_with_extras(
+        path,
+        entries,
+        scale,
+        first_cue,
+        tracks,
+        duplicate_timestamp,
+        FixtureExtras::default(),
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+struct FixtureExtras<'a> {
+    block_child: Option<(u8, &'a [u8])>,
+    info_child: Option<&'a [u8]>,
+    trailing_info: Option<&'a [u8]>,
+}
+
+fn write_fixture_with_extras(
+    path: &Path,
+    entries: &[Subtitle],
+    scale: u64,
+    first_cue: u64,
+    tracks: &[Vec<u8>],
+    duplicate_timestamp: bool,
+    extras: FixtureExtras<'_>,
+) {
     let app = b"synthetic";
     let tracks = master(mkv::TRACKS, tracks);
-    let mut segment = [
-        master(
-            mkv::INFO,
-            &[
-                element(mkv::WRITING_APP, app),
-                uint(mkv::TIMESTAMP_SCALE, scale),
-            ],
-        ),
-        tracks,
-    ]
-    .concat();
+    let mut info = vec![element(mkv::WRITING_APP, app)];
+    info.extend(extras.info_child.map(<[u8]>::to_vec));
+    info.push(uint(mkv::TIMESTAMP_SCALE, scale));
+    let mut segment = [master(mkv::INFO, &info), tracks].concat();
     let tag = |name, value| {
         master(
             mkv::SIMPLE_TAG,
@@ -169,10 +202,15 @@ fn write_fixture(
         }
         let body = [&[0x80 | entry.number, 0, 0, entry.flags][..], entry.text].concat();
         let block = match entry.duration {
-            Some(d) => master(
-                mkv::BLOCK_GROUP,
-                &[element(mkv::BLOCK, &body), uint(mkv::BLOCK_DURATION, d)],
-            ),
+            Some(d) => {
+                let mut children = vec![element(mkv::BLOCK, &body), uint(mkv::BLOCK_DURATION, d)];
+                if let Some((number, child)) = extras.block_child
+                    && number == entry.number
+                {
+                    children.push(child.to_vec());
+                }
+                master(mkv::BLOCK_GROUP, &children)
+            }
             None => element(mkv::SIMPLE_BLOCK, &body),
         };
         let mut parts = vec![stamp, block];
@@ -184,6 +222,9 @@ fn write_fixture(
     segment.extend(master(mkv::CUES, &cues));
     assert_eq!(segment.len(), cluster_start);
     segment.extend(clusters);
+    if let Some(info) = extras.trailing_info {
+        segment.extend(element(mkv::INFO, info));
+    }
     fs::write(
         path,
         [element(mkv::EBML, b""), element(mkv::SEGMENT, &segment)].concat(),
@@ -752,6 +793,739 @@ fn guarded_review_checks_complete_exact_output_before_swap_and_in_check_mode() {
     assert!(!backup_path(&path).exists());
 }
 
+const STATE_TEST_ASS_HEADER: &[u8] = b"[Script Info]\nScriptType: v4.00+\n\
+    [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+const GUARDED_ASS_ROWS: [&str; 3] = [
+    "0,D,,0,0,0,,Prefix.",
+    "0,D,,0,0,0,,Middle.",
+    "0,D,,0,0,0,,Suffix.",
+];
+
+fn exact_ass_track(number: u64) -> Vec<u8> {
+    track_with_private(
+        number,
+        mkv::TRACK_TYPE_SUBTITLE,
+        b"S_TEXT/ASS",
+        None,
+        Some(STATE_TEST_ASS_HEADER),
+    )
+}
+
+fn exact_ass_track_with_children(number: u64, children: &[Vec<u8>]) -> Vec<u8> {
+    let track = exact_ass_track(number);
+    let header = crate::ebml::parse_header(&track, 0).unwrap();
+    let body = track[usize::try_from(header.data_start).unwrap()..].to_vec();
+    element(mkv::TRACK_ENTRY, &[body, children.concat()].concat())
+}
+
+#[test]
+fn exact_ass_refuses_conflicting_defaults_when_the_original_packet_depends_on_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let track = exact_ass_track_with_children(
+        1,
+        &[
+            uint(mkv::DEFAULT_DURATION, 40_000_000),
+            uint(mkv::DEFAULT_DURATION, 41_000_000),
+        ],
+    );
+    for duration in [Some(41), None] {
+        let rows = [Subtitle {
+            number: 1,
+            start: 252,
+            duration,
+            text: b"0,0,D,,0,0,0,,Marker.",
+            flags: 0,
+            cued: true,
+        }];
+        write_fixture(
+            &path,
+            &rows,
+            1_000_000,
+            0,
+            std::slice::from_ref(&track),
+            false,
+        );
+        for guards in [BTreeSet::new(), [0].into()] {
+            let ids = [0].into();
+            let (source, headers) = Source::open(&path, None, &ids, &guards).unwrap();
+            assert_eq!(source.layout.tracks[0].default_duration, Some(41_000_000));
+            let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+            let view = source.view(chosen[0].0, &chosen[0].1);
+            // The edit makes the duration explicit; the original still depends on its default.
+            let moved = [(0, (252, Some(41)))].into();
+            for result in [
+                exact::writable(&view, &BTreeMap::new(), source.writable),
+                exact::writable_guarded(&view, &moved, source.writable),
+            ] {
+                if duration.is_some() {
+                    assert_eq!(result, Ok(Output::Mks));
+                } else {
+                    assert!(
+                        matches!(result, Err(why) if why.to_string().contains("ambiguous DefaultDuration")),
+                        "{result:?}"
+                    );
+                }
+            }
+            let plain = [(0, (250, Some(40)))].into();
+            assert_eq!(
+                exact::writable(&view, &plain, source.writable),
+                Ok(Output::Text(exact::Early::NONE))
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_ass_refuses_unsupported_track_timing_on_guarded_and_independent_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let mut rows = [Subtitle {
+        number: 1,
+        start: 252,
+        duration: Some(41),
+        text: b"0,0,D,,0,0,0,,Marker.",
+        flags: 0,
+        cued: true,
+    }];
+    let scale = |bytes: &[u8]| element(0x0023_314F, bytes);
+    let neutral_scale = scale(&1.0_f32.to_be_bytes());
+    for (children, why) in [
+        (
+            vec![neutral_scale.clone(), uint(0x56AA, 0), uint(0x537F, 0)],
+            None,
+        ),
+        (
+            vec![scale(&0.5_f64.to_be_bytes())],
+            Some("TrackTimestampScale"),
+        ),
+        (
+            vec![scale(&f32::NAN.to_be_bytes())],
+            Some("TrackTimestampScale"),
+        ),
+        (vec![scale(&[0, 0, 0])], Some("TrackTimestampScale")),
+        (
+            vec![neutral_scale.clone(), neutral_scale],
+            Some("TrackTimestampScale"),
+        ),
+        (vec![element(0x56AA, &[])], None),
+        (vec![uint(0x56AA, 1)], Some("CodecDelay")),
+        (vec![element(0x56AA, &[0; 9])], Some("CodecDelay")),
+        (vec![uint(0x56AA, 0), uint(0x56AA, 0)], Some("CodecDelay")),
+        (
+            vec![element(0x56AA, &[]), uint(0x56AA, 1)],
+            Some("CodecDelay"),
+        ),
+        (vec![element(0x537F, &[0xff])], Some("TrackOffset")),
+    ] {
+        let tracks = [exact_ass_track_with_children(1, &children)];
+        for duration in [41, 40] {
+            rows[0].duration = Some(duration);
+            write_fixture(&path, &rows, 1_000_000, 0, &tracks, false);
+            for guards in [BTreeSet::new(), [0].into()] {
+                let ids = [0].into();
+                let (source, headers) = Source::open(&path, None, &ids, &guards).unwrap();
+                let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+                let view = source.view(chosen[0].0, &chosen[0].1);
+                let result = exact::writable(&view, &BTreeMap::new(), source.writable);
+                match (duration, why) {
+                    (40, _) => assert_eq!(result, Ok(Output::Text(exact::Early { ms: 2 }))),
+                    (_, Some(name)) => {
+                        assert!(
+                            matches!(result, Err(why) if why.to_string().contains(name)),
+                            "{name}: {result:?}"
+                        );
+                    }
+                    (_, None) => assert_eq!(result, Ok(Output::Mks)),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unsupported_ass_modifier_is_refused_before_the_independent_packet_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let rows = [Subtitle {
+        number: 1,
+        start: 252,
+        duration: Some(41),
+        text: b"0,0,D,,0,0,0,,Marker.",
+        flags: 0,
+        cued: true,
+    }];
+    write_fixture_with_extras(
+        &path,
+        &rows,
+        1_000_000,
+        0,
+        &[exact_ass_track_with_children(1, &[uint(0x56AA, 1)])],
+        false,
+        FixtureExtras {
+            block_child: Some((1, &uint(mkv::BLOCK_DURATION, 41))),
+            ..FixtureExtras::default()
+        },
+    );
+    let ids = [0].into();
+    let (source, headers) = Source::open(&path, None, &ids, &BTreeSet::new()).unwrap();
+    assert!(
+        blocks::read_exact_ass(&source.r, &source.layout, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("multiple durations")
+    );
+    let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+    let view = source.view(chosen[0].0, &chosen[0].1);
+    assert_eq!(view.writable, Ok(Output::Mks));
+    let result = exact::prove_output(&view, Output::Mks);
+    assert!(
+        matches!(result, Err(why) if why.to_string().contains("CodecDelay")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn exact_ass_caches_the_ambiguous_default_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let rows = [Subtitle {
+        number: 1,
+        start: 252,
+        duration: Some(41),
+        text: b"0,0,D,,0,0,0,,Marker.",
+        flags: 0,
+        cued: true,
+    }];
+    let tracks = [exact_ass_track_with_children(
+        1,
+        &[
+            uint(mkv::DEFAULT_DURATION, 40_000_000),
+            uint(mkv::DEFAULT_DURATION, 41_000_000),
+        ],
+    )];
+    write_fixture(&path, &rows, 1_000_000, 0, &tracks, false);
+    for guarded in [BTreeSet::new(), [0].into()] {
+        let before = exact::DEFAULT_SCANS.get();
+        let ids = [0].into();
+        let (source, headers) = Source::open(&path, None, &ids, &guarded).unwrap();
+        let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+        let view = source.view(chosen[0].0, &chosen[0].1);
+        assert_eq!(view.writable, Ok(Output::Mks));
+        for _ in 0..3 {
+            assert_eq!(exact::prove_output(&view, Output::Mks), Ok(Output::Mks));
+        }
+        assert_eq!(exact::DEFAULT_SCANS.get() - before, 1, "guards {guarded:?}");
+    }
+}
+
+#[test]
+fn exact_ass_refuses_invisible_blocks_and_simple_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let tracks = [exact_ass_track_with_children(
+        1,
+        &[uint(mkv::DEFAULT_DURATION, 41_000_000)],
+    )];
+    for duration in [Some(41), None, Some(0)] {
+        for flags in [0, 0x08] {
+            let rows = [
+                Subtitle {
+                    number: 1,
+                    start: 252,
+                    duration,
+                    text: b"0,0,D,,0,0,0,,Marker.",
+                    flags,
+                    cued: true,
+                },
+                Subtitle {
+                    number: 1,
+                    start: 460,
+                    duration: Some(200),
+                    text: b"1,0,D,,0,0,0,,Text.",
+                    flags: 0,
+                    cued: true,
+                },
+            ];
+            write_fixture(&path, &rows, 1_000_000, 0, &tracks, false);
+            for guarded in [BTreeSet::new(), [0].into()] {
+                let ids = [0].into();
+                let (source, headers) = Source::open(&path, None, &ids, &guarded).unwrap();
+                let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+                let view = source.view(chosen[0].0, &chosen[0].1);
+                let result = exact::writable(&view, &BTreeMap::new(), source.writable);
+                if flags == 0 {
+                    assert_eq!(result, Ok(Output::Mks));
+                } else {
+                    assert!(
+                        matches!(result, Err(why) if why.to_string().contains("Invisible")),
+                        "{guarded:?}, {duration:?}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_ass_refuses_conflicting_or_malformed_segment_scales() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let rows = [Subtitle {
+        number: 1,
+        start: 252,
+        duration: Some(41),
+        text: b"0,0,D,,0,0,0,,Marker.",
+        flags: 0,
+        cued: true,
+    }];
+    for (extra, trailing, allowed) in [
+        (uint(mkv::TIMESTAMP_SCALE, 500_000), false, false),
+        (element(mkv::TIMESTAMP_SCALE, &[0; 9]), false, false),
+        (uint(mkv::TIMESTAMP_SCALE, 0), false, false),
+        (uint(mkv::TIMESTAMP_SCALE, 1_000_000), false, true),
+        (uint(mkv::TIMESTAMP_SCALE, 500_000), true, false),
+    ] {
+        write_fixture_with_extras(
+            &path,
+            &rows,
+            1_000_000,
+            0,
+            &[exact_ass_track(1)],
+            false,
+            FixtureExtras {
+                info_child: (!trailing).then_some(extra.as_slice()),
+                trailing_info: trailing.then_some(extra.as_slice()),
+                ..FixtureExtras::default()
+            },
+        );
+        for guarded in [BTreeSet::new(), [0].into()] {
+            let ids = [0].into();
+            let (source, headers) = Source::open(&path, None, &ids, &guarded).unwrap();
+            assert_eq!(source.layout.timestamp_scale, 1_000_000);
+            let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+            let view = source.view(chosen[0].0, &chosen[0].1);
+            assert_eq!(
+                exact::writable(&view, &[(0, (250, Some(40)))].into(), source.writable),
+                Ok(Output::Text(exact::Early::NONE))
+            );
+            let result = exact::writable(&view, &BTreeMap::new(), source.writable);
+            if allowed {
+                assert_eq!(result, Ok(Output::Mks));
+            } else {
+                assert!(
+                    matches!(result, Err(why) if why.to_string().contains("TimestampScale")),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_retime_of_mixed_ass_to_text_skips_the_strict_source_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let rows = [Subtitle {
+        number: 1,
+        start: 252,
+        duration: Some(41),
+        text: b"0,0,D,,0,0,0,,Marker.",
+        flags: 0,
+        cued: true,
+    }];
+    write_fixture(&path, &rows, 1_000_000, 0, &[exact_ass_track(1)], false);
+    let ids = [0].into();
+    let (source, headers) = Source::open(&path, None, &ids, &BTreeSet::new()).unwrap();
+    let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+    let mut views = source.views(&chosen);
+    assert_eq!(views[0].writable, Ok(Output::Mks));
+    let moved = retime::Plan {
+        outcome: Outcome::NotFound,
+        times: [(0, vec![(0, 250, Some(40))])].into(),
+        applied_maps: BTreeMap::new(),
+    };
+    select_retime_outputs(&mut views, &moved, source.writable).unwrap();
+    assert_eq!(views[0].writable, Ok(Output::Text(exact::Early::NONE)));
+    assert!(source.exact_proofs[&0].get().is_none());
+}
+
+fn codec_state() -> Vec<u8> {
+    element(mkv::CODEC_STATE, b"[Script Info]\nTitle: Changed in stream")
+}
+
+#[test]
+fn ass_plans_from_trusted_cues_but_proves_the_complete_exact_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let tracks = [exact_ass_track(1)];
+    let ids = [0].into();
+    for start in [250, 252] {
+        let rows = [
+            Subtitle {
+                number: 1,
+                start,
+                duration: Some(if start == 250 { 40 } else { 41 }),
+                text: b"0,0,D,,0,0,0,,Marker.",
+                flags: 0,
+                cued: true,
+            },
+            Subtitle {
+                number: 1,
+                start: 460,
+                duration: Some(40),
+                text: b"1,0,D,,0,0,0,,Unindexed event.",
+                flags: 0,
+                cued: false,
+            },
+        ];
+        write_fixture(&path, &rows, 1_000_000, 0, &tracks, false);
+        let (source, headers) = Source::open(&path, None, &ids, &BTreeSet::new()).unwrap();
+        // The synthetic statistics agree with the Cues but omit the second packet.
+        assert_eq!(source.layout.frame_counts.get(&1), Some(&1));
+        assert_eq!(source.read[&0].len(), 1);
+        let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+        let view = source.view(chosen[0].0, &chosen[0].1);
+        if start == 250 {
+            assert_eq!(view.writable, Ok(Output::Text(exact::Early::NONE)));
+            assert!(source.exact_proofs[&0].get().is_none());
+        } else {
+            let result = view
+                .writable
+                .and_then(|output| exact::prove_output(&view, output));
+            assert!(
+                matches!(result, Err(why) if why.to_string().contains("packets differ from the planning read"))
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_ass_source_refuses_codec_state_only_on_the_track_being_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let tracks = [exact_ass_track(1), exact_ass_track(3)];
+    let cue = Subtitle {
+        number: 1,
+        start: 252,
+        duration: Some(41),
+        text: b"0,0,D,,0,0,0,,Marker.",
+        flags: 0,
+        cued: true,
+    };
+    let rows = [Subtitle { number: 3, ..cue }, cue];
+    let typo = Finding {
+        style: "D".into(),
+        original: "Marker.".into(),
+        occurrences: vec![crate::text::Occurrence {
+            track: 0,
+            start_ms: 252,
+            end_ms: 293,
+        }],
+        timing: None,
+        ..finding(&path, 41_000_000)
+    };
+    let fixes = [Fix {
+        finding: &typo,
+        text: "A marker.".into(),
+        layout: None,
+    }];
+    for guarded in [BTreeSet::new(), [0].into()] {
+        for state_track in [3, 1] {
+            write_fixture_with_extras(
+                &path,
+                &rows,
+                1_000_000,
+                0,
+                &tracks,
+                false,
+                FixtureExtras {
+                    block_child: Some((state_track, &codec_state())),
+                    ..FixtureExtras::default()
+                },
+            );
+            let ids = [0].into();
+            let (source, headers) = Source::open(&path, None, &ids, &guarded).unwrap();
+            let chosen = chosen(&source.layout, &source.refused, headers, &ids).unwrap();
+            let views = source.views(&chosen);
+            assert_eq!(views[0].writable, Ok(Output::Mks));
+            let outcome = patch::plan(&views, &fixes, false).outcomes.pop().unwrap().1;
+            if state_track == 1 {
+                assert!(
+                    matches!(&outcome, Outcome::ByHand(why) if why.contains("CodecState")),
+                    "guards {guarded:?}: {outcome:?}"
+                );
+            } else {
+                assert_eq!(outcome, Outcome::Patched);
+            }
+        }
+    }
+}
+
+fn mixed_exact_ass_fixture(
+    path: &Path,
+    moved: bool,
+    codec_state_track: u8,
+    track_timing: Option<(u64, &[Vec<u8>])>,
+    invisible: Option<u8>,
+    info_child: Option<&[u8]>,
+) {
+    let ass = |number| {
+        let children = track_timing
+            .filter(|(n, _)| *n == number)
+            .map_or(&[][..], |(_, children)| children);
+        exact_ass_track_with_children(number, children)
+    };
+    let tracks = [
+        ass(1),
+        track(2, mkv::TRACK_TYPE_VIDEO, b"V_VP8", Some(40_000_000)),
+        ass(3),
+    ];
+    let payloads: Vec<_> = GUARDED_ASS_ROWS
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| format!("{i},{raw}"))
+        .collect();
+    let mut rows = events(moved);
+    rows[0].duration = Some(41);
+    for (row, text) in rows.iter_mut().zip(&payloads) {
+        row.text = text.as_bytes();
+    }
+    rows.extend([
+        Subtitle {
+            number: 2,
+            start: 0,
+            duration: Some(40),
+            text: b"Invented video frame.",
+            flags: 0,
+            cued: false,
+        },
+        Subtitle {
+            number: 3,
+            start: 252,
+            duration: Some(41),
+            text: if moved {
+                b"0,0,D,,0,0,0,,The marker."
+            } else {
+                b"0,0,D,,0,0,0,,Teh marker."
+            },
+            flags: 0,
+            cued: false,
+        },
+    ]);
+    for row in &mut rows {
+        if Some(row.number) == invisible {
+            row.flags |= 0x08;
+        }
+    }
+    write_fixture_with_extras(
+        path,
+        &rows,
+        1_000_000,
+        0,
+        &tracks,
+        false,
+        FixtureExtras {
+            block_child: Some((codec_state_track, &codec_state())),
+            info_child,
+            ..FixtureExtras::default()
+        },
+    );
+}
+
+#[test]
+fn exact_ass_check_rejects_playback_changes_on_guarded_and_independent_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let out = remux_path(&path);
+    let mut timing = finding(&path, 41_000_000);
+    let fix = timing.timing.as_mut().unwrap();
+    let scope = fix.scope.as_mut().unwrap();
+    for (row, raw) in scope.events.iter_mut().zip(GUARDED_ASS_ROWS) {
+        row.raw = raw.into();
+    }
+    let middle = &mut fix.stretches[1];
+    for anchor in [&mut middle.first, &mut middle.last] {
+        anchor.as_mut().unwrap().raw = GUARDED_ASS_ROWS[1].into();
+    }
+    mixed_exact_ass_fixture(&path, false, 2, None, None, None);
+    let typo = Finding {
+        id: 8,
+        style: "D".into(),
+        source: "llm".into(),
+        original: "Teh marker.".into(),
+        suggestion: "The marker.".into(),
+        occurrences: vec![crate::text::Occurrence {
+            track: 2,
+            start_ms: 252,
+            end_ms: 293,
+        }],
+        timing: None,
+        ..timing.clone()
+    };
+    let fixes = [Fix {
+        finding: &typo,
+        text: typo.suggestion.clone(),
+        layout: None,
+    }];
+    let selected = [&timing];
+    let tool = fake_mkvmerge(dir.path());
+    let check = Job {
+        fixes: &fixes,
+        ..job(
+            &path,
+            &selected,
+            &Mode::Check { full: false },
+            tool.as_os_str(),
+        )
+    };
+    let neutral_delay = [element(0x56AA, &[])];
+    mixed_exact_ass_fixture(&out, true, 2, Some((3, &neutral_delay)), Some(2), None);
+    let mut report = Vec::new();
+    check.run(&mut report).unwrap();
+    let report = String::from_utf8(report).unwrap();
+    assert!(report.contains("track 0: writing exact .mks"), "{report}");
+    assert!(report.contains("track 2: writing exact .mks"), "{report}");
+    for (state_track, id) in [(1, 0), (3, 2)] {
+        mixed_exact_ass_fixture(&out, true, state_track, None, None, None);
+        let result = check.run(&mut Vec::new());
+        assert!(
+            matches!(&result, Err(why) if why.contains(&format!("track {id}")) && why.contains("CodecState")),
+            "track {id} was not rejected for CodecState"
+        );
+        let timing = [uint(0x56AA, 1)];
+        mixed_exact_ass_fixture(
+            &out,
+            true,
+            2,
+            Some((u64::from(state_track), &timing)),
+            None,
+            None,
+        );
+        let result = check.run(&mut Vec::new());
+        assert!(
+            matches!(&result, Err(why) if why.contains(&format!("track {id}")) && why.contains("CodecDelay")),
+            "track {id} was not rejected for CodecDelay: {:?}",
+            result.err()
+        );
+        mixed_exact_ass_fixture(&out, true, 2, None, Some(state_track), None);
+        let result = check.run(&mut Vec::new());
+        assert!(
+            matches!(&result, Err(why) if why.contains(&format!("track {id}")) && why.contains("Invisible")),
+            "track {id} was not rejected for Invisible: {:?}",
+            result.err()
+        );
+    }
+    let extra = uint(mkv::TIMESTAMP_SCALE, 500_000);
+    mixed_exact_ass_fixture(&out, true, 2, None, None, Some(&extra));
+    let result = check.run(&mut Vec::new());
+    assert!(
+        matches!(&result, Err(why) if why.contains("TimestampScale")),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn missing_subtitle_stats_force_a_walk_of_an_indexed_peer_before_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let out = remux_path(&path);
+    let mut rows = sibling_rows(false);
+    rows.push(Subtitle {
+        number: 1,
+        start: 2000,
+        duration: Some(100),
+        text: b"Indexed peer event.",
+        flags: 0,
+        cued: true,
+    });
+    let mut candidate = sibling_rows(true);
+    candidate.push(Subtitle { ..rows[3] });
+    file(&out, &candidate, None);
+    rows.push(Subtitle {
+        start: 2200,
+        text: b"Unindexed peer event.",
+        cued: false,
+        ..rows[3]
+    });
+    file(&path, &rows, None);
+    let (r, layout) = mkv::open(&path).unwrap();
+    assert_eq!(layout.frame_counts.get(&1), Some(&1));
+    assert!(!layout.frame_counts.contains_key(&3));
+    let indexed = blocks::read_tracks(&r, &layout, &[1], false).unwrap();
+    assert_eq!(indexed[0].path, blocks::ReadPath::Cues);
+    assert_eq!(indexed[0].blocks.len(), 1);
+
+    let timing = second_guard(&path);
+    let selected = [&timing];
+    let tool = fake_mkvmerge(dir.path());
+    let check = job(
+        &path,
+        &selected,
+        &Mode::Check { full: false },
+        tool.as_os_str(),
+    );
+    let result = check.run(&mut Vec::new());
+    assert!(
+        matches!(&result, Err(why) if why.contains("track 0: 1 events, was 2")),
+        "{:?}",
+        result.err()
+    );
+    candidate.push(Subtitle { ..rows[4] });
+    file(&out, &candidate, None);
+    assert!(check.run(&mut Vec::new()).is_ok());
+
+    rows[4].text = b"\xff";
+    file(&path, &rows, None);
+    let (source, _) = Source::open(&path, None, &[2].into(), &[2].into()).unwrap();
+    assert_eq!(
+        source.writable,
+        Err(exact::Unwritable::NotUtf8 { track: 0 })
+    );
+}
+
+#[test]
+fn missing_subtitle_stats_force_a_walk_when_rereading_a_refused_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    let mut rows = sibling_rows(false);
+    rows.extend([
+        Subtitle {
+            number: 1,
+            start: 2000,
+            cued: true,
+            ..rows[0]
+        },
+        Subtitle {
+            number: 1,
+            start: 2200,
+            cued: false,
+            ..rows[0]
+        },
+    ]);
+    let duplicate_duration = uint(mkv::BLOCK_DURATION, 40);
+    write_fixture_with_extras(
+        &path,
+        &rows,
+        1_000_000,
+        0,
+        &two_guard_tracks(),
+        false,
+        FixtureExtras {
+            block_child: Some((1, &duplicate_duration)),
+            ..FixtureExtras::default()
+        },
+    );
+    let (source, _) = Source::open(&path, None, &[0, 2].into(), &[0].into()).unwrap();
+    assert_eq!(source.refused, [0].into());
+    let fallback = source.read_refused().unwrap();
+    assert_eq!(
+        fallback[&0].iter().map(|b| b.timestamp).collect::<Vec<_>>(),
+        [2000, 2200]
+    );
+}
+
 #[test]
 fn guarded_review_checks_the_remux_grid_before_swap_or_mark() {
     check_remux_grid(false);
@@ -1286,6 +2060,7 @@ fn guarded_review_checks_time_overflow_before_writability() {
         u64::MAX,
         Ok(()),
         true,
+        None,
     );
     assert!(matches!(view.timing, patch::Timing::Recheck));
 

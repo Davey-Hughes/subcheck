@@ -7,12 +7,14 @@ pub mod exact;
 mod guard_tests;
 pub mod karaoke;
 mod line_break;
+mod mks;
 pub mod patch;
 pub mod remux;
 pub mod retime;
 pub mod shift;
 pub mod verify;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -33,6 +35,7 @@ use crate::scan::file_stamp;
 use crate::store::{self, Applied, AssLayout, Finding, Run, Store, Swapped};
 use crate::subs::{self, Kind};
 use crate::text::{timestamp, timestamp_ms};
+use exact::Output;
 use patch::{Fix, Outcome, RetimeMap, TrackRetimeMap};
 use remux::Replacement;
 use retime::RetimeEntry;
@@ -572,7 +575,12 @@ pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String>
     let path = Path::new(&finding.file);
     let before = SourceStamp::read(path).map_err(|e| e.to_string())?;
     let mut ids: BTreeSet<_> = finding.occurrences.iter().map(|o| o.track).collect();
-    let retimes: Vec<_> = retime::fixes(run)
+    let accepted_retimes: Vec<_> = retime::fixes(run)
+        .into_iter()
+        .filter(|entry| entry.finding.file == finding.file)
+        .collect();
+    let counts = retime_track_counts(accepted_retimes.iter());
+    let retimes: Vec<_> = accepted_retimes
         .into_iter()
         .chain(retime::applied_only(run))
         .filter(|entry| {
@@ -603,18 +611,28 @@ pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String>
     let chosen = chosen(&source.layout, &source.refused, headers, &ids)?;
     let mut views = source.views(&chosen);
     let mut known = Vec::new();
-    prepare_timing(&timing, &file_fixes, &mut views, &source, &mut known)?;
+    let active_timing: Vec<_> = timing
+        .into_iter()
+        .filter(|f| !counts.contains_key(&timing_fix(f).track))
+        .collect();
+    prepare_timing(&active_timing, &file_fixes, &mut views, &source, &mut known)?;
     let mut retime_maps = BTreeMap::new();
     for entry in &retimes {
-        if entry
-            .track_ids()
-            .any(|tid| timing_tracks.contains(&tid) || retime_maps.contains_key(&tid))
-        {
+        let accepted = run.state_of(entry.finding.id) == store::State::Accepted;
+        if entry.track_ids().any(|tid| {
+            timing_tracks.contains(&tid)
+                || retime_maps.contains_key(&tid)
+                || (accepted && counts.get(&tid).copied().unwrap_or(0) > 1)
+        }) {
             continue;
         }
         let p = retime::plan(entry, &views, &file_fixes, false);
-        if matches!(p.outcome, Outcome::AlreadyApplied) {
-            retime_maps.extend(p.applied_maps);
+        match p.outcome {
+            Outcome::AlreadyApplied => retime_maps.extend(p.applied_maps),
+            Outcome::Retimed { .. } if accepted => {
+                let _ = select_retime_outputs(&mut views, &p, source.writable);
+            }
+            _ => {}
         }
     }
     for view in &mut views {
@@ -722,6 +740,7 @@ struct Source<'a> {
     writable: Result<(), exact::Unwritable>,
     refused: BTreeSet<usize>,
     guarded: BTreeSet<usize>,
+    exact_proofs: BTreeMap<usize, OnceCell<Result<(), exact::Unwritable>>>,
     scopes: OutputScopes<'a>,
 }
 
@@ -749,6 +768,7 @@ impl Source<'_> {
             .iter()
             .filter(|t| exact::rewritten(t))
             .collect();
+        let walk_all = verify::must_walk(&layout, &wanted);
         let targets: Vec<_> = wanted
             .iter()
             .copied()
@@ -760,18 +780,18 @@ impl Source<'_> {
             .filter(|t| guarded.contains(&t.id))
             .collect();
         let guarded_numbers: Vec<_> = guarded_targets.iter().map(|t| t.number).collect();
-        let mut complete: BTreeMap<_, _> = if guarded_numbers.is_empty() {
+        let guarded_packets: BTreeMap<_, _> = if guarded_numbers.is_empty() {
             BTreeMap::new()
         } else {
             blocks::read_complete_subtitles_independently(&r, &layout, &guarded_numbers)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|b| (b.track, b.blocks))
+                .map(|b| (b.track, b))
                 .collect()
         };
         let guarded_headers: BTreeMap<_, _> = guarded_targets
             .iter()
-            .filter(|t| complete.contains_key(&t.number))
+            .filter(|t| guarded_packets.contains_key(&t.number))
             .filter_map(|t| Some((t.id, blocks::decode_codec_private(t, true).ok()?)))
             .collect();
         let refused: BTreeSet<_> = guarded_targets
@@ -779,25 +799,31 @@ impl Source<'_> {
             .filter(|t| !guarded_headers.contains_key(&t.id))
             .map(|t| t.id)
             .collect();
+        let exact_proofs = wanted
+            .iter()
+            .filter(|t| Kind::of(t) == Some(Kind::Ass) && !refused.contains(&t.id))
+            .map(|t| {
+                let guarded = guarded_packets.get(&t.number);
+                (t.id, exact::source_proof(t, guarded))
+            })
+            .collect();
+        let mut complete: BTreeMap<_, _> = guarded_packets
+            .into_iter()
+            .map(|(number, b)| (number, b.blocks))
+            .collect();
         // When every target was refused, there can be no remux to which sibling reads matter.
         let only_refusals = !refused.is_empty() && refused.len() == targets.len();
-        let numbers: Vec<_> = wanted
-            .iter()
-            .filter(|t| {
-                !only_refusals && !refused.contains(&t.id) && !complete.contains_key(&t.number)
-            })
-            .map(|t| t.number)
-            .collect();
-        let walk = verify::must_walk(&layout, &wanted);
-        let blocks = blocks::read_tracks(&r, &layout, &numbers, walk);
+        let remaining = wanted.iter().filter(|t| {
+            !only_refusals && !refused.contains(&t.id) && !complete.contains_key(&t.number)
+        });
+        let numbers: Vec<_> = remaining.map(|t| t.number).collect();
+        // Selection can use the ordinary index. Exact output additionally proves the complete
+        // source and checks it against this read.
+        let blocks = blocks::read_tracks(&r, &layout, &numbers, walk_all);
         check_layout_reader(&r, stamp)?;
         check_layout_source(path, stamp)?;
-        complete.extend(
-            blocks
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|b| (b.track, b.blocks)),
-        );
+        let blocks = blocks.map_err(|e| e.to_string())?;
+        complete.extend(blocks.into_iter().map(|b| (b.track, b.blocks)));
         let mut preserve = BTreeSet::new();
         let read: BTreeMap<_, _> = wanted
             .iter()
@@ -827,6 +853,7 @@ impl Source<'_> {
                 writable,
                 refused,
                 guarded: guarded.clone(),
+                exact_proofs,
                 scopes: BTreeMap::new(),
             },
             guarded_headers,
@@ -840,14 +867,26 @@ impl Source<'_> {
             .collect()
     }
 
-    fn view<'a>(&'a self, track: &Track, header: &'a [u8]) -> patch::Track<'a> {
+    fn view<'a>(&'a self, track: &'a Track, header: &'a [u8]) -> patch::Track<'a> {
+        let original: &[Block] = self.read.get(&track.id).map_or(&[], Vec::as_slice);
+        let exact_source = self
+            .exact_proofs
+            .get(&track.id)
+            .map(|proof| exact::AssSource {
+                reader: &self.r,
+                layout: &self.layout,
+                track,
+                original,
+                proof,
+            });
         let mut view = track_view(
             track,
             header,
-            self.read.get(&track.id).map_or(&[], Vec::as_slice),
+            original,
             self.layout.timestamp_scale,
             self.writable,
             self.guarded.contains(&track.id),
+            exact_source,
         );
         if self.refused.contains(&track.id) {
             view.timing = patch::Timing::Recheck;
@@ -937,24 +976,25 @@ fn guarded_tracks(timing: &[&Finding]) -> BTreeSet<usize> {
         .collect()
 }
 
-/// A replacement track: the original's header, its blocks as patched, and how early its written times
-/// come back ([`exact::writable`]).
+/// A replacement track in its selected output format.
 struct Fixed<'a> {
     track: &'a Track,
+    header: &'a [u8],
     kind: Kind,
     patched: Vec<Block>,
-    early: exact::Early,
+    output: Output,
     preservation_only: bool,
 }
 
 /// The track at its original times, before deciding which edits it can take.
 fn track_view<'a>(
-    track: &Track,
+    track: &'a Track,
     header: &'a [u8],
     blocks: &'a [Block],
     scale: u64,
     file: Result<(), exact::Unwritable>,
     guarded: bool,
+    exact_source: Option<exact::AssSource<'a>>,
 ) -> patch::Track<'a> {
     let mut view = patch::Track {
         id: track.id,
@@ -963,8 +1003,10 @@ fn track_view<'a>(
         header,
         scale,
         default_duration: track.default_duration,
+        encodings: &track.encodings,
+        exact_source,
         timing: patch::Timing::AsScanned,
-        writable: Ok(exact::Early::NONE),
+        writable: Ok(Output::Text(exact::Early::NONE)),
     };
     if guarded && !shift::scope_times_valid(blocks, scale, view.default_duration) {
         // Even text planning reads event times on every view.
@@ -972,7 +1014,7 @@ fn track_view<'a>(
         view.timing = patch::Timing::Recheck;
         return view;
     }
-    view.writable = exact::writable(&view, &BTreeMap::new(), file);
+    view.writable = exact::candidate(&view, &BTreeMap::new(), file);
     view
 }
 
@@ -1047,19 +1089,21 @@ impl Job<'_> {
         let mut fixed: Vec<Fixed> = chosen
             .iter()
             .zip(&views)
-            .filter_map(|((t, _), view)| {
+            .filter_map(|((t, header), view)| {
                 let edits = plan.edits.get(&t.id)?;
                 Some(Fixed {
                     track: t,
+                    header,
                     kind: view.kind,
                     patched: patch::edited(view.kind, view.blocks, edits),
-                    early: view
+                    output: view
                         .writable
                         .expect("a track is edited only where it can be written"),
                     preservation_only: false,
                 })
             })
             .collect();
+        let preserve_headers: Vec<_>;
         if !fixed.is_empty() {
             // Fallback blocks are for verification, never replacement.
             source.read.extend(source.read_refused()?);
@@ -1080,28 +1124,29 @@ impl Job<'_> {
             }
             // An unedited track must keep its original times, even if a rejected timing fix
             // would have made it unwritable.
-            for t in source
+            preserve_headers = source
                 .layout
                 .tracks
                 .iter()
                 .filter(|t| source.preserve.contains(&t.id) && !plan.edits.contains_key(&t.id))
-            {
-                let guarded_write = guarded.contains(&t.id);
-                let header =
-                    blocks::decode_codec_private(t, guarded_write).map_err(|e| e.to_string())?;
-                let view = track_view(
-                    t,
-                    &header,
-                    &source.read[&t.id],
-                    source.layout.timestamp_scale,
-                    source.writable,
-                    guarded_write,
-                );
+                .map(|t| {
+                    blocks::decode_codec_private(t, guarded.contains(&t.id))
+                        .map(|header| (t, header))
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            for (t, header) in &preserve_headers {
+                let view = source.view(t, header);
+                let output = view
+                    .writable
+                    .and_then(|output| exact::prove_output(&view, output))
+                    .map_err(|e| e.to_string())?;
                 fixed.push(Fixed {
                     track: t,
+                    header,
                     kind: view.kind,
                     patched: view.blocks.to_vec(),
-                    early: view.writable.map_err(|e| e.to_string())?,
+                    output,
                     preservation_only: true,
                 });
             }
@@ -1117,8 +1162,9 @@ impl Job<'_> {
                 &format!("track {}: preserving zero-length ASS events", f.track.id),
             )?;
         }
-        note_early(&fixed, out)?;
         source.scopes = self.output_scopes(&plan, &fixed, &source)?;
+        check_exact_guarded_sizes(&fixed, &source)?;
+        note_outputs(&fixed, out)?;
         // Guard successful marks and every guarded replacement, including preservation-only.
         let stamp = if !source.scopes.is_empty()
             || self
@@ -1238,12 +1284,7 @@ impl Job<'_> {
     ) -> Result<(patch::Plan, Option<Grid<'v>>), String> {
         let timing_tracks: BTreeSet<usize> =
             self.timing.iter().map(|f| timing_fix(f).track).collect();
-        let mut retime_track_counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for entry in self.retimes {
-            for tid in entry.track_ids() {
-                *retime_track_counts.entry(tid).or_default() += 1;
-            }
-        }
+        let retime_track_counts = retime_track_counts(self.retimes.iter());
 
         let active_timing: Vec<&'v Finding> = self
             .timing
@@ -1293,7 +1334,8 @@ impl Job<'_> {
             }
         }
 
-        let mut plan = patch::plan(views, self.fixes, self.karaoke);
+        let timing_edits = wording_times(self.timing, &shifted, &planned_retimes);
+        let mut plan = patch::plan_with_timing(views, self.fixes, self.karaoke, timing_edits);
         let retry_grid = self.layout_retry_grid(source, &shifted);
         let retry_grid = retry_grid.as_ref().map(|(grid, cued)| grid.knowing(cued));
         for (f, mut p) in self.timing.iter().zip(shifted) {
@@ -1327,30 +1369,18 @@ impl Job<'_> {
             if fix.scope.is_some() && !p.times.is_empty() {
                 if plan.edits.contains_key(&fix.track) {
                     p.outcome = Outcome::ByHand(TIMING_AFTER_TEXT.into());
-                    p.times.clear();
                 } else if let Some(view) = views.iter_mut().find(|v| v.id == fix.track) {
                     let moved = p.times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
                     view.writable = exact::writable_guarded(view, &moved, source.writable);
-                    if let Err(why) = view.writable {
-                        p.outcome = Outcome::ByHand(why.to_string());
-                        p.times.clear();
+                    match view.writable {
+                        Ok(_) => plan.edits.entry(fix.track).or_default().times = moved,
+                        Err(why) => p.outcome = Outcome::ByHand(why.to_string()),
                     }
                 }
-            }
-            // A track with nothing to change gets no edits: they would remux it.
-            if !p.times.is_empty() {
-                let times = &mut plan.edits.entry(timing_fix(f).track).or_default().times;
-                times.extend(p.times.iter().map(|&(i, t, d)| (i, (t, d))));
             }
             plan.outcomes.push((f.id, p.outcome));
         }
         for (entry, p) in self.retimes.iter().zip(planned_retimes) {
-            for (tid, times) in p.times {
-                if !times.is_empty() {
-                    let dst = &mut plan.edits.entry(tid).or_default().times;
-                    dst.extend(times.into_iter().map(|(i, t, d)| (i, (t, d))));
-                }
-            }
             plan.outcomes.push((entry.finding.id, p.outcome));
         }
         Ok((plan, grid))
@@ -1388,33 +1418,11 @@ impl Job<'_> {
                 retime::plan(entry, views, self.fixes, self.karaoke)
             };
 
-            if matches!(p.outcome, Outcome::Retimed { .. }) {
-                let mut writability_err: Option<String> = None;
-                let mut checked = Vec::new();
-                for (&tid, times) in &p.times {
-                    let Some(view) = views.iter().find(|v| v.id == tid) else {
-                        writability_err = Some(retime::RECHECK.into());
-                        break;
-                    };
-                    let moved: BTreeMap<usize, (i64, Option<u64>)> =
-                        times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
-                    let w = exact::writable(view, &moved, source.writable);
-                    if let Err(why) = w {
-                        writability_err = Some(why.to_string());
-                        break;
-                    }
-                    checked.push((tid, w));
-                }
-                if let Some(why) = writability_err {
-                    p.outcome = Outcome::ByHand(why);
-                    p.times.clear();
-                } else {
-                    for (tid, w) in checked {
-                        if let Some(view) = views.iter_mut().find(|v| v.id == tid) {
-                            view.writable = w;
-                        }
-                    }
-                }
+            if matches!(p.outcome, Outcome::Retimed { .. })
+                && let Err(why) = select_retime_outputs(views, &p, source.writable)
+            {
+                p.outcome = Outcome::ByHand(why);
+                p.times.clear();
             }
 
             if matches!(p.outcome, Outcome::AlreadyApplied) {
@@ -1456,6 +1464,92 @@ impl Job<'_> {
         let grid = Grid::fit(&video, source.layout.timestamp_scale).ok()?;
         Some((grid, grid.cued(&video)))
     }
+}
+
+fn check_exact_guarded_sizes(fixed: &[Fixed], source: &Source) -> Result<(), String> {
+    let scoped = |id| source.scopes.get(&id).is_some_and(Option::is_some);
+    if !fixed
+        .iter()
+        .any(|f| f.output == Output::Mks && scoped(f.track.id))
+    {
+        return Ok(());
+    }
+    let guarded = source
+        .scopes
+        .keys()
+        .copied()
+        .filter(|&id| scoped(id))
+        .map(|id| {
+            fixed
+                .iter()
+                .find(|f| f.track.id == id)
+                .map_or_else(|| source.read[&id].as_slice(), |f| f.patched.as_slice())
+        });
+    verify::guarded_packet_sizes(guarded).map_err(|e| e.to_string())
+}
+
+fn retime_track_counts<'a>(
+    retimes: impl Iterator<Item = &'a RetimeEntry<'a>>,
+) -> BTreeMap<usize, usize> {
+    let mut counts = BTreeMap::new();
+    for tid in retimes.flat_map(RetimeEntry::track_ids) {
+        *counts.entry(tid).or_default() += 1;
+    }
+    counts
+}
+
+/// Choose the primary and paired outputs together. One refusal leaves all views unchanged.
+fn select_retime_outputs(
+    views: &mut [patch::Track<'_>],
+    plan: &retime::Plan,
+    file: Result<(), exact::Unwritable>,
+) -> Result<(), String> {
+    let checked = plan
+        .times
+        .iter()
+        .map(|(&id, times)| {
+            let index = views
+                .iter()
+                .position(|view| view.id == id)
+                .ok_or(retime::RECHECK)?;
+            let moved = times.iter().map(|&(i, t, d)| (i, (t, d))).collect();
+            exact::writable(&views[index], &moved, file)
+                .map(|output| (index, output))
+                .map_err(|why| why.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (index, output) in checked {
+        views[index].writable = Ok(output);
+    }
+    Ok(())
+}
+
+/// The timing edits that will be combined with wording. Guarded shifts wait on the wording plan.
+fn wording_times(
+    timing: &[&Finding],
+    shifted: &[shift::Plan],
+    retimed: &[retime::Plan],
+) -> BTreeMap<usize, patch::Edits> {
+    let shifted = timing.iter().zip(shifted).filter_map(|(finding, plan)| {
+        let fix = timing_fix(finding);
+        fix.scope.is_none().then_some((fix.track, &plan.times))
+    });
+    let retimed = retimed
+        .iter()
+        .flat_map(|plan| plan.times.iter().map(|(&id, times)| (id, times)));
+    shifted
+        .chain(retimed)
+        .filter(|(_, times)| !times.is_empty())
+        .map(|(id, times)| {
+            (
+                id,
+                patch::Edits {
+                    times: times.iter().map(|&(i, t, d)| (i, (t, d))).collect(),
+                    ..patch::Edits::default()
+                },
+            )
+        })
+        .collect()
 }
 
 fn layout_retry(
@@ -1543,7 +1637,7 @@ fn prepare_timing<'v>(
     // A track its timing fix moves is written at the new times. One that cannot be written out
     // exactly so gets neither the shift nor (as its view says) its typo fixes.
     for (f, p) in timing.iter().zip(&mut shifted) {
-        if timing_fix(f).scope.is_some() {
+        if timing_fix(f).scope.is_some() || p.times.is_empty() {
             continue;
         }
         let Some(view) = views.iter_mut().find(|v| v.id == timing_fix(f).track) else {
@@ -1571,7 +1665,7 @@ fn prepare_timing<'v>(
         };
         let fix = timing_fix(f);
         if fix.scope.is_some() && p.lines == Lines::Moved {
-            view.writable = exact::writable_guarded(view, &BTreeMap::new(), source.writable);
+            view.writable = exact::candidate_guarded(view, &BTreeMap::new(), source.writable);
         }
         view.timing = match (p.lines, &grid) {
             (Lines::AsScanned, _) => patch::Timing::AsScanned,
@@ -1831,7 +1925,9 @@ impl Job<'_> {
             let shifted = grid
                 .filter(|_| matches!(outcome, Outcome::Shifted { .. }))
                 .map(|grid| Shifts::new(fix, *grid, view.kind));
-            if let (Mode::DryRun, Some(shifts)) = (self.mode, shifted) {
+            if let (Mode::DryRun, Some(shifts)) = (self.mode, shifted)
+                && view.writable != Ok(Output::Mks)
+            {
                 let ends = fix
                     .stretches
                     .iter()
@@ -1854,13 +1950,17 @@ impl Job<'_> {
                 }
             }
         }
-        self.report_retimes(retimes, out)?;
+        self.report_retimes(retimes, views, out)?;
         if *self.mode == Mode::DryRun {
             for (id, edits) in &plan.edits {
                 let view = views
                     .iter()
                     .find(|v| v.id == *id)
                     .expect("an edited track was read");
+                if view.writable == Ok(Output::Mks) {
+                    report_exact_events(view, edits, out)?;
+                    continue;
+                }
                 let rows: Vec<&patch::KaraokeRow> =
                     plan.rows.iter().filter(|r| r.track == *id).collect();
                 // A karaoke row's events are shown as the row, below.
@@ -1888,7 +1988,12 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn report_retimes(&self, retimes: &[(u64, Outcome)], out: &mut impl Write) -> io::Result<()> {
+    fn report_retimes(
+        &self,
+        retimes: &[(u64, Outcome)],
+        views: &[patch::Track],
+        out: &mut impl Write,
+    ) -> io::Result<()> {
         for (entry, (_, outcome)) in self.retimes.iter().zip(retimes) {
             let what = format!("{} → {}", entry.finding.original, entry.finding.suggestion);
             writeln!(
@@ -1899,6 +2004,9 @@ impl Job<'_> {
             )?;
             if *self.mode == Mode::DryRun
                 && matches!(outcome, Outcome::Retimed { .. })
+                && !views
+                    .iter()
+                    .any(|view| view.id == entry.fix.track && view.writable == Ok(Output::Mks))
                 && let Ok(resolved) = entry.fix.resolve(entry.skipped)
             {
                 let kind: Kind = entry.fix.kind.into();
@@ -1992,17 +2100,30 @@ impl Job<'_> {
         let preserving = fixed.iter().filter(|f| f.preservation_only);
         let edited = fixed.iter().filter(|f| !f.preservation_only);
         for f in preserving.chain(edited) {
-            let mut buf = Vec::new();
-            subs::write_track_with(
-                f.track,
-                f.kind,
-                &f.patched,
-                o.layout.timestamp_scale,
-                &mut buf,
-                o.scopes.contains_key(&f.track.id),
-            )
-            .map_err(|e| e.to_string())?;
-            let ext = f.kind.extension();
+            let (ext, buf) = match f.output {
+                Output::Mks => (
+                    "mks",
+                    mks::encode(
+                        f.header,
+                        &f.patched,
+                        o.layout.timestamp_scale,
+                        f.track.default_duration,
+                    )?,
+                ),
+                Output::Text(_) => {
+                    let mut buf = Vec::new();
+                    subs::write_track_with(
+                        f.track,
+                        f.kind,
+                        &f.patched,
+                        o.layout.timestamp_scale,
+                        &mut buf,
+                        o.scopes.contains_key(&f.track.id),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (f.kind.extension(), buf)
+                }
+            };
             let file = write(
                 dir.join(format!("{}.track{}.{ext}", self.name, f.track.id)),
                 &buf,
@@ -2028,7 +2149,7 @@ impl Job<'_> {
                 id: f.track.id,
                 file,
                 tags,
-                sync_ms: f.early.ms,
+                output: f.output,
             });
         }
         files.sort_by_key(|f| f.id);
@@ -2324,6 +2445,11 @@ fn verify(
         .iter()
         .map(|(&id, blocks)| (id, blocks.as_slice()))
         .collect();
+    let exact = fixed
+        .iter()
+        .filter(|f| f.output == Output::Mks)
+        .map(|f| f.track.id)
+        .collect();
     verify::compare_with_scopes(
         verify::File {
             r: &o.r,
@@ -2333,9 +2459,12 @@ fn verify(
             r: &r2,
             layout: &layout2,
         },
-        &patched,
+        &verify::Planned {
+            fixed: &patched,
+            exact: &exact,
+            scopes: &o.scopes,
+        },
         &read,
-        &o.scopes,
         languages,
         full,
     )
@@ -2378,19 +2507,85 @@ fn note_tags(
     Ok(())
 }
 
-/// In every mode, the dry run included: each fixed track written early, which the remux's `--sync`
-/// puts back.
-fn note_early(fixed: &[Fixed], out: &mut impl Write) -> Result<(), String> {
-    for f in fixed.iter().filter(|f| f.early != exact::Early::NONE) {
-        let ms = f.early.ms;
-        say(
-            out,
-            &format!(
-                "track {}: every time is {ms} ms past the centisecond: its .{} is written {ms} ms early and remuxed with --sync 0:{ms}",
-                f.track.id,
-                f.kind.extension()
-            ),
-        )?;
+fn report_exact_events(
+    view: &patch::Track,
+    edits: &patch::Edits,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let span = |block: &Block| {
+        let Some((start, end)) = shift::scope_bounds(block, view.scale, view.default_duration)
+        else {
+            return "unknown times".into();
+        };
+        format!(
+            "{} – {}",
+            exact::exact(i128::from(start)),
+            end.map_or_else(|| "unknown end".into(), |end| exact::exact(i128::from(end)))
+        )
+    };
+    let text = |payload: &[u8]| text_of(view.kind, &subs::c_string(payload)).to_owned();
+    for (i, old) in view.blocks.iter().enumerate() {
+        let moved = edits.times.get(&i);
+        let changed = edits.changed.get(&i);
+        let added = edits.added.get(&i);
+        let removed = edits.removed.contains(&i);
+        if moved.is_none() && changed.is_none() && added.is_none() && !removed {
+            continue;
+        }
+        let (timestamp, duration) = moved.copied().unwrap_or((old.timestamp, old.duration));
+        let new = Block {
+            timestamp,
+            duration,
+            ..old.clone()
+        };
+        let id = view.id;
+        let old_span = span(old);
+        let old_text = text(&old.payload);
+        if removed {
+            writeln!(out, "    track {id}: {old_span}  {old_text} (removed)")?;
+        } else if moved.is_some() || changed.is_some() {
+            let times = if moved.is_some() {
+                format!("{old_span} → {}", span(&new))
+            } else {
+                old_span
+            };
+            writeln!(out, "    track {id}: {times}  {old_text}")?;
+            if let Some(payload) = changed {
+                writeln!(out, "         now: {}", text(payload))?;
+            }
+        }
+        if let Some(added) = added {
+            for payload in added.before.iter().chain(&added.after) {
+                writeln!(
+                    out,
+                    "    track {id}: {}  {} (added)",
+                    span(&new),
+                    text(payload)
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Report each exceptional output choice once, including in a dry run.
+fn note_outputs(fixed: &[Fixed], out: &mut impl Write) -> Result<(), String> {
+    for f in fixed {
+        let id = f.track.id;
+        match f.output {
+            Output::Text(exact::Early::NONE) => {}
+            Output::Text(exact::Early { ms }) => say(
+                out,
+                &format!(
+                    "track {id}: every time is {ms} ms past the centisecond: its .{} is written {ms} ms early and remuxed with --sync 0:{ms}",
+                    f.kind.extension()
+                ),
+            )?,
+            Output::Mks => say(
+                out,
+                &format!("track {id}: writing exact .mks to keep its millisecond ASS times"),
+            )?,
+        }
     }
     Ok(())
 }
@@ -2790,7 +2985,9 @@ mod tests {
             scale: 1_000_000,
             default_duration: None,
             timing: patch::Timing::AsScanned,
-            writable: Ok(exact::Early::NONE),
+            encodings: &[],
+            exact_source: None,
+            writable: Ok(Output::Text(exact::Early::NONE)),
         };
         let views = [view(2), view(3)];
         // Made or only shown, each row is one to check.
@@ -3179,6 +3376,7 @@ mod tests {
             writable: Ok(()),
             refused: BTreeSet::new(),
             guarded: BTreeSet::new(),
+            exact_proofs: BTreeMap::new(),
             scopes: BTreeMap::new(),
         }
     }
@@ -3202,7 +3400,9 @@ mod tests {
             scale: 1_000_000,
             default_duration: None,
             timing: patch::Timing::AsScanned,
-            writable: Ok(exact::Early::NONE),
+            encodings: &[],
+            exact_source: None,
+            writable: Ok(Output::Text(exact::Early::NONE)),
         }
     }
 
@@ -3370,6 +3570,89 @@ mod tests {
             ));
             assert_eq!(plan.outcomes, vec![(10, expected.clone()), (20, expected)]);
             assert!(plan.edits.is_empty(), "conflict track {conflict_track}");
+        }
+    }
+
+    #[test]
+    fn paired_ass_retime_keeps_mixed_track_and_refuses_unsafe_peer_atomically() {
+        let source = test_source();
+        let header = b"[Script Info]\nScriptType: v4.00+\n[Events]\n\
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+        let cue = Block {
+            payload: b"2,0,Default,,0,0,0,,Hello there".to_vec(),
+            ..srt_block(1_000, 2_500, "")
+        };
+        let marker = Block {
+            payload: b"1,0,Default,,0,0,0,,Marker".to_vec(),
+            ..srt_block(252, 292, "")
+        };
+        let primary = [marker.clone(), cue.clone()];
+        let mut finding = sample_retime_finding(20, 2, Some(1));
+        let fix = finding.retime.as_deref_mut().unwrap();
+        fix.kind = store::RetimeTrackKind::Ass;
+        fix.block_count = 2;
+        fix.untouched_blocks = 1;
+        fix.cues[0].block = 1;
+        fix.cues[0].style = "Default".into();
+        fix.cues[0].raw = "0,Default,,0,0,0,,Hello there".into();
+        fix.paired[0].block_count = 2;
+        fix.paired[0].untouched_blocks = 1;
+        fix.paired[0].cues[0].block = 1;
+        fix.paired[0].cues[0].style = fix.cues[0].style.clone();
+        fix.paired[0].cues[0].raw = fix.cues[0].raw.clone();
+        let job = Job {
+            path: Path::new("a.mkv"),
+            name: "a".into(),
+            fixes: &[],
+            timing: &[],
+            retimes: &[RetimeEntry {
+                finding: &finding,
+                fix: finding.retime.as_deref().unwrap(),
+                skipped: &[],
+            }],
+            applied_retimes: &[],
+            mode: &Mode::DryRun,
+            karaoke: false,
+            state: Path::new("."),
+            mkvmerge: OsStr::new("mkvmerge"),
+            report: &|_| {},
+        };
+        let mut unsafe_marker = marker.clone();
+        unsafe_marker.payload[0] = b'2';
+        for (peer_marker, supported) in [(marker, true), (unsafe_marker, false)] {
+            let peer = [peer_marker, cue.clone()];
+            let view = |id, blocks| patch::Track {
+                kind: Kind::Ass,
+                header,
+                ..srt_view(id, blocks)
+            };
+            let mut views = [view(1, &peer), view(2, &primary)];
+            let (plan, _) = job
+                .plan(&mut views, &source, &mut Vec::new(), &mut BTreeMap::new())
+                .unwrap();
+            if supported {
+                assert_eq!(
+                    plan.outcomes,
+                    [(
+                        20,
+                        Outcome::Retimed {
+                            events: 1,
+                            skipped: 0,
+                            paired_events: 1
+                        }
+                    )]
+                );
+                assert_eq!(
+                    plan.edits[&1].times,
+                    BTreeMap::from([(1, (1500, Some(1500)))])
+                );
+                assert_eq!(plan.edits[&2].times, plan.edits[&1].times);
+            } else {
+                assert!(
+                    matches!(&plan.outcomes[..], [(20, Outcome::ByHand(why))] if why.contains("duplicate ReadOrder"))
+                );
+                assert!(plan.edits.is_empty());
+            }
         }
     }
 

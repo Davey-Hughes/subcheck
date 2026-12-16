@@ -585,7 +585,7 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apply::exact::Early;
+    use crate::apply::exact::{Early, Output};
     use crate::apply::patch::Timing;
     use crate::asr::place::{PlaceSummary, PlacementClass};
     use crate::store::{PairedCue, PairedRetimeTrack, RetimeCue, RetimeTrackKind};
@@ -610,7 +610,9 @@ mod tests {
             scale,
             default_duration: None,
             timing: Timing::AsScanned,
-            writable: Ok(Early::NONE),
+            encodings: &[],
+            exact_source: None,
+            writable: Ok(Output::Text(Early::NONE)),
         }
     }
 
@@ -1063,7 +1065,9 @@ mod tests {
                 scale: 1_000_000,
                 default_duration: None,
                 timing: Timing::AsScanned,
-                writable: Ok(Early::NONE),
+                encodings: &[],
+                exact_source: None,
+                writable: Ok(Output::Text(Early::NONE)),
             }
         }
         let ass_block = |read_order: u32, start_ms: i64, end_ms: i64, body: &str| Block {

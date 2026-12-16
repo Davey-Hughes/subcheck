@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
-use super::exact::{Early, Unwritable};
+use super::exact::{self, Output, Unwritable};
 use super::karaoke::{self, Align, Letter, Widths};
 use super::line_break::{self, EventLayout};
 use super::shift::{self, Shifts};
@@ -83,11 +83,15 @@ pub struct Track<'a> {
     pub scale: u64,
     /// Nanoseconds.
     pub default_duration: Option<u64>,
+    /// Source compression, which a replacement must carry through the remux.
+    pub encodings: &'a [crate::mkv::ContentEncoding],
+    /// The structural proof for an exact replacement of this file-backed track.
+    pub exact_source: Option<exact::AssSource<'a>>,
     /// Where its typos are, by its timing fix.
     pub timing: Timing<'a>,
-    /// Whether it can be written out exactly, and how ([`exact::writable`](super::exact::writable)):
-    /// where it cannot, a fix on it is left for a hand fix.
-    pub writable: Result<Early, Unwritable>,
+    /// Whether it can be written out exactly, and how. The exact source proof can wait until
+    /// the plan selects this output.
+    pub writable: Result<Output, Unwritable>,
 }
 
 /// One scanned-to-retimed cue mapping: scanned span, exact post-retime block index, and style.
@@ -141,6 +145,14 @@ pub struct Edits {
     pub added: BTreeMap<usize, Added>,
     /// New times, as (timestamp, duration) in TimestampScale units, by block index.
     pub times: BTreeMap<usize, (i64, Option<u64>)>,
+}
+
+impl Edits {
+    fn merge_wording(&mut self, other: Self) {
+        self.changed.extend(other.changed);
+        self.removed.extend(other.removed);
+        self.added.extend(other.added);
+    }
 }
 
 /// New blocks beside one block: right before it and right after it, each in order.
@@ -255,6 +267,8 @@ fn read_order(b: &Block) -> i64 {
 struct Change {
     /// By track ID.
     edits: BTreeMap<usize, Edits>,
+    /// The validated payload changes on exact ASS tracks, by track ID.
+    exact_deltas: Vec<(usize, exact::PayloadDelta)>,
     /// The events it depends on, as (track ID, block index): those it edits, and every event of a
     /// karaoke row it re-spaces.
     owned: BTreeSet<(usize, usize)>,
@@ -264,6 +278,19 @@ struct Change {
 }
 
 impl Change {
+    fn validate_exact(&mut self, budgets: &ExactBudgets<'_>) -> Result<(), Unwritable> {
+        // Refuse a finding that cannot fit even on its own before checking line ownership.
+        for (id, edits) in &self.edits {
+            if let Some(&(track, remaining)) = budgets.get(id) {
+                let delta = exact::wording_delta(track, edits)?;
+                delta.remaining(*id, remaining)?;
+                exact::prove_output(track, Output::Mks)?;
+                self.exact_deltas.push((*id, delta));
+            }
+        }
+        Ok(())
+    }
+
     fn patch_block(
         &mut self,
         track: &Track,
@@ -280,6 +307,20 @@ impl Change {
         self.owned.insert((track.id, block));
         Ok(())
     }
+}
+
+type ExactBudgets<'a> = BTreeMap<usize, (&'a Track<'a>, usize)>;
+
+fn exact_budgets<'a>(tracks: &'a [Track<'a>]) -> ExactBudgets<'a> {
+    tracks
+        .iter()
+        .filter(|t| t.writable == Ok(Output::Mks))
+        .map(|t| {
+            // Timing changes neither the payload bytes nor the number of packets.
+            let bytes: usize = t.blocks.iter().map(|b| b.payload.len()).sum();
+            (t.id, (t, crate::blocks::COMPLETE_SUBTITLE_BYTES - bytes))
+        })
+        .collect()
 }
 
 /// What every fix of a file reads.
@@ -299,6 +340,21 @@ struct Context<'a> {
 /// Find the events of each fix among `tracks`, and their new payloads. `karaoke`: re-space
 /// per-letter karaoke rows rather than leave them for a hand fix.
 pub fn plan(tracks: &[Track], fixes: &[Fix], karaoke: bool) -> Plan {
+    plan_with_timing(tracks, fixes, karaoke, BTreeMap::new())
+}
+
+pub(super) fn plan_with_timing(
+    tracks: &[Track],
+    fixes: &[Fix],
+    karaoke: bool,
+    timing: BTreeMap<usize, Edits>,
+) -> Plan {
+    if fixes.is_empty() {
+        return Plan {
+            edits: timing,
+            ..Plan::default()
+        };
+    }
     let mut cx = Context {
         tracks,
         events: track_events(tracks),
@@ -308,8 +364,15 @@ pub fn plan(tracks: &[Track], fixes: &[Fix], karaoke: bool) -> Plan {
     };
     let mut outcomes = Vec::new();
     let mut changes: Vec<Change> = Vec::new();
+    let mut exact = exact_budgets(tracks);
     for fix in fixes {
-        let (outcome, change) = match cx.one(fix) {
+        let change = cx.one(fix).and_then(|mut change| {
+            change
+                .validate_exact(&exact)
+                .map_err(|why| Outcome::ByHand(why.to_string()))?;
+            Ok(change)
+        });
+        let (outcome, change) = match change {
             Ok(c) if c.owned.is_empty() => (Outcome::AlreadyApplied, c),
             Ok(mut c) => {
                 let outcome = if c.karaoke.is_empty() {
@@ -341,14 +404,29 @@ pub fn plan(tracks: &[Track], fixes: &[Fix], karaoke: bool) -> Plan {
     }
     let mut out = Plan {
         outcomes,
+        edits: timing,
         ..Plan::default()
     };
-    for c in changes {
+    for (i, c) in changes.into_iter().enumerate() {
+        // Surviving findings own disjoint blocks. Only their combined byte count can conflict.
+        // Check every track before charging any budget or merging changes on text peers.
+        let budgets = c
+            .exact_deltas
+            .iter()
+            .map(|(id, delta)| delta.remaining(*id, exact[id].1).map(|left| (*id, left)))
+            .collect::<Result<Vec<_>, _>>();
+        let budgets = match budgets {
+            Ok(budgets) => budgets,
+            Err(why) => {
+                out.outcomes[i].1 = Outcome::ByHand(why.to_string());
+                continue;
+            }
+        };
+        for (id, remaining) in budgets {
+            exact.get_mut(&id).expect("an exact track was budgeted").1 = remaining;
+        }
         for (track, e) in c.edits {
-            let into = out.edits.entry(track).or_default();
-            into.changed.extend(e.changed);
-            into.removed.extend(e.removed);
-            into.added.extend(e.added);
+            out.edits.entry(track).or_default().merge_wording(e);
         }
         out.rows.extend(c.rows);
     }
@@ -479,9 +557,8 @@ impl Context<'_> {
     fn line_break(&self, fix: &Fix, approved: &AssLayout) -> Result<Change, String> {
         let slots = layout_slots(self.tracks, &self.events, fix.finding)?;
         let candidates = layout_candidates(&slots, fix.finding, approved)?;
-        let mut change = Change::default();
         if candidates.matches(approved, |e| &e.result) {
-            return Ok(change);
+            return Ok(Change::default());
         }
         if !candidates.matches(approved, |e| &e.source)
             || infer_layout(&slots, fix.finding, &fix.text)? != *approved
@@ -489,20 +566,25 @@ impl Context<'_> {
             return Err("ASS events no longer match the approved layout".into());
         }
 
-        for event in &approved.events {
-            let track = event.occurrence.track;
-            let &(block, read_order) = &candidates.0[&(event.occurrence, event.source.as_str())];
-            let payload = [read_order.as_bytes(), event.result.as_bytes()].concat();
-            change
-                .edits
-                .entry(track)
-                .or_default()
-                .changed
-                .insert(block, payload);
-            change.owned.insert((track, block));
-        }
-        Ok(change)
+        Ok(layout_change(&candidates, approved))
     }
+}
+
+fn layout_change(candidates: &LayoutCandidates, approved: &AssLayout) -> Change {
+    let mut change = Change::default();
+    for event in &approved.events {
+        let track = event.occurrence.track;
+        let &(block, read_order) = &candidates.0[&(event.occurrence, event.source.as_str())];
+        let payload = [read_order.as_bytes(), event.result.as_bytes()].concat();
+        change
+            .edits
+            .entry(track)
+            .or_default()
+            .changed
+            .insert(block, payload);
+        change.owned.insert((track, block));
+    }
+    change
 }
 
 /// Nothing, where `track` can be written out exactly; else its fixes' outcome, a hand fix.
@@ -606,6 +688,9 @@ pub fn offer_layout(
     if !candidates.matches(&approval, |e| &e.source) {
         return Err("an ASS occurrence already contains a result lookalike".into());
     }
+    layout_change(&candidates, &approval)
+        .validate_exact(&exact_budgets(tracks))
+        .map_err(|why| why.to_string())?;
     Ok(approval)
 }
 
@@ -1498,7 +1583,9 @@ mod tests {
             scale: 1_000_000,
             default_duration: None,
             timing: Timing::AsScanned,
-            writable: Ok(Early::NONE),
+            encodings: &[],
+            exact_source: None,
+            writable: Ok(Output::Text(exact::Early::NONE)),
         }
     }
 
@@ -1954,6 +2041,120 @@ mod tests {
         );
         assert_eq!(p.outcomes, hand("per-letter karaoke (try --karaoke)"));
         assert!(p.edits.is_empty());
+    }
+
+    #[test]
+    fn exact_wording_reuses_the_timing_baseline_and_checks_cumulative_growth() {
+        let mut blocks = [
+            block(252, 0, "OP", "Marker."),
+            block(1000, 0, "OP", "abc"),
+            block(2000, 0, "OP", "def"),
+            block(3000, 0, "OP", "ghi"),
+        ];
+        for (i, block) in blocks.iter_mut().enumerate() {
+            block.payload[0] += u8::try_from(i).unwrap();
+        }
+        let bytes: usize = blocks.iter().map(|b| b.payload.len()).sum();
+        let limit = crate::blocks::COMPLETE_SUBTITLE_BYTES;
+        // Pad the marker's Effect field, leaving six bytes for wording growth.
+        let effect = blocks[0].payload.len() - b",Marker.".len();
+        blocks[0]
+            .payload
+            .splice(effect..effect, std::iter::repeat_n(b'x', limit - bytes - 6));
+        let header = [HEADER, b"[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"].concat();
+        let mut exact = Track {
+            header: &header,
+            ..track(3, &blocks)
+        };
+        let times = BTreeMap::from([(3, (460, Some(1000)))]);
+        exact.writable = exact::writable(&exact, &times, Ok(()));
+        assert_eq!(exact.writable, Ok(Output::Mks));
+        let timing = BTreeMap::from([(
+            3,
+            Edits {
+                times,
+                ..Edits::default()
+            },
+        )]);
+        let findings = [
+            finding(1, "OP", "abc", &[(3, 1000)]),
+            finding(2, "OP", "def", &[(2, 2000), (3, 2000)]),
+            finding(3, "OP", "ghi", &[(3, 3000)]),
+        ];
+        let fixes: Vec<_> = findings
+            .iter()
+            .zip(["abc12345", "def12345", "ghi1"])
+            .map(|(finding, text)| Fix {
+                finding,
+                text: text.into(),
+                layout: None,
+            })
+            .collect();
+        let peer = [block(2000, 0, "OP", "def")];
+        let validations = super::super::mks::FULL_VALIDATIONS.get();
+        let p = plan_with_timing(&[track(2, &peer), exact], &fixes, false, timing);
+        assert!(
+            matches!(&p.outcomes[..], [
+                (1, Outcome::Patched), (2, Outcome::ByHand(why)), (3, Outcome::Patched)
+            ] if why.contains("verification payload limit")),
+            "{:?}",
+            p.outcomes
+        );
+        assert!(!p.edits.contains_key(&2));
+        let output = edited(Kind::Ass, &blocks, &p.edits[&3]);
+        assert_eq!(
+            output.iter().map(|b| b.timestamp).collect::<Vec<_>>(),
+            [252, 460, 1000, 2000]
+        );
+        assert_eq!(output[1].payload, b"3,0,OP,,0,0,0,,ghi1");
+        assert_eq!(output[2].payload, b"1,0,OP,,0,0,0,,abc12345");
+        assert_eq!(output[3].payload, blocks[2].payload);
+        assert_eq!(super::super::mks::FULL_VALIDATIONS.get(), validations);
+        super::super::mks::validate(&header, &output, 1_000_000, None).unwrap();
+    }
+
+    #[test]
+    fn exact_karaoke_additions_are_refused_on_both_tracks() {
+        let mut letters = vec![block(252, 0, "OP", "Marker")];
+        letters.extend(
+            row(5000, 0, "OP", "", "go trough")
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut b)| {
+                    b.payload.splice(..1, (i + 1).to_string().bytes());
+                    b
+                }),
+        );
+        let header = [HEADER, b"[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"].concat();
+        let mut exact = Track {
+            header: &header,
+            ..track(3, &letters)
+        };
+        let times = BTreeMap::from([(1, (4960, Some(1000)))]);
+        exact.writable = super::super::exact::writable(&exact, &times, Ok(()));
+        let peer = [block(5000, 0, "OP", "go trough")];
+        assert_eq!(exact.writable, Ok(Output::Mks));
+        let f = finding(1, "OP", "go trough", &[(2, 5000), (3, 5000)]);
+        let fix = Fix {
+            finding: &f,
+            text: "go through".into(),
+            layout: None,
+        };
+        let timing = BTreeMap::from([(
+            3,
+            Edits {
+                times,
+                ..Edits::default()
+            },
+        )]);
+        let p = plan_with_timing(&[track(2, &peer), exact], &[fix], true, timing.clone());
+        assert!(
+            matches!(&p.outcomes[..], [(_, Outcome::ByHand(why))] if why.contains("duplicate ReadOrder")),
+            "{:?}",
+            p.outcomes
+        );
+        assert_eq!(p.edits, timing);
+        assert_eq!(p.rows, []);
     }
 
     #[test]

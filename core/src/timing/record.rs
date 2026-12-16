@@ -368,7 +368,9 @@ fn dialogue(
         scale: full.scale,
         default_duration: full.track.default_duration,
         timing: patch::Timing::AsScanned,
-        writable: Ok(exact::Early::NONE),
+        encodings: &full.track.encodings,
+        exact_source: None,
+        writable: Ok(exact::Output::Text(exact::Early::NONE)),
     };
     // This also proves the destination gaps and exact writability with the actual DefaultDuration.
     let (scope, plan) = shift::dialogue_scope(&fix, &view, &cuts.grid).ok()?;

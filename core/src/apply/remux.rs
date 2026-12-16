@@ -10,20 +10,20 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+use super::exact::Output;
 use super::verify::{Language, Languages};
 use crate::ebml;
 use crate::group;
 use crate::mkv::{self, Encoding, Layout, Track};
 
 /// A track taken from a file of its own: its mkvmerge ID in the original, the patched file, its own
-/// tags as mkvmerge's XML, if it has any (mkvmerge drops a left-out track's tags), and how many
-/// milliseconds early the file's times are, which `--sync` puts back (0: none).
+/// tags as mkvmerge's XML, if it has any (mkvmerge drops a left-out track's tags), and its format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replacement {
     pub id: usize,
     pub file: PathBuf,
     pub tags: Option<PathBuf>,
-    pub sync_ms: i64,
+    pub output: Output,
 }
 
 /// mkvmerge's arguments for remuxing `original` (whose layout is `layout`) to `output`, with each
@@ -43,6 +43,13 @@ pub fn args(
         "--timestamp-scale".into(),
         SCALE.to_string().into(),
     ];
+    if replaced.iter().any(|r| r.output == Output::Mks) {
+        // mkvmerge otherwise trims whitespace even from ASS packets in a Matroska input.
+        out.extend([
+            "--engage".into(),
+            "keep_whitespaces_in_text_subtitles".into(),
+        ]);
+    }
     if let Some(uid) = &layout.segment_uid {
         out.push("--segment-uid".into());
         out.push(hex(uid).into());
@@ -63,7 +70,7 @@ pub fn args(
     out.push("--subtitle-tracks".into());
     out.push(format!("!{}", ids.join(",")).into());
     for track in copied {
-        if let Some(method) = copied_compression(track) {
+        if let Some(method) = copied_compression(&track.encodings) {
             out.push("--compression".into());
             out.push(format!("{}:{method}", track.id).into());
         }
@@ -75,9 +82,28 @@ pub fn args(
             out.push(option.into());
             out.push(format!("0:{value}").into());
         }
-        if r.sync_ms != 0 {
-            out.push("--sync".into());
-            out.push(format!("0:{}", r.sync_ms).into());
+        match r.output {
+            Output::Text(early) => {
+                out.extend(["--sub-charset".into(), "0:UTF-8".into()]);
+                if early.ms != 0 {
+                    out.extend(["--sync".into(), format!("0:{}", early.ms).into()]);
+                }
+            }
+            Output::Mks => out.extend(
+                [
+                    "--subtitle-tracks",
+                    "0",
+                    "--no-audio",
+                    "--no-video",
+                    "--no-buttons",
+                    "--no-attachments",
+                    "--no-chapters",
+                    "--no-global-tags",
+                    "--no-track-tags",
+                    "--regenerate-track-uids",
+                ]
+                .map(OsString::from),
+            ),
         }
         if let Some(tags) = &r.tags {
             out.push("--tags".into());
@@ -101,8 +127,8 @@ pub fn args(
 }
 
 /// Override mkvmerge's codec defaults only when its options can express the original encoding.
-fn copied_compression(track: &Track) -> Option<&'static str> {
-    match track.encodings.as_slice() {
+pub(super) fn copied_compression(encodings: &[mkv::ContentEncoding]) -> Option<&'static str> {
+    match encodings {
         [] => Some("none"),
         [
             mkv::ContentEncoding {
@@ -161,7 +187,6 @@ fn track_options(t: &Track, read_as: Option<&Language>) -> Vec<(&'static str, St
         .iter()
         .any(|e| e.encoding == Encoding::Zlib && e.scope & mkv::SCOPE_FRAMES != 0);
     out.push(("--compression", if zlib { "zlib" } else { "none" }.into()));
-    out.push(("--sub-charset", "UTF-8".into()));
     out
 }
 
@@ -411,6 +436,7 @@ fn read_languages(json: &[u8]) -> Result<Languages, Unread> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apply::exact::Early;
     use crate::test_support::script;
 
     #[test]
@@ -466,13 +492,13 @@ mod tests {
                 id: 3,
                 file: PathBuf::from("/t/3.ass"),
                 tags: Some(PathBuf::from("/t/3.tags.xml")),
-                sync_ms: 7,
+                output: Output::Text(Early { ms: 7 }),
             },
             Replacement {
                 id: 4,
                 file: PathBuf::from("/t/4.srt"),
                 tags: None,
-                sync_ms: 0,
+                output: Output::Text(Early::NONE),
             },
         ];
         let a: Vec<String> = args(
@@ -539,6 +565,70 @@ mod tests {
             "0:0,0:1,0:2,1:0,2:0",
         ];
         assert_eq!(a, expected);
+    }
+
+    #[test]
+    fn mixed_replacements_keep_whitespace_and_limit_the_matroska_input() {
+        let (path, layout) = fixture();
+        let replaced = [
+            Replacement {
+                id: 3,
+                file: "/t/3.mks".into(),
+                tags: Some("/t/3.tags.xml".into()),
+                output: Output::Mks,
+            },
+            Replacement {
+                id: 4,
+                file: "/t/4.ass".into(),
+                tags: None,
+                output: Output::Text(Early { ms: 7 }),
+            },
+        ];
+        let args = args(
+            &path,
+            &layout,
+            &replaced,
+            &Languages::new(),
+            Path::new("out.mkv"),
+        );
+        assert_eq!(
+            args.iter()
+                .filter(|a| *a == "keep_whitespaces_in_text_subtitles")
+                .count(),
+            1
+        );
+        let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        let (_, inputs) = args.split_at(
+            args.iter()
+                .position(|a| *a == path.to_str().unwrap())
+                .unwrap()
+                + 1,
+        );
+        let (mks, text) =
+            inputs.split_at(inputs.iter().position(|a| *a == "/t/3.mks").unwrap() + 1);
+        for option in [
+            "--no-video",
+            "--no-audio",
+            "--no-buttons",
+            "--no-chapters",
+            "--no-attachments",
+            "--no-global-tags",
+            "--no-track-tags",
+            "--regenerate-track-uids",
+        ] {
+            assert!(mks.contains(&option), "{option}: {mks:?}");
+        }
+        for pair in [
+            ["--subtitle-tracks", "0"],
+            ["--tags", "0:/t/3.tags.xml"],
+            ["--compression", "0:zlib"],
+            ["--forced-display-flag", "0:yes"],
+        ] {
+            assert!(mks.windows(2).any(|w| w == pair), "{pair:?}: {mks:?}");
+        }
+        assert!(!mks.contains(&"--sync") && !mks.contains(&"--sub-charset"));
+        assert!(text.windows(2).any(|w| w == ["--sync", "0:7"]));
+        assert!(text.windows(2).any(|w| w == ["--sub-charset", "0:UTF-8"]));
     }
 
     #[test]
@@ -626,7 +716,7 @@ mod tests {
             id: 4,
             file: PathBuf::from("/t/4.srt"),
             tags: None,
-            sync_ms: 0,
+            output: Output::Text(Early::NONE),
         }];
         let disable_lacing = |layout: &Layout, replaced: &[Replacement]| {
             args(

@@ -13,8 +13,8 @@ use common::{fixture, have_mkvmerge, patch, script};
 use subcheck_core::apply::patch::Outcome;
 use subcheck_core::apply::{self, Event, Mode, Stage};
 use subcheck_core::store::{
-    AssLayout, Attempt, Check, CheckedWith, Decision, Finding, Made, Run, RunHeader, Selector,
-    State, Store,
+    AssLayout, Attempt, Basis, Check, CheckedWith, Decision, Finding, FixStretch, LineRef, Made,
+    Run, RunHeader, Selector, State, Store, TimingFix,
 };
 use subcheck_core::text::Occurrence;
 use subcheck_core::{blocks, mkv, scan::file_stamp};
@@ -157,7 +157,11 @@ impl Setup {
     ) -> Setup {
         let s = Self::copy(name);
         change(&s.file);
-        let mut store = s.store();
+        s.with_findings(lines, rejected)
+    }
+
+    fn with_findings(self, lines: &[Line], rejected: u64) -> Setup {
+        let mut store = self.store();
         let header = RunHeader {
             started: jiff::Timestamp::now(),
             backend: "claude".into(),
@@ -168,10 +172,10 @@ impl Setup {
             asr_backend: None,
         };
         store
-            .begin_scan(&header, std::slice::from_ref(&s.file))
+            .begin_scan(&header, std::slice::from_ref(&self.file))
             .unwrap();
         // The finding at `rejected`, counting from 1, rejected: the store numbers them from 1.
-        let ids = s.save(&s.file, Check::Llm, findings(&s.file, lines));
+        let ids = self.save(&self.file, Check::Llm, findings(&self.file, lines));
         let decisions: Vec<Decision> = ids
             .iter()
             .enumerate()
@@ -188,7 +192,7 @@ impl Setup {
             })
             .collect();
         store.decide(&decisions).unwrap();
-        s
+        self
     }
 
     /// A copy of fixture `name` in `media/`, scanned with the fake LLM, and every finding accepted.
@@ -1488,7 +1492,7 @@ fn a_fix_on_a_track_whose_times_its_format_cannot_keep_is_left_for_a_hand_fix() 
     );
     assert!(
         text.contains(
-            "  0:00:00.00  tehre → there  by hand: track 1's .ass file cannot keep its times (its lines last the DefaultDuration, 41.708333 ms)\n"
+            "  0:00:00.00  tehre → there  by hand: track 1 cannot use exact .mks (ASS block 1: DefaultDuration 41.708333 ms is not a whole millisecond)\n"
         ),
         "{text}"
     );
@@ -1580,7 +1584,7 @@ fn a_track_whose_every_time_is_whole_ms_past_the_centisecond_is_written_early_an
 }
 
 #[test]
-fn a_track_past_the_centisecond_by_different_amounts_is_left_for_a_hand_fix_with_no_remux() {
+fn a_track_whose_every_time_has_no_common_offset_is_remuxed_exactly() {
     if !have_mkvmerge() {
         return;
     }
@@ -1599,23 +1603,470 @@ fn a_track_past_the_centisecond_by_different_amounts_is_left_for_a_hand_fix_with
     let mut bytes = std::fs::read(&s.file).unwrap();
     patch(&mut bytes, b"\xE7\x82\x75\x37", 1, b"\xE7\x82\x75\x33");
     std::fs::write(&s.file, &bytes).unwrap();
-    let o = s.apply(&[]);
+    let read = || {
+        let (r, layout) = subcheck_core::mkv::open(&s.file).unwrap();
+        assert_eq!(layout.timestamp_scale, 1_000_000);
+        let track = &layout.tracks[0];
+        let blocks = subcheck_core::blocks::read_tracks(&r, &layout, &[track.number], true)
+            .unwrap()
+            .remove(0)
+            .blocks;
+        (track.codec_private.clone(), blocks)
+    };
+    let (header, mut expected) = read();
+    let changed = expected.iter_mut().find(|b| b.timestamp == 30_003).unwrap();
+    changed.payload = String::from_utf8(changed.payload.clone())
+        .unwrap()
+        .replace("in the file", "in this file")
+        .into_bytes();
+    let o = s.apply(&["--dry-run"]);
     let text = stdout(&o);
     assert!(o.status.success(), "{text}");
+    assert_eq!(text.matches("exact .mks").count(), 1, "{text}");
+    assert!(text.contains("0:00:30.003 – 0:00:31.003"), "{text}");
+    assert_eq!(std::fs::read(&s.file).unwrap(), bytes);
+
+    let o = s.apply(&[]);
+    let text = stdout(&o);
     assert!(
-        text.contains(
-            "  by hand: track 0's .ass file cannot keep its times (0:00:30.003 is not 7 ms past the centisecond, as most lines' starts are)\n"
-        ),
-        "{text}"
+        o.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&o.stderr)
     );
     assert!(!text.contains("--sync"), "{text}");
     assert!(
         text.ends_with(
-            "applied 0, already applied 0, by hand 1, not found 0; 0 remuxed, 0 failed\n"
+            "applied 1, already applied 0, by hand 0, not found 0; 1 remuxed, 0 failed\n"
         ),
         "{text}"
     );
-    assert_eq!(std::fs::read(&s.file).unwrap(), bytes);
+    let (actual_header, actual) = read();
+    assert_eq!(actual_header, header);
+    let packets = |blocks: Vec<subcheck_core::blocks::Block>| {
+        blocks
+            .into_iter()
+            .map(|b| (b.timestamp, b.duration, b.payload))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(packets(actual), packets(expected));
+    let o = s.apply(&[]);
+    let text = stdout(&o);
+    assert!(o.status.success(), "{text}");
+    assert!(
+        text.ends_with(
+            "applied 0, already applied 1, by hand 0, not found 0; 0 remuxed, 0 failed\n"
+        ),
+        "{text}"
+    );
+}
+
+const EXACT_TYPO: &str = "Teh moon ate a biscuit.";
+const EXACT_FIX: &str = "The moon ate a biscuit.";
+const EXACT_SIMULTANEOUS: &str = "A spoon watched.";
+const EXACT_MARKER: &str = r"{\alpha&HFF&}Hidden marker.";
+const EXACT_TAG: &str = "Invented source note";
+const EXACT_HEADER: &str = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 64
+PlayResY: 64
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,10,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,1,1,1,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+";
+
+fn exact_ass_setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let file = root.join("tiny.mkv");
+    let video = root.join("video.mkv");
+    let target = root.join("target.ass");
+    let peer = root.join("peer.ass");
+    let tags = root.join("tags.xml");
+    successful(
+        &Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:r=24000/1001",
+            ])
+            .args([
+                "-frames:v",
+                "100",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-g",
+                "5",
+                "-bf",
+                "0",
+            ])
+            .arg(&video)
+            .output()
+            .unwrap(),
+    );
+    let typo = ass_row(&(0, 500, 700, "Default", EXACT_TYPO.into()));
+    // The marker lies between video frames and comes last in ReadOrder.
+    let simultaneous = ass_row(&(1, 500, 700, "Default", EXACT_SIMULTANEOUS.into()));
+    let marker = ass_row(&(0, 250, 290, "Default", EXACT_MARKER.into()));
+    std::fs::write(
+        &target,
+        format!("{EXACT_HEADER}{typo}\n{simultaneous}\n{marker}\n"),
+    )
+    .unwrap();
+    let peer_header = EXACT_HEADER.replace("PlayResX: 64", "PlayResX: 96");
+    std::fs::write(&peer, format!("{peer_header}{typo}\n")).unwrap();
+    std::fs::write(
+        &tags,
+        format!(
+            "<Tags><Tag><Simple><Name>COMMENT</Name><String>{EXACT_TAG}</String></Simple></Tag></Tags>"
+        ),
+    )
+    .unwrap();
+    successful(
+        &Command::new("mkvmerge")
+            .args(["--quiet", "-o"])
+            .arg(&file)
+            .arg(&video)
+            .args(["--language", "0:eng", "--track-name", "0:Moon and spoon"])
+            .args([
+                "--default-track-flag",
+                "0:no",
+                "--forced-display-flag",
+                "0:yes",
+            ])
+            .args([
+                "--hearing-impaired-flag",
+                "0:yes",
+                "--compression",
+                "0:zlib",
+            ])
+            .args(["--sync", "0:2", "--tags", &format!("0:{}", tags.display())])
+            .arg(&target)
+            .args([
+                "--language",
+                "0:eng",
+                "--compression",
+                "0:none",
+                "--sync",
+                "0:2",
+            ])
+            .arg(&peer)
+            .output()
+            .unwrap(),
+    );
+    let s = Setup {
+        _dir: dir,
+        root,
+        file,
+    }
+    .with_findings(
+        &[(
+            "Default",
+            EXACT_TYPO,
+            EXACT_FIX,
+            &[(1, 502, 702), (2, 502, 702)],
+        )],
+        0,
+    );
+    accept_exact_ass_shift(&s);
+    s
+}
+
+fn accept_exact_ass_shift(s: &Setup) {
+    let mut finding = findings(
+        &s.file,
+        &[(
+            "",
+            "1 frame late",
+            "shift 1 frame earlier",
+            &[(1, 502, 702)],
+        )],
+    )
+    .remove(0);
+    finding.source = "timing".into();
+    finding.reason = "invented".into();
+    let line = |layer, text| LineRef {
+        raw: format!("{layer},Default,,0,0,0,,{text}"),
+        start_ms: 502,
+        end_ms: 702,
+    };
+    finding.timing = Some(TimingFix {
+        track: 1,
+        frame_ns: 41_708_333,
+        stretches: vec![FixStretch {
+            from_ms: None,
+            to_ms: None,
+            frames: 1,
+            first: Some(line(0, EXACT_TYPO)),
+            last: Some(line(1, EXACT_SIMULTANEOUS)),
+            frame_ms: None,
+        }],
+        unshifted: vec![],
+        scope: None,
+        basis: Basis::Cuts {
+            times: 2,
+            agreeing: 0,
+            windows: 0,
+        },
+    });
+    let ids = s.save(&s.file, Check::Timing, vec![finding]);
+    s.store()
+        .decide(&[decided(ids[0], State::Accepted)])
+        .unwrap();
+}
+
+fn assert_exact_ass_packets(file: &Path, moved: bool) -> mkv::Layout {
+    let (reader, layout) = mkv::open(file).unwrap();
+    assert_eq!(layout.timestamp_scale, 1_000_000);
+    assert_eq!(layout.tracks.len(), 3);
+    let target = &layout.tracks[1];
+    let peer = &layout.tracks[2];
+    let tracks =
+        blocks::read_tracks(&reader, &layout, &[target.number, peer.number], true).unwrap();
+    let (start, spelling) = if moved {
+        (460, EXACT_FIX)
+    } else {
+        (502, EXACT_TYPO)
+    };
+    let typo = format!("0,0,Default,,0,0,0,,{spelling}");
+    let marker = format!("2,0,Default,,0,0,0,,{EXACT_MARKER}");
+    let simultaneous = format!("1,1,Default,,0,0,0,,{EXACT_SIMULTANEOUS}");
+    for (actual, expected) in tracks.iter().zip([
+        &[
+            (252, Some(40), marker.as_bytes()),
+            (start, Some(200), typo.as_bytes()),
+            (start, Some(200), simultaneous.as_bytes()),
+        ][..],
+        &[(502, Some(200), typo.as_bytes())][..],
+    ]) {
+        let packets: Vec<_> = actual
+            .blocks
+            .iter()
+            .map(|b| (b.timestamp, b.duration, b.payload.as_slice()))
+            .collect();
+        assert_eq!(packets, expected, "{}", file.display());
+    }
+    layout
+}
+
+fn assert_exact_ass_result(source: &mkv::Layout, file: &Path) {
+    let result = assert_exact_ass_packets(file, true);
+    assert_ne!(
+        source.tracks[1].codec_private,
+        source.tracks[2].codec_private
+    );
+    for (old, new) in source.tracks[1..].iter().zip(&result.tracks[1..]) {
+        assert_eq!(new.codec, "S_TEXT/ASS");
+        assert_eq!(new.codec_private, old.codec_private);
+        assert_eq!(new.name, old.name);
+        assert_eq!(new.shown_language(), old.shown_language());
+        assert_eq!(new.default, old.default);
+        assert_eq!(new.forced, old.forced);
+        assert_eq!(new.flags, old.flags);
+        assert_eq!(new.encodings, old.encodings);
+    }
+    assert_eq!(result.tracks[0].uid, source.tracks[0].uid);
+    assert_ne!(result.tracks[1].uid, source.tracks[0].uid);
+    assert_eq!(result.attachments_at, None);
+    assert_eq!(result.chapters_at, None);
+    let (reader, _) = mkv::open(file).unwrap();
+    let header = reader.header_at(result.tags_at.unwrap()).unwrap();
+    let data = reader.data(&header).unwrap();
+    let (tags, notes) =
+        apply::remux::track_tags_xml(&data, header.data_start, result.tracks[1].uid).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(tags.unwrap().contains(EXACT_TAG));
+}
+
+#[test]
+fn exact_ass_shift_and_shared_typo() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = exact_ass_setup();
+    let source = assert_exact_ass_packets(&s.file, false);
+    let original = std::fs::read(&s.file).unwrap();
+    let stamp = file_stamp(&s.file).unwrap();
+    let backup = apply::backup_path(&s.file);
+    let text = successful(&s.apply(&["--dry-run"]));
+    assert!(
+        text.contains("to apply 2, already applied 0, by hand 0, not found 0"),
+        "{text}"
+    );
+    assert!(text.contains("Teh → The  ok"), "{text}");
+    assert!(
+        text.contains("shift 1 frame earlier  ok (2 events moved)"),
+        "{text}"
+    );
+    assert_eq!(text.matches("exact .mks").count(), 1, "{text}");
+    assert!(
+        text.contains("0:00:00.502 – 0:00:00.702 → 0:00:00.460 – 0:00:00.660"),
+        "{text}"
+    );
+    assert!(text.contains("remuxed with --sync 0:2"), "{text}");
+    assert_eq!(std::fs::read(&s.file).unwrap(), original);
+    assert_eq!(file_stamp(&s.file).unwrap(), stamp);
+    assert!(!backup.exists());
+    assert!(!apply::remux_path(&s.file).exists());
+    assert!(!s.root.join("state/subcheck/apply").exists());
+    assert_eq!(s.rows(), (2, 2, 0));
+
+    let text = successful(&s.apply(&["--full"]));
+    assert!(
+        text.contains("remuxed, verified (full), swapped;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("applied 2, already applied 0, by hand 0, not found 0; 1 remuxed, 0 failed"),
+        "{text}"
+    );
+    assert_exact_ass_result(&source, &s.file);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    let run = s.run();
+    assert_eq!(run.applied, run.findings.iter().map(|f| f.id).collect());
+    let applied = std::fs::read(&s.file).unwrap();
+    let stamps = (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap());
+    let text = successful(&s.apply(&[]));
+    assert!(
+        text.contains("applied 0, already applied 2, by hand 0, not found 0; 0 remuxed, 0 failed"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&s.file).unwrap(), applied);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    assert_eq!(
+        (file_stamp(&s.file).unwrap(), file_stamp(&backup).unwrap()),
+        stamps
+    );
+    assert_eq!(s.run().applied, run.applied);
+}
+
+fn add_foreign_ass_metadata(root: &Path, exact: &Path, peer: &Path, copied_uid: u64) {
+    let foreign_tags = root.join("foreign.xml");
+    let foreign_chapters = root.join("chapters.txt");
+    std::fs::write(
+        &foreign_tags,
+        "<Tags><Tag><Simple><Name>COMMENT</Name>\
+         <String>Foreign metadata</String></Simple></Tag></Tags>",
+    )
+    .unwrap();
+    std::fs::write(
+        &foreign_chapters,
+        "CHAPTER01=00:00:00.000\nCHAPTER01NAME=Foreign chapter\n",
+    )
+    .unwrap();
+    let foreign = root.join("foreign.mks");
+    successful(
+        &Command::new("mkvmerge")
+            .args(["--quiet", "-o"])
+            .arg(&foreign)
+            .arg("--global-tags")
+            .arg(&foreign_tags)
+            .arg("--chapters")
+            .arg(&foreign_chapters)
+            .arg("--attach-file")
+            .arg(&foreign_tags)
+            .args(["--tags", &format!("0:{}", foreign_tags.display())])
+            .arg(exact)
+            .arg(peer)
+            .output()
+            .unwrap(),
+    );
+    successful(
+        &Command::new("mkvpropedit")
+            .arg(&foreign)
+            .args([
+                "--edit",
+                "track:1",
+                "--set",
+                &format!("track-uid={copied_uid}"),
+            ])
+            .output()
+            .unwrap(),
+    );
+    let (_, layout) = mkv::open(&foreign).unwrap();
+    assert_eq!(layout.tracks[0].uid, copied_uid);
+    assert_eq!(layout.tracks.len(), 2);
+    assert!(layout.attachments_at.is_some() && layout.chapters_at.is_some());
+    std::fs::rename(&foreign, exact).unwrap();
+}
+
+#[test]
+fn exact_ass_external_check() {
+    if !have_mkvmerge() || !common::have_ffmpeg() {
+        return;
+    }
+    let s = exact_ass_setup();
+    let source = assert_exact_ass_packets(&s.file, false);
+    let original = std::fs::read(&s.file).unwrap();
+    let stamp = file_stamp(&s.file).unwrap();
+    let out = s.root.join("other tracks");
+    let text = successful(&s.apply(&["--tracks-only", out.to_str().unwrap()]));
+    assert!(
+        text.contains("to apply 2, already applied 0, by hand 0, not found 0"),
+        "{text}"
+    );
+    let exact = out.join("tiny.track1.mks");
+    let peer = out.join("tiny.track2.ass");
+    assert!(exact.is_file() && peer.is_file(), "{text}");
+    let command = text
+        .lines()
+        .find(|l| l.starts_with("  mkvmerge "))
+        .unwrap()
+        .trim();
+    let (exact_args, peer_args) = command.split_once(exact.to_str().unwrap()).unwrap();
+    assert!(
+        !exact_args.contains("'--sync'") && !exact_args.contains("'--sub-charset'"),
+        "{command}"
+    );
+    assert!(
+        peer_args.contains("'--sync' '0:2'") && peer_args.contains(peer.to_str().unwrap()),
+        "{command}"
+    );
+
+    let clean = std::fs::read(&exact).unwrap();
+    add_foreign_ass_metadata(&s.root, &exact, &peer, source.tracks[0].uid);
+    run_remux_command(command);
+    let remuxed = apply::remux_path(&s.file);
+    assert_exact_ass_result(&source, &remuxed);
+    let good = std::fs::read(&remuxed).unwrap();
+    assert!(
+        !good
+            .windows(b"Foreign metadata".len())
+            .any(|w| w == b"Foreign metadata")
+    );
+    let text = successful(&s.apply(&["--check"]));
+    assert!(text.contains("checked (quick): OK"), "{text}");
+    assert_eq!(s.rows(), (2, 2, 0));
+    assert_eq!(std::fs::read(&s.file).unwrap(), original);
+    assert_eq!(std::fs::read(&remuxed).unwrap(), good);
+
+    // Alter a non-edited packet; external verification must compare against the plan.
+    let mut changed = clean;
+    patch(&mut changed, b"Hidden marker.", 1, b"Hidden market.");
+    std::fs::write(&exact, changed).unwrap();
+    run_remux_command(command);
+    let tampered = std::fs::read(&remuxed).unwrap();
+    let o = s.apply(&["--check"]);
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("track 1: exact ASS event 1 at 0:00:00.252 differs"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&remuxed).unwrap(), tampered);
+    assert_eq!(std::fs::read(&s.file).unwrap(), original);
+    assert_eq!(file_stamp(&s.file).unwrap(), stamp);
+    assert!(!apply::backup_path(&s.file).exists());
+    assert_eq!(s.rows(), (2, 2, 0));
 }
 
 /// The apply fixture's per-letter OP row ("go trough it", letters 20 px apart from x 200 in track
@@ -3004,10 +3455,18 @@ fn an_unwritable_required_ass_replacement_blocks_the_file() {
     }
     let s = Setup::with_changed(ZERO_ASS_FIXTURE, ZERO_ASS_LINES, 0, |file| {
         let mut bytes = std::fs::read(file).unwrap();
-        let at = usize::try_from(zero_ass_blocks(file)[1].blocks[0].position).unwrap();
+        let tracks = zero_ass_blocks(file);
+        let first = &tracks[1].blocks[0];
+        let second = &tracks[1].blocks[1];
+        let at = usize::try_from(first.position).unwrap();
         // BlockGroup, Block, track number 3, then the relative timestamp: 500 -> 503.
         assert_eq!(&bytes[at..at + 7], b"\xa0\xab\xa1\xa6\x83\x01\xf4");
         bytes[at + 6] = 0xf7;
+        // The mixed times require .mks, where two events cannot share a ReadOrder.
+        assert_eq!(&bytes[at + 8..][..first.payload.len()], &first.payload);
+        assert_eq!(first.payload[1], b',');
+        assert_eq!(second.payload[1], b',');
+        bytes[at + 8] = second.payload[0];
         std::fs::write(file, bytes).unwrap();
     });
     assert_eq!(
@@ -3024,9 +3483,12 @@ fn an_unwritable_required_ass_replacement_blocks_the_file() {
         let o = s.apply(args);
         let text = stdout(&o);
         assert_eq!(o.status.code(), Some(1), "{text}");
-        assert!(text.contains(
-            "  failed: track 2's .ass file cannot keep its times (0:00:00.503 is finer than centiseconds)\n"
-        ), "{text}");
+        assert!(
+            text.contains(
+                "  failed: track 2 cannot use exact .mks (ASS block 2: duplicate ReadOrder)\n"
+            ),
+            "{text}"
+        );
         assert!(!out.exists());
         assert!(!apply::remux_path(&s.file).exists());
         assert!(!apply::backup_path(&s.file).exists());

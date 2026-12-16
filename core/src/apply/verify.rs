@@ -1,7 +1,7 @@
 //! The check before a swap: whether a remuxed file is its original with the fixed tracks replaced
 //! and nothing else changed. Every difference found is listed, so a failure says what differs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::{OutputScopes, shift};
@@ -35,20 +35,28 @@ pub fn compare(
     compare_with_scopes(
         original,
         remuxed,
-        fixed,
+        &Planned {
+            fixed,
+            exact: &BTreeSet::new(),
+            scopes: &BTreeMap::new(),
+        },
         read,
-        &BTreeMap::new(),
         languages,
         full,
     )
 }
 
+pub(super) struct Planned<'a> {
+    pub fixed: &'a BTreeMap<usize, &'a [Block]>,
+    pub exact: &'a BTreeSet<usize>,
+    pub scopes: &'a OutputScopes<'a>,
+}
+
 pub(super) fn compare_with_scopes(
     original: File,
     remuxed: File,
-    fixed: &BTreeMap<usize, &[Block]>,
+    plan: &Planned<'_>,
     read: &BTreeMap<usize, &[Block]>,
-    scopes: &OutputScopes<'_>,
     languages: &Languages,
     full: bool,
 ) -> Result<Vec<String>> {
@@ -79,19 +87,20 @@ pub(super) fn compare_with_scopes(
         return Ok(diffs);
     }
     for (t, u) in a.tracks.iter().zip(&b.tracks) {
+        let exact = plan.exact.contains(&t.id);
         header(
             t,
             languages.get(&t.uid),
             u,
-            fixed.contains_key(&t.id),
-            scopes.contains_key(&t.id),
+            plan.fixed.contains_key(&t.id) && !exact,
+            exact || plan.scopes.contains_key(&t.id),
             &mut diffs,
         )?;
     }
     if !diffs.is_empty() {
         return Ok(diffs);
     }
-    subtitles(original, remuxed, fixed, read, scopes, &mut diffs)?;
+    subtitles(original, remuxed, plan, read, &mut diffs)?;
     others(original, remuxed, full, &mut diffs)?;
     audio_times(original, remuxed, &mut diffs)?;
     Ok(diffs)
@@ -285,14 +294,13 @@ pub enum Language {
 /// The original's tracks' languages as mkvmerge reads them, by track UID.
 pub type Languages = BTreeMap<u64, Language>;
 
-/// A track's header against its original's. `fixed`: the track was replaced, so its UID is new
-/// and its CodecPrivate rebuilt from the `.ass` header.
+/// A track's header against its original's. `rewritten`: its CodecPrivate was rebuilt from text.
 fn header(
     t: &Track,
     read_as: Option<&Language>,
     u: &Track,
-    fixed: bool,
-    guarded: bool,
+    rewritten: bool,
+    strict: bool,
     diffs: &mut Vec<String>,
 ) -> Result<()> {
     let mut differs = |what: &str| diffs.push(format!("track {}: {what} differs", t.id));
@@ -334,9 +342,9 @@ fn header(
     if t.encodings != u.encodings {
         differs("compression");
     }
-    let private = |track: &Track| blocks::decode_codec_private(track, guarded);
+    let private = |track: &Track| blocks::decode_codec_private(track, strict);
     let (p, q) = (private(t)?, private(u)?);
-    if if fixed {
+    if if rewritten {
         script(&p) != script(&q)
     } else {
         p != q
@@ -558,9 +566,8 @@ fn value(id: u32, v: &[u8]) -> Value {
 fn subtitles(
     original: File,
     remuxed: File,
-    fixed: &BTreeMap<usize, &[Block]>,
+    plan: &Planned<'_>,
     read: &BTreeMap<usize, &[Block]>,
-    scopes: &OutputScopes<'_>,
     diffs: &mut Vec<String>,
 ) -> Result<()> {
     let text: Vec<(&Track, &Track)> = original
@@ -574,12 +581,13 @@ fn subtitles(
         remuxed.layout,
         &text.iter().map(|(_, u)| *u).collect::<Vec<_>>(),
     );
-    let (guarded, text): (Vec<_>, Vec<_>) = text
-        .into_iter()
-        .partition(|(t, _)| scopes.get(&t.id).is_some_and(Option::is_some));
-    if !guarded.is_empty() {
-        guarded_subtitles(original, remuxed, fixed, read, scopes, &guarded, diffs)?;
+    let (complete, text): (Vec<_>, Vec<_>) = text.into_iter().partition(|(t, _)| {
+        plan.exact.contains(&t.id) || plan.scopes.get(&t.id).is_some_and(Option::is_some)
+    });
+    if !complete.is_empty() {
+        complete_subtitles(original, remuxed, plan, read, &complete, diffs)?;
     }
+    let fixed = plan.fixed;
     let reread = |f: File, tracks: Vec<&Track>| {
         let numbers: Vec<u64> = tracks.iter().map(|t| t.number).collect();
         blocks::read_tracks(f.r, f.layout, &numbers, must_walk(f.layout, &tracks))
@@ -642,31 +650,64 @@ fn subtitles(
     Ok(())
 }
 
-fn guarded_subtitles(
+fn complete_subtitles(
     original: File,
     remuxed: File,
-    fixed: &BTreeMap<usize, &[Block]>,
+    plan: &Planned<'_>,
     read: &BTreeMap<usize, &[Block]>,
-    scopes: &OutputScopes<'_>,
-    guarded: &[(&Track, &Track)],
+    complete: &[(&Track, &Track)],
     diffs: &mut Vec<String>,
 ) -> Result<()> {
-    let numbers: Vec<_> = guarded.iter().map(|(_, u)| u.number).collect();
-    let after = blocks::read_complete_subtitles(remuxed.r, remuxed.layout, &numbers)?;
+    let numbers: Vec<_> = complete
+        .iter()
+        .filter(|(t, _)| plan.scopes.get(&t.id).is_some_and(Option::is_some))
+        .map(|(_, u)| u.number)
+        .collect();
+    let mut guarded = if numbers.is_empty() {
+        Vec::new()
+    } else {
+        blocks::read_complete_subtitles(remuxed.r, remuxed.layout, &numbers)?
+    }
+    .into_iter();
     let scale = remuxed.layout.timestamp_scale;
-    let fitted = crate::timing::frames(remuxed.layout).and_then(|video| {
-        let grid = shift::Grid::fit(&video, scale)?;
-        Ok((grid, grid.cued(&video)))
-    });
-    let grid = fitted.as_ref().ok().map(|(grid, cued)| grid.knowing(cued));
-    for ((t, u), mut now) in guarded.iter().zip(after) {
+    let fitted = (!numbers.is_empty())
+        .then(|| {
+            crate::timing::frames(remuxed.layout).and_then(|video| {
+                let grid = shift::Grid::fit(&video, scale)?;
+                Ok((grid, grid.cued(&video)))
+            })
+        })
+        .and_then(std::result::Result::ok);
+    let grid = fitted.as_ref().map(|(grid, cued)| grid.knowing(cued));
+    for &(t, u) in complete {
+        let proof = plan.scopes.get(&t.id).and_then(Option::as_ref);
+        let mut now = if proof.is_some() {
+            guarded.next().expect("every guarded text track was read")
+        } else {
+            blocks::read_exact_ass(remuxed.r, remuxed.layout, u.number)?
+        };
+        if plan.exact.contains(&t.id) {
+            if let Some(reason) = super::exact::playback_problem(u, &now) {
+                diffs.push(format!(
+                    "track {}: exact ASS replacement has {reason}",
+                    t.id
+                ));
+            }
+            let want = plan.fixed[&t.id];
+            let source_scale = original.layout.timestamp_scale;
+            if let Some(diff) = exact_packets(t, want, &now.blocks, source_scale, scale) {
+                diffs.push(diff);
+            }
+        }
+        let Some(proof) = proof else {
+            continue;
+        };
         super::exact::preserve_lavf_ass_zeroes(
             remuxed.layout.writing_app.as_deref(),
             u,
             &mut now.blocks,
         );
         let kind = Kind::of(u).expect("a text subtitle track");
-        let proof = scopes[&t.id].as_ref().expect("guarded destination");
         if !shift::matches_destination(
             proof.edited.as_ref().unwrap_or(proof.original),
             &now.blocks,
@@ -688,7 +729,8 @@ fn guarded_subtitles(
             ));
         }
         if kind != Kind::Srt {
-            let expected = fixed
+            let expected = plan
+                .fixed
                 .get(&t.id)
                 .or(read.get(&t.id))
                 .expect("guarded source read");
@@ -714,6 +756,61 @@ fn guarded_subtitles(
         }
     }
     Ok(())
+}
+
+/// An exact track with a guarded destination also has to fit the shared guarded packet budget.
+pub(super) fn guarded_packet_sizes<'a>(tracks: impl Iterator<Item = &'a [Block]>) -> Result<()> {
+    let mut packets = blocks::COMPLETE_SUBTITLE_BLOCKS;
+    let mut bytes = blocks::COMPLETE_SUBTITLE_BYTES;
+    let exceeded =
+        |what| ebml::Error::Unsupported(format!("guarded output exceeds its limit for {what}"));
+    for track in tracks {
+        packets = packets
+            .checked_sub(track.len())
+            .ok_or_else(|| exceeded("subtitle blocks"))?;
+        for block in track {
+            bytes = bytes
+                .checked_sub(block.payload.len())
+                .ok_or_else(|| exceeded("subtitle bytes"))?;
+        }
+    }
+    Ok(())
+}
+
+fn exact_packets(
+    track: &Track,
+    want: &[Block],
+    got: &[Block],
+    source_scale: u64,
+    remux_scale: u64,
+) -> Option<String> {
+    let id = track.id;
+    if want.len() != got.len() {
+        return Some(format!(
+            "track {id}: {} events, was {}",
+            got.len(),
+            want.len()
+        ));
+    }
+    for (i, (a, b)) in want.iter().zip(got).enumerate() {
+        let duration =
+            |block: &Block, scale| block.duration.map(|d| u128::from(d) * u128::from(scale));
+        let start = i128::from(a.timestamp) * i128::from(source_scale);
+        let expected_duration =
+            duration(a, source_scale).or(track.default_duration.map(u128::from));
+        if start != i128::from(b.timestamp) * i128::from(remux_scale)
+            || b.duration.is_none()
+            || expected_duration != duration(b, remux_scale)
+            || a.payload != b.payload
+        {
+            let at = super::exact::exact(start);
+            return Some(format!(
+                "track {id}: exact ASS event {} at {at} differs",
+                i + 1
+            ));
+        }
+    }
+    None
 }
 
 /// Whether reading `tracks` of a file must walk its Clusters: its Cues are trusted only where its
@@ -942,6 +1039,120 @@ fn digests(f: File) -> Result<HashMap<u64, (u64, u64, u64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_ass_verifies_the_complete_ordered_packets_and_raw_header() {
+        let header = b"[Script Info]\nScriptType: v4.00+\n[Events]\n\
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+        let blocks = [
+            Block {
+                track: 1,
+                position: 0,
+                timestamp: 460,
+                duration: Some(200),
+                payload: b"2,0,D,,0,0,0,,First \t".to_vec(),
+            },
+            Block {
+                track: 1,
+                position: 0,
+                timestamp: 460,
+                duration: Some(0),
+                payload: b"7,0,D,,0,0,0,,Second".to_vec(),
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name, header: &[u8], blocks: &[Block]| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                super::super::mks::encode(header, blocks, 1_000_000, None).unwrap(),
+            )
+            .unwrap();
+            mkv::open(&path).unwrap()
+        };
+        let (r, layout) = write("source.mks", header, &blocks);
+        let source = File {
+            r: &r,
+            layout: &layout,
+        };
+        let fixed = BTreeMap::from([(0, blocks.as_slice())]);
+        let compare = |header: &[u8], blocks: &[Block]| {
+            let (r, layout) = write("candidate.mks", header, blocks);
+            compare_with_scopes(
+                source,
+                File {
+                    r: &r,
+                    layout: &layout,
+                },
+                &Planned {
+                    fixed: &fixed,
+                    exact: &BTreeSet::from([0]),
+                    scopes: &BTreeMap::new(),
+                },
+                &BTreeMap::new(),
+                &Languages::new(),
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(compare(header, &blocks), [] as [String; 0]);
+        let changed_header = [header.as_slice(), b"\n"].concat();
+        assert_eq!(
+            compare(&changed_header, &blocks),
+            ["track 0: codec private data differs"]
+        );
+        let mut changed = blocks.clone();
+        changed[0].payload[0] = b'3';
+        assert!(!compare(header, &changed).is_empty(), "ReadOrder changed");
+        changed = blocks.clone();
+        changed[0].payload.pop();
+        assert!(!compare(header, &changed).is_empty(), "suffix changed");
+        changed = blocks.clone();
+        changed[0].duration = Some(199);
+        assert!(!compare(header, &changed).is_empty(), "duration changed");
+        changed = blocks.clone();
+        changed[0].timestamp = 459;
+        assert!(!compare(header, &changed).is_empty(), "start changed");
+        changed = blocks.clone();
+        changed.swap(0, 1);
+        assert!(!compare(header, &changed).is_empty(), "order changed");
+        assert!(!compare(header, &blocks[..1]).is_empty(), "block omitted");
+    }
+
+    #[test]
+    fn exact_ass_requires_an_explicit_duration_at_the_actual_scale() {
+        let source = Block {
+            track: 3,
+            position: 0,
+            timestamp: 504,
+            duration: None,
+            payload: b"1,0,D,,0,0,0,,Marker".to_vec(),
+        };
+        let track = Track {
+            default_duration: Some(40_000_000),
+            ..track("eng", None)
+        };
+        let mut output = Block {
+            timestamp: 252,
+            duration: Some(40),
+            ..source.clone()
+        };
+        let check = |output| {
+            exact_packets(
+                &track,
+                std::slice::from_ref(&source),
+                &[output],
+                500_000,
+                1_000_000,
+            )
+        };
+        assert_eq!(check(output.clone()), None);
+        output.payload.extend_from_slice(b"\0suffix");
+        assert!(check(output.clone()).is_some());
+        output.payload = source.payload.clone();
+        output.duration = None;
+        assert!(check(output).is_some());
+    }
 
     #[test]
     fn a_frame_out_of_place_is_the_first_one_moved_or_missing() {
@@ -1194,6 +1405,7 @@ mod tests {
             forced: false,
             lacing_allowed: true,
             default_duration: None,
+            exact_timing: mkv::ExactTiming::default(),
             codec_private: Vec::new(),
             encodings: Vec::new(),
             flags: Flags::default(),

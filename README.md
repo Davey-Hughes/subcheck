@@ -1474,17 +1474,27 @@ UIDs. In the track headers it expects an audio default duration where the origin
 FlagInterlaced of 2 (progressive) left out, and on either side, a value left out or written where
 Matroska takes it as said (one channel, 8000 Hz, a display size of the picture's own).
 
-A fixed track goes through its text format, which cuts each time down to the millisecond (SRT) or
-the centisecond (ASS). Where that would change a time, a fix on that track is left for a hand fix
-before any remux, and the output names the first such time: an ASS track timed to the
-millisecond, say, or events that last a 23.976 fps default duration (41.708 ms, which a remux
-rounds to 42, SRT writes as 41 and ASS as 40). A timing fix that moves every such event onto the
-format's precision is made. The file's other fixes are made either way. An ASS or SSA track whose
-every time is the same whole milliseconds past the centisecond (a mux 7 ms late, say) is made: its
-`.ass` (or `.ssa`) holds each time that much early, and the remux puts them back with `--sync`, which the
-output says. Where most of its lines start the same whole milliseconds past, the output names the
-first time that is not that far past (a start or an end), or whatever else first keeps the track
-from being written so.
+A fixed track normally goes through its text format: milliseconds for SRT, centiseconds for ASS
+and SSA. If every time is the same whole milliseconds past the centisecond (a mux 7 ms late,
+say), apply writes the `.ass` or `.ssa` that much early and the remux puts the times back with
+`--sync`. The output says when it does this.
+
+If ASS needs mixed millisecond times, apply can write a single ASS track in Matroska (`.mks`)
+instead, for either timing or wording edits. This needs an intact UTF-8 ASS header and valid
+UTF-8 events with unique ReadOrder values, in chronological order. The source needs an
+unambiguous Matroska TimestampScale. An ASS track that uses CodecState, the Matroska Invisible
+block flag, or nonneutral or ambiguous track timing modifiers cannot use this replacement.
+Every start must be nonnegative, and every start and duration must be a whole millisecond.
+An event that uses the track's default duration needs an unambiguous default. Fixes that would
+have to invent event numbers, such as inserting a per-letter karaoke event with a duplicate
+ReadOrder, are left for a hand fix. Dry runs name the
+`.mks` choice and show exact times for edited events. Both quick and full checks compare the
+entire replacement against the plan, including ordered times, header and event bytes. Each exact
+replacement is limited to 20,000 events and 4 MiB of decoded event data.
+
+Other unrepresentable times are left for a hand fix with the reason: for example, events that
+last a 23.976 fps default duration (41.708 ms), sub-millisecond times, or SSA without a common
+offset. A timing fix that brings every such event onto the format's precision can still be made.
 
 A timing fix moves each line by whole frames on the frame grid the video's keyframes (its Cues)
 give, each time to the same place in its new frame. Some muxes store a frame exactly half a
@@ -1507,7 +1517,7 @@ fail`). Running apply again is safe: a fix already in its file is reported and l
 Some fixes are left for a hand fix, with the reason: per-letter karaoke (one event per letter)
 without `--karaoke`, signs set letter by letter (three characters or more besides spaces, half or
 more of them right after a tag), a change across a tag or a line break, two fixes on one line, a
-track whose times its text format cannot keep or whose header is not all UTF-8, every fix in a file
+track whose times cannot be preserved or whose header is not all UTF-8, every fix in a file
 with any text track (ASS, SSA, SRT, WebVTT, USF, ASCII) whose lines are not all UTF-8 (mkvmerge
 replaces those bytes in any remux), and a line that is not there any more.
 

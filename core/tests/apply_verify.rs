@@ -68,7 +68,9 @@ fn fix(original: &Path, dir: &Path, typos: &[(usize, &str, &str)]) -> (Fixed, Ve
             id,
             file,
             tags: None,
-            sync_ms: 0,
+            output: subcheck_core::apply::exact::Output::Text(
+                subcheck_core::apply::exact::Early::NONE,
+            ),
         });
     }
     (blocks, files)

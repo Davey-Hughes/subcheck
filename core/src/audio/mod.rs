@@ -969,6 +969,7 @@ mod tests {
             forced: false,
             lacing_allowed: true,
             default_duration: None,
+            exact_timing: crate::mkv::ExactTiming::default(),
             codec_private: Vec::new(),
             encodings: Vec::new(),
             flags: crate::mkv::Flags::default(),

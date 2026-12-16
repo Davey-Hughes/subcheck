@@ -1648,6 +1648,7 @@ mod tests {
             forced: false,
             lacing_allowed: true,
             default_duration,
+            exact_timing: crate::mkv::ExactTiming::default(),
             codec_private: Vec::new(),
             encodings: Vec::new(),
             flags: crate::mkv::Flags::default(),
@@ -1661,6 +1662,8 @@ mod tests {
             segment_data: 0,
             segment_end: 0,
             timestamp_scale: 1_000_000,
+            ambiguous_timestamp_scale: false,
+            info_data: None,
             duration_ns: None,
             tracks,
             cues: cue_times
