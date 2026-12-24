@@ -27,16 +27,20 @@ pub enum Selector {
 }
 
 impl Selector {
-    /// `[run | paths…]`: nothing is the newest run's folders; an argument that exists on disk is a
-    /// path, and anything else a run name, which goes alone.
+    /// `[run | paths…]`: nothing is the newest run's folders; an argument with a path separator in
+    /// it, or that exists on disk, is a path, and anything else a run name, which goes alone.
     pub fn parse(args: &[String]) -> anyhow::Result<Selector> {
+        // A path need not be on disk now: the files recorded under a share that is not mounted,
+        // or a folder since deleted, are still there to show. A run's name has no separator in
+        // it, so one decides, without asking a dead share, which may never answer.
+        let is_path = |a: &str| a.chars().any(std::path::is_separator) || Path::new(a).exists();
         match args {
             [] => Ok(Selector::NewestFolders),
-            [one] if !Path::new(one).exists() => Ok(Selector::Run(one.clone())),
+            [one] if !is_path(one) => Ok(Selector::Run(one.clone())),
             many => {
                 let mut paths = Vec::new();
                 for a in many {
-                    if !Path::new(a).exists() {
+                    if !is_path(a) {
                         bail!("{a}: no such file or directory (a run name goes alone)");
                     }
                     paths.push(super::absolute(Path::new(a))?);
@@ -49,7 +53,8 @@ impl Selector {
 
 impl Store {
     /// The view `s` selects. A run that is not there is `no run named R`; paths with nothing
-    /// recorded under any of them, `nothing recorded under P`.
+    /// recorded under any of them, or one of them with nothing and not on disk, `nothing recorded
+    /// under P`.
     pub fn view(&self, s: &Selector) -> anyhow::Result<Run> {
         match s {
             Selector::Newest => match self.newest_scan()? {
@@ -119,10 +124,12 @@ impl Store {
     }
 
     /// The view of `paths`: as a run's, of every file with a check that is one of `paths`, or
-    /// under one that is a directory, by path. Its cost is those files' LLM calls in the scans that
-    /// made their current LLM checks. Named by the paths, quoted, as `subcheck` takes them back.
+    /// under one, by path. Which of the two a path is comes from what is recorded, not from the
+    /// disk: a folder that is not there now still names its files. Its cost is those files' LLM
+    /// calls in the scans that made their current LLM checks. Named by the paths, quoted, as
+    /// `subcheck` takes them back.
     pub fn paths_view(&self, paths: &[PathBuf]) -> anyhow::Result<Run> {
-        let shown: Vec<(PathBuf, bool)> = paths.iter().map(|p| (p.clone(), p.is_dir())).collect();
+        let shown: Vec<(PathBuf, bool)> = paths.iter().map(|p| (p.clone(), false)).collect();
         self.shown_paths(&shown)
     }
 
@@ -168,8 +175,7 @@ impl Store {
     }
 
     /// Every file recorded under `folder`, as a paths view, whether or not it is on disk now: one
-    /// of [`Store::show_folders`], by its path, which `Selector::parse` would take for a run's name
-    /// were it not on disk.
+    /// of [`Store::show_folders`], by its path.
     pub fn folder_view(&self, folder: &Path) -> anyhow::Result<Run> {
         self.shown_paths(&[(folder.to_path_buf(), true)])
     }
@@ -216,21 +222,34 @@ impl Store {
             .collect()
     }
 
-    /// The paths view of `paths`, each with whether it is a folder (every file recorded under it)
-    /// or a file (that file alone).
+    /// The paths view of `paths`, each with whether it is known to be a folder (every file
+    /// recorded under it) or may be either (the file recorded at it, and every file under it:
+    /// only one of the two finds anything, unless a folder has taken a recorded file's place).
     fn shown_paths(&self, paths: &[(PathBuf, bool)]) -> anyhow::Result<Run> {
         let tx = self.conn.unchecked_transaction()?;
         start_showing(&tx)?;
+        let mut missing = Vec::new();
         for (p, folder) in paths {
-            if *folder {
-                insert_under_checks(&tx, p)?;
-            } else {
+            insert_under_checks(&tx, p)?;
+            if !*folder {
                 let text = p.to_string_lossy();
                 tx.execute(
                     "INSERT OR IGNORE INTO temp.shown(path, pos)
                      SELECT DISTINCT path, 0 FROM checks WHERE path = ?1",
-                    [text],
+                    [&text],
                 )?;
+                // Asked of the table, not of the inserts, which add nothing for a path that an
+                // earlier one covers.
+                let (from, to) = under(p);
+                let recorded: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM temp.shown
+                                    WHERE path = ?1 OR (path >= ?2 AND path < ?3))",
+                    params![text, from, to],
+                    |r| r.get(0),
+                )?;
+                if !recorded && !p.exists() {
+                    missing.push(p.clone());
+                }
             }
         }
         let path_list: Vec<PathBuf> = paths.iter().map(|(p, _)| p.clone()).collect();
@@ -238,6 +257,11 @@ impl Store {
         let any: i64 = tx.query_row("SELECT COUNT(*) FROM temp.shown", [], |r| r.get(0))?;
         if any == 0 {
             bail!("nothing recorded under {named}");
+        }
+        // Most likely mistyped: shown without it, the view would pass for all that was asked for,
+        // and `apply` would leave its files out in silence.
+        if !missing.is_empty() {
+            bail!("nothing recorded under {}", shell_quoted_paths(&missing));
         }
         let mut run = shown(&tx)?;
         run.name = named;
@@ -1029,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn an_argument_on_disk_is_a_path_and_anything_else_a_run_name() {
+    fn an_argument_on_disk_or_with_a_separator_is_a_path_and_anything_else_a_run_name() {
         let dir = tempfile::tempdir().unwrap();
         let show = dir.path().join("Show");
         std::fs::create_dir(&show).unwrap();
@@ -1047,6 +1071,23 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "2026-10-17T14-03-22: no such file or directory (a run name goes alone)"
+        );
+        // Not on disk, as on a share that is not mounted: a path all the same, alone or beside
+        // others, and made absolute when it is relative.
+        let gone = dir.path().join("nas/Gone");
+        assert!(!gone.exists());
+        assert_eq!(
+            Selector::parse(&[arg(&gone)]).unwrap(),
+            Selector::Paths(vec![gone.clone()])
+        );
+        assert_eq!(
+            Selector::parse(&[arg(&show), arg(&gone)]).unwrap(),
+            Selector::Paths(vec![show.clone(), gone])
+        );
+        let relative = "no-such-folder/Show";
+        assert_eq!(
+            Selector::parse(&[relative.into()]).unwrap(),
+            Selector::Paths(vec![super::super::absolute(Path::new(relative)).unwrap()])
         );
         let (_db, mut store) = store();
         assert_eq!(
@@ -1068,6 +1109,69 @@ mod tests {
                 .to_string(),
             "no run named nope"
         );
+    }
+
+    #[test]
+    fn a_path_not_on_disk_names_the_files_recorded_at_it_or_under_it() {
+        // As a share that is not mounted leaves them: recorded, and not on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("nas/Show");
+        let arg = |p: PathBuf| p.to_string_lossy().into_owned();
+        let (e01, e02) = (arg(show.join("E01.mkv")), arg(show.join("E02.mkv")));
+        let beside = arg(dir.path().join("nas/Show 2/E01.mkv"));
+        let (_db, mut store) = store();
+        let scan = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[])
+            .unwrap();
+        for path in [&e01, &e02, &beside] {
+            checked(&mut store, &scan, path, &[("befor", "before")]);
+        }
+        assert!(!show.exists());
+        let view = |words: &[&String]| {
+            let words: Vec<String> = words.iter().map(|w| (*w).clone()).collect();
+            store.view(&Selector::parse(&words).unwrap())
+        };
+        // The folder is one by what is recorded under it, and a file is that file alone.
+        let folder = arg(show.clone());
+        assert_eq!(paths(&view(&[&folder]).unwrap()), [&e01, &e02]);
+        assert_eq!(paths(&view(&[&e02]).unwrap()), [&e02]);
+        assert_eq!(paths(&view(&[&e02, &beside]).unwrap()), [&beside, &e02]);
+        // With nothing recorded there, that is what it says: it is no run's name.
+        let other = arg(dir.path().join("nas/Other"));
+        assert_eq!(
+            view(&[&other]).unwrap_err().to_string(),
+            format!("nothing recorded under '{other}'")
+        );
+    }
+
+    #[test]
+    fn a_path_not_on_disk_with_nothing_recorded_is_refused_beside_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Show");
+        let empty = dir.path().join("Empty");
+        std::fs::create_dir(&empty).unwrap();
+        let arg = |p: &Path| p.to_string_lossy().into_owned();
+        let e01 = arg(&show.join("E01.mkv"));
+        let (_db, mut store) = store();
+        let scan = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[])
+            .unwrap();
+        checked(&mut store, &scan, &e01, &[("befor", "before")]);
+        let view = |words: &[&Path]| {
+            let words: Vec<String> = words.iter().map(|p| arg(p)).collect();
+            store.view(&Selector::parse(&words).unwrap())
+        };
+        // The one with nothing is named, not the one beside it.
+        let typo = dir.path().join("Shwo");
+        for words in [[&*show, &*typo], [&*typo, &*show]] {
+            assert_eq!(
+                view(&words).unwrap_err().to_string(),
+                format!("nothing recorded under '{}'", typo.display())
+            );
+        }
+        // A file its folder already covers is recorded, and a folder on disk may have nothing.
+        assert_eq!(paths(&view(&[&show, Path::new(&e01)]).unwrap()), [&e01]);
+        assert_eq!(paths(&view(&[&show, &empty]).unwrap()), [&e01]);
     }
 
     #[test]

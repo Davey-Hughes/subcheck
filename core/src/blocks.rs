@@ -47,13 +47,29 @@ pub struct TrackBlocks {
 }
 
 /// The blocks of the tracks numbered `numbers` (TrackNumber, not mkvmerge ID). `force_walk`
-/// ignores the Cues, to check the fast path against the slow one.
+/// ignores the Cues, to check the fast path against the slow one. A track with more blocks, or
+/// more block data as stored or as decoded, than `TRACK_BLOCKS` and `TRACK_BYTES` allow is an
+/// error: it is no text subtitle track, whatever its header says.
 pub fn read_tracks(
     r: &Reader,
     layout: &Layout,
     numbers: &[u64],
     force_walk: bool,
 ) -> Result<Vec<TrackBlocks>> {
+    read_stored(r, layout, numbers, force_walk)?
+        .into_iter()
+        .map(|(track, stored)| decoded(track, stored))
+        .collect()
+}
+
+/// [`read_tracks`] up to the decoding: each track with its blocks' payloads as the file stores
+/// them, content encodings and all.
+fn read_stored<'l>(
+    r: &Reader,
+    layout: &'l Layout,
+    numbers: &[u64],
+    force_walk: bool,
+) -> Result<Vec<(&'l Track, TrackBlocks)>> {
     let mut found: BTreeMap<u64, (ReadPath, Vec<Block>)> = BTreeMap::new();
     let mut walk = HashSet::new();
     for &n in numbers {
@@ -78,24 +94,107 @@ pub fn read_tracks(
     }
     let mut out = Vec::new();
     for &n in numbers {
-        let Some((path, mut blocks)) = found.remove(&n) else {
+        let Some((path, blocks)) = found.remove(&n) else {
             continue;
         };
-        let track = find_track(layout, n)?;
-        for b in &mut blocks {
-            b.payload = decode(
-                std::mem::take(&mut b.payload),
-                &track.encodings,
-                mkv::SCOPE_FRAMES,
-            )?;
-        }
-        out.push(TrackBlocks {
+        let stored = TrackBlocks {
             track: n,
             path,
             blocks,
-        });
+        };
+        out.push((find_track(layout, n)?, stored));
     }
     Ok(out)
+}
+
+/// A track's blocks as [`read_stored`] gives them, with `track`'s content encodings undone.
+fn decoded(track: &Track, mut stored: TrackBlocks) -> Result<TrackBlocks> {
+    // Held again as decoded: zlib can make a track many times what was read of it.
+    let mut held = Held::default();
+    for b in &mut stored.blocks {
+        b.payload = decode(
+            std::mem::take(&mut b.payload),
+            &track.encodings,
+            mkv::SCOPE_FRAMES,
+        )?;
+        held.take(stored.track, &b.payload)?;
+    }
+    Ok(stored)
+}
+
+/// The most block data, and the most blocks, [`read_tracks`] keeps of one track. A text subtitle
+/// track is kilobytes to a few MiB, and a heavily typeset ASS one tens of MiB in a few hundred
+/// thousand events. Past these the blocks are some other track's (a subtitle TrackNumber that the
+/// video's blocks carry, say), and reading on would pull a multi-GB file into memory.
+const TRACK_BYTES: usize = 256 << 20;
+const TRACK_BLOCKS: usize = 2_000_000;
+
+#[cfg(test)]
+thread_local! {
+    static TRACK_LIMITS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((TRACK_BYTES, TRACK_BLOCKS)) };
+}
+
+/// `f` run with [`read_tracks`] held to `bytes` and `blocks` a track.
+#[cfg(test)]
+fn with_track_limits<T>(bytes: usize, blocks: usize, f: impl FnOnce() -> T) -> T {
+    TRACK_LIMITS.with(|value| {
+        struct Restore<'a>(&'a std::cell::Cell<(usize, usize)>, (usize, usize));
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(value, value.replace((bytes, blocks)));
+        f()
+    })
+}
+
+/// How much of one track a read has kept so far.
+#[derive(Debug, Default)]
+struct Held {
+    bytes: usize,
+    blocks: usize,
+}
+
+impl Held {
+    /// Count one more block of track number `track`: an error once the track is past a limit.
+    fn take(&mut self, track: u64, payload: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        let (bytes, blocks) = TRACK_LIMITS.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let (bytes, blocks) = (TRACK_BYTES, TRACK_BLOCKS);
+        self.blocks += 1;
+        self.bytes = self.bytes.saturating_add(payload.len());
+        let what = if self.blocks > blocks {
+            format!("{blocks} blocks")
+        } else if self.bytes > bytes {
+            format!("{} MiB of block data", bytes >> 20)
+        } else {
+            return Ok(());
+        };
+        Err(Error::Unsupported(format!(
+            "track number {track} has more than {what}"
+        )))
+    }
+}
+
+/// The blocks a walk has kept, by track number, and how much that is of each track.
+#[derive(Debug, Default)]
+struct Kept {
+    blocks: HashMap<u64, Vec<Block>>,
+    held: HashMap<u64, Held>,
+}
+
+impl Kept {
+    fn push(&mut self, block: Block) -> Result<()> {
+        self.held
+            .entry(block.track)
+            .or_default()
+            .take(block.track, &block.payload)?;
+        self.blocks.entry(block.track).or_default().push(block);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -238,22 +337,24 @@ fn complete_encoding(track: &Track) -> Result<()> {
 }
 
 /// The blocks of each track numbered `numbers`, in one pass so a file whose tracks have no Cues is
-/// walked once, not once per track. If that fails (one track's encoding unsupported, say), they are
-/// read one at a time so the failure costs only that track. One result per number, in order.
+/// walked once, not once per track. Each track is decoded for itself, so one that cannot be (its
+/// encoding unsupported, say) is an error of its own and the pass is kept for the others. If the
+/// pass itself fails (a corrupt block of one track, say), they are read one at a time so the
+/// failure costs only that track. One result per number, in order.
 pub fn read_each(r: &Reader, layout: &Layout, numbers: &[u64]) -> Vec<Result<TrackBlocks>> {
-    // read_tracks gives a number asked for twice one entry: read each once, hand it out per ask.
+    // read_stored gives a number asked for twice one entry: read each once, hand it out per ask.
     let mut distinct = numbers.to_vec();
     distinct.sort_unstable();
     distinct.dedup();
-    match read_tracks(r, layout, &distinct, false) {
+    match read_stored(r, layout, &distinct, false) {
         Ok(all) => numbers
             .iter()
             .map(|&n| {
-                Ok(all
+                let (track, stored) = all
                     .iter()
-                    .find(|t| t.track == n)
-                    .expect("read_tracks returns one entry per track asked for")
-                    .clone())
+                    .find(|(_, t)| t.track == n)
+                    .expect("read_stored returns one entry per track asked for");
+                decoded(track, stored.clone())
             })
             .collect(),
         Err(_) => numbers
@@ -277,10 +378,16 @@ fn find_track(layout: &Layout, number: u64) -> Result<&Track> {
 }
 
 /// Undo the content encodings that apply to `scope` ([`mkv::SCOPE_FRAMES`] or
-/// [`mkv::SCOPE_CODEC_PRIVATE`]), highest order first.
+/// [`mkv::SCOPE_CODEC_PRIVATE`]), highest order first. A zlib payload that inflates past
+/// `MAX_INFLATED` is refused.
 pub fn decode(data: Vec<u8>, encodings: &[ContentEncoding], scope: u64) -> Result<Vec<u8>> {
     decode_bounded(data, encodings, scope, None)
 }
+
+/// The most one zlib payload is inflated to where the caller sets no tighter budget. Deflate
+/// packs a run of one byte about a thousandfold, so a crafted 16 MiB block would otherwise ask for
+/// 16 GB. A subtitle block is bytes to kilobytes inflated, and a bitmap one a few MiB.
+const MAX_INFLATED: usize = 64 << 20;
 
 pub(crate) const COMPLETE_SUBTITLE_BYTES: usize = 4 << 20;
 pub(crate) const COMPLETE_SUBTITLE_BLOCKS: usize = 20_000;
@@ -334,8 +441,17 @@ fn decode_bounded(
                 if let Some(limit) = limit {
                     complete_zlib(&data, limit)?
                 } else {
+                    // One byte past the limit is enough to know the payload does not fit.
                     let mut out = Vec::new();
-                    flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut out)?;
+                    flate2::read::ZlibDecoder::new(&data[..])
+                        .take(MAX_INFLATED as u64 + 1)
+                        .read_to_end(&mut out)?;
+                    if out.len() > MAX_INFLATED {
+                        return Err(Error::Unsupported(format!(
+                            "zlib payload inflates past {} MiB",
+                            MAX_INFLATED >> 20
+                        )));
+                    }
                     out
                 }
             }
@@ -424,6 +540,7 @@ fn via_cues(r: &Reader, layout: &Layout, track: &Track) -> Result<Option<Vec<Blo
     let mut window = Window::default();
     let mut clusters: HashMap<u64, (u64, i64)> = HashMap::new();
     let mut blocks = Vec::with_capacity(placed.len());
+    let mut held = Held::default();
     for (cue, at, relative, _) in placed {
         let (data_start, cluster_ts) = if let Some(&c) = clusters.get(&at) {
             c
@@ -456,6 +573,8 @@ fn via_cues(r: &Reader, layout: &Layout, track: &Track) -> Result<Option<Vec<Blo
         if parsed.track != track.number || u64::try_from(timestamp).ok() != Some(cue.time) {
             return Ok(None);
         }
+        // Past a limit here, the walk would pass it too: an error, not a reason to walk.
+        held.take(parsed.track, &parsed.payload)?;
         blocks.push(Block {
             track: parsed.track,
             position,
@@ -840,14 +959,14 @@ fn walk_clusters(
     tracks: &HashSet<u64>,
     mut complete: Option<&mut Complete>,
 ) -> Result<HashMap<u64, Vec<Block>>> {
-    let mut out: HashMap<u64, Vec<Block>> = HashMap::new();
+    let mut out = Kept::default();
     let first = if complete.is_some() {
         Some(layout.segment_data)
     } else {
         layout.first_cluster
     };
     let Some(mut pos) = first else {
-        return Ok(out);
+        return Ok(out.blocks);
     };
     while pos < layout.segment_end {
         let header = match &mut complete {
@@ -888,7 +1007,7 @@ fn walk_clusters(
         }
         pos = end;
     }
-    Ok(out)
+    Ok(out.blocks)
 }
 
 /// Whether a file cut short ends within an element header's length of `pos`.
@@ -904,7 +1023,7 @@ fn walk_cluster(
     end: u64,
     cut: bool,
     tracks: &HashSet<u64>,
-    out: &mut HashMap<u64, Vec<Block>>,
+    out: &mut Kept,
     mut complete: Option<&mut Complete>,
 ) -> Result<()> {
     let mut cluster_ts = None;
@@ -939,7 +1058,13 @@ fn walk_cluster(
                     }
                     proof.uint(r, &c)?
                 } else {
-                    let v = bytes_at(r, &head, pos, c.data_start, c_end - c.data_start)?;
+                    // An unsigned integer is at most 8 bytes. A longer one is a corrupt size, and
+                    // reading it would pull up to the rest of a multi-GB file into memory.
+                    let len = c_end - c.data_start;
+                    if len > 8 {
+                        return ebml::parse_err(pos, format!("Cluster Timestamp of {len} bytes"));
+                    }
+                    let v = bytes_at(r, &head, pos, c.data_start, len)?;
                     ebml::uint(&v)
                 };
                 // One no i64 holds is an error for a block that needs it, and only then.
@@ -953,7 +1078,7 @@ fn walk_cluster(
                             if let CompleteBlock::Refused(track) = skipped {
                                 // Even a refused track is part of the requested structural walk.
                                 cluster_time(cluster_ts, pos)?;
-                                out.remove(&track);
+                                out.blocks.remove(&track);
                             }
                             pos = c_end;
                             continue;
@@ -985,13 +1110,13 @@ fn walk_cluster(
                 let Some(timestamp) = ts.checked_add(i64::from(parsed.relative)) else {
                     return ebml::parse_err(pos, "block timestamp out of range");
                 };
-                out.entry(parsed.track).or_default().push(Block {
+                out.push(Block {
                     track: parsed.track,
                     position: pos,
                     timestamp,
                     duration: parsed.duration,
                     payload: parsed.payload,
-                });
+                })?;
             }
             _ => {}
         }
@@ -1336,23 +1461,35 @@ fn frames(body: &[u8], at: u64) -> Result<(u64, Vec<&[u8]>)> {
                 return bad();
             };
             rest = &rest[len..];
-            sizes.push(usize::try_from(first).unwrap_or(usize::MAX));
+            // A size is held to what is left as it is read: a vint gives one up to 2^56, and
+            // differences add up, so sizes taken at their word could overflow the sums below.
+            let fits = |size: u64, rest: &[u8]| {
+                usize::try_from(size)
+                    .ok()
+                    .filter(|&size| size <= rest.len())
+            };
+            let Some(first) = fits(first, rest) else {
+                return bad();
+            };
+            sizes.push(first);
             for _ in 2..count {
                 let Some((raw, len, _)) = ebml::read_vint(rest) else {
                     return bad();
                 };
                 rest = &rest[len..];
-                let bias = (1i64 << (7 * len - 1)) - 1;
-                let prev = i64::try_from(*sizes.last().unwrap_or(&0)).unwrap_or(i64::MAX);
-                let Ok(size) = usize::try_from(prev + i64::try_from(raw).unwrap_or(0) - bias)
-                else {
+                let bias = (1i128 << (7 * len - 1)) - 1;
+                let prev = *sizes.last().unwrap_or(&0) as i128;
+                let size = u64::try_from(prev + i128::from(raw) - bias).ok();
+                let Some(size) = size.and_then(|size| fits(size, rest)) else {
                     return bad();
                 };
                 sizes.push(size);
             }
         }
     }
-    let laced: usize = sizes.iter().sum();
+    let Some(laced) = sizes.iter().try_fold(0usize, |sum, &s| sum.checked_add(s)) else {
+        return bad();
+    };
     if laced > rest.len() {
         return bad();
     }
@@ -1370,6 +1507,7 @@ fn frames(body: &[u8], at: u64) -> Result<(u64, Vec<&[u8]>)> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::FileExt;
 
     /// A block body for track 1: timestamp 0, `flags`, then `data`.
     fn body(flags: u8, data: &[u8]) -> Vec<u8> {
@@ -1400,6 +1538,22 @@ mod tests {
             frames(&body(0x04, &[1, b'a', b'b', b'c']), 0).is_err(),
             "3 bytes in 2"
         );
+    }
+
+    #[test]
+    fn ebml_lacing_whose_sizes_overflow_is_bad_lacing_not_a_panic() {
+        // 256 frames: a first size of 2^56 - 1, then 254 differences of +2^55 each. The sizes
+        // climb to 2^63, and their sum is past what a usize holds.
+        let most = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let data = [&[255][..], &most.repeat(255)].concat();
+        let err = frames(&body(0x06, &data), 7).unwrap_err();
+        assert_eq!(err.to_string(), "parse error at byte 7: bad lacing");
+        // A first size alone past the block, and a difference that takes the size below zero.
+        assert!(frames(&body(0x06, &[1, 0x84, b'a', b'b', b'c']), 0).is_err());
+        assert!(frames(&body(0x06, &[2, 0x81, 0x80, b'a', b'b', b'c']), 0).is_err());
+        // Sizes that fill the block exactly leave an empty last frame.
+        let full = body(0x06, &[2, 0x82, 0x80 | 0x3E, b'a', b'b', b'c']);
+        assert_eq!(frames(&full, 0).unwrap().1.concat_with_bars(), "ab|c|");
     }
 
     trait Bars {
@@ -1506,6 +1660,37 @@ mod tests {
         ];
         let out = decode(z.finish().unwrap(), &encodings, mkv::SCOPE_FRAMES).unwrap();
         assert_eq!(out, b"Dialogue: hello");
+    }
+
+    #[test]
+    fn decode_stops_inflating_a_zlib_payload_at_its_limit() {
+        let zlib = [ContentEncoding {
+            order: 0,
+            scope: mkv::SCOPE_FRAMES | mkv::SCOPE_CODEC_PRIVATE,
+            encoding: Encoding::Zlib,
+        }];
+        // A run of one byte: about 64 KiB of deflate for the whole limit.
+        let deflated = |len: usize| {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(&vec![b'x'; len]).unwrap();
+            z.finish().unwrap()
+        };
+        let fits = deflated(MAX_INFLATED);
+        assert!(fits.len() < 1 << 20, "{} bytes", fits.len());
+        let out = decode(fits, &zlib, mkv::SCOPE_FRAMES).unwrap();
+        assert_eq!(out.len(), MAX_INFLATED);
+        // One byte more is refused, for a frame and for a CodecPrivate read unguarded.
+        let over = deflated(MAX_INFLATED + 1);
+        let err = decode(over.clone(), &zlib, mkv::SCOPE_FRAMES).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported: zlib payload inflates past 64 MiB"
+        );
+        let (_, _, mut track) = typos();
+        track.encodings = zlib.to_vec();
+        track.codec_private = over;
+        let err = decode_codec_private(&track, false).unwrap_err();
+        assert!(err.to_string().contains("inflates past"), "{err}");
     }
 
     #[test]
@@ -1663,7 +1848,7 @@ mod tests {
     fn a_block_timestamp_past_the_end_of_time_is_an_error() {
         let (_dir, r) = cluster_at_the_end_of_time();
         let h = r.header_at(0).unwrap();
-        let mut out = HashMap::new();
+        let mut out = Kept::default();
         let end = h.end().unwrap();
         let err =
             walk_cluster(&r, &h, end, false, &HashSet::from([1]), &mut out, None).unwrap_err();
@@ -1694,7 +1879,7 @@ mod tests {
         // 2^64 - 1 ticks: no i64 holds it, and a block at 0 would otherwise be read at i64::MAX.
         let (_dir, r) = one_cluster_file([0xFF; 8], 0);
         let h = r.header_at(0).unwrap();
-        let mut out = HashMap::new();
+        let mut out = Kept::default();
         let end = h.end().unwrap();
         let err =
             walk_cluster(&r, &h, end, false, &HashSet::from([1]), &mut out, None).unwrap_err();
@@ -1707,9 +1892,41 @@ mod tests {
             None
         );
         // A Cluster none of whose blocks is wanted needs no time: walking past it is fine.
-        let mut out = HashMap::new();
+        let mut out = Kept::default();
         walk_cluster(&r, &h, end, false, &HashSet::from([2]), &mut out, None).unwrap();
-        assert!(out.is_empty());
+        assert!(out.blocks.is_empty());
+    }
+
+    #[test]
+    fn a_cluster_timestamp_longer_than_8_bytes_is_an_error_and_is_not_read() {
+        // A Timestamp of 9 bytes, then one whose size claims the megabyte of file after it.
+        let nine = [&[0xE7, 0x89][..], &[0; 9]].concat();
+        let rest = vec![0xE7, 0x2F, 0xFF, 0xF0];
+        for (timestamp, len) in [(nine, 9), (rest, 0xF_FFF0)] {
+            let block = [0xA3, 0x85, 0x81, 0, 0, 0x80, b'x'];
+            let data = [timestamp.as_slice(), &block].concat();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("f");
+            let file = std::fs::File::create(&path).unwrap();
+            file.write_all_at(&data, 0).unwrap();
+            file.set_len(1 << 20).unwrap();
+            let r = Reader::open(&path).unwrap();
+            let cluster = Header {
+                offset: 0,
+                id: mkv::CLUSTER,
+                data_start: 0,
+                size: Some(r.file_size()),
+            };
+            let mut out = Kept::default();
+            let wanted = HashSet::from([1]);
+            let err = walk_cluster(&r, &cluster, r.file_size(), false, &wanted, &mut out, None)
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("parse error at byte 0: Cluster Timestamp of {len} bytes")
+            );
+            assert!(r.bytes_read() < 64, "{} bytes read", r.bytes_read());
+        }
     }
 
     #[test]
@@ -1933,6 +2150,190 @@ mod tests {
             assert!(!got.contains_key(&1));
             assert_eq!(got[&2][0].payload, b"safe");
         }
+    }
+
+    #[test]
+    fn a_track_past_its_block_or_byte_limit_is_an_error_for_that_track_alone() {
+        // Track 1 in four blocks of 15 bytes in all, track 2 in one block of 4.
+        let (_dir, r, layout) = clusters_file(&[
+            cluster(
+                [0; 8],
+                &[
+                    simple_block(1, 0x80, b"one"),
+                    simple_block(2, 0x80, b"safe"),
+                    simple_block(1, 0x80, b"two"),
+                ],
+            ),
+            cluster(
+                [0; 8],
+                &[
+                    simple_block(1, 0x80, b"three"),
+                    simple_block(1, 0x80, b"four"),
+                ],
+            ),
+        ]);
+        let read = |numbers: &[u64]| read_tracks(&r, &layout, numbers, false);
+        // At the limits exactly, both are read.
+        let all = with_track_limits(15, 4, || read(&[1, 2])).unwrap();
+        assert_eq!((all[0].blocks.len(), all[1].blocks.len()), (4, 1));
+        // A block too many, then a byte too many (the limit is said in whole MiB).
+        let err = with_track_limits(15, 3, || read(&[1, 2])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported: track number 1 has more than 3 blocks"
+        );
+        let err = with_track_limits(14, 4, || read(&[1, 2])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported: track number 1 has more than 0 MiB of block data"
+        );
+        // Read each for itself, the other track is unharmed: scan skips track 1 and checks track 2.
+        let each = with_track_limits(14, 4, || read_each(&r, &layout, &[1, 2]));
+        assert!(
+            each[0]
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("track number 1"))
+        );
+        assert_eq!(each[1].as_ref().unwrap().blocks[0].payload, b"safe");
+        // Outside a test the limits are far past either track.
+        assert_eq!(read(&[1, 2]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_walk_past_a_tracks_limit_reads_no_further() {
+        // The second Cluster's Timestamp is corrupt: a walk that went on would fail on it instead.
+        let mut corrupt = cluster([0; 8], &[simple_block(1, 0x80, b"three")]);
+        let size = corrupt.iter().position(|&b| b == 0xE7).unwrap() + 1;
+        corrupt[size] = 0x89;
+        let (_dir, r, layout) = clusters_file(&[
+            cluster(
+                [0; 8],
+                &[simple_block(1, 0x80, b"one"), simple_block(1, 0x80, b"two")],
+            ),
+            corrupt,
+        ]);
+        let err = with_track_limits(100, 1, || read_tracks(&r, &layout, &[1], true)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported: track number 1 has more than 1 blocks"
+        );
+    }
+
+    #[test]
+    fn cues_past_a_tracks_limit_are_followed_no_further() {
+        let (r, mut layout, track) = typos();
+        let reads_of = |layout: &Layout| {
+            let before = r.reads();
+            let read = read_tracks(&r, layout, &[track.number], false);
+            (read, r.reads() - before)
+        };
+        let (_, through_cues) = reads_of(&layout);
+        // The last cue's time is wrong: Cues followed that far would be given up for a walk.
+        let last = layout
+            .cues
+            .iter_mut()
+            .filter(|c| c.track == track.number)
+            .max_by_key(|c| (c.cluster, c.relative))
+            .unwrap();
+        last.time += 1;
+        assert_eq!(reads_of(&layout).0.unwrap()[0].path, ReadPath::Walk);
+        let (read, reads) = with_track_limits(TRACK_BYTES, 1, || reads_of(&layout));
+        let err = read.unwrap_err();
+        assert!(err.to_string().contains("more than 1 blocks"), "{err}");
+        assert!(
+            reads <= through_cues,
+            "{reads} reads, {through_cues} through the Cues"
+        );
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_decoded_does_not_cost_the_others_another_walk() {
+        // Two tracks with no Cues, in two Clusters.
+        let (_dir, r, mut layout) = clusters_file(&[
+            cluster(
+                [0; 8],
+                &[simple_block(1, 0x80, b"one"), simple_block(2, 0x80, b"uno")],
+            ),
+            cluster(
+                [0; 8],
+                &[simple_block(2, 0x80, b"dos"), simple_block(1, 0x80, b"two")],
+            ),
+        ]);
+        let reads_of = |layout: &Layout, numbers: &[u64]| {
+            let before = r.reads();
+            let each = read_each(&r, layout, numbers);
+            (each, r.reads() - before)
+        };
+        let (both, one_walk) = reads_of(&layout, &[1, 2]);
+        assert!(both.iter().all(Result::is_ok));
+        // Track 1's encoding is one subcheck cannot undo: its error, and track 2 from the same
+        // walk, where there were three (both, then each alone).
+        layout.tracks[0].encodings = vec![ContentEncoding {
+            order: 0,
+            scope: mkv::SCOPE_FRAMES,
+            encoding: Encoding::Unsupported("bzlib".into()),
+        }];
+        let (each, reads) = reads_of(&layout, &[1, 2, 1]);
+        assert_eq!(reads, one_walk);
+        for failed in [&each[0], &each[2]] {
+            let err = failed.as_ref().unwrap_err();
+            assert_eq!(err.to_string(), "unsupported: bzlib");
+        }
+        let two = each[1].as_ref().unwrap();
+        assert_eq!(two.path, ReadPath::Walk);
+        let payloads: Vec<&[u8]> = two.blocks.iter().map(|b| b.payload.as_slice()).collect();
+        assert_eq!(payloads, [b"uno".as_slice(), b"dos".as_slice()]);
+        // Read alone, each says the same.
+        let alone = |n| read_tracks(&r, &layout, &[n], false);
+        assert_eq!(alone(1).unwrap_err().to_string(), "unsupported: bzlib");
+        assert_eq!(alone(2).unwrap()[0].blocks, two.blocks);
+    }
+
+    #[test]
+    fn a_track_is_held_to_its_byte_limit_as_decoded_too() {
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&[b'x'; 100]).unwrap();
+        let compressed = zlib.finish().unwrap();
+        assert!(compressed.len() < 64, "{} bytes", compressed.len());
+        let (_dir, r, mut layout) =
+            clusters_file(&[cluster([0; 8], &[simple_block(1, 0x80, &compressed)])]);
+        layout.tracks[0].encodings = vec![ContentEncoding {
+            order: 0,
+            scope: mkv::SCOPE_FRAMES,
+            encoding: Encoding::Zlib,
+        }];
+        let read = || read_tracks(&r, &layout, &[1], false);
+        assert_eq!(
+            with_track_limits(100, 1, read).unwrap()[0].blocks[0].payload,
+            [b'x'; 100]
+        );
+        let err = with_track_limits(99, 1, read).unwrap_err();
+        assert!(err.to_string().contains("of block data"), "{err}");
+    }
+
+    #[test]
+    fn cues_that_lead_past_a_tracks_limit_are_an_error_not_a_reason_to_walk() {
+        let (r, layout, track) = typos();
+        let read = || read_tracks(&r, &layout, &[track.number], false);
+        let all = read().unwrap().remove(0);
+        assert_eq!(all.path, ReadPath::Cues);
+        let count = all.blocks.len();
+        let before = r.reads();
+        let within = with_track_limits(TRACK_BYTES, count, read).unwrap();
+        assert_eq!(within[0].path, ReadPath::Cues);
+        let through_cues = r.reads() - before;
+        let before = r.reads();
+        let err = with_track_limits(TRACK_BYTES, count - 1, read).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "unsupported: track number {} has more than {} blocks",
+                track.number,
+                count - 1
+            )
+        );
+        // No more reads than the Cues take: the file was not walked after them.
+        assert!(r.reads() - before <= through_cues);
     }
 
     #[test]

@@ -1825,9 +1825,8 @@ pub enum Action {
         selector: Vec<String>,
     },
     /// Open the view of every file recorded under this folder, a `FolderView`'s path, in place of
-    /// the one shown, whether or not the folder is on disk: words naming a folder that is not
-    /// would name a run. Should it fail, the view stays, and the status line says why. Not while a
-    /// job runs.
+    /// the one shown, whether or not the folder is on disk. Should it fail, the view stays, and the
+    /// status line says why. Not while a job runs.
     OpenFolder {
         folder: String,
     },

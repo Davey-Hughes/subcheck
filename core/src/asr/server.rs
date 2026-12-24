@@ -397,7 +397,7 @@ mod tests {
     use crate::asr::audio::encode_wav_16k_mono;
     use crate::asr::{AsrWord, SpeechSegment};
     use crate::settings::KeySource;
-    use crate::test_support::script;
+    use crate::test_support::{closed_port_url, script};
 
     #[derive(Debug, Clone)]
     struct CapturedRequest {
@@ -567,6 +567,24 @@ mod tests {
             "server:test".into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_error_leaves_out_the_password_in_the_url() {
+        let closed = closed_port_url();
+        let provider = test_provider(
+            closed.replace("http://", "http://user:sk-secret@"),
+            KeySource::None,
+            None,
+        );
+        let audio = DecodedAudio {
+            samples: vec![0.0; 1600],
+            offset_ms: 0,
+        };
+        assert_eq!(
+            provider.transcribe(&audio, None).unwrap_err(),
+            format!("nothing answering at {closed}: is the server running?")
+        );
     }
 
     #[test]

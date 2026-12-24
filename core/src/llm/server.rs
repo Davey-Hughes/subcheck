@@ -25,7 +25,7 @@ use ureq::{Agent, Body, RequestBuilder};
 
 use super::key::{self, Key};
 use super::{Answer, Budget, Output, SYSTEM, TooBig, Usage, Used, Wait, Waits, classify};
-use crate::settings::{KeySource, ServerEntry, Thinking};
+use crate::settings::{KeySource, ServerEntry, Thinking, without_secrets};
 
 #[cfg(test)]
 mod live_replies;
@@ -975,6 +975,8 @@ pub(crate) fn transport_error(
     error: &ureq::Error,
     timeout: Duration,
 ) -> (String, bool) {
+    // The message is printed and stored with the check that failed, and the url may hold a key.
+    let url = without_secrets(url);
     let nothing = || format!("nothing answering at {url}: is the server running?");
     match error {
         ureq::Error::Timeout(_) => (

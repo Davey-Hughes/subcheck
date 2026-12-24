@@ -137,6 +137,17 @@ CREATE UNIQUE INDEX checks_current ON checks(path, kind)
 CREATE INDEX checks_path ON checks(path);
 ";
 
+/// Indexes added since version 3 was first made, for queries every scan and view runs on tables
+/// that only grow. They change no table, so a database that lacks them is given them as it is
+/// opened ([`Store::add_indexes`]) and `user_version` stays as it is: the command and the apps are
+/// installed separately, and an older one would refuse a later version. It reads and writes a
+/// database with these in it as before, SQLite keeping them up to date.
+const INDEXES: [(&str, &str); 3] = [
+    ("usage_scan_path", "usage(scan, path)"),
+    ("scan_files_path", "scan_files(path)"),
+    ("checks_scan", "checks(scan)"),
+];
+
 /// Where the database is, and whether `SUBCHECK_DB` said so: an error opening it names both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
@@ -258,6 +269,7 @@ impl Store {
         if version != SCHEMA_VERSION {
             Store::make_schema(&mut conn)?;
         }
+        Store::add_indexes(&mut conn)?;
         Ok(Store {
             conn,
             path: path.to_path_buf(),
@@ -312,6 +324,52 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Make the [`INDEXES`] the database lacks: all of them in a new or migrated one, and in one
+    /// last written by a subcheck from before them. They only make queries faster, so a database
+    /// that cannot be written now (another writer holds it past the busy timeout, it is read-only,
+    /// or the disk is full) is opened without them, and the next open tries again. Any other
+    /// failure, a corrupt database's say, is an error.
+    fn add_indexes(conn: &mut Connection) -> rusqlite::Result<()> {
+        // A plain read when there is nothing to make, which is every open but the first: an
+        // open must not wait for a writer.
+        let names: Vec<String> = INDEXES
+            .iter()
+            .map(|(name, _)| format!("'{name}'"))
+            .collect();
+        let have: usize = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ({})",
+                names.join(", ")
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        if have == INDEXES.len() {
+            return Ok(());
+        }
+        let made = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Another open may have made them since the read above.
+            for (name, on) in INDEXES {
+                tx.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {on};"))?;
+            }
+            tx.commit()
+        })();
+        match made {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::ReadOnly
+                        | rusqlite::ErrorCode::DiskFull
+                ) =>
+            {
+                Ok(())
+            }
+            made => made,
+        }
     }
 
     /// Another connection to the same database, for another thread.
@@ -570,6 +628,193 @@ mod tests {
         check("llm", None, Some(1)).unwrap();
         // A kind there is none of.
         assert!(check("audio", None, None).is_err());
+    }
+
+    /// The names of the [`INDEXES`] the database at `conn` has.
+    fn added_indexes(conn: &Connection) -> Vec<String> {
+        let mut has = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1")
+            .unwrap();
+        INDEXES
+            .iter()
+            .filter(|(name, _)| has.exists([name]).unwrap())
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+
+    /// A version-3 database as a subcheck from before the [`INDEXES`] left it.
+    fn without_added_indexes(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO scans(name, started, backend, langs, prompt_version, version, command) \
+             VALUES ('r', 't', 'claude', '[]', 1, '0', '[]');
+             INSERT INTO scan_files(scan, path) VALUES (1, '/m/a.mkv');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        assert_eq!(added_indexes(&conn), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_added_indexes_are_made_in_a_new_database_and_in_one_from_before_them() {
+        let all = ["usage_scan_path", "scan_files_path", "checks_scan"];
+        let (_dir, path) = temp();
+        assert_eq!(added_indexes(&Store::open_at(&path).unwrap().conn), all);
+
+        let (_dir, path) = temp();
+        without_added_indexes(&path);
+        let store = Store::open_at(&path).unwrap();
+        assert_eq!(added_indexes(&store.conn), all);
+        // Still the version an older subcheck opens, with its rows.
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        let files: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM scan_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_written_now_is_opened_without_the_added_indexes() {
+        let (_dir, path) = temp();
+        without_added_indexes(&path);
+        // Another writer holds the database past the busy timeout.
+        let mut writer = Connection::open(&path).unwrap();
+        let held = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_millis(10)).unwrap();
+        Store::add_indexes(&mut conn).unwrap();
+        assert_eq!(added_indexes(&conn), Vec::<String>::new());
+        // Opened read-only.
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let mut read_only = Connection::open_with_flags(&path, flags).unwrap();
+        Store::add_indexes(&mut read_only).unwrap();
+        assert_eq!(added_indexes(&read_only), Vec::<String>::new());
+        // The next open, with no other writer, makes them.
+        drop(held);
+        Store::add_indexes(&mut conn).unwrap();
+        assert_eq!(added_indexes(&conn).len(), 3);
+    }
+
+    #[test]
+    fn a_database_with_no_room_for_the_added_indexes_is_opened_without_them() {
+        let (_dir, path) = temp();
+        without_added_indexes(&path);
+        let mut conn = Connection::open(&path).unwrap();
+        // No page more than it has now, which fails as a full disk does.
+        let pages: i64 = conn
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        let limit = |conn: &Connection, pages: i64| {
+            conn.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(limit(&conn, pages), pages);
+        Store::add_indexes(&mut conn).unwrap();
+        assert_eq!(added_indexes(&conn), Vec::<String>::new());
+        // With room again, the next open makes them.
+        limit(&conn, pages + 100);
+        Store::add_indexes(&mut conn).unwrap();
+        assert_eq!(added_indexes(&conn).len(), 3);
+    }
+
+    #[test]
+    fn a_corrupt_table_is_an_error_and_not_a_database_without_the_added_indexes() {
+        use std::os::unix::fs::FileExt;
+        let (_dir, path) = temp();
+        without_added_indexes(&path);
+        let conn = Connection::open(&path).unwrap();
+        let (root, size): (u64, u64) = (
+            conn.query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'usage'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.pragma_query_value(None, "page_size", |r| r.get(0))
+                .unwrap(),
+        );
+        // Closing the last connection writes the WAL back into the file.
+        drop(conn);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.write_all_at(&[0xFF; 64], (root - 1) * size).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        let err = Store::add_indexes(&mut conn).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_open_with_the_added_indexes_made_does_not_wait_for_a_writer() {
+        let (_dir, path) = temp();
+        Store::open_at(&path).unwrap();
+        let mut writer = Connection::open(&path).unwrap();
+        let _held = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let began = Instant::now();
+        Store::open_at(&path).unwrap();
+        assert!(began.elapsed() < BUSY_TIMEOUT / 2, "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn the_queries_the_added_indexes_are_for_use_them() {
+        let (_dir, path) = temp();
+        let store = Store::open_at(&path).unwrap();
+        let c = &store.conn;
+        c.execute_batch("CREATE TEMP TABLE shown(path TEXT PRIMARY KEY, pos INTEGER NOT NULL);")
+            .unwrap();
+        let plan = |sql: &str| -> String {
+            c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        // A paths view's LLM calls (`view::add_paths_calls`).
+        let calls = plan(
+            "SELECT id FROM usage WHERE id IN (
+                 SELECT u.id FROM temp.shown s
+                 JOIN checks c ON c.path = s.path AND c.kind = 'llm'
+                     AND c.replaced_by IS NULL AND c.error IS NULL
+                 JOIN usage u ON u.scan = c.scan AND u.path = c.path)
+             ORDER BY id",
+        );
+        assert!(
+            calls.contains("INDEX usage_scan_path (scan=? AND path=?)"),
+            "{calls}"
+        );
+        // `Store::newest_scan_naming`.
+        let naming =
+            plan("SELECT id FROM scans WHERE id IN (SELECT scan FROM scan_files WHERE path = 'p')");
+        assert!(
+            naming.contains("INDEX scan_files_path (path=?)"),
+            "{naming}"
+        );
+        // `Store::scan_has_checks` and `Store::delete_empty_scan`.
+        for sql in [
+            "SELECT EXISTS(SELECT 1 FROM checks WHERE scan = 1)",
+            "SELECT COUNT(*) FROM checks WHERE scan = 1",
+        ] {
+            let checks = plan(sql);
+            assert!(checks.contains("INDEX checks_scan (scan=?)"), "{checks}");
+        }
     }
 
     const V1_SCHEMA: &str = r#"

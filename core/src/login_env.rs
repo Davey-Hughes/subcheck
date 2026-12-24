@@ -216,10 +216,57 @@ pub fn read(shell: &Path, limit: Duration) -> Result<Vec<(OsString, OsString)>, 
     }
 }
 
+/// The shell read in the login shell's place when that one does not run [`command`]: zsh, which
+/// every macOS has and whose startup files are where Homebrew's installer puts its `PATH`.
+const FALLBACK_SHELL: &str = "/bin/zsh";
+
+/// What [`read_or`] read.
+#[derive(Debug)]
+pub struct Taken {
+    /// Every variable the shell that was read printed.
+    pub vars: Vec<(OsString, OsString)>,
+    /// Why the login shell gave none, when these are the fallback's.
+    pub unread: Option<Unread>,
+}
+
+/// [`read`], and when `shell` ends without printing its environment, `fallback`'s, read the same
+/// way in what is left of `limit`. Not every login shell runs what `read` gives it: nushell has no
+/// `&&`, and tcsh takes `-l` only as its one flag, so each exits at once with an error. With the
+/// environment `fallback` gave comes why `shell` gave none. A shell that could not be started, or
+/// that used up the limit, is not read around: the first is a `SHELL` to put right, and the second
+/// would hold the window back twice as long.
+pub fn read_or(shell: &Path, fallback: &Path, limit: Duration) -> Result<Taken, Unread> {
+    let started = Instant::now();
+    let unread = match read(shell, limit) {
+        Ok(vars) => return Ok(Taken { vars, unread: None }),
+        Err(unread) => unread,
+    };
+    let left = limit.saturating_sub(started.elapsed());
+    if !matches!(unread.why, Why::Status(_) | Why::Nothing) || shell == fallback || left.is_zero() {
+        return Err(unread);
+    }
+    match read(fallback, left) {
+        Ok(vars) => Ok(Taken {
+            vars,
+            unread: Some(unread),
+        }),
+        // The login shell's failure is the one to say: it is the one the user set.
+        Err(_) => Err(unread),
+    }
+}
+
+/// What [`import_login_environment`] says when it took `fallback`'s environment because the login
+/// shell's could not be read.
+fn instead(unread: &Unread, fallback: &Path) -> String {
+    format!("{unread}; took {}'s instead", fallback.display())
+}
+
 /// Take the login shell's environment over this process's when macOS itself started it, and
 /// nothing otherwise, nor off macOS. A variable launchd set that the shell did not print keeps
 /// launchd's value. `Some` says why the environment could not be read, which the window shows:
-/// an app the Finder started has no stderr anyone reads.
+/// an app the Finder started has no stderr anyone reads. It says so too when the environment
+/// taken is zsh's, the login shell not having given its own ([`read_or`]): what that shell's
+/// startup files set is then still missing.
 ///
 /// # Safety
 ///
@@ -234,13 +281,15 @@ pub unsafe fn import_login_environment() -> Option<String> {
     {
         return None;
     }
-    match read(&login_shell(env::var_os("SHELL").as_deref()), READ_LIMIT) {
-        Ok(vars) => {
+    let shell = login_shell(env::var_os("SHELL").as_deref());
+    let fallback = Path::new(FALLBACK_SHELL);
+    match read_or(&shell, fallback, READ_LIMIT) {
+        Ok(Taken { vars, unread }) => {
             for (name, value) in vars.into_iter().filter(|(name, _)| kept(name)) {
                 // SAFETY: the caller's, that no other thread exists.
                 unsafe { env::set_var(name, value) };
             }
-            None
+            unread.map(|unread| instead(&unread, fallback))
         }
         Err(e) => Some(e.to_string()),
     }
@@ -679,6 +728,93 @@ mod tests {
         );
         let err = read(&shell, Duration::from_secs(5)).unwrap_err();
         assert!(matches!(err.why, Why::Status(Some(1))), "{err}");
+    }
+
+    /// A fake shell named `name` in `dir` that says it ran, in the file `name.ran`, and then runs
+    /// `body`.
+    fn noting_shell(dir: &Path, name: &str, body: &str) -> (PathBuf, PathBuf) {
+        let ran = dir.join(format!("{name}.ran"));
+        let body = format!(": > '{}'\n{body}", ran.display());
+        (script(dir, name, &body), ran)
+    }
+
+    /// A fake shell that prints its environment as zsh would, with `FROM=fallback` in it.
+    fn fallback_shell(dir: &Path) -> (PathBuf, PathBuf) {
+        noting_shell(
+            dir,
+            "fallback",
+            "export FROM=fallback\nexec /bin/sh -c \"$4\"\n",
+        )
+    }
+
+    #[test]
+    fn a_shell_that_does_not_run_the_command_is_read_around() {
+        // As nushell, which has no `&&`, and tcsh, which takes no `-l` beside other flags: an
+        // error and status 1 at once. And as a shell that takes the command for nothing to do.
+        for (body, said) in [
+            ("exit 1\n", "exited with status 1"),
+            ("exit 0\n", "printed none"),
+            ("kill -KILL $$\n", "ended by a signal"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let shell = fake_shell(dir.path(), body);
+            let (fallback, ran) = fallback_shell(dir.path());
+            let Taken { vars, unread } =
+                read_or(&shell, &fallback, Duration::from_secs(5)).unwrap();
+            assert!(ran.exists());
+            assert!(vars.iter().any(|(k, v)| k == "FROM" && v == "fallback"));
+            // Why the login shell gave none is still said, with whose was taken.
+            assert_eq!(
+                instead(&unread.unwrap(), &fallback),
+                format!(
+                    "could not read the login shell's environment: {} {said}; took {}'s instead",
+                    shell.display(),
+                    fallback.display()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_that_prints_its_environment_is_the_only_one_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "export FROM=login\nexec /bin/sh -c \"$4\"\n");
+        let (fallback, ran) = fallback_shell(dir.path());
+        let Taken { vars, unread } = read_or(&shell, &fallback, Duration::from_secs(5)).unwrap();
+        assert!(vars.iter().any(|(k, v)| k == "FROM" && v == "login"));
+        assert!(unread.is_none());
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_shell_that_is_not_there_or_gives_nothing_in_time_is_not_read_around() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fallback, ran) = fallback_shell(dir.path());
+        let gone = dir.path().join("no-such-shell");
+        let err = read_or(&gone, &fallback, Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(err.why, Why::Start(_)), "{err}");
+        let slow = fake_shell(dir.path(), "sleep 30\n");
+        let err = read_or(&slow, &fallback, Duration::from_millis(200)).unwrap_err();
+        assert!(matches!(err.why, Why::Limit(_)), "{err}");
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_fallback_that_fails_too_leaves_the_login_shells_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "exit 3\n");
+        let (fallback, ran) = noting_shell(dir.path(), "fallback", "exit 4\n");
+        let err = read_or(&shell, &fallback, Duration::from_secs(5)).unwrap_err();
+        assert!(ran.exists());
+        assert_eq!(err.shell, shell);
+        assert!(matches!(err.why, Why::Status(Some(3))), "{err}");
+        // The fallback itself, failing as the login shell, is run once.
+        let (alone, ran) = noting_shell(dir.path(), "alone", "printf x >> \"$0.count\"\nexit 4\n");
+        let err = read_or(&alone, &alone, Duration::from_secs(5)).unwrap_err();
+        assert!(ran.exists());
+        assert!(matches!(err.why, Why::Status(Some(4))), "{err}");
+        let count = fs::read_to_string(format!("{}.count", alone.display())).unwrap();
+        assert_eq!(count, "x");
     }
 
     #[test]

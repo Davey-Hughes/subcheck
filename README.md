@@ -32,7 +32,11 @@ subcheck apply                # make the accepted fixes, keeping each original a
   default), `gpt`, `ollama:<model>`, or an entry in the [settings file](#llm-settings).
   `ollama:<model>` calls Ollama's server, not the `ollama` command: the server at `OLLAMA_HOST`
   (`127.0.0.1:11434` when unset), with the model pulled (`ollama pull <model>`). A file unchanged
-  since any earlier scan checked it the same way is skipped; `--force` checks it again.
+  since any earlier scan checked it the same way is skipped; `--force` checks it again. A truncated
+  file (`warning: <file>: truncated: …`), or one with a track that could not be read
+  (`track …: skipped: …`), is never skipped: every scan of it checks it again, and sends the lines
+  it could read to the LLM, at their cost, again, until the file is replaced or left out of the
+  scan.
   `--run <run>` adds the files to that run, making only the checks they need. On a terminal it opens
   review's screen as it starts, and each file's findings join the list when the file is done
   ([Review](#review)); `--no-tui` prints its log instead. `--karaoke` makes the screen's apply
@@ -567,8 +571,13 @@ are kept, as a terminal launch keeps them, and `subcheck-macos` then points `VK_
 video playback. It then finds the store and its settings where subcheck
 does in a terminal. The shell has 5 s to print its environment and is
 stopped if it has not, so a startup file that hangs holds the window back that long and no more.
+A login shell that ends without printing it, as one that does not take that command does at once
+(nushell has no `&&`, and tcsh takes `-l` only as its one flag), is read around: the window reads
+`/bin/zsh`'s environment the same way in what is left of the 5 s. That finds what zsh's startup
+files set, Homebrew's `PATH` if they have it, and not what only your own shell's files set.
 When the read fails, the window goes on with macOS's environment, and should it then end in its
-error dialog (`no runs yet`, say), the dialog says why the read failed.
+error dialog (`no runs yet`, say), the dialog says why the read failed, or that zsh's environment
+was taken instead.
 Started from a terminal, as `Subcheck.app/Contents/MacOS/subcheck-macos`, the window keeps the
 terminal's environment and runs no shell.
 
@@ -1179,6 +1188,11 @@ subcheck review 2026-10-28T19-04-11
 
 With neither, they take the folders that hold the newest run's files: after
 `subcheck scan --force E04.mkv`, the whole season E04 is in.
+
+An argument with a `/` in it is a path, whether or not it is on disk: the files recorded under a
+share that is not mounted, or a folder since deleted, can still be listed and reviewed. One that is
+not on disk and has nothing recorded is an error, beside other paths too
+(`nothing recorded under …`). An argument without a `/`, and not on disk, is a run name.
 
 A scan with nothing to check makes no run. On a terminal it opens the screen on its files; in a
 pipe it says how to (`Nothing to check: 12 unchanged (subcheck review '/m/K-On!')`).

@@ -127,7 +127,7 @@ impl AsrSettings {
                 c.vad_command.as_deref(),
             ),
             AsrBackend::Server(srv) => (
-                format!("server:{}@{}", srv.model, srv.url),
+                format!("server:{}@{}", srv.model, without_secrets(&srv.url)),
                 srv.vad_model.as_deref(),
                 srv.vad_command.as_deref(),
             ),
@@ -141,6 +141,23 @@ impl AsrSettings {
         }
         label
     }
+}
+
+/// `url` as a label or an error shows it: without its userinfo (`user:password@`) and without a query or
+/// fragment. A label is stored with each scan and printed, and a key is never in the file's output
+/// (see `validate_key_source`). The url itself is used as written: its userinfo still signs the
+/// requests in. One with neither comes back as it is, so the labels already stored stay the same.
+pub(crate) fn without_secrets(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    // The authority runs to the path, and the userinfo in it to its last `@`.
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
 }
 
 /// Which transcription backend `[asr]` runs.
@@ -642,6 +659,8 @@ fn entry_kind(shape: &EntryShape) -> Result<EntryKind, String> {
         (Some(_), Some(_)) => Err("an entry has a url or a command, not both".into()),
         (None, None) => Err("an entry needs a url (a server) or a command".into()),
         (None, Some(command)) => {
+            // As `[asr]`'s: an empty command would fail only at the first call, mid-scan.
+            reject_empty("command", Some(command))?;
             let only_for_url = [
                 ("model", shape.model.is_some()),
                 ("api_key_env", shape.api_key_env.is_some()),
@@ -881,6 +900,8 @@ mod tests {
                 "an entry has a url or a command, not both",
             ),
             ("jobs = 2\n", "an entry needs a url (a server) or a command"),
+            ("command = \"\"\n", "command is empty"),
+            ("command = \" \"\noutput = \"text\"\n", "command is empty"),
             (
                 "command = \"x\"\nmodel = \"m\"\n",
                 "model is for an entry with a url",
@@ -1288,6 +1309,44 @@ mod tests {
             })
         );
         assert_eq!(bare.backend_label(), "server:m@http://127.0.0.1:8000/v1");
+    }
+
+    #[test]
+    fn an_asr_servers_label_leaves_out_what_its_url_may_hold_of_a_key() {
+        let label = |url: &str| {
+            let text = format!("[asr]\nurl = \"{url}\"\nmodel = \"m\"\n");
+            let asr = Settings::parse(Path::new("/c/config.toml"), &text)
+                .unwrap()
+                .asr
+                .unwrap();
+            // The url the requests go to is the one written.
+            let AsrBackend::Server(server) = &asr.backend else {
+                panic!("not a server");
+            };
+            assert_eq!(server.url, url.trim_end_matches('/'));
+            asr.backend_label()
+        };
+        for url in [
+            "https://user:sk-secret@api.example.com/v1",
+            "https://sk-secret@api.example.com/v1",
+            "https://api.example.com/v1?key=sk-secret",
+            "https://user:sk@secret@api.example.com/v1?key=sk-secret#sk-secret",
+        ] {
+            assert_eq!(label(url), "server:m@https://api.example.com/v1", "{url}");
+        }
+        assert_eq!(
+            label("http://u:p@127.0.0.1:8000?k=v"),
+            "server:m@http://127.0.0.1:8000"
+        );
+        // A url with nothing to leave out is labelled as it always was, an `@` in its path too.
+        for url in [
+            "http://127.0.0.1:8000/v1",
+            "https://api.example.com",
+            "http://[::1]:8000/v1",
+            "https://api.example.com/users/a@b/v1",
+        ] {
+            assert_eq!(label(url), format!("server:m@{url}"), "{url}");
+        }
     }
 
     #[test]
