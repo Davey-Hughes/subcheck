@@ -40,6 +40,8 @@ public final class PlayerPort: MpvBackendDelegate {
             }
         }
 
+        var isArmed: Bool { task != nil }
+
         func cancel() {
             generation &+= 1
             task?.cancel()
@@ -52,6 +54,11 @@ public final class PlayerPort: MpvBackendDelegate {
         ) async throws where C.Duration == Duration {
             try await clock.sleep(for: duration)
         }
+    }
+
+    /// How many timers wait on the clock, for a test's clock to know which sleeps to expect.
+    internal var armedTimers: Int {
+        [notShownTimer, unansweredTimer, settleTimer, endLimitTimer].filter(\.isArmed).count
     }
 
     private static let unavailableError = "property unavailable"

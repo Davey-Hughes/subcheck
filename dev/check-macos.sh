@@ -95,6 +95,9 @@ if [ $((covered * 100)) -lt $((floor * executable)) ]; then
 fi
 
 # Release leg: build Release FFI + CLI + Subcheck.app, finish self-contained bundle, and verify all 5 checks.
+# GGML_NATIVE is off for the CLI as CI has it, and as build-ffi.sh, which says why, sets it for the
+# library: whisper.cpp is not tuned to this Mac's CPU.
+export GGML_NATIVE="${GGML_NATIVE:-OFF}"
 run gui/macos/scripts/build-ffi.sh release
 run cargo "${cli_args[@]}"
 run xcodegen generate --spec gui/macos/project.yml

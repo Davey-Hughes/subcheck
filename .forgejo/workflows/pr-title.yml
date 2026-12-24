@@ -45,6 +45,7 @@ jobs:
           git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
           git fetch -q --depth 1 origin "$FORGEJO_REF"
           git checkout -q FETCH_HEAD
+          git remote set-url origin "${scheme}://${host}/${FORGEJO_REPOSITORY}.git"
 
       - name: Subject fits in 72 columns
         env:

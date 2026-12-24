@@ -52,6 +52,7 @@ jobs:
           git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
           git fetch -q origin "$FORGEJO_REF"
           git checkout -q FETCH_HEAD
+          git remote set-url origin "${scheme}://${host}/${FORGEJO_REPOSITORY}.git"
 
       - name: Commit messages match their pull requests
         env:

@@ -21,7 +21,11 @@
 #                     source it was built from, and the way it was built.
 #   subcheck/LICENSE  the repository's own.
 #   rust-crates.txt   each Rust crate the executables are built from, but the workspace's own, with
-#                     its version, licence and repository and the licence files it ships.
+#                     its version, licence and repository and the licence files it ships: those at
+#                     its top, and those anywhere below, which are of source it carries from another
+#                     project and are named by their path in the crate. whisper-rs-sys has only such
+#                     a one, whisper.cpp/LICENSE, the notice of the whisper.cpp and ggml that both
+#                     executables link.
 #
 # A Homebrew library is matched to its formula by the path it had in the formula's keg, which its
 # place in the bundle gives: Contents/Frameworks/<name>, a dylib or a framework's binary, was the
@@ -99,11 +103,27 @@ work=$(mktemp -d)
 cleanup() { rm -rf "${work:?}"; }
 trap cleanup EXIT
 
-# The files at the top of the directory $1 whose names say they are licences, one a line, in an
-# order that does not change from one Mac to the next.
-licence_files() {
-  find "$1" -mindepth 1 -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' \
+# The files in the directory $1, at the depths the other arguments give find, whose names say they
+# are licences, one a line, in an order that does not change from one Mac to the next.
+licence_named() {
+  local dir=$1
+  shift
+  find "$dir" "$@" -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' \
     -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'COPYRIGHT*' \) | LC_ALL=C sort
+}
+
+# Those at the top of the directory $1.
+licence_files() {
+  licence_named "$1" -mindepth 1 -maxdepth 1
+}
+
+# Those of the crate in the directory $1: the ones at its top, then the ones below it. A crate that
+# carries another project's source keeps that project's licence beside the source, not at its own
+# top, and it is that source the executables link: whisper-rs-sys ships whisper.cpp/LICENSE and
+# nothing else, and ring the licences of what is under its third_party/ and src/polyfill/.
+crate_licence_files() {
+  licence_files "$1"
+  licence_named "$1" -mindepth 2
 }
 
 # The UUID of the Mach-O file $1, or nothing when it has none.
@@ -425,10 +445,10 @@ rule='==========================================================================
   while IFS="$unit" read -r name version licence repository dir <&3; do
     printf '\n%s\n%s %s\nLicence: %s\n' "$rule" "$name" "$version" "$licence"
     [ -z "$repository" ] || printf 'Repository: %s\n' "$repository"
-    licence_files "$dir" >"$work/texts"
+    crate_licence_files "$dir" >"$work/texts"
     [ -s "$work/texts" ] || printf '\nThe crate ships no licence file.\n'
     while IFS= read -r t <&4; do
-      printf '\n---- %s ----\n\n' "${t##*/}"
+      printf '\n---- %s ----\n\n' "${t#"$dir"/}"
       cat "$t"
     done 4<"$work/texts"
   done 3<"$work/rust"

@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import os
 import XCTest
-import SubcheckCore
+@testable import SubcheckCore
 
 final class PlayerPortTests: XCTestCase {
     private static let testOptions = [
@@ -54,6 +54,7 @@ final class PlayerPortTests: XCTestCase {
             self.port.onReport = { [weak self] report in
                 self?.reports.append(PlayerPortTests.describe(report))
             }
+            clock.armed = { [weak port] in port?.armedTimers ?? 0 }
             self.port.attach(mpv)
         }
 
@@ -1479,6 +1480,8 @@ private final class TestClock: Clock, @unchecked Sendable {
     private let lock = NSLock()
     private var currentOffset: Duration = .zero
     private var waiters: [Waiter] = []
+    /// How many sleepers the port's timers account for.
+    var armed: @MainActor @Sendable () -> Int = { 0 }
 
     var now: Instant {
         lock.withLock { Instant(offset: currentOffset) }
@@ -1519,10 +1522,17 @@ private final class TestClock: Clock, @unchecked Sendable {
         await drainExecutors()
     }
 
+    @MainActor
     private func drainExecutors() async {
         for _ in 0..<8 {
             await Task.yield()
             await Task.detached { await Task.yield() }.value
+        }
+        // A timer's sleep registers from another thread, which a busy machine can hold up past any
+        // number of yields; time moved on before it came would put its deadline too late.
+        let limit = ContinuousClock.now + .seconds(5)
+        while lock.withLock({ waiters.count }) != armed(), ContinuousClock.now < limit {
+            await Task.yield()
         }
     }
 

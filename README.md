@@ -7,6 +7,23 @@ Proofread the text subtitles embedded in MKV files with an LLM, then review the 
   <img alt="The subcheck window reviewing the subtitles of Monty Python's Life of Brian: the list of fixes, and the selected line paused in the video above its fix" src="https://daveyhughes.com/readme/subcheck/window-dark.webp">
 </picture>
 
+subcheck runs on Linux and macOS; its Rust does not build on Windows, where WSL runs the command.
+Besides the `subcheck` command there are two windows on the same reviews: a Qt app on Linux, built
+from source ([Development](#development)), and a native [macOS app](#the-macos-app) with the
+command inside it, ready to download.
+
+A check needs an LLM: by default the `claude` command (Claude Code), signed in, which is sent the
+subtitle lines and spends that account's usage; `--llm` picks another, one on your own machine
+among them. mkvtoolnix makes the fixes in the files, ffmpeg reads the audio for `audio` and
+`retime`, and mpv plays a finding ([Install](#install)).
+[Files subcheck writes](#files-subcheck-writes) lists what it leaves on disk.
+
+```sh
+subcheck scan ~/Videos/Show   # check its MKVs' English subtitles, reviewing the fixes as they come
+subcheck review               # the newest run's fixes again: accept, reject or reword each
+subcheck apply                # make the accepted fixes, keeping each original as <name>.mkv.orig
+```
+
 - `subcheck extract` writes a subtitle track out the way mkvextract does, reading only the
   subtitle packets (through the file's Cues) instead of the whole file.
 - `subcheck scan` sends the English lines to an LLM and records each suggested fix in its database
@@ -54,9 +71,15 @@ ln -s "$PWD/target/release/subcheck" ~/.local/bin/subcheck   # any directory on 
 The link follows the build, so a later `cargo build --release` updates the command.
 
 To install a copy instead, `cargo install --locked --path cli` builds it into cargo's bin directory
-(`~/.cargo/bin` by default); run it again after each update.
+(`~/.cargo/bin` by default); run it again after each update. Without a checkout, this builds the
+same copy from the repository, and `cargo uninstall subcheck` removes either:
 
-Building needs a C compiler (SQLite is compiled in). Default builds also compile vendored
+```sh
+cargo install --locked --git https://github.com/Davey-Hughes/subcheck subcheck
+```
+
+Building needs Rust 1.91 or later; in a checkout, rustup takes the version `rust-toolchain.toml`
+names. It needs a C compiler (SQLite is compiled in). Default builds also compile vendored
 `whisper.cpp`, which needs a C++ compiler, `cmake`, and `libclang` / `clang`. To build pure Rust
 without built-in Whisper (where external `command` and HTTP `url` ASR providers still work):
 
@@ -73,6 +96,21 @@ To enable GPU acceleration in built-in `whisper.cpp` (each GPU feature implies `
 
 ```sh
 cargo build --release --features asr-vulkan   # or asr-metal, asr-cuda
+```
+
+A build with `whisper.cpp` in it is for the machine that made it: `whisper.cpp` is compiled for
+that CPU (`-march=native`; on ARM, `-mcpu=native`), so the binary, copied to a machine whose CPU
+lacks an instruction the first has, dies there with an illegal instruction. For a binary that will
+run elsewhere, build with `GGML_NATIVE=OFF` in the environment, which the build hands to
+`whisper.cpp`'s cmake. On x86-64 the binary then still needs AVX2, FMA, F16C and BMI2, which Intel's
+mainstream Core CPUs have had since Haswell (2013) but many a later Pentium, Celeron or Atom lacks;
+each has a switch of its own, handed over the same way (`GGML_AVX2=OFF`). The build does not see
+these variables change: where `target/` already holds a build, run
+`cargo clean --release -p whisper-rs-sys` first. Debian 12's GCC 12 crashes compiling
+`whisper.cpp` with the tuning on; `CC=clang CXX=clang++` gets round it.
+
+```sh
+GGML_NATIVE=OFF cargo build --release
 ```
 
 At run time:
@@ -371,7 +409,7 @@ Swift UniFFI bindings under `gui/macos/Core/Generated/`, and `xcodegen` generate
 brew install ffmpeg libass libplacebo vulkan-loader molten-vk meson ninja pkgconf xcodegen
 gui/macos/scripts/build-libmpv.sh
 gui/macos/scripts/build-ffi.sh release
-cargo build --locked --release -p subcheck
+GGML_NATIVE=OFF cargo build --locked --release -p subcheck
 xcodegen generate --spec gui/macos/project.yml
 xcodebuild build -project gui/macos/Subcheck.xcodeproj -scheme Subcheck -configuration Release
 gui/macos/build/Release/Subcheck.app/Contents/MacOS/subcheck-macos
@@ -379,6 +417,11 @@ gui/macos/build/Release/Subcheck.app/Contents/MacOS/subcheck-macos
 
 Set `SUBCHECK_ASR_GPU=metal` for `build-ffi.sh` and `finish-bundle.sh` (and pass
 `--features asr-metal` to `cargo build`) to enable Metal-accelerated `whisper.cpp` (default `OFF`).
+`build-ffi.sh` builds `whisper.cpp` for any Apple Silicon Mac rather than for this one's CPU, as
+the app is made to be passed on, and `GGML_NATIVE=OFF` does the same for the CLI
+([Install](#install)); a comment in the script says how. It stops when `CARGO_TARGET_DIR` names
+another directory than the checkout's `target/`, where Xcode links the library from: unset the
+variable for these commands.
 
 The last command runs `gui/macos/build/Release/Subcheck.app` directly against the local `libmpv`
 cache and Homebrew libraries. `gui/macos/scripts/finish-bundle.sh` turns a copy of it into a
@@ -453,10 +496,12 @@ rather than failing as it loads.
 GitHub's CI job `gui-macos (Release)` makes the app on every push, checks it with `check-bundle.sh`
 (above) and keeps it 14 days, as the artifact `Subcheck-macos-arm64`. With
 [gh](https://cli.github.com) logged in to GitHub, which a download of an artifact needs, these take
-the app of the newest run on main that passed, and unpack it in the current directory:
+the app of the newest push to main whose run passed, and unpack it in the current directory
+(`--event push` leaves out a pull request from a fork's own `main`, which GitHub lists under the
+same branch name):
 
 ```sh
-run=$(gh run list --repo Davey-Hughes/subcheck --workflow ci.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+run=$(gh run list --repo Davey-Hughes/subcheck --workflow ci.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
 gh run download "$run" --repo Davey-Hughes/subcheck --name Subcheck-macos-arm64
 ditto -x -k Subcheck-macos-arm64.zip .
 ```
@@ -501,7 +546,8 @@ what passing them on asks for:
   from that source;
 - `subcheck/LICENSE`;
 - `rust-crates.txt`, each Rust crate the window and the CLI are built from but subcheck's own, with
-  its version, licence and repository and the licence files it ships.
+  its version, licence and repository and the licence files it ships, those of source it carries
+  from another project among them: whisper.cpp's and ggml's MIT notice is under `whisper-rs-sys`.
 
 The app does not carry the programs subcheck runs, which it finds on `PATH` ([Install](#install)):
 mkvtoolnix for `apply` and the terminal's `A`, the `mpv` program for the terminal's `o` (the window
@@ -1148,6 +1194,42 @@ then `findings`, `decisions` (a finding's latest is its current one), `applied` 
 Run files from before the database (`runs/` and `cache.jsonl` in the state directory) are no longer
 read, and can be deleted.
 
+## Files subcheck writes
+
+Nothing installs subcheck but the commands in [Install](#install), and nothing uninstalls it:
+removing it is removing the command (the link, `cargo uninstall subcheck`, or `Subcheck.app`) and
+what is listed here. An absolute `XDG_STATE_HOME`, `XDG_CONFIG_HOME` or `XDG_DATA_HOME` moves the
+directory it stands for below, on macOS too; an empty or relative one is ignored.
+
+- The state directory, `~/.local/state/subcheck/`: the database, with `subcheck.db-wal` and
+  `subcheck.db-shm` beside it ([Where findings are kept](#where-findings-are-kept)), and `apply/`,
+  where apply stages the tracks it writes, each file's removed once the file is done.
+- mpv's socket for the terminal's `o`: `subcheck-mpv.sock` in `XDG_RUNTIME_DIR` when that is an
+  absolute path, else `mpv.sock` in the state directory, as on macOS.
+- In the config directory, `~/.config/subcheck/`: the settings file, which subcheck reads and never
+  writes ([LLM settings](#llm-settings)), and the Qt window's `subcheck-qt.conf`
+  ([Development](#development)).
+- The Qt window's caches, which Qt makes and can make again: `~/.cache/subcheck/subcheck-qt/` (an
+  absolute `XDG_CACHE_HOME` moves it).
+- In the data directory, `~/.local/share/subcheck/`: `models/`, what `asr fetch-models` downloads
+  ([Models](#models)).
+- On macOS the three are one directory, `~/Library/Application Support/subcheck/`, where `mpv/` is
+  also the window's `mpv.conf`, if you gave it one: `SUBCHECK_MPV_CONFIG_DIR` names another
+  directory for that, and no `XDG_` variable moves it. The window keeps its settings in the app's
+  preferences: `defaults delete com.daveyhughes.subcheck` removes them.
+- Beside each video apply changed, its original as `<name>.mkv.orig` ([Apply](#apply)): the only
+  copy of the file as it was, and as large. The remux in the making, `.<name>.mkv.subcheck`, is
+  removed as apply ends; one found later was left by an apply that was killed, or made by hand
+  after `--tracks-only`.
+- From building: `target/` in the checkout; `dev/check-gui.sh`'s build directories under
+  `~/.cache/subcheck-check-gui/` (`XDG_CACHE_HOME` moves them, and its header says how they are
+  named); and whichever directory the Qt build's commands were given, `~/.cache/subcheck-qt-build`
+  as [Development](#development) has them. On a Mac, `~/.cache/subcheck-libmpv` (the patched
+  libmpv), `~/.cache/subcheck-macos-app` (the finished app, as those commands have it), and in the
+  checkout `gui/macos/build/`, `gui/macos/Subcheck.xcodeproj`, `gui/macos/Core/Generated/` and
+  `gui/macos/bindgen/target/`, with what Xcode keeps of its own under
+  `~/Library/Developer/Xcode/DerivedData/`.
+
 ## Keeping focus in the terminal
 
 The first `o` starts mpv, and a new window usually takes focus. Later ones load into the same
@@ -1542,3 +1624,7 @@ original (with `--karaoke` too when the tracks were written with it; `--tracks-o
 command), which takes mkvmerge here too, to read the original's languages: a remux made by an
 mkvmerge that writes them another way fails the check. The swap is yours. Afterwards `subcheck
 apply` finds the fixes in place and records them.
+
+## License
+
+GPL-3.0-or-later: the text is in [LICENSE](LICENSE).

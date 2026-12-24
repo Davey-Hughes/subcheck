@@ -205,8 +205,9 @@ enable_testing()
 # event fails its test, instead of holding CTest, and the CI jobs, for good.
 set(SUBCHECK_TEST_TIMEOUT 60)
 # The seeded window tests' limit: one process runs every function of a window test, so its limit
-# covers them all, and is raised by hand as they grow; a session that hangs still ends the job.
-set(SUBCHECK_WINDOW_TEST_TIMEOUT 300)
+# covers them all, and is raised by hand as they grow, with room for a CI runner that other builds
+# keep busy; a session that hangs still ends the job.
+set(SUBCHECK_WINDOW_TEST_TIMEOUT 600)
 
 # The mpv config of every test that makes the video pane, in place of the user's: MpvQt reads
 # mpvqt/mpvqt.conf in Qt's config location. On Linux that is XDG_CONFIG_HOME. On macOS it is

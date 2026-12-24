@@ -40,6 +40,14 @@ env:
 # runner's own view of the forge -- an address on its container network --
 # rather than the public hostname.
 #
+# The token is in the remote's URL for the fetch alone: the last line of each
+# checkout sets the URL again without it, so that it does not stay on disk in
+# .git/config, where anything that copies or prints the clone would take it
+# along. That is all this does. The runner also puts the token in every step's
+# environment, as FORGEJO_TOKEN and GITHUB_TOKEN, so the pull request's own code
+# (a build script, a test, CMake) can still read it. No later step uses the
+# remote; the git commands that follow read the clone itself.
+#
 # The subcheck job runs in rust:1.99.1-bookworm, the version rust-toolchain.toml
 # names, as does advisories.yml's job, and all three move together (the file
 # says how). A floating rust:1-bookworm lets the runner keep whatever copy it
@@ -75,6 +83,7 @@ jobs:
           git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
           git fetch -q --depth 1 origin "$FORGEJO_REF"
           git checkout -q FETCH_HEAD
+          git remote set-url origin "${scheme}://${host}/${FORGEJO_REPOSITORY}.git"
 
       # A dev script no test runs can carry a stray quote or a missing `fi` to
       # main with CI green. This is the check that is about syntax.
@@ -219,6 +228,7 @@ jobs:
           git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
           git fetch -q --depth 1 origin "$FORGEJO_REF"
           git checkout -q FETCH_HEAD
+          git remote set-url origin "${scheme}://${host}/${FORGEJO_REPOSITORY}.git"
 
       # The toolchain rust-toolchain.toml names, which Corrosion and the bindgen build with.
       - name: Install Rust
@@ -303,6 +313,7 @@ jobs:
           git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
           git fetch -q --depth 1 origin "$FORGEJO_REF"
           git checkout -q FETCH_HEAD
+          git remote set-url origin "${scheme}://${host}/${FORGEJO_REPOSITORY}.git"
 
       # So the log says which node this was.
       - run: node --version

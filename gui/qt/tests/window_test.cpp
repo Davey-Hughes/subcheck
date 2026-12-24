@@ -19728,8 +19728,9 @@ Window {
         QCOMPARE(audioBridge->property("selectedRow").toInt(), 1);
 
         // 1-track header badge shows "1 track" (row 4).
-        QQuickItem *singleHeader = Shown::item(audioWin->contentItem(), "reportHeader4");
-        QVERIFY(singleHeader);
+        QQuickItem *singleHeader = nullptr;
+        QTRY_VERIFY((singleHeader = Shown::item(audioWin->contentItem(), "reportHeader4")) !=
+                    nullptr);
         QQuickItem *singleBadge = Shown::item(singleHeader, "reportHeaderBadge");
         QVERIFY(singleBadge);
         QCOMPARE(singleBadge->property("text").toString(), QStringLiteral("1 track"));

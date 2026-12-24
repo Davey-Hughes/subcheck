@@ -454,7 +454,7 @@ check_cli() {
 }
 
 check_licenses() {
-  local dir=$contents/Resources/licenses f project mpv_line mvk_line
+  local dir=$contents/Resources/licenses f project crate mpv_line mvk_line
   local manifest=$dir/manifest.tsv
   if [ -s "$unread" ]; then
     fail licenses "otool -h cannot read every file in Contents/, so not every library is known:"
@@ -504,8 +504,23 @@ check_licenses() {
   fi
   [ -s "$dir/subcheck/LICENSE" ] ||
     fail licenses "there is no Contents/Resources/licenses/subcheck/LICENSE, or it is empty"
-  [ -s "$dir/rust-crates.txt" ] ||
+  if [ ! -s "$dir/rust-crates.txt" ]; then
     fail licenses "there is no Contents/Resources/licenses/rust-crates.txt, or it is empty"
+  else
+    # A crate named -sys is built with a library that is not Rust, and one that carries the
+    # library's source, as whisper-rs-sys does whisper.cpp's, links it into the executables: the
+    # library's notice then has to go with the app. licenses.sh writes this line under a crate in
+    # which it found no licence file, at the top or below it.
+    awk '
+      /^=+$/ && length($0) == 78 { head = NR + 1; next }
+      NR == head { crate = $0; next }
+      $0 == "The crate ships no licence file." && crate ~ /^[^ ]*-sys / { print crate }
+    ' "$dir/rust-crates.txt" >"$work/bare-crates"
+    while IFS= read -r crate <&3; do
+      fail licenses "rust-crates.txt has no licence text for $crate, a crate that links a library" \
+        "that is not Rust: the licence of the source it carries has to be in the app"
+    done 3<"$work/bare-crates"
+  fi
   find "$contents" -type f -name 'libav*' >"$work/libav"
   [ -s "$work/libav" ] ||
     fail licenses "there is no libav* file in Contents/, so no ffmpeg library was checked for" \

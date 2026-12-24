@@ -4,9 +4,21 @@ name: CI
 # macOS jobs run here, on the push mirror. Forgejo pushes every branch, so a
 # pull request's branch runs here as a `push` event; nothing opens pull requests
 # on GitHub. See .forgejo/workflows/ci.yml for why this is not a merge gate.
+#
+# Anyone can open one from a fork, though, and such a run builds code nobody
+# here has read. `pull_request` stays, so that it is checked, but two things
+# keep its build apart from ours. The app is uploaded from `push` runs only:
+# GitHub records a fork's pull request under the name of the fork's branch, so
+# one from a fork's `main` would otherwise leave an artifact that looks like
+# main's, and the README's download commands ask for `--event push` for the
+# same reason. And the token is read-only in every job, as nothing here writes
+# to the repository: the caches and the artifact do not go through it.
 on:
   push:
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -115,7 +127,10 @@ jobs:
         env:
           BUILD: ${{ matrix.build }}
           HASH: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'cli/Cargo.toml', 'core/Cargo.toml', 'ffi/Cargo.toml', 'rust-toolchain.toml') }}
-        run: echo "key=gui-macos-cargo-$RUNNER_OS-$RUNNER_ARCH-$BUILD-$HASH-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+        # `portable` marks a target/ whose whisper.cpp was built with GGML_NATIVE off (below): the
+        # build script of whisper-rs-sys does not run again when that variable changes, so a
+        # target/ saved before it was set would keep a whisper.cpp tuned to the runner's CPU.
+        run: echo "key=gui-macos-cargo-portable-$RUNNER_OS-$RUNNER_ARCH-$BUILD-$HASH-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore the outside crates
         id: crates
         uses: actions/cache/restore@v6
@@ -134,8 +149,13 @@ jobs:
       - name: Build FFI and Swift bindings (Debug)
         if: matrix.build == 'Debug'
         run: gui/macos/scripts/build-ffi.sh debug
+      # These two go into the app that is uploaded, so whisper.cpp is not tuned to this runner's
+      # CPU, which a later runner image may make newer than a Mac the app is run on: build-ffi.sh
+      # says how GGML_NATIVE does that, and sets it for itself; here it is for the CLI.
       - name: Build FFI, Swift bindings, and CLI (Release)
         if: matrix.build == 'Release'
+        env:
+          GGML_NATIVE: "OFF"
         run: |
           gui/macos/scripts/build-ffi.sh release
           cargo build --locked --release -p subcheck
@@ -243,8 +263,9 @@ jobs:
         run: ditto -c -k --keepParent "$RUNNER_TEMP/app/Subcheck.app" "$RUNNER_TEMP/Subcheck-macos-arm64.zip"
       # Zipped once more by upload-artifact, as Subcheck-macos-arm64, so that gh run download and
       # a browser hand over ditto's zip whole. Kept 14 days rather than GitHub's default of 90.
+      # From a push only, never a pull request's build (see the header).
       - name: Upload the app
-        if: matrix.build == 'Release'
+        if: matrix.build == 'Release' && github.event_name == 'push'
         uses: actions/upload-artifact@v7
         with:
           name: Subcheck-macos-arm64
