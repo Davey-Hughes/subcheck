@@ -261,7 +261,8 @@ final class ReportWindowShell: NSWindowController, NSWindowDelegate {
     let geometryStore: WindowGeometryStore
 
     let state = ReportShellState()
-    private let onBeforeOpen: @MainActor () -> Void
+    /// Run as the tool opens and each time its window becomes key.
+    private let onActivate: @MainActor () -> Void
     private var suppressGeometrySave = false
 
     var isKeyWindow: Bool {
@@ -282,7 +283,7 @@ final class ReportWindowShell: NSWindowController, NSWindowDelegate {
         geometryStore: WindowGeometryStore,
         emptyListPrompt: String = "Run a check to inspect files.",
         blockedMessage: @escaping @MainActor () -> String = { "" },
-        onBeforeOpen: @escaping @MainActor () -> Void = {},
+        onActivate: @escaping @MainActor () -> Void = {},
         @ViewBuilder optionsContent: @escaping () -> OptionsContent,
         @ViewBuilder rowContent: @escaping (ToolReportRow, Int, Bool) -> RowContent,
         @ViewBuilder inspectorContent: @escaping (ToolReportRow?) -> InspectorContent
@@ -292,7 +293,7 @@ final class ReportWindowShell: NSWindowController, NSWindowDelegate {
         self.bridge = bridge
         self.settings = settings
         self.geometryStore = geometryStore
-        self.onBeforeOpen = onBeforeOpen
+        self.onActivate = onActivate
 
         let window = ReportShellWindow(
             contentRect: NSRect(origin: .zero, size: WindowGeometryStore.defaultReportSize),
@@ -355,7 +356,7 @@ final class ReportWindowShell: NSWindowController, NSWindowDelegate {
 
     /// Seeds idle review paths, refreshes preflight/split state, restores saved frame, and focuses the window.
     func openTool(reviewPaths: [String] = [], relativeTo mainWindow: NSWindow? = nil) {
-        onBeforeOpen()
+        onActivate()
         bridge.seedIfIdle(reviewPaths)
         state.splitRestoreToken &+= 1
 
@@ -427,6 +428,12 @@ final class ReportWindowShell: NSWindowController, NSWindowDelegate {
         sender.orderOut(nil)
         suppressGeometrySave = false
         return false
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        // What a blocked tool asks for (a model download, an edit to config.toml, an ffmpeg) is done
+        // in another window, so the way back to this one is when it may have been done.
+        onActivate()
     }
 
     func windowDidResize(_ notification: Notification) {

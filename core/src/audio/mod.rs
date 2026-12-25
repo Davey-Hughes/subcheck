@@ -88,6 +88,15 @@ pub fn spread(duration_ns: u64, len_ns: u64, first_ns: u64) -> Vec<(u64, u64)> {
     out
 }
 
+impl Lag {
+    /// Whether the window says anything of the lag. A score that is no number (samples that
+    /// decoded to NaN) is neither under [`MATCH_SCORE`] nor over it, so it is asked for here and
+    /// nowhere compared with `<`: the verdict and the reports must call the same windows unclear.
+    pub fn is_clear(&self) -> bool {
+        self.score.is_finite() && self.score >= MATCH_SCORE
+    }
+}
+
 /// What one pair's windows say.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Match {
@@ -116,15 +125,16 @@ pub fn assess(lags: &[Option<Lag>]) -> Match {
     if heard.is_empty() || heard.len() < MIN_WINDOWS.min(lags.len()) {
         return Match::TooQuiet;
     }
-    let misses = heard.iter().filter(|l| l.score < MATCH_SCORE).count();
-    if misses > misses_allowed(heard.len()) {
-        return Match::Different;
-    }
     let clear: Vec<f64> = heard
         .iter()
-        .filter(|l| l.score >= MATCH_SCORE)
+        .filter(|l| l.is_clear())
         .map(|l| l.ms)
         .collect();
+    let misses = heard.len() - clear.len();
+    // With no clear window there is no lag to take a median of.
+    if clear.is_empty() || misses > misses_allowed(heard.len()) {
+        return Match::Different;
+    }
     let (lo, hi) = clear
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &ms| {
@@ -610,8 +620,8 @@ fn details(
                 .map(|(&at, lag)| {
                     let v = match lag {
                         None => "quiet".to_string(),
-                        Some(l) if l.score < MATCH_SCORE => "?".to_string(),
-                        Some(l) => signed(l.ms, 1),
+                        Some(l) if l.is_clear() => signed(l.ms, 1),
+                        Some(_) => "?".to_string(),
                     };
                     format!("{} {v}", clock(at))
                 })
@@ -629,7 +639,7 @@ fn details(
             .iter()
             .zip(lags)
             .filter_map(|(&at, lag)| {
-                lag.filter(|l| l.score < MATCH_SCORE)
+                lag.filter(|l| !l.is_clear())
                     .map(|l| format!("{} (score {:.2})", clock(at), l.score))
             })
             .collect();
@@ -736,6 +746,27 @@ mod tests {
             "no miss in a window alone"
         );
         assert_eq!(assess(&[]), Match::TooQuiet);
+        // A score that is no number is a miss, not a window that is neither clear nor unclear.
+        let nan = f64::NAN;
+        assert_eq!(
+            assess(&[lag(0.0, nan), lag(0.0, nan), lag(0.0, nan)]),
+            Match::Different
+        );
+        assert_eq!(assess(&[lag(0.0, nan)]), Match::Different);
+        assert_eq!(
+            assess(&[lag(0.0, 0.9), lag(0.0, nan), lag(0.0, nan), lag(0.0, 0.9)]),
+            Match::Different,
+            "two misses in four"
+        );
+        assert_eq!(
+            assess(&[lag(0.0, 0.9), lag(0.0, 0.9), lag(40.0, nan), lag(0.0, 0.9)]),
+            Match::Same(Lineup::InSync),
+            "one miss in four, its lag left out"
+        );
+        assert_eq!(
+            assess(&[lag(0.0, f64::INFINITY), lag(0.0, f64::INFINITY)]),
+            Match::Different
+        );
     }
 
     #[test]
@@ -1079,6 +1110,22 @@ mod tests {
            no one --sync fixes a drift; ms late by window: 0:10 +0.0  0:20 +0.0  0:30 +20.0  0:40 quiet
   track 5  Other         no other track holds this audio
 "
+        );
+        // A window whose score is no number is as unclear in the lines as in the verdict.
+        let nan = f64::NAN;
+        let lines =
+            |lags: &[Option<Lag>]| render("n.mkv", &tracks[..2], &w, &[pair(1, 2, lags)], false);
+        let steady = lines(&[lag(0.0, 1.0), lag(0.0, 1.0), lag(0.0, 1.0), lag(500.0, nan)]);
+        assert!(steady.contains("unclear at 0:40 (score NaN)"), "{steady}");
+        let drift = lines(&[
+            lag(0.0, 1.0),
+            lag(0.0, 1.0),
+            lag(20.0, 1.0),
+            lag(500.0, nan),
+        ]);
+        assert!(
+            drift.contains("0:10 +0.0  0:20 +0.0  0:30 +20.0  0:40 ?"),
+            "{drift}"
         );
         // With only two tracks, either one may be the one to move: the sound cannot say which.
         let two = render(

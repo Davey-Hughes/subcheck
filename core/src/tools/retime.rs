@@ -1,13 +1,16 @@
 //! ASR retime preview report generation and preflight configuration checks shared by CLI and GUI.
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::asr::place::{PlaceOutcome, PlacePlan, PlaceSummary};
 use crate::asr::provider::AsrProvider;
 use crate::asr::run::{TrackNote, TrackRetimeReport};
+use crate::asr::whisper::ensure_regular_file;
 use crate::asr::{self, PlaceConfig};
-use crate::settings::Settings;
+use crate::settings::{AsrBackend, AsrSettings, Settings};
 use crate::subs::Kind;
 use crate::{audio, text};
 
@@ -19,12 +22,17 @@ pub struct RetimePreflight {
     pub error: Option<String>,
 }
 
-/// Check whether `config.toml` has a valid `[asr]` configuration without spawning subprocesses.
+/// Check whether `config.toml` has a valid `[asr]` configuration, with the model files it names
+/// in place and an ffmpeg to be found, without spawning subprocesses.
 pub fn preflight() -> RetimePreflight {
-    preflight_from_result(Settings::load())
+    preflight_from_result(Settings::load(), std::env::var_os("PATH").as_deref())
 }
 
-pub(crate) fn preflight_from_result(settings: Result<Settings, String>) -> RetimePreflight {
+/// `path` is PATH, where an ffmpeg named without a directory is looked for.
+pub(crate) fn preflight_from_result(
+    settings: Result<Settings, String>,
+    path: Option<&OsStr>,
+) -> RetimePreflight {
     let settings = match settings {
         Ok(s) => s,
         Err(err) => {
@@ -45,7 +53,24 @@ pub(crate) fn preflight_from_result(settings: Result<Settings, String>) -> Retim
             )),
         };
     };
-    if let Err(err) = asr::provider::from_settings(asr) {
+    // What a run would stop on before its first file (`prepare`), found here so the tool is not
+    // offered as ready: a model file that is not there, or no ffmpeg. Not `provider.ready()`
+    // itself, which for a server runs its key command, nor `audio::decode::check`, which runs
+    // ffmpeg: this is asked each time the tool's window opens.
+    let blocked = asr::provider::from_settings(asr)
+        .err()
+        .or_else(|| missing_model(asr))
+        .or_else(|| {
+            let ffmpeg = asr.ffmpeg.as_deref().unwrap_or(Path::new("ffmpeg"));
+            (!can_be_found(ffmpeg, path)).then(|| {
+                format!(
+                    "{} not found: install ffmpeg, or set ffmpeg under [asr] in {} to where it is",
+                    ffmpeg.display(),
+                    settings.path.display()
+                )
+            })
+        });
+    if let Some(err) = blocked {
         return RetimePreflight {
             ready: false,
             backend_label: None,
@@ -57,6 +82,41 @@ pub(crate) fn preflight_from_result(settings: Result<Settings, String>) -> Retim
         backend_label: Some(asr.backend_label()),
         error: None,
     }
+}
+
+/// The first model file `[asr]` names that is not a file to read, said as `provider.ready()`
+/// says it when a run starts. A command or a server has no model of its own on disk, only the
+/// VAD model it may be given.
+fn missing_model(asr: &AsrSettings) -> Option<String> {
+    let (model, vad_model) = match &asr.backend {
+        AsrBackend::Whisper(entry) => (Some(&entry.model), &entry.vad_model),
+        AsrBackend::Command(entry) => (None, &entry.vad_model),
+        AsrBackend::Server(entry) => (None, &entry.vad_model),
+    };
+    let files = [
+        (model, "whisper model"),
+        (vad_model.as_ref(), "whisper VAD model"),
+    ];
+    files
+        .into_iter()
+        .find_map(|(file, kind)| ensure_regular_file(file?, kind).err())
+}
+
+/// Whether starting `program` would find it, asked without starting it: where it says when its
+/// name has a slash in it, else in each directory of `path`, as `Command` looks. A file with any
+/// execute bit counts, whoever the bit is for: better to offer a run that then says why it
+/// cannot start than to refuse one that would have.
+fn can_be_found(program: &Path, path: Option<&OsStr>) -> bool {
+    let runs = |file: &Path| {
+        std::fs::metadata(file)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if program.as_os_str().as_bytes().contains(&b'/') {
+        return runs(program);
+    }
+    // With PATH unset, the C library searches these.
+    let path = path.unwrap_or(OsStr::new("/usr/bin:/bin"));
+    std::env::split_paths(path).any(|dir| runs(&dir.join(program)))
 }
 
 /// Prepared runner parameters loaded from `[asr]` settings and validated on disk.
@@ -493,7 +553,7 @@ mod tests {
             Path::new("/c/config.toml"),
             "[llm.local]\ncommand = \"true\"\n",
         );
-        let unconfigured = preflight_from_result(missing);
+        let unconfigured = preflight_from_result(missing, None);
         assert!(!unconfigured.ready);
         assert_eq!(unconfigured.backend_label, None);
         let err = unconfigured.error.unwrap();
@@ -502,7 +562,7 @@ mod tests {
             "{err}"
         );
 
-        let invalid = preflight_from_result(Err("/c/config.toml: line 1: bad toml".into()));
+        let invalid = preflight_from_result(Err("/c/config.toml: line 1: bad toml".into()), None);
         assert!(!invalid.ready);
         assert_eq!(invalid.backend_label, None);
         assert_eq!(
@@ -510,14 +570,142 @@ mod tests {
             Some("/c/config.toml: line 1: bad toml")
         );
 
+        // An ffmpeg to find, in a directory of the test's own standing in for PATH.
+        let dir = tempfile::tempdir().unwrap();
+        script(dir.path(), "ffmpeg", "exit 0\n");
         let configured_settings = Settings::parse(
             Path::new("/c/config.toml"),
             "[asr]\ncommand = \"fake-asr\"\n",
         );
-        let configured = preflight_from_result(configured_settings);
+        let configured = preflight_from_result(configured_settings, Some(dir.path().as_os_str()));
         assert!(configured.ready);
         assert_eq!(configured.backend_label.as_deref(), Some("cmd:fake-asr"));
         assert_eq!(configured.error, None);
+    }
+
+    /// Preflight's answer for an `[asr]` table, with `path` as PATH.
+    fn preflight_of(asr: &str, path: &Path) -> RetimePreflight {
+        let settings = Settings::parse(Path::new("/c/config.toml"), asr);
+        preflight_from_result(settings, Some(path.as_os_str()))
+    }
+
+    #[test]
+    fn preflight_is_not_ready_without_an_ffmpeg_to_find() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, empty) = (dir.path().join("bin"), dir.path().join("empty"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let ffmpeg = script(&bin, "ffmpeg", "exit 0\n");
+        // A file of that name that cannot be run, and a directory of that name, are not ffmpeg.
+        let (unrunnable, folder) = (dir.path().join("unrunnable"), dir.path().join("folder"));
+        std::fs::create_dir_all(&unrunnable).unwrap();
+        std::fs::write(unrunnable.join("ffmpeg"), "").unwrap();
+        std::fs::create_dir_all(folder.join("ffmpeg")).unwrap();
+        let command = "[asr]\ncommand = \"fake-asr\"\n";
+
+        // Found in any directory of PATH, after ones that do not hold it.
+        let several = std::env::join_paths([&empty, &unrunnable, &folder, &bin]).unwrap();
+        assert!(preflight_of(command, Path::new(&several)).ready);
+
+        for path in [&empty, &unrunnable, &folder] {
+            let blocked = preflight_of(command, path);
+            assert!(!blocked.ready, "{}", path.display());
+            assert_eq!(blocked.backend_label, None);
+            assert_eq!(
+                blocked.error.as_deref(),
+                Some(
+                    "ffmpeg not found: install ffmpeg, or set ffmpeg under [asr] in \
+                     /c/config.toml to where it is"
+                )
+            );
+        }
+
+        // One the settings name is looked for where they say, not on PATH.
+        let named = |ffmpeg: &Path, path: &Path| {
+            preflight_of(
+                &format!("{command}ffmpeg = \"{}\"\n", ffmpeg.display()),
+                path,
+            )
+        };
+        assert!(named(&ffmpeg, &empty).ready);
+        let gone = dir.path().join("gone").join("ffmpeg");
+        let blocked = named(&gone, &bin);
+        assert!(!blocked.ready);
+        let err = blocked.error.unwrap();
+        assert!(
+            err.starts_with(&format!("{} not found: ", gone.display())),
+            "{err}"
+        );
+
+        // With no PATH at all the system's own directories are searched: no panic, and no claim
+        // either way about what this machine holds.
+        let unset =
+            preflight_from_result(Settings::parse(Path::new("/c/config.toml"), command), None);
+        assert_eq!(unset.ready, unset.error.is_none());
+    }
+
+    #[test]
+    fn preflight_is_not_ready_when_a_model_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        script(dir.path(), "ffmpeg", "exit 0\n");
+        let model = dir.path().join("ggml-small.en.bin");
+        let vad = dir.path().join("silero.bin");
+        let whisper = format!("[asr]\nmodel = \"{}\"\n", model.display());
+        let with_vad = format!(
+            "[asr]\ncommand = \"fake-asr\"\nvad_model = \"{}\"\n",
+            vad.display()
+        );
+
+        // Neither file is there yet. Without the `asr` feature the table itself is refused.
+        for (asr, name) in [(&whisper, "ggml-small.en.bin"), (&with_vad, "silero.bin")] {
+            let blocked = preflight_of(asr, dir.path());
+            assert!(!blocked.ready, "{asr}");
+            assert_eq!(blocked.backend_label, None);
+            let err = blocked.error.unwrap();
+            #[cfg(feature = "asr")]
+            assert!(
+                err.contains(name) && err.contains("subcheck asr fetch-models"),
+                "{err}"
+            );
+            #[cfg(not(feature = "asr"))]
+            assert!(err.contains("`asr` Cargo feature"), "{name}: {err}");
+        }
+
+        // A directory of the model's name is not the model.
+        std::fs::create_dir_all(&vad).unwrap();
+        let blocked = preflight_of(&with_vad, dir.path());
+        assert!(!blocked.ready);
+        #[cfg(feature = "asr")]
+        assert_eq!(
+            blocked.error,
+            Some(format!("whisper VAD model {} is not a file", vad.display()))
+        );
+
+        // In place, both are ready: the weights are not loaded to say so.
+        #[cfg(feature = "asr")]
+        {
+            std::fs::remove_dir(&vad).unwrap();
+            std::fs::write(&vad, "").unwrap();
+            std::fs::write(&model, "").unwrap();
+            assert!(preflight_of(&whisper, dir.path()).ready);
+            assert!(preflight_of(&with_vad, dir.path()).ready);
+        }
+    }
+
+    #[test]
+    fn preflight_asks_a_server_for_no_model_file_and_runs_no_key_command() {
+        let dir = tempfile::tempdir().unwrap();
+        script(dir.path(), "ffmpeg", "exit 0\n");
+        let ran = dir.path().join("ran");
+        let server = format!(
+            "[asr]\nurl = \"http://127.0.0.1:9/v1\"\nmodel = \"whisper-1\"\n\
+             api_key_cmd = \"touch '{}'\"\n",
+            ran.display()
+        );
+        let pre = preflight_of(&server, dir.path());
+        assert_eq!(pre.error, None);
+        assert!(pre.ready);
+        assert!(!ran.exists(), "preflight ran the key command");
     }
 
     fn sample_ass_plan() -> PlacePlan {

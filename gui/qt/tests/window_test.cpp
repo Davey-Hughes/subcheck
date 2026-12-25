@@ -20035,6 +20035,58 @@ Window {
         QCOMPARE(finished[0][0].toInt(), 0);
     }
 
+    // With the retime window left open and blocked, going back to it after [asr] was put right
+    // elsewhere clears the banner and enables Run.
+    void retimeReportWindowRefreshesPreflightWhenActivated() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_VERIFY(w.bridge.hasReview() && w.rows() == 2);
+
+        QObject *previewRetime = w.find("previewRetimeAction");
+        QQuickWindow *retimeWin = qobject_cast<QQuickWindow *>(w.find("retimeWindow"));
+        QVERIFY(previewRetime && retimeWin);
+        QVERIFY(QMetaObject::invokeMethod(previewRetime, "trigger"));
+        QVERIFY(QTest::qWaitForWindowActive(retimeWin));
+        QObject *retimeBridge = retimeWin->findChild<QObject *>("retimeBridge");
+        QQuickItem *blockedBanner = Shown::item(retimeWin->contentItem(), "reportBlockedBanner");
+        QQuickItem *runBtn = Shown::item(retimeWin->contentItem(), "reportRunButton");
+        QVERIFY(retimeBridge && blockedBanner && runBtn);
+        QTRY_VERIFY(blockedBanner->isVisible());
+        QVERIFY(!runBtn->isEnabled());
+
+        w.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(w.window));
+        QTemporaryDir asrDir;
+        QVERIFY(asrDir.isValid());
+        const QString fakeFfmpeg = asrDir.filePath("fake-ffmpeg.sh");
+        QVERIFY(writeExecutableScript(fakeFfmpeg, "#!/bin/sh\nexit 0\n"));
+        QVERIFY(writeFileBytes(store.configPath(),
+                               QStringLiteral("[asr]\ncommand = \"true\"\nffmpeg = \"%1\"\n")
+                                   .arg(fakeFfmpeg)
+                                   .toUtf8()));
+        QVERIFY(!retimeBridge->property("preflightReady").toBool());
+
+        retimeWin->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(retimeWin));
+        QTRY_VERIFY(retimeBridge->property("preflightReady").toBool());
+        QTRY_VERIFY(!blockedBanner->isVisible());
+        QTRY_VERIFY(runBtn->isEnabled());
+
+        retimeWin->close();
+        QTRY_VERIFY(!retimeWin->isVisible());
+
+        QSignalSpy finished(&w.bridge, &SessionBridge::finished);
+        w.bridge.quit();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished[0][0].toInt(), 0);
+    }
+
     // Check Timing… seeds targets from currentReviewPaths(), runs against timing.mkv and audio.mkv,
     // updates the Master-Detail inspector on J/K stepping, reconciles selection onto an issue row
     // when Issues only hides audio.mkv and clean tracks, and exports commands/text.

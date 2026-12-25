@@ -25,7 +25,10 @@ subcheck apply                # make the accepted fixes, keeping each original a
 ```
 
 - `subcheck extract` writes a subtitle track out the way mkvextract does, reading only the
-  subtitle packets (through the file's Cues) instead of the whole file.
+  subtitle packets (through the file's Cues) instead of the whole file. An output file that exists
+  is left alone unless `--force` is given, which replaces it whole or not at all, with its owner,
+  group and permissions kept where they can be (one in a folder you may not write to is written in
+  place); a read-only file is refused even then, and the MKV being read is never written over.
 - `subcheck scan` sends the English lines to an LLM and records each suggested fix in its database
   ([Where findings are kept](#where-findings-are-kept)), with each track `timing` finds shifted,
   and what each LLM call used ([LLM costs](#llm-costs)). `--llm` picks the LLM: `claude` (the

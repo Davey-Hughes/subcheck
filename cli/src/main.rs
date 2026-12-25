@@ -1,4 +1,3 @@
-use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -707,14 +706,16 @@ fn extract(
         // A reader that has gone (`extract -o - | head`) has what it wanted.
         out::print(&buf).context(STDOUT)?;
     } else {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .create_new(!force)
-            .open(&output)
-            .with_context(|| format!("creating {} (use --force to overwrite)", output.display()))?;
-        f.write_all(&buf)?;
+        // Never over the MKV itself, and `--force` replaces a file whole or not at all.
+        tools::extract::write_output(&r, &output, &buf, force).map_err(|e| {
+            // Said only for a name that exists: `--force` is no answer to anything else.
+            let hint = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                " (use --force to overwrite)"
+            } else {
+                ""
+            };
+            anyhow::Error::new(e).context(format!("creating {}{hint}", output.display()))
+        })?;
     }
     if verbose {
         // Without the statistic (or with one another program wrote), nothing says how many blocks

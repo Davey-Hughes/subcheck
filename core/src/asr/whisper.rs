@@ -217,7 +217,6 @@ fn ensure_logging_hooks() {
 /// Check that the model file `path` is there. One that is not is nearly always one that was never
 /// downloaded, so the message says what fetches the models, by the names the command and the apps
 /// give it, where the system's own words would be a bare "No such file or directory".
-#[cfg(feature = "asr")]
 pub(crate) fn ensure_regular_file(path: &Path, kind: &str) -> Result<(), String> {
     let meta = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

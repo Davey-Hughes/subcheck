@@ -2639,19 +2639,10 @@ fn swap_flushing(
     // write in the directory can put a link there once the check has read the remux, and apply
     // as root would give the link's target away, with the original's mode.
     let made = remuxed.file.metadata().map_err(|e| e.to_string())?;
-    // The owner before the permissions: giving a file away can clear some of its mode bits.
-    let unkept = keep_owner(
-        (made.uid(), made.gid()),
-        (original.uid(), original.gid()),
-        |uid, gid| std::os::unix::fs::fchown(&remuxed.file, uid, gid),
-    );
-    let (bits, unkept) = kept_mode(original.mode(), unkept);
+    let (unkept, set) = keep_owner_and_mode(&remuxed.file, &made, &original);
     let mut notes = Vec::from_iter(unkept);
     // Flushed after, so that owner and mode are on the disk with its bytes.
-    remuxed
-        .file
-        .set_permissions(fs::Permissions::from_mode(bits))
-        .map_err(|e| e.to_string())?;
+    set.map_err(|e| e.to_string())?;
     if let Err(e) = flush_file(&remuxed.file)
         && !no_flush(&e)
     {
@@ -2738,6 +2729,27 @@ fn create_remux(path: &Path) -> io::Result<fs::File> {
         }
     }
     Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// Give `file`, which stands as `made` says, the owner, group and mode of the `original` it is to
+/// replace: what there is to say of an owner or a group that could not be kept, and whether the
+/// mode could be set. Through the open file, never by its name.
+pub(crate) fn keep_owner_and_mode(
+    file: &fs::File,
+    made: &fs::Metadata,
+    original: &fs::Metadata,
+) -> (Option<String>, io::Result<()>) {
+    // The owner before the permissions: giving a file away can clear some of its mode bits.
+    let unkept = keep_owner(
+        (made.uid(), made.gid()),
+        (original.uid(), original.gid()),
+        |uid, gid| std::os::unix::fs::fchown(file, uid, gid),
+    );
+    let (bits, unkept) = kept_mode(original.mode(), unkept);
+    (
+        unkept,
+        file.set_permissions(fs::Permissions::from_mode(bits)),
+    )
 }
 
 /// The mode the remux takes, the original's `mode`, and what there is to say of its owner. Where

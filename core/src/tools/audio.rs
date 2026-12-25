@@ -430,7 +430,7 @@ fn unclear_windows_for_pair(
                 .iter()
                 .zip(&p.lags)
                 .filter_map(|(&at, lag)| {
-                    lag.filter(|l| l.score < audio::MATCH_SCORE)
+                    lag.filter(|l| !l.is_clear())
                         .map(|l| format!("{} (score {:.2})", audio::clock(at), l.score))
                 })
                 .collect()
@@ -500,12 +500,7 @@ fn build_pair_windows(
                     start_ms,
                     lag_ms: Some(format!("{} ms", audio::signed(l.ms, 2))),
                     score: Some(format!("{:.2}", l.score)),
-                    status: if l.score >= audio::MATCH_SCORE {
-                        "match"
-                    } else {
-                        "unclear"
-                    }
-                    .to_string(),
+                    status: if l.is_clear() { "match" } else { "unclear" }.to_string(),
                 },
             }
         })
@@ -878,6 +873,18 @@ mod tests {
         assert_eq!(err_report.tracks, [] as [TrackAudioItem; 0]);
         assert_eq!(err_report.rendered_text, "bad.mkv\n  error: read failed\n");
         assert_eq!(err_report.rendered_verbose_text, err_report.rendered_text);
+    }
+
+    #[test]
+    fn a_window_whose_score_is_no_number_is_reported_unclear() {
+        let windows = [30 * S, 40 * S, 50 * S, 60 * S];
+        let mut analyzed = sample_two_track_analyzed(&windows);
+        analyzed.pairs[0].lags[2] = lag(500.0, f64::NAN);
+        let report = report_from_analyzed(Path::new("/m/nan.mkv"), "nan.mkv", &analyzed);
+        let late = &report.tracks[1];
+        assert_eq!(late.verdict_kind, AudioVerdictKind::Off);
+        assert_eq!(late.unclear_windows, ["0:50 (score NaN)"]);
+        assert_eq!(late.pair_windows[0].windows[2].status, "unclear");
     }
 
     #[test]

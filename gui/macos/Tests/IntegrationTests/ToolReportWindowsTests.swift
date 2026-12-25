@@ -378,7 +378,11 @@ final class ToolReportWindowsTests: IsolatedBridgeTestCase {
         // Configure [asr] and reopen to verify refreshPreflight clears blocked banner.
         let fakeAsr = tempDir.appendingPathComponent("fake-asr.sh").path
         try Self.writeExecutableScript(to: fakeAsr, body: "#!/bin/sh\nprintf '[]\\n'\n")
-        try "[asr]\ncommand = \"'\(fakeAsr)'\"\n".write(to: cfgURL, atomically: true, encoding: .utf8)
+        // Preflight looks for ffmpeg too, and this process's PATH may hold none.
+        let fakeFfmpeg = tempDir.appendingPathComponent("fake-ffmpeg.sh").path
+        try Self.writeExecutableScript(to: fakeFfmpeg, body: "#!/bin/sh\nexit 0\n")
+        try "[asr]\ncommand = \"'\(fakeAsr)'\"\nffmpeg = \"\(fakeFfmpeg)\"\n"
+            .write(to: cfgURL, atomically: true, encoding: .utf8)
         retimeShell.performCloseWindow()
         retimeShell.openTool()
         retimeWin.layoutIfNeeded()
@@ -390,6 +394,17 @@ final class ToolReportWindowsTests: IsolatedBridgeTestCase {
             ),
             ""
         )
+
+        // With the window left open, a config that is taken away and one that is put right are both
+        // seen when the window becomes key again.
+        let ready = try String(contentsOf: cfgURL, encoding: .utf8)
+        let becameKey = Notification(name: NSWindow.didBecomeKeyNotification, object: retimeWin)
+        try "[llm.local]\ncommand = \"true\"\n".write(to: cfgURL, atomically: true, encoding: .utf8)
+        retimeShell.windowDidBecomeKey(becameKey)
+        XCTAssertFalse(retimeBridge.preflightReady)
+        try ready.write(to: cfgURL, atomically: true, encoding: .utf8)
+        retimeShell.windowDidBecomeKey(becameKey)
+        XCTAssertTrue(retimeBridge.preflightReady)
 
         // Populate synthetic rich RetimeTrackDetail row (negative move ms, paired tracks, placement breakdown, flagged cues)
         // and lay out inspector across all row variants.

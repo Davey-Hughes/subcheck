@@ -1,7 +1,7 @@
 // Standalone Preview ASR Retime… tool window instantiating the reusable ReportWindow shell and
-// RetimeReportBridge: live-reloads [asr] preflight on open, exposes language filtering and the
-// active ASR backend label, renders palette-aware verdict pills, and displays paired tracks,
-// match/move stats, placement class breakdown, skip/error notes, and flagged cues.
+// RetimeReportBridge: live-reloads [asr] preflight on open and on activation, exposes language
+// filtering and the active ASR backend label, renders palette-aware verdict pills, and displays
+// paired tracks, match/move stats, placement class breakdown, skip/error notes, and flagged cues.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -117,6 +117,13 @@ ReportWindow {
     selectedRow: retimeBridge.selectedRow
     defaultReportFilename: "retime-report.txt"
 
+    // What the banner asks for (a model download, an edit to config.toml, an ffmpeg) is done in
+    // another window, so the way back to this one is when it may have been done.
+    onActiveChanged: {
+        if (win.active) {
+            retimeBridge.refreshPreflight();
+        }
+    }
     onAddPathsAsked: paths => retimeBridge.addPaths(paths)
     onRemoveTargetAsked: index => retimeBridge.removeTarget(index)
     onClearTargetsAsked: retimeBridge.clearTargets()

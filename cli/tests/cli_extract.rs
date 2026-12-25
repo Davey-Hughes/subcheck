@@ -76,6 +76,21 @@ fn refuses_to_overwrite_without_force() {
 }
 
 #[test]
+fn the_mkv_itself_is_never_the_output() {
+    let (dir, file) = common::copied("srt.mkv");
+    let video = std::fs::read(&file).unwrap();
+    for args in [&["-o", "srt.mkv"][..], &["-o", "srt.mkv", "--force"]] {
+        let out = subcheck(dir.path(), &[&["extract", "srt.mkv"], args].concat());
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("the MKV the track is read from"), "{err}");
+        // `--force` would be the wrong thing to send anyone to here.
+        assert!(!err.contains("use --force"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), video);
+    }
+}
+
+#[test]
 fn several_text_tracks_need_a_track_id() {
     let dir = tempfile::tempdir().unwrap();
     let file = fixture("multi.mkv");

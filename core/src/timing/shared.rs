@@ -53,31 +53,61 @@ fn reach(video: &Video) -> i64 {
 /// or a sign that comes back within reach is told from its repeat by the nearer bound.
 pub fn twins(video: &Video, track: &[Event], other: &[Event]) -> Vec<Option<usize>> {
     let bounds = [MAX_OFFSET, reach(video)].map(|b| u128::from(b.unsigned_abs()));
-    let by_raw = namesakes(other);
+    let theirs = Namesakes::of(video, other.iter().enumerate());
     track
         .iter()
         .map(|e| {
             let at = frame_index(video, e.start_ms);
-            let namesakes = by_raw.get(e.raw.as_str())?;
-            let apart = |i: usize| (frame_index(video, other[i].start_ms) - at).unsigned_abs();
             bounds
                 .iter()
-                .find_map(|&bound| {
-                    let mut near = namesakes.iter().copied().filter(|&i| apart(i) <= bound);
-                    let one = near.next()?;
-                    Some(near.next().is_none().then_some(one))
+                .find_map(|&bound| match theirs.within(&e.raw, at, bound) {
+                    [] => None,
+                    &[(_, one)] => Some(Some(one)),
+                    _ => Some(None),
                 })
                 .flatten()
         })
         .collect()
 }
 
-fn namesakes(events: &[Event]) -> HashMap<&str, Vec<usize>> {
-    let mut by_raw: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, e) in events.iter().enumerate() {
-        by_raw.entry(e.raw.as_str()).or_default().push(i);
+/// Some events of one track by raw text, each text's in the order of the frames they start on:
+/// those starting within some frames of a time are then a range found by bisection. Passing over
+/// every namesake for every event instead took the square of their number for each pair of
+/// tracks, which a sign or a lyric repeated thousands of times made seconds.
+struct Namesakes<'a> {
+    /// The frame each starts on and its index in the track, ascending.
+    by_raw: HashMap<&'a str, Vec<(i128, usize)>>,
+}
+
+impl<'a> Namesakes<'a> {
+    /// Of `events`, each with its index in its track.
+    fn of(video: &Video, events: impl Iterator<Item = (usize, &'a Event)>) -> Self {
+        let mut by_raw: HashMap<&str, Vec<(i128, usize)>> = HashMap::new();
+        for (i, e) in events {
+            by_raw
+                .entry(e.raw.as_str())
+                .or_default()
+                .push((frame_index(video, e.start_ms), i));
+        }
+        for group in by_raw.values_mut() {
+            group.sort_unstable();
+        }
+        Namesakes { by_raw }
     }
-    by_raw
+
+    fn has(&self, raw: &str) -> bool {
+        self.by_raw.contains_key(raw)
+    }
+
+    /// The events written `raw` that start within `bound` frames of frame `at`, either way.
+    fn within(&self, raw: &str, at: i128, bound: u128) -> &[(i128, usize)] {
+        let Some(group) = self.by_raw.get(raw) else {
+            return &[];
+        };
+        let from = group.partition_point(|&(f, _)| f < at && (at - f).unsigned_abs() > bound);
+        let to = group.partition_point(|&(f, _)| f <= at || (f - at).unsigned_abs() <= bound);
+        &group[from..to]
+    }
 }
 
 /// The gaps between `track`'s lines and their twins in `other`.
@@ -375,57 +405,55 @@ enum Match {
 fn strict_twins(video: &Video, track: &[Event], other: &[Event]) -> Vec<Match> {
     let forward = twins(video, track, other);
     let reverse = twins(video, other, track);
-    let mine = namesakes(track);
-    let theirs = namesakes(other);
+    let mine = Namesakes::of(video, track.iter().enumerate());
+    let theirs = Namesakes::of(video, other.iter().enumerate());
     let bound = u128::from(reach(video).unsigned_abs());
-    let near = |a: &Event, b: &Event| {
-        (frame_index(video, a.start_ms) - frame_index(video, b.start_ms)).unsigned_abs() <= bound
-    };
     let matches: Vec<Match> = track
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let mut possible = theirs
-                .get(e.raw.as_str())
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&j| near(e, &other[j]));
-            let Some(j) = possible.next() else {
-                return Match::Unmatched;
-            };
-            if possible.next().is_none()
-                && forward[i] == Some(j)
-                && reverse[j] == Some(i)
-                && mine[e.raw.as_str()]
-                    .iter()
-                    .all(|&k| k == i || (!near(&track[k], e) && !near(&track[k], &other[j])))
-                && theirs[e.raw.as_str()]
-                    .iter()
-                    .all(|&k| k == j || !near(&other[k], &other[j]))
-            {
-                Match::Paired(j)
-            } else {
-                Match::Ambiguous
+            let raw = e.raw.as_str();
+            let at = frame_index(video, e.start_ms);
+            match theirs.within(raw, at, bound) {
+                [] => Match::Unmatched,
+                // A pair when each is the other's twin and neither track has another namesake
+                // within reach of either of the two: the event is itself the one of its track
+                // within reach of both, and its twin the one of the other within reach of itself.
+                &[(twin_at, j)]
+                    if forward[i] == Some(j)
+                        && reverse[j] == Some(i)
+                        && mine.within(raw, at, bound).len() == 1
+                        && mine.within(raw, twin_at, bound).len() == 1
+                        && theirs.within(raw, twin_at, bound).len() == 1 =>
+                {
+                    Match::Paired(j)
+                }
+                _ => Match::Ambiguous,
             }
         })
         .collect();
     // A same-track namesake may fall outside the other member's reach and have no plausible
     // twin itself. It still belongs to the ambiguity around the pair, not to the dialogue.
+    // Those of this track that did find a namesake of the other within reach.
+    let in_reach = Namesakes::of(
+        video,
+        track
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| matches[k] != Match::Unmatched),
+    );
     matches
         .iter()
-        .enumerate()
-        .map(|(i, &matched)| {
-            let e = &track[i];
-            if matched == Match::Unmatched
-                && theirs.contains_key(e.raw.as_str())
-                && mine[e.raw.as_str()]
-                    .iter()
-                    .any(|&k| matches[k] != Match::Unmatched && near(e, &track[k]))
+        .zip(track)
+        .map(|(&found, e)| {
+            let at = frame_index(video, e.start_ms);
+            if found == Match::Unmatched
+                && theirs.has(&e.raw)
+                && !in_reach.within(&e.raw, at, bound).is_empty()
             {
                 Match::Ambiguous
             } else {
-                matched
+                found
             }
         })
         .collect()
@@ -770,6 +798,182 @@ mod tests {
                 event(&format!("Sign {i}"), start, start + 3000)
             })
             .collect()
+    }
+
+    /// `twins` as it was first written, passing over every namesake of an event: what the ranges
+    /// found by bisection must agree with.
+    fn twins_by_scan(video: &Video, track: &[Event], other: &[Event]) -> Vec<Option<usize>> {
+        let bounds = [MAX_OFFSET, reach(video)].map(|b| u128::from(b.unsigned_abs()));
+        let by_raw = namesakes_by_scan(other);
+        track
+            .iter()
+            .map(|e| {
+                let at = frame_index(video, e.start_ms);
+                let namesakes = by_raw.get(e.raw.as_str())?;
+                let apart = |i: usize| (frame_index(video, other[i].start_ms) - at).unsigned_abs();
+                bounds
+                    .iter()
+                    .find_map(|&bound| {
+                        let mut near = namesakes.iter().copied().filter(|&i| apart(i) <= bound);
+                        let one = near.next()?;
+                        Some(near.next().is_none().then_some(one))
+                    })
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn namesakes_by_scan(events: &[Event]) -> HashMap<&str, Vec<usize>> {
+        let mut by_raw: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, e) in events.iter().enumerate() {
+            by_raw.entry(e.raw.as_str()).or_default().push(i);
+        }
+        by_raw
+    }
+
+    /// `strict_twins` as it was first written, over [`twins_by_scan`].
+    fn strict_twins_by_scan(video: &Video, track: &[Event], other: &[Event]) -> Vec<Match> {
+        let forward = twins_by_scan(video, track, other);
+        let reverse = twins_by_scan(video, other, track);
+        let mine = namesakes_by_scan(track);
+        let theirs = namesakes_by_scan(other);
+        let bound = u128::from(reach(video).unsigned_abs());
+        let near = |a: &Event, b: &Event| {
+            (frame_index(video, a.start_ms) - frame_index(video, b.start_ms)).unsigned_abs()
+                <= bound
+        };
+        let matches: Vec<Match> = track
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let mut possible = theirs
+                    .get(e.raw.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&j| near(e, &other[j]));
+                let Some(j) = possible.next() else {
+                    return Match::Unmatched;
+                };
+                if possible.next().is_none()
+                    && forward[i] == Some(j)
+                    && reverse[j] == Some(i)
+                    && mine[e.raw.as_str()]
+                        .iter()
+                        .all(|&k| k == i || (!near(&track[k], e) && !near(&track[k], &other[j])))
+                    && theirs[e.raw.as_str()]
+                        .iter()
+                        .all(|&k| k == j || !near(&other[k], &other[j]))
+                {
+                    Match::Paired(j)
+                } else {
+                    Match::Ambiguous
+                }
+            })
+            .collect();
+        // A same-track namesake may fall outside the other member's reach and have no plausible
+        // twin itself. It still belongs to the ambiguity around the pair, not to the dialogue.
+        matches
+            .iter()
+            .enumerate()
+            .map(|(i, &matched)| {
+                let e = &track[i];
+                if matched == Match::Unmatched
+                    && theirs.contains_key(e.raw.as_str())
+                    && mine[e.raw.as_str()]
+                        .iter()
+                        .any(|&k| matches[k] != Match::Unmatched && near(e, &track[k]))
+                {
+                    Match::Ambiguous
+                } else {
+                    matched
+                }
+            })
+            .collect()
+    }
+
+    /// Tracks of a few texts repeated at random around a few moments, so that an event has no
+    /// namesake, one, or several within each bound, in its own track and in the other.
+    fn repeats(state: &mut u64, video: &Video) -> Vec<Event> {
+        let mut next = |below: u64| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state % below
+        };
+        let reach = u64::try_from(reach(video)).unwrap();
+        (0..next(9))
+            .map(|_| {
+                // A moment, then a step from it as long as either bound, or just past one.
+                let moment = [50, 50 + reach + 2, 3000][usize::try_from(next(3)).unwrap()];
+                let step = [0, 1, 3, 4, reach, reach + 1][usize::try_from(next(6)).unwrap()];
+                let frame = i64::try_from(moment + step * next(3)).unwrap();
+                // On the frame's first millisecond or its last.
+                let start = frame * 40 + [0, 39][usize::try_from(next(2)).unwrap()];
+                let text = ["Sign", "Song"][usize::try_from(next(2)).unwrap()];
+                event(text, start, start + 40)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn twins_found_by_bisection_are_those_found_by_scanning_every_namesake() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let (mut paired, mut ambiguous, mut unmatched, mut twinned, mut alone) = (0, 0, 0, 0, 0);
+        for case in 0..6000 {
+            let video = if case % 2 == 0 { video() } else { judged() };
+            let mine = repeats(&mut state, &video);
+            let theirs = repeats(&mut state, &video);
+
+            let found = twins(&video, &mine, &theirs);
+            assert_eq!(
+                found,
+                twins_by_scan(&video, &mine, &theirs),
+                "case {case}: {mine:?} against {theirs:?}"
+            );
+            let strict = strict_twins(&video, &mine, &theirs);
+            assert!(
+                strict == strict_twins_by_scan(&video, &mine, &theirs),
+                "case {case}: {mine:?} against {theirs:?}"
+            );
+
+            twinned += found.iter().flatten().count();
+            alone += found.iter().filter(|t| t.is_none()).count();
+            for m in strict {
+                match m {
+                    Match::Paired(_) => paired += 1,
+                    Match::Ambiguous => ambiguous += 1,
+                    Match::Unmatched => unmatched += 1,
+                }
+            }
+        }
+        // Every answer came up often, or the cases above would prove little.
+        for seen in [paired, ambiguous, unmatched, twinned, alone] {
+            assert!(
+                seen > 500,
+                "{paired} {ambiguous} {unmatched} {twinned} {alone}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_repeated_thousands_of_times_is_twinned_without_scanning_them_all() {
+        // One sign, written the same on each of 20,000 frames in both tracks, two frames apart.
+        let on_each_frame = |from: i64| -> Vec<Event> {
+            (0..20_000)
+                .map(|i| event("Sign", (from + i) * 40, (from + i + 1) * 40))
+                .collect()
+        };
+        let (mine, theirs) = (on_each_frame(0), on_each_frame(2));
+        for video in [video(), judged()] {
+            // Each has its neighbours within reach as well as itself: no twin, and no pair.
+            assert!(twins(&video, &mine, &theirs).iter().all(Option::is_none));
+            assert!(
+                strict_twins(&video, &mine, &theirs)
+                    .iter()
+                    .all(|&m| m == Match::Ambiguous)
+            );
+        }
     }
 
     const MIXED_FRAME_NS: u64 = 40_000_000;

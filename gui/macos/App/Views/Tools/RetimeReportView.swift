@@ -181,7 +181,7 @@ enum RetimeReportWindow {
                     blockedReason: bridge.blockedReason
                 )
             },
-            onBeforeOpen: {
+            onActivate: {
                 bridge.refreshPreflight()
             },
             optionsContent: {

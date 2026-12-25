@@ -463,7 +463,11 @@ pub enum ExtractOutcome {
 #[uniffi::export]
 #[allow(clippy::needless_pass_by_value)] // UniFFI export boundary takes owned String
 pub fn inspect_subtitle_tracks(path: String) -> InspectTracksOutcome {
-    match tools::extract::inspect_subtitle_tracks(std::path::Path::new(&path)) {
+    // On the caller's thread, with no worker to catch a panic: answered as this call's own error,
+    // since one that crossed the boundary would end the macOS app (`tools::caught`).
+    match tools::caught("reading the subtitle tracks", || {
+        tools::extract::inspect_subtitle_tracks(std::path::Path::new(&path))
+    }) {
         Ok(result) => InspectTracksOutcome::Ok {
             result: result.into(),
         },
@@ -474,7 +478,10 @@ pub fn inspect_subtitle_tracks(path: String) -> InspectTracksOutcome {
 /// Extract the requested subtitle track in memory and write it to disk without silent overwrite.
 #[uniffi::export]
 pub fn extract_subtitle_track(request: ExtractRequest) -> ExtractOutcome {
-    match tools::extract::extract_track(&request.into()) {
+    // As `inspect_subtitle_tracks` does: a panic is this call's error, not the end of the app.
+    match tools::caught("extracting the subtitle track", || {
+        tools::extract::extract_track(&request.into())
+    }) {
         Ok(result) => ExtractOutcome::Ok {
             result: result.into(),
         },

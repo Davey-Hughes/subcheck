@@ -6,7 +6,7 @@ pub mod extract;
 pub mod retime;
 pub mod timing;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::asr::PlaceConfig;
 use crate::asr::provider::AsrProvider;
+use crate::review::jobs::panic_text;
 use crate::{group, scan, store};
 #[cfg(test)]
 use std::ffi::OsString;
@@ -71,21 +72,33 @@ pub fn discover_mkv_files(
     // By path; a file reached through two arguments keeps the same label whatever their order.
     files.sort();
     files.dedup_by(|a, b| a.0 == b.0);
-    let files = files
-        .iter()
-        .map(|(file, short, long)| {
-            let alike = files.iter().filter(|(_, s, _)| s == short).count() > 1;
-            LabelledFile {
-                path: file.clone(),
-                label: if alike { long } else { short }.clone(),
-            }
-        })
-        .collect();
     Ok(DiscoveredFiles {
-        files,
+        files: labelled(files),
         warnings,
         errors,
     })
+}
+
+/// Each file under its short label, or under its long one when another file has the same short
+/// label. The short labels are counted once: looking through the whole list for each file's
+/// namesakes took the square of a library's size.
+fn labelled(files: Vec<(PathBuf, String, String)>) -> Vec<LabelledFile> {
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for (_, short, _) in &files {
+        *named.entry(short).or_default() += 1;
+    }
+    let alike: Vec<bool> = files
+        .iter()
+        .map(|(_, short, _)| named[short.as_str()] > 1)
+        .collect();
+    files
+        .into_iter()
+        .zip(alike)
+        .map(|((path, short, long), alike)| LabelledFile {
+            path,
+            label: if alike { long } else { short },
+        })
+        .collect()
 }
 
 /// How a file's block is headed: its path below the directory argument it was found under (`root`),
@@ -102,6 +115,15 @@ fn timing_labels(arg: &Path, root: Option<&Path>, file: &Path) -> (String, Strin
         short.to_string_lossy().into_owned(),
         long.to_string_lossy().into_owned(),
     )
+}
+
+/// What `run` answers, or what its panic said as the error it already has a place for. For the
+/// calls a GUI makes straight across the FFI (listing a file's tracks, extracting one): those have
+/// no worker to catch a panic, and one that crosses the boundary ends the macOS app, whose
+/// wrapper for a call that cannot throw traps on it. `what` names what was being done.
+pub fn caught<T>(what: &str, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(run))
+        .unwrap_or_else(|panic| Err(format!("{what} panicked: {}", panic_text(panic.as_ref()))))
 }
 
 /// What a streaming [`ToolRun`] executes.
@@ -215,6 +237,8 @@ impl ToolRun {
             .name("subcheck-tool".into())
             .spawn(move || {
                 let state_for_panic = Arc::clone(&worker_state);
+                // The last resort: a panic while a file is checked is caught in `run_files`, which
+                // reports it against the file and goes on. One that reaches here ends the run.
                 let panicked = panic::catch_unwind(AssertUnwindSafe(move || {
                     worker(worker_scope, worker_state);
                 }))
@@ -335,10 +359,15 @@ fn push_setup_error(state: &(Mutex<EventQueue>, Condvar), err: String) {
     );
 }
 
+/// Runs `on_file` on each file under `paths` and queues the event it makes. A file whose `on_file`
+/// panics counts as one failure and gets the event `on_panic` makes of what the panic said (the
+/// file's error report), and the run goes on to the next file: one file that trips a bug must not
+/// hide the files after it.
 fn run_files(
     paths: &[PathBuf],
     scope: &group::CancelScope,
     state: &(Mutex<EventQueue>, Condvar),
+    on_panic: fn(&LabelledFile, usize, usize, String) -> ToolEvent,
     mut on_file: impl FnMut(&LabelledFile, usize, usize, &mut usize) -> Option<ToolEvent>,
 ) {
     let Ok(discovered) = discover_mkv_files(paths, scope.flag()) else {
@@ -369,14 +398,54 @@ fn run_files(
             cancelled = true;
             break;
         }
-        let Some(event) = on_file(item, idx + 1, total, &mut failed) else {
-            cancelled = true;
-            break;
+        let failed_before = failed;
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+            on_file(item, idx + 1, total, &mut failed)
+        }));
+        let event = match ran {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                cancelled = true;
+                break;
+            }
+            Err(panic) => {
+                // Once, whether or not `on_file` had counted the file before it panicked.
+                failed = failed_before + 1;
+                let said = format!("the check panicked: {}", panic_text(panic.as_ref()));
+                on_panic(item, idx + 1, total, said)
+            }
         };
         push_event(state, event);
     }
 
     push_event(state, ToolEvent::Finished { cancelled, failed });
+}
+
+/// A file's event when checking it panicked: its error report, as a failed read gets.
+fn audio_panicked(item: &LabelledFile, done: usize, total: usize, error: String) -> ToolEvent {
+    ToolEvent::AudioFile {
+        done,
+        total,
+        report: audio::report_from_error(&item.path, &item.label, error),
+    }
+}
+
+/// [`audio_panicked`], for retime.
+fn retime_panicked(item: &LabelledFile, done: usize, total: usize, error: String) -> ToolEvent {
+    ToolEvent::RetimeFile {
+        done,
+        total,
+        report: retime::report_from_error(&item.path, &item.label, error),
+    }
+}
+
+/// [`audio_panicked`], for timing.
+fn timing_panicked(item: &LabelledFile, done: usize, total: usize, error: String) -> ToolEvent {
+    ToolEvent::TimingFile {
+        done,
+        total,
+        report: timing::report_from_error(&item.path, &item.label, error),
+    }
 }
 
 fn run_audio(
@@ -399,7 +468,7 @@ fn run_audio(
         push_setup_error(state, err);
         return;
     }
-    run_files(paths, scope, state, |item, done, total, failed| {
+    let on_file = |item: &LabelledFile, done, total, failed: &mut usize| {
         let report = match audio::analyze_file_until(&item.path, ffmpeg, scope) {
             Ok(Some(analyzed)) => audio::report_from_analyzed(&item.path, &item.label, &analyzed),
             Ok(None) => return None,
@@ -413,7 +482,8 @@ fn run_audio(
             total,
             report,
         })
-    });
+    };
+    run_files(paths, scope, state, audio_panicked, on_file);
 }
 
 fn run_retime(
@@ -459,7 +529,7 @@ fn run_retime_with(
     scope: &group::CancelScope,
     state: &(Mutex<EventQueue>, Condvar),
 ) {
-    run_files(paths, scope, state, |item, done, total, failed| {
+    let on_file = |item: &LabelledFile, done, total, failed: &mut usize| {
         let report = match crate::asr::run::analyze_file_until(
             &item.path, langs, ffmpeg, provider, cfg, scope,
         ) {
@@ -484,7 +554,8 @@ fn run_retime_with(
             total,
             report,
         })
-    });
+    };
+    run_files(paths, scope, state, retime_panicked, on_file);
 }
 
 fn run_timing(
@@ -493,7 +564,7 @@ fn run_timing(
     scope: &group::CancelScope,
     state: &(Mutex<EventQueue>, Condvar),
 ) {
-    run_files(paths, scope, state, |item, done, total, failed| {
+    let on_file = |item: &LabelledFile, done, total, failed: &mut usize| {
         let report = match timing::analyze_file(&item.path, langs) {
             Ok(analyzed) => {
                 if analyzed.unread {
@@ -511,7 +582,8 @@ fn run_timing(
             total,
             report,
         })
-    });
+    };
+    run_files(paths, scope, state, timing_panicked, on_file);
 }
 
 impl Drop for ToolRun {
@@ -588,6 +660,41 @@ mod tests {
         // Pre-set cancellation flag returns Err(Cancelled).
         let cancelled = discover_mkv_files(&[p1], &AtomicBool::new(true));
         assert_eq!(cancelled, Err(Cancelled));
+    }
+
+    #[test]
+    fn labels_are_told_apart_across_a_whole_library_at_once() {
+        // 40,000 episodes: every season has an `01.mkv`, and only season 0 a `special.mkv`.
+        let seasons = 20_000;
+        let mut files: Vec<(PathBuf, String, String)> = (0..seasons)
+            .flat_map(|season| {
+                let dir = PathBuf::from(format!("/library/season {season:05}"));
+                let own = format!("{season:05}.mkv");
+                [
+                    (
+                        dir.join("01.mkv"),
+                        "01.mkv".to_string(),
+                        format!("s{season}/01.mkv"),
+                    ),
+                    (dir.join(&own), own.clone(), format!("s{season}/{own}")),
+                ]
+            })
+            .collect();
+        files.push((
+            PathBuf::from("/library/special.mkv"),
+            "special.mkv".into(),
+            "extras/special.mkv".into(),
+        ));
+
+        let labelled = labelled(files.clone());
+        assert_eq!(labelled.len(), files.len());
+        for (file, (path, short, long)) in labelled.iter().zip(&files) {
+            assert_eq!(&file.path, path);
+            // In the order given, the long label for the shared name and the short one otherwise.
+            let want = if short == "01.mkv" { long } else { short };
+            assert_eq!(&file.label, want);
+        }
+        assert_eq!(labelled.last().unwrap().label, "special.mkv");
     }
 
     #[test]
@@ -757,6 +864,107 @@ mod tests {
         }
         assert_eq!(finished, Some((true, 0)));
         assert!(file_events < 100, "expected early stop, got {file_events}");
+    }
+
+    #[test]
+    fn a_file_that_panics_is_reported_and_the_run_goes_on() {
+        let dir = copy_seasons();
+        let paths = vec![dir.path().to_path_buf()];
+        let run = ToolRun::start_with(move |scope, state| {
+            run_files(
+                &paths,
+                &scope,
+                &state,
+                timing_panicked,
+                |item, done, total, failed| {
+                    if done == 2 {
+                        // Counted before the panic, as a file read in part is: still one failure.
+                        *failed += 1;
+                        panic!("no cue at {done}");
+                    }
+                    Some(ToolEvent::TimingFile {
+                        done,
+                        total,
+                        report: timing::report_from_error(&item.path, &item.label, "fine".into()),
+                    })
+                },
+            );
+        });
+
+        assert!(matches!(
+            run.next_event(),
+            Some(ToolEvent::Started { total: 3, .. })
+        ));
+        let mut seen = Vec::new();
+        let finished = loop {
+            match run.next_event().expect("an event") {
+                ToolEvent::TimingFile {
+                    done,
+                    total,
+                    report,
+                } => {
+                    assert_eq!(total, 3);
+                    seen.push((done, report.label, report.error.unwrap()));
+                }
+                other => break other,
+            }
+        };
+        let label = |season: &str| {
+            Path::new(season)
+                .join("01.mkv")
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            seen,
+            [
+                (1, label("Season 1"), "fine".to_string()),
+                (
+                    2,
+                    label("Season 2"),
+                    "the check panicked: no cue at 2".to_string()
+                ),
+                (
+                    3,
+                    Path::new("Season 2")
+                        .join("02.mkv")
+                        .to_string_lossy()
+                        .into_owned(),
+                    "fine".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            finished,
+            ToolEvent::Finished {
+                cancelled: false,
+                failed: 1,
+            }
+        );
+        assert_eq!(run.next_event(), None);
+    }
+
+    #[test]
+    fn caught_answers_a_panic_as_the_calls_own_error() {
+        assert_eq!(caught("listing", || Ok::<_, String>(3)), Ok(3));
+        assert_eq!(
+            caught("listing", || Err::<u8, _>("no such file".to_string())),
+            Err("no such file".to_string())
+        );
+        let tracks: [u8; 0] = [];
+        assert_eq!(
+            caught("listing the tracks", || {
+                Ok(*tracks.iter().max().expect("a track"))
+            }),
+            Err("listing the tracks panicked: a track".to_string())
+        );
+        let at = 7;
+        assert_eq!(
+            caught("extracting", || -> Result<u8, String> {
+                panic!("no cue at {at}")
+            }),
+            Err("extracting panicked: no cue at 7".to_string())
+        );
     }
 
     #[test]
