@@ -2049,6 +2049,11 @@ pub async fn execute_over(
                 }
                 report(Event::Reading(todo.0.clone()));
                 rest().await;
+                // The cancel may have come during the rest, and a file that cannot be read by then
+                // has not failed its check.
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
                 let Some((job, chunks)) = read_one(todo, opts, &chunker, cancel) else {
                     break;
                 };

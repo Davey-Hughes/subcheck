@@ -6571,8 +6571,14 @@ mod tests {
         first: std::cell::RefCell<std::collections::VecDeque<Reply>>,
         /// It says this to every chat after those.
         always: std::cell::RefCell<Option<Reply>>,
+        /// The lines its settings put in a chunk, when they say.
+        chunk_lines: std::cell::Cell<Option<usize>>,
         /// The waits a job asked for.
         waited: std::cell::RefCell<Vec<Duration>>,
+        /// Those waits never end by themselves.
+        stalled: std::cell::Cell<bool>,
+        /// How many times a scan has rested, as it does before it reads a file.
+        rests: std::cell::Cell<usize>,
     }
 
     type Reply = Result<Response, NoAnswer>;
@@ -6673,16 +6679,22 @@ mod tests {
 
         fn pause(&self, wait: Duration) -> jobs::Later<()> {
             self.waited.borrow_mut().push(wait);
+            if self.stalled.get() {
+                return Box::pin(std::future::pending());
+            }
             Box::pin(soon())
         }
 
         fn rest(&self) -> jobs::Later<()> {
+            self.rests.set(self.rests.get() + 1);
             Box::pin(soon())
         }
 
         fn settings(&self) -> crate::settings::Settings {
-            let text = "[llm.srv]\nurl = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n";
-            crate::settings::Settings::parse(Path::new("page"), text).unwrap()
+            let own = self.chunk_lines.get();
+            let own = own.map_or_else(String::new, |lines| format!("chunk_lines = {lines}\n"));
+            let text = format!("[llm.srv]\nurl = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n{own}");
+            crate::settings::Settings::parse(Path::new("page"), &text).unwrap()
         }
     }
 
@@ -6798,10 +6810,115 @@ mod tests {
         assert_eq!(turns.take(Some(Action::Accept)), []);
     }
 
+    /// A scan of [`on_page`]'s files whose calls are never answered, with them out.
+    fn calls_out(page: &Rc<FakePage>) -> (tempfile::TempDir, Turns) {
+        page.silent.set(true);
+        let (dir, mut turns) = on_page(page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, page, 20);
+        assert_eq!((page.jobs.borrow().len(), page.chats()), (1, 2));
+        (dir, turns)
+    }
+
+    #[test]
+    fn quitting_stops_the_scan_a_page_runs() {
+        let page = Rc::new(FakePage::default());
+        let (_dir, mut turns) = calls_out(&page);
+        turns.take(Some(Action::Quit));
+        let events = turns.take(Some(Action::Answer(true)));
+        assert!(matches!(events.last(), Some(Event::Ended { .. })));
+        page.pump();
+        assert!(page.jobs.borrow().is_empty(), "the scan goes on");
+    }
+
+    #[test]
+    fn letting_go_of_a_review_stops_the_scan_a_page_runs() {
+        let page = Rc::new(FakePage::default());
+        let (_dir, turns) = calls_out(&page);
+        drop(turns);
+        page.pump();
+        assert!(page.jobs.borrow().is_empty(), "the scan goes on");
+    }
+
+    #[test]
+    fn a_page_scan_cancelled_before_a_file_leaves_it_unread() {
+        let page = Rc::new(FakePage::default());
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        for _ in 0..50 {
+            if page.rests.get() > 0 {
+                break;
+            }
+            page.pump();
+            turns.take(None);
+        }
+        assert_eq!(page.rests.get(), 1);
+        turns.take(Some(Action::CancelJob));
+        std::fs::remove_file(dir.path().join("show/E1.mkv")).unwrap();
+        pumped(&mut turns, &page, 5);
+        assert!(page.jobs.borrow().is_empty());
+        let checks: i64 = records(dir.path())
+            .query_row("SELECT COUNT(*) FROM checks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(checks, 0, "a file nobody could read is no failed check");
+    }
+
+    #[test]
+    fn a_cancel_ends_a_page_scans_wait_for_a_busy_server() {
+        let page = Rc::new(FakePage::default());
+        page.stalled.set(true);
+        *page.always.borrow_mut() = Some(Ok(status(429, "{}")));
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 20);
+        assert_eq!(page.waited.borrow().len(), 2);
+        assert_eq!(page.jobs.borrow().len(), 1);
+        turns.take(Some(Action::CancelJob));
+        pumped(&mut turns, &page, 1);
+        assert!(page.jobs.borrow().is_empty(), "the wait goes on");
+        // The wait's own end, not the scan letting go of it, or what was asked before it is lost.
+        let calls: i64 = records(dir.path())
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_page_scans_wait_ends_once_the_llm_is_down() {
+        let page = Rc::new(FakePage::default());
+        page.stalled.set(true);
+        page.first.borrow_mut().push_back(Ok(status(429, "{}")));
+        *page.always.borrow_mut() = Some(Ok(status(400, "{}")));
+        let (dir, mut turns) = on_page(&page);
+        let show = dir.path().join("show");
+        // Three files refused are what it takes, beside the one whose chunk waits.
+        for (from, name) in [
+            ("ssa.mkv", "E3.mkv"),
+            ("timed.mkv", "E4.mkv"),
+            ("multi.mkv", "E5.mkv"),
+        ] {
+            std::fs::copy(crate::test_support::fixture(from), show.join(name)).unwrap();
+        }
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 200);
+        assert_eq!(page.waited.borrow().len(), 1);
+        assert!(page.jobs.borrow().is_empty(), "the wait goes on");
+        let said: String = records(dir.path())
+            .query_row(
+                "SELECT error FROM checks WHERE path LIKE '%E1.mkv' AND error IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(said.contains("the LLM looks to be down"), "{said}");
+    }
+
     #[test]
     fn a_page_scan_ends_on_cancel_with_calls_still_out() {
         let page = Rc::new(FakePage::default());
         page.silent.set(true);
+        // One file alone then has more chunks than calls go out at once.
+        page.chunk_lines.set(Some(1));
         let (dir, mut turns) = on_page(&page);
         turns.take(Some(scan_of(dir.path())));
         pumped(&mut turns, &page, 20);
@@ -6894,10 +7011,12 @@ mod tests {
         page.first.borrow_mut().push_back(Ok(status(400, "{}")));
         let (dir, mut turns) = on_page(&page);
         let show = dir.path().join("show");
-        std::fs::copy(show.join("E1.mkv"), show.join("E3.mkv")).unwrap();
+        // Read next after E1, so it already waits on E1's chunk when that is refused.
+        std::fs::copy(show.join("E1.mkv"), show.join("E1b.mkv")).unwrap();
         turns.take(Some(scan_of(dir.path())));
         let events = pumped(&mut turns, &page, 200);
-        assert_eq!(page.chats(), 3, "E1's refused, E2's, and E1's lines for E3");
+        assert!(page.jobs.borrow().is_empty(), "the scan never ended");
+        assert_eq!(page.chats(), 3, "E1's refused, its lines for E1b, and E2's");
         assert!(last_summary(&events).pending > 0);
         let failed: Vec<String> = records(dir.path())
             .prepare("SELECT DISTINCT path FROM checks WHERE error IS NOT NULL")
