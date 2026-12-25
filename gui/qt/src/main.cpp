@@ -15,6 +15,8 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQuickWindow>
+#include <QString>
+#include <QStringList>
 #include <QWindow>
 #include <QtQml/QQmlExtensionPlugin>
 
@@ -88,11 +90,30 @@ int run(int argc, char **argv) {
     // XDG_CONFIG_HOME is not set (WindowSettings::appStore), and Qt's caches.
     QCoreApplication::setOrganizationName(QStringLiteral("subcheck"));
     QCoreApplication::setApplicationName(QStringLiteral("subcheck-qt"));
-    // Through QString, as the session takes UTF-8 and toStdString always gives it.
+    // Through QString, as the session takes UTF-8 and toStdString always gives it. An argument
+    // that is not UTF-8, as a file's name kept from an older system can be, does not survive
+    // that: Qt reads each byte it cannot place as U+FFFD, and review would say only that the
+    // path so mangled is not found. Which arguments those are is said on stderr and, with the
+    // launch's note, in the fatal end's dialog. Qt has taken its own options out of argv by now,
+    // so the two lists run side by side.
     std::vector<std::string> selector;
+    QStringList notUtf8;
     const QStringList arguments = QCoreApplication::arguments();
     for (qsizetype i = 1; i < arguments.size(); ++i) {
+        if (i < argc && arguments[i].toUtf8() != argv[i]) {
+            notUtf8 << arguments[i];
+        }
         selector.push_back(arguments[i].toStdString());
+    }
+    QStringList notes;
+    if (launchNote) {
+        notes << QString::fromStdString(*launchNote);
+    }
+    if (!notUtf8.isEmpty()) {
+        notes << QStringLiteral("Not valid UTF-8, and the window can pass on only UTF-8 "
+                                "(shown as it was read): %1")
+                     .arg(notUtf8.join(QStringLiteral(", ")));
+        std::cerr << "subcheck-qt: " << notes.last().toStdString() << '\n';
     }
     // A load or a seek has a second to land before the player goes on as if it had; mpv has two to
     // answer a request, as the terminal's socket gives it; and an Open waits ten for the pane to
@@ -109,8 +130,8 @@ int run(int argc, char **argv) {
     // closing review, which can drop a decision still queued, and exits with 1. A session stalled
     // for good, on a hung mount say, still ends the window.
     SessionBridge bridge(std::move(selector), player, std::cout, std::cerr, 10s);
-    if (launchNote) {
-        bridge.setLaunchNote(QString::fromStdString(*launchNote));
+    if (!notes.isEmpty()) {
+        bridge.setLaunchNote(notes.join(QStringLiteral("\n\n")));
     }
     ToolVideoBridge toolVideo(toolPlayer);
     WindowSettings settings(WindowSettings::appStore(), QGuiApplication::platformName());

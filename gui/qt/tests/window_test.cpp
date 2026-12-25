@@ -16255,8 +16255,9 @@ Window {
     }
 
     // Check Episode Again can be triggered from File menu, C shortcut, rowMenu, and sidebar
-    // episodeMenu. QuestionDialog opens as Popup.Window with safe focus on Cancel, Escape/Cancel
-    // sends Answer no, and Check Again runs the check with Checking… row marks and progress.
+    // episodeMenu. QuestionDialog opens as Popup.Window with safe focus on Cancel, Escape, Cancel
+    // and Return or Enter on Cancel send Answer no, and Check Again runs the check with Checking…
+    // row marks and progress.
     void recheckFlowThroughMenuShortcutRowAndSidebar() {
         IsolatedStore store;
         QVERIFY(store.init());
@@ -16331,6 +16332,26 @@ Window {
             (QStringList{"RecheckFile " + store.mediaPath() + "/typos - E01.mkv", "Answer no"}));
         w.window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(w.window));
+
+        // 2b. Shortcut C, dismissed by Return and then by Enter on the focused Cancel, which
+        // answers no as a click on it does.
+        for (const auto &[key, modifiers] :
+             {std::pair<Qt::Key, Qt::KeyboardModifiers>{Qt::Key_Return, Qt::NoModifier},
+              std::pair<Qt::Key, Qt::KeyboardModifiers>{Qt::Key_Enter, Qt::KeypadModifier}}) {
+            from = w.bridge.sent.size();
+            QTest::keyClick(w.window, Qt::Key_C);
+            verifyRecheckDialog("E01", store.mediaPath() + "/typos - E01.mkv");
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QTest::keyClick(dialogItem(w, "questionCancel")->window(), key, modifiers);
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QCOMPARE(w.since(from),
+                     (QStringList{"RecheckFile " + store.mediaPath() + "/typos - E01.mkv",
+                                  "Answer no"}));
+            w.window->requestActivate();
+            QVERIFY(QTest::qWaitForWindowActive(w.window));
+        }
 
         // 3. rowMenu -> rowRecheck on row 0, dismissed by Cancel.
         QObject *rMenu = w.find("rowMenu");
@@ -18541,8 +18562,9 @@ Window {
 
     // ApplyDialog resets mode to Apply fixes on reopen, discards unsaved flag toggles on Cancel,
     // visually forces Full Check on when Keep .orig backups is unchecked without clobbering the
-    // stored applyFullCheck preference, persists preferences on submit, and validates TracksOnly
-    // export directory.
+    // stored applyFullCheck preference, warns beside the unchecked box in Apply fixes mode that
+    // no backup is kept, persists preferences on submit, and validates TracksOnly export
+    // directory.
     void applyDialogModeOptionsPersistenceAndCancelDiscard() {
         IsolatedStore store;
         QVERIFY(store.init());
@@ -18597,6 +18619,7 @@ Window {
         QQuickItem *modeCheck = popupDialogItem(w, "applyDialog", "applyModeCheck");
         QQuickItem *tracksDirField = popupDialogItem(w, "applyDialog", "applyTracksDirField");
         QQuickItem *keepBackupCheck = popupDialogItem(w, "applyDialog", "applyKeepBackupCheck");
+        QQuickItem *noBackupNote = popupDialogItem(w, "applyDialog", "applyNoBackupNote");
         QQuickItem *fullCheck = popupDialogItem(w, "applyDialog", "applyFullCheck");
         QQuickItem *fullRequiredNote = popupDialogItem(w, "applyDialog", "applyFullRequiredNote");
         QQuickItem *applyScroll = popupDialogItem(w, "applyDialog", "applyScroll");
@@ -18605,13 +18628,14 @@ Window {
         QQuickItem *startBtn = popupDialogItem(w, "applyDialog", "applyStart");
         QVERIFY(applyScroll && targetCurrent && targetFolder && targetFolderPath &&
                 currentSummary && modeApply && modePreview && modeTracksOnly && modeCheck &&
-                tracksDirField && keepBackupCheck && fullCheck && fullRequiredNote &&
-                karaokeCheck && cancelBtn && startBtn);
+                tracksDirField && keepBackupCheck && noBackupNote && fullCheck &&
+                fullRequiredNote && karaokeCheck && cancelBtn && startBtn);
 
         QVERIFY(targetCurrent->isVisible() && targetCurrent->property("checked").toBool());
         QCOMPARE(currentSummary->property("text").toString(), QStringLiteral("1 fix in 1 episode"));
         QVERIFY(modeApply->property("checked").toBool());
         QVERIFY(keepBackupCheck->isEnabled() && keepBackupCheck->property("checked").toBool());
+        QVERIFY(!noBackupNote->isVisible());
         QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
         QVERIFY(!fullRequiredNote->isVisible());
         QVERIFY(karaokeCheck->isEnabled() && !karaokeCheck->property("checked").toBool());
@@ -18619,13 +18643,17 @@ Window {
         QVERIFY(startBtn->isEnabled());
         QTRY_VERIFY(cancelBtn->hasActiveFocus());
 
-        // 2. Uncheck Keep .orig backups -> Full Check visually checked + disabled with required
-        // note; check Fix karaoke; switch to Check remuxes -> Full Check returns to false + enabled
-        // and note hides; then Cancel discards all unsaved edits.
+        // 2. Uncheck Keep .orig backups -> the no-backup warning shows beside it, and Full Check
+        // is visually checked + disabled with required note; check Fix karaoke; switch to Check
+        // remuxes -> Full Check returns to false + enabled and both notes hide; then Cancel
+        // discards all unsaved edits.
         w.click(keepBackupCheck);
         QVERIFY(!keepBackupCheck->property("checked").toBool());
         QTRY_VERIFY(fullCheck->property("checked").toBool());
         QVERIFY(!fullCheck->isEnabled());
+        QVERIFY(noBackupNote->isVisible());
+        QCOMPARE(noBackupNote->property("text").toString(),
+                 QStringLiteral("Originals will be replaced with no backup kept."));
         QVERIFY(fullRequiredNote->isVisible());
         QCOMPARE(fullRequiredNote->property("text").toString(),
                  QStringLiteral("Required when backups are off"));
@@ -18638,6 +18666,7 @@ Window {
         w.click(modeCheck);
         QVERIFY(modeCheck->property("checked").toBool());
         QVERIFY(!keepBackupCheck->isEnabled());
+        QVERIFY(!noBackupNote->isVisible());
         QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
         QVERIFY(!fullRequiredNote->isVisible());
         QCOMPARE(startBtn->property("text").toString(), QStringLiteral("Check Remuxes"));
@@ -18662,6 +18691,7 @@ Window {
         QCOMPARE(targetFolderPath->property("text").toString(), QString());
         QVERIFY(modeApply->property("checked").toBool());
         QVERIFY(keepBackupCheck->property("checked").toBool());
+        QVERIFY(!noBackupNote->isVisible());
         QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
         QVERIFY(!fullRequiredNote->isVisible());
         QVERIFY(!karaokeCheck->property("checked").toBool());
@@ -18710,19 +18740,22 @@ Window {
         QVERIFY(!w.settings.applyFullCheck());
         QVERIFY(w.settings.applyKaraoke());
 
-        // 6. Next open resets mode to Apply fixes with remembered flags (keepBackup=false forces
-        // fullCheck display on, and re-enabling keepBackup drops fullCheck back to false).
+        // 6. Next open resets mode to Apply fixes with remembered flags (keepBackup=false shows
+        // the no-backup warning from the start and forces fullCheck display on, and re-enabling
+        // keepBackup hides the warning and drops fullCheck back to false).
         w.window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(w.window));
         QTest::keyClick(w.window, Qt::Key_A, Qt::ShiftModifier);
         QTRY_VERIFY(dialog->property("opened").toBool());
         QVERIFY(modeApply->property("checked").toBool());
         QVERIFY(!keepBackupCheck->property("checked").toBool());
+        QVERIFY(noBackupNote->isVisible());
         QVERIFY(fullCheck->property("checked").toBool() && !fullCheck->isEnabled());
         QVERIFY(fullRequiredNote->isVisible());
         QVERIFY(karaokeCheck->property("checked").toBool());
         QVERIFY(scrollPopupItemIntoView(applyScroll, keepBackupCheck));
         w.click(keepBackupCheck);
+        QVERIFY(!noBackupNote->isVisible());
         QVERIFY(fullCheck->isEnabled() && !fullCheck->property("checked").toBool());
         QVERIFY(!fullRequiredNote->isVisible());
 

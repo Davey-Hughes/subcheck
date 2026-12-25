@@ -44,6 +44,8 @@ signals:
     void preflightChanged();
 
 protected:
+    // The library's answer, which a test replaces with one that throws.
+    virtual subcheck_ffi::RetimePreflight loadPreflight() const;
     bool canStart() const override;
     subcheck_ffi::ToolRequest buildRequest(const std::vector<std::string> &paths) const override;
     void resetToolState() override;

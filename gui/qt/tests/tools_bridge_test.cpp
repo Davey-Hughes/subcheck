@@ -58,6 +58,20 @@ protected:
     }
 };
 
+class ThrowingPreflightBridge : public RetimeReportBridge {
+public:
+    using RetimeReportBridge::RetimeReportBridge;
+    bool throws = false;
+
+protected:
+    subcheck_ffi::RetimePreflight loadPreflight() const override {
+        if (throws) {
+            throw std::runtime_error("preflight panicked");
+        }
+        return RetimeReportBridge::loadPreflight();
+    }
+};
+
 class FakeAsrModelsBridge : public AsrModelsBridge {
 public:
     using AsrModelsBridge::AsrModelsBridge;
@@ -966,6 +980,72 @@ private slots:
         QVERIFY(bridge.statusIsError());
     }
 
+    // A tick of Overwrite is for the output it was ticked for: another output, a track's default
+    // or a typed one, starts unticked. And the source MKV is never the output, by any spelling.
+    void extractBridgeDisarmsOverwriteOnANewOutputAndRefusesTheSource() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString source = dir.filePath("source.mkv");
+        QVERIFY(QFile::copy(fixturePath("multi.mkv"), source));
+        const QByteArray sourceBytes = readAllBytes(source);
+        QVERIFY(!sourceBytes.isEmpty());
+        const QString first = dir.filePath("source.track1.ass");
+        const QString second = dir.filePath("source.track2.ass");
+        const QString other = dir.filePath("other.ass");
+        for (const QString &path : {first, second, other}) {
+            QVERIFY(writeFileBytes(path, "kept\n"));
+        }
+
+        ExtractBridge bridge;
+        bridge.reset(source);
+        QVERIFY(QTest::qWaitFor([&] { return !bridge.inspecting(); }, 10000));
+        QCOMPARE(bridge.tracks().size(), 3);
+        QCOMPARE(bridge.outputPath(), first);
+        QCOMPARE(bridge.outputExists(), true);
+
+        // Ticked for the first track's default; the second track's default exists too.
+        QSignalSpy overwriteSpy(&bridge, &ExtractBridge::overwriteChanged);
+        bridge.setOverwrite(true);
+        QCOMPARE(bridge.canExtract(), true);
+        bridge.selectTrack(1);
+        QCOMPARE(bridge.outputPath(), second);
+        QCOMPARE(bridge.overwrite(), false);
+        QCOMPARE(overwriteSpy.count(), 2);
+        QCOMPARE(bridge.canExtract(), false);
+
+        // Ticked for a typed output. The same path again keeps the tick, as the field sends its
+        // text at every keystroke, a trailing space among them; another path does not.
+        bridge.setOutputFile(other);
+        bridge.setOverwrite(true);
+        bridge.setOutputFile(other + QLatin1Char(' '));
+        QCOMPARE(bridge.outputPath(), other);
+        QCOMPARE(bridge.overwrite(), true);
+        bridge.setOutputFile(first);
+        QCOMPARE(bridge.overwrite(), false);
+        QCOMPARE(bridge.canExtract(), false);
+        bridge.extract();
+        QVERIFY(!bridge.extracting());
+        QVERIFY(bridge.statusIsError());
+        for (const QString &path : {first, second, other}) {
+            QCOMPARE(readAllBytes(path), QByteArray("kept\n"));
+        }
+
+        // The source as the output, with Overwrite ticked, is refused before anything starts; so
+        // is a link to it.
+        const QString link = dir.filePath("link.ass");
+        QVERIFY(QFile::link(source, link));
+        for (const QString &output : {source, link}) {
+            bridge.setOutputFile(output);
+            bridge.setOverwrite(true);
+            bridge.extract();
+            QVERIFY(!bridge.extracting());
+            QVERIFY(bridge.statusIsError());
+            QVERIFY2(bridge.statusMessage().contains("source MKV"),
+                     qPrintable(bridge.statusMessage()));
+        }
+        QCOMPARE(readAllBytes(source), sourceBytes);
+    }
+
     // 0-track MKVs (audio.mkv) and missing MKVs clear tracks and disable extract; truncated MKVs
     // set truncatedWarning; rapid or stalled pathA -> pathB switches ignore late pathA results.
     void extractBridgeHandlesEmptyMissingTruncatedAndStaleInspectRace() {
@@ -1754,6 +1834,39 @@ private slots:
         QVERIFY(savedReport.contains("moves: median 400 ms"));
         QVERIFY(savedReport.contains("cue #1"));
         QVERIFY(savedReport.contains("Hold on!"));
+    }
+
+    // A preflight that throws blocks the tool with the throw's text, as an unconfigured [asr]
+    // does, instead of throwing through the caller; the next one that answers replaces it.
+    void retimeReportBridgeBlocksOnAPreflightThatThrows() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath("config.toml");
+        QVERIFY(writeFileBytes(cfgPath, "[llm.local]\ncommand = \"true\"\n"));
+        const ScopedEnv cfgEnv("SUBCHECK_CONFIG", cfgPath.toUtf8());
+
+        ThrowingPreflightBridge bridge;
+        QVERIFY(!bridge.preflightReady());
+        QVERIFY2(bridge.blockedReason().contains("[asr]"), qPrintable(bridge.blockedReason()));
+
+        QSignalSpy preflightSpy(&bridge, &RetimeReportBridge::preflightChanged);
+        bridge.throws = true;
+        bridge.refreshPreflight();
+        QCOMPARE(preflightSpy.count(), 1);
+        QVERIFY(!bridge.preflightReady());
+        QCOMPARE(bridge.blockedReason(), QStringLiteral("preflight panicked"));
+        QVERIFY(bridge.backendLabel().isEmpty());
+
+        bridge.setTargets({fixturePath("srt.mkv")});
+        bridge.start();
+        QVERIFY(!bridge.running());
+        QCOMPARE(bridge.fileCount(), 0);
+
+        bridge.throws = false;
+        bridge.refreshPreflight();
+        QCOMPARE(preflightSpy.count(), 2);
+        QVERIFY(!bridge.preflightReady());
+        QVERIFY2(bridge.blockedReason().contains("[asr]"), qPrintable(bridge.blockedReason()));
     }
 
     void asrModelsBridgeCoversProgressCompletionCancelErrorsAndLiveOfflineFfi() {

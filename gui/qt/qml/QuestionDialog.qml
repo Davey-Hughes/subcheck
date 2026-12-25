@@ -111,8 +111,12 @@ Dialog {
             text: dialog.bridge.questionCancelLabel
             Layout.bottomMargin: 8
             onClicked: dialog.close()
+            Keys.onReturnPressed: cancelButton.clicked()
+            Keys.onEnterPressed: cancelButton.clicked()
         }
         Button {
+            id: previewButton
+
             objectName: "questionPreview"
             text: qsTr("Preview Only")
             visible: dialog.bridge.questionCanPreview
@@ -123,8 +127,12 @@ Dialog {
                 dialog.bridge.previewFromApplyQuestion();
                 dialog.close();
             }
+            Keys.onReturnPressed: previewButton.clicked()
+            Keys.onEnterPressed: previewButton.clicked()
         }
         Button {
+            id: acceptButton
+
             objectName: "questionAccept"
             text: dialog.bridge.questionAcceptLabel
             highlighted: true
@@ -136,6 +144,8 @@ Dialog {
                 dialog.bridge.answerQuestion(true);
                 dialog.close();
             }
+            Keys.onReturnPressed: acceptButton.clicked()
+            Keys.onEnterPressed: acceptButton.clicked()
         }
     }
 }

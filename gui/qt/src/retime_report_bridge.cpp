@@ -8,6 +8,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -157,12 +158,26 @@ int RetimeReportBridge::skippedCount() const { return skippedCount_; }
 int RetimeReportBridge::flaggedCueCount() const { return flaggedCueCount_; }
 
 void RetimeReportBridge::refreshPreflight() {
-    const RetimePreflight pre = retime_preflight();
-    const bool nextReady = pre.ready;
-    const QString nextBackend = pre.backend_label ? text(*pre.backend_label) : QString();
-    const QString nextBlocked =
-        pre.ready ? QString()
-                  : (pre.error ? text(*pre.error) : QStringLiteral("ASR is not configured."));
+    // The call can throw, as every call into the library can: a contract mismatch, a Rust panic,
+    // text that is not UTF-8. Nothing may throw through Qt's event loop, and the constructor runs
+    // this as the main window is made, where a throw would end the process before any window
+    // could say why. A throw blocks the tool as an [asr] that is not configured does, with its
+    // text as the reason.
+    bool nextReady = false;
+    QString nextBackend;
+    QString nextBlocked;
+    try {
+        const RetimePreflight pre = loadPreflight();
+        nextReady = pre.ready;
+        nextBackend = pre.backend_label ? text(*pre.backend_label) : QString();
+        nextBlocked =
+            pre.ready ? QString()
+                      : (pre.error ? text(*pre.error) : QStringLiteral("ASR is not configured."));
+    } catch (const std::exception &e) {
+        nextReady = false;
+        nextBackend.clear();
+        nextBlocked = QString::fromUtf8(e.what());
+    }
     if (nextReady == preflightReady_ && nextBackend == backendLabel_ &&
         nextBlocked == blockedReason_) {
         return;
@@ -172,6 +187,8 @@ void RetimeReportBridge::refreshPreflight() {
     blockedReason_ = nextBlocked;
     emit preflightChanged();
 }
+
+RetimePreflight RetimeReportBridge::loadPreflight() const { return retime_preflight(); }
 
 bool RetimeReportBridge::canStart() const { return preflightReady_; }
 

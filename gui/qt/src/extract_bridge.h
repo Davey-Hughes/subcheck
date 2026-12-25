@@ -86,6 +86,7 @@ private:
     void onExtractDone(uint64_t gen, const subcheck_ffi::ExtractOutcome &outcome);
     bool updateOutputExists();
     void applyTrackDefaultOutput();
+    void disarmOverwrite();
 
     std::shared_ptr<Relay> relay_;
     QString sourcePath_;

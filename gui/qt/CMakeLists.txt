@@ -10,17 +10,49 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 cmake_path(SET REPO_ROOT NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
+# A configure that names no build type gets Release. CMake's own default is no type at all, which
+# compiles the C++ with no optimisation and, through Corrosion, the Rust in its dev profile, and
+# that would be the app a person then runs. dev/check-gui.sh and the gui CI job name the type in
+# each of their configures. A multi-config generator takes the type when it builds, not here.
+get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT multi_config AND NOT CMAKE_BUILD_TYPE)
+    message(STATUS "No CMAKE_BUILD_TYPE given: Release")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING
+        "Debug, Release, RelWithDebInfo or MinSizeRel" FORCE)
+endif()
+
 # Corrosion builds with the Rust that rustup picks for CMake's working directory, which can be
 # outside the repository, out of rust-toolchain.toml's reach, and it keeps that Rust until the
 # next configure. Asked from this directory, rustup picks the repository's, and a change to the
 # file reconfigures.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${REPO_ROOT}/rust-toolchain.toml")
+
+# Rustup here, and Corrosion, the bindgen, Qt Quick and MpvQt below, are looked for without CMake's
+# own REQUIRED, whose error for a missing one ("execute_process failed", "could not find a
+# configuration file") says neither what the build wanted it for nor where it comes from. A missing
+# one still stops the configure, here, with both.
 execute_process(COMMAND rustup show active-toolchain
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    OUTPUT_VARIABLE active_toolchain OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    OUTPUT_VARIABLE active_toolchain OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE rustup_status ERROR_VARIABLE rustup_said ERROR_STRIP_TRAILING_WHITESPACE)
+# The status is rustup's, or, when there is no rustup to run, the system's words for that.
+if(NOT rustup_status EQUAL 0)
+    message(FATAL_ERROR
+        "`rustup show active-toolchain` failed (${rustup_status}). ${rustup_said}\n"
+        "The build needs Rust from rustup (https://rustup.rs), which it asks for the toolchain "
+        "rust-toolchain.toml names; a distribution's own Rust package does not read that file. "
+        "With rustup installed, `rustup toolchain install`, run in the repository, installs "
+        "that toolchain.")
+endif()
 string(REGEX MATCH "^[^ ]+" Rust_TOOLCHAIN "${active_toolchain}")
 
-find_package(Corrosion REQUIRED)
+find_package(Corrosion QUIET)
+if(NOT Corrosion_FOUND)
+    message(FATAL_ERROR
+        "Corrosion was not found. It builds the Rust under the app: "
+        "https://github.com/corrosion-rs/corrosion, which Arch packages as `corrosion`. For a "
+        "copy installed where CMake does not look, pass -DCMAKE_PREFIX_PATH=<its prefix>.")
+endif()
 find_package(Threads REQUIRED)
 # The bindgen, looked for in the root `cargo install` uses when cargo's config names no
 # `install.root` (CARGO_INSTALL_ROOT, else CARGO_HOME, else ~/.cargo), whose copy's tag
@@ -34,13 +66,63 @@ elseif(DEFINED ENV{CARGO_HOME})
 else()
     set(cargo_root "$ENV{HOME}/.cargo")
 endif()
-find_program(UNIFFI_BINDGEN_CPP uniffi-bindgen-cpp HINTS "${cargo_root}/bin" REQUIRED NO_CACHE)
+find_program(UNIFFI_BINDGEN_CPP uniffi-bindgen-cpp HINTS "${cargo_root}/bin" NO_CACHE)
+if(NOT UNIFFI_BINDGEN_CPP)
+    # The command CI installs it with, read out of the gui job, where dev/check-gui.sh reads its
+    # tag, so that the three cannot name different bindgens. The job keeps one such line; a tree
+    # without the file, or with another count of them, gets a pointer to the step instead.
+    set(bindgen_install
+        "the command of the `Install uniffi-bindgen-cpp` step in .forgejo/workflows/ci.yml")
+    set(ci_job "${REPO_ROOT}/.forgejo/workflows/ci.yml")
+    if(EXISTS "${ci_job}")
+        file(STRINGS "${ci_job}" ci_installs REGEX "cargo install uniffi-bindgen-cpp .* --tag ")
+        list(LENGTH ci_installs ci_install_count)
+        if(ci_install_count EQUAL 1)
+            string(REGEX MATCH "cargo install uniffi-bindgen-cpp .*" bindgen_install "${ci_installs}")
+            string(STRIP "${bindgen_install}" bindgen_install)
+        endif()
+    endif()
+    message(FATAL_ERROR
+        "uniffi-bindgen-cpp was not found in ${cargo_root}/bin or on PATH. It generates the C++ "
+        "bindings to ffi/, and is installed with:\n  ${bindgen_install}\n"
+        "For a copy elsewhere, pass -DUNIFFI_BINDGEN_CPP=<the program>.")
+endif()
 # The Qt the gui CI job builds with, Arch's. The standard setup runs moc where it is needed, and
 # gives a QML module's files the resource prefix that `loadFromModule` looks under.
-find_package(Qt6 6.12 REQUIRED COMPONENTS Quick Test)
+find_package(Qt6 6.12 QUIET COMPONENTS Quick)
+if(NOT Qt6_FOUND)
+    # What CMake looked at and turned down, an older Qt among them, and Qt's own word on a
+    # component it lacks: each is empty when there was none.
+    set(qt_seen "")
+    if(Qt6_CONSIDERED_VERSIONS)
+        list(REMOVE_DUPLICATES Qt6_CONSIDERED_VERSIONS)
+        list(JOIN Qt6_CONSIDERED_VERSIONS ", " qt_seen)
+        set(qt_seen " The Qt that CMake found is ${qt_seen}.")
+    endif()
+    message(FATAL_ERROR
+        "Qt 6.12 or later, with Qt Quick, was not found.${qt_seen} "
+        "${Qt6_NOT_FOUND_MESSAGE}\n"
+        "Arch's `qt6-base` and `qt6-declarative` are new enough. Where the distribution's Qt is "
+        "older, Qt's own installer (https://doc.qt.io/qt-6/get-and-install-qt.html) or a build "
+        "of Qt gives one: pass -DCMAKE_PREFIX_PATH=<its prefix>, and build MpvQt against it.")
+endif()
 qt_standard_project_setup(REQUIRES 6.12)
 # The video pane: MpvQt, as Arch packages it.
-find_package(MpvQt 1.2.1 REQUIRED)
+find_package(MpvQt 1.2.1 QUIET)
+if(NOT MpvQt_FOUND)
+    set(mpvqt_seen "")
+    if(MpvQt_CONSIDERED_VERSIONS)
+        list(REMOVE_DUPLICATES MpvQt_CONSIDERED_VERSIONS)
+        list(JOIN MpvQt_CONSIDERED_VERSIONS ", " mpvqt_seen)
+        set(mpvqt_seen " The MpvQt that CMake found is ${mpvqt_seen}.")
+    endif()
+    message(FATAL_ERROR
+        "MpvQt 1.2.1 or later was not found.${mpvqt_seen} ${MpvQt_NOT_FOUND_MESSAGE}\n"
+        "It is the video pane: https://invent.kde.org/libraries/mpvqt, which Arch packages as "
+        "`mpvqt`. It needs libmpv's development files, and must be built against the Qt found "
+        "here (${Qt6_VERSION}). For a copy installed where CMake does not look, pass "
+        "-DCMAKE_PREFIX_PATH=<its prefix>.")
+endif()
 
 # The gui CI job builds with this on, so that its one run of the tests also gives gcovr what they
 # reached. Every target is instrumented; gcovr counts gui/qt/src/ alone.
@@ -136,11 +218,18 @@ elseif(subcheck_asr_gpu STREQUAL "cuda")
     endif()
 endif()
 
-# Our own code is held to these, and a warning in it fails the build. So is the C++ Qt generates
-# for a target given them: moc's, and the QML module's type registrations, resources and compiled
-# QML. The module's plugin, a target qt_add_qml_module makes, is not given them.
+# Our own code is held to these, and with SUBCHECK_WERROR a warning in it fails the build. So is
+# the C++ Qt generates for a target given them: moc's, and the QML module's type registrations,
+# resources and compiled QML. The module's plugin, a target qt_add_qml_module makes, is not given
+# them. The option is off unless asked for, as a compiler or a Qt newer than CI's that adds one
+# warning would otherwise stop a person's build of a good tree; dev/check-gui.sh and the gui CI job
+# turn it on in each of their configures.
+option(SUBCHECK_WERROR "Fail the build on a warning in our C++, as the gui CI job does" OFF)
 function(subcheck_warnings target)
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+    if(SUBCHECK_WERROR)
+        target_compile_options(${target} PRIVATE -Werror)
+    endif()
 endfunction()
 
 # The window's C++ and QML, as the QML module Subcheck on a static library, which the app and the
@@ -196,9 +285,49 @@ subcheck_warnings(subcheck_window)
 qt_add_executable(subcheck-qt src/main.cpp)
 target_link_libraries(subcheck-qt PRIVATE subcheck_window subcheck_windowplugin)
 subcheck_warnings(subcheck-qt)
+# The installed copy looks for its libraries where the build found them, as a Qt or MpvQt from a
+# prefix of its own (CMAKE_PREFIX_PATH) is in no directory the dynamic linker searches. A library in
+# a system directory adds nothing.
+set_target_properties(subcheck-qt PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
 install(TARGETS subcheck-qt)
+# With it on a Linux desktop, the entry its launcher lists the app by, and the icon the entry
+# names, which the desktop also gives the app's windows: a window is matched to the entry by the
+# program's name, which Qt gives a Wayland compositor as the app id and X11 as the window's class.
+# The icon is the macOS app's 256-pixel one, the repository's only art, installed under the
+# program's name rather than kept here a second time.
+if(UNIX AND NOT APPLE)
+    include(GNUInstallDirs)
+    install(FILES subcheck-qt.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    install(FILES "${REPO_ROOT}/gui/macos/App/Assets.xcassets/AppIcon.appiconset/icon_256x256.png"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps"
+        RENAME subcheck-qt.png)
+endif()
 
+# With optimisation, GCC reports members of the bindings' nested variants as maybe uninitialized
+# on the path a throwing copy takes, where they are never read (GCC PR 114592), and under -Werror
+# that false report stops a Release build. These files copy those types: the window library's moc
+# file, in QMetaType's copy of PlayerReport, and the tests, in their copies of PlayerReport and
+# Event. The rest of our code keeps the check: a file that comes to copy them fails GCC's Release
+# build the same way, and is added here. A multi-config generator names the moc file per
+# configuration, which this does not reach. GCC alone, as Clang has no such warning. Above the
+# tests it names, and whether or not they are built, as the moc file is the app's too.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/subcheck_window_autogen/mocs_compilation.cpp"
+                        tests/player_port_test.cpp tests/window_test.cpp
+                 TARGET_DIRECTORY subcheck_window
+                 APPEND PROPERTY COMPILE_OPTIONS -Wno-maybe-uninitialized)
+endif()
+
+# The tests, and what they alone need: Qt Test here, and Xvfb, xdotool and Qt Network further down.
+# Built unless asked not to be, as dev/check-gui.sh and the gui CI job build them:
+# -DBUILD_TESTING=OFF configures the app alone, on a machine without those. Everything from here to
+# the end of this file is the tests.
+option(BUILD_TESTING "Build the tests, which need Qt Test and, on Linux, Xvfb and xdotool" ON)
+if(NOT BUILD_TESTING)
+    return()
+endif()
 enable_testing()
+find_package(Qt6 6.12 REQUIRED COMPONENTS Test)
 
 # Every test's limit, in seconds, but every Qt test binary subcheck_window_test makes: their seed
 # steps keep this one, and the binaries have their own below. A session that never sends its next
@@ -406,30 +535,18 @@ set_property(TEST window_test.assLineBreak APPEND PROPERTY ENVIRONMENT_MODIFICAT
     "XDG_STATE_HOME=set:${dir}/state" "SUBCHECK_CONFIG=set:${dir}/config.toml"
     "SUBCHECK_TEST_MEDIA=set:${dir}/media" "SUBCHECK_TEST_CLEAN=set:${dir}/clean")
 
-# With optimisation, GCC reports members of the bindings' nested variants as maybe uninitialized
-# on the path a throwing copy takes, where they are never read (GCC PR 114592), and under -Werror
-# that false report stops a Release build. These files copy those types: the window library's moc
-# file, in QMetaType's copy of PlayerReport, and the tests, in their copies of PlayerReport and
-# Event. The rest of our code keeps the check: a file that comes to copy them fails GCC's Release
-# build the same way, and is added here. A multi-config generator names the moc file per
-# configuration, which this does not reach. GCC alone, as Clang has no such warning.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/subcheck_window_autogen/mocs_compilation.cpp"
-                        tests/player_port_test.cpp tests/window_test.cpp
-                 TARGET_DIRECTORY subcheck_window
-                 APPEND PROPERTY COMPILE_OPTIONS -Wno-maybe-uninitialized)
-endif()
-
 # A file of ours with a read GCC can only call maybe uninitialized must fail to build, so that the
 # check, off for the files above, cannot go from all of our code unseen. At -O2, as the warning
-# runs only with optimisation: the Debug build checks it too. GCC alone, as Clang has no such
+# runs only with optimisation: the Debug build checks it too. With -Werror whatever
+# SUBCHECK_WERROR says, as the error is what the test looks for. GCC alone, as Clang has no such
 # warning. Colour off, as escape codes around the bracket would stop the test's pattern matching.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     add_library(maybe_uninitialized_canary OBJECT EXCLUDE_FROM_ALL
         tests/maybe_uninitialized_canary.cpp)
     set_target_properties(maybe_uninitialized_canary PROPERTIES AUTOMOC OFF AUTOUIC OFF)
     subcheck_warnings(maybe_uninitialized_canary)
-    target_compile_options(maybe_uninitialized_canary PRIVATE -O2 -fdiagnostics-color=never)
+    target_compile_options(maybe_uninitialized_canary PRIVATE
+        -Werror -O2 -fdiagnostics-color=never)
     add_test(NAME maybe_uninitialized_is_checked
         COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
                 --target maybe_uninitialized_canary)
@@ -490,6 +607,15 @@ set_tests_properties(app_starts PROPERTIES
     FIXTURES_REQUIRED seeded_run
     ENVIRONMENT "${SEEDED_ENV};${TEST_MPV_ENV};QT_QPA_PLATFORM=offscreen"
     TIMEOUT ${SUBCHECK_TEST_TIMEOUT})
+# Given a path that is not UTF-8: main.cpp names it, with U+FFFD for the byte that cannot be read.
+add_test(NAME app_says_which_argument_is_not_utf8
+    COMMAND "${CMAKE_COMMAND}" -D "APP=$<TARGET_FILE:subcheck-qt>" -D "ARGS=caf<E9>.mkv"
+            -D "SAYS=subcheck-qt: Not valid UTF-8, and the window can pass on only UTF-8 (shown as it was read): caf�.mkv"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_starts.cmake")
+set_tests_properties(app_says_which_argument_is_not_utf8 PROPERTIES
+    FIXTURES_REQUIRED seeded_run
+    ENVIRONMENT "${SEEDED_ENV};${TEST_MPV_ENV};QT_QPA_PLATFORM=offscreen"
+    TIMEOUT ${SUBCHECK_TEST_TIMEOUT})
 # Given no arguments, in a store with no runs: stays open cleanly in the empty welcome state with no
 # fatal error on stderr.
 set(dir "${CMAKE_BINARY_DIR}/nothing-to-open")
@@ -507,8 +633,14 @@ set_tests_properties(app_starts_with_nothing_to_open PROPERTIES
 # end (tests/end_to_end_test.cpp), over runs of timing.mkv and apply.mkv, fixtures with video, the
 # second with a typo to edit. Linux only, as Xvfb and xdotool are X11's: the gui job runs them.
 if(NOT APPLE)
-    find_program(XVFB Xvfb REQUIRED)
-    find_program(XDOTOOL xdotool REQUIRED)
+    find_program(XVFB Xvfb)
+    find_program(XDOTOOL xdotool)
+    if(NOT XVFB OR NOT XDOTOOL)
+        message(FATAL_ERROR
+            "The tests on real mpv need Xvfb and xdotool, and one was not found (Xvfb: ${XVFB}, "
+            "xdotool: ${XDOTOOL}). Install it, or pass -DBUILD_TESTING=OFF to build the app "
+            "without its tests.")
+    endif()
     find_package(Qt6 6.12 REQUIRED COMPONENTS Network)
     qt_add_executable(pane_test tests/pane_test.cpp)
     target_link_libraries(pane_test PRIVATE subcheck_window subcheck_windowplugin Qt6::Test)

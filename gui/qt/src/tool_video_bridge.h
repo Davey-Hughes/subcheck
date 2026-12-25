@@ -12,6 +12,7 @@
 #include <QtQml/qqmlregistration.h>
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -66,6 +67,13 @@ signals:
     void audioChoicesChanged();
     void currentAidChanged();
     void hasFileChanged();
+
+protected:
+    // The library's answer, which a test replaces with one that throws.
+    virtual subcheck_ffi::PlayerCommand previewCommand(const std::string &file, int64_t atMs,
+                                                       bool exactFrame, std::optional<uint64_t> sid,
+                                                       std::optional<uint64_t> aid, bool play,
+                                                       bool forcePause, bool sameFile) const;
 
 private:
     void onReport(const subcheck_ffi::PlayerReport &report);

@@ -36,6 +36,14 @@ bool pathExistsOnDisk(const QString &path) {
     return info.exists() || info.isSymLink();
 }
 
+// Whether the two paths name one file, by whatever spelling or symlink each reaches it: false when
+// either names no file, as an output not yet written does. A hard link to the file counts as
+// another one here, and is left to core, which compares the files themselves.
+bool sameFileOnDisk(const QString &a, const QString &b) {
+    const QString canonical = QFileInfo(a).canonicalFilePath();
+    return !canonical.isEmpty() && canonical == QFileInfo(b).canonicalFilePath();
+}
+
 } // namespace
 
 ExtractBridge::ExtractBridge(QObject *parent) : QObject(parent), relay_(std::make_shared<Relay>()) {
@@ -189,9 +197,15 @@ void ExtractBridge::setOutputFile(const QString &path) {
         return;
     }
     const QString cleaned = path.trimmed().isEmpty() ? QString() : QDir::cleanPath(path.trimmed());
+    // The field sends its text at every keystroke, a trailing space among them, which names the
+    // same path as before.
+    const bool pathChanged = (cleaned != outputPath_);
     outputPath_ = cleaned;
     outputCustomized_ = true;
     updateOutputExists();
+    if (pathChanged) {
+        disarmOverwrite();
+    }
     emit outputChanged();
     emit canExtractChanged();
 }
@@ -210,6 +224,17 @@ void ExtractBridge::extract() {
     if (sourcePath_.isEmpty() || selectedTrackIndex_ < 0 || selectedTrackIndex_ >= tracks_.size() ||
         outputPath_.isEmpty()) {
         statusMessage_ = QStringLiteral("Select a source MKV, subtitle track, and output file.");
+        statusIsError_ = true;
+        emit statusChanged();
+        return;
+    }
+
+    // Before the overwrite check, whose advice would be to tick the box: with it ticked, the
+    // video itself would be replaced by the track's text. Core refuses this too; here it is said
+    // before anything starts.
+    if (sameFileOnDisk(outputPath_, sourcePath_)) {
+        statusMessage_ =
+            QStringLiteral("The output file is the source MKV. Choose a different output file.");
         statusIsError_ = true;
         emit statusChanged();
         return;
@@ -388,7 +413,20 @@ void ExtractBridge::applyTrackDefaultOutput() {
     const bool pathChanged = (nextOut != outputPath_);
     outputPath_ = nextOut;
     const bool existsChanged = updateOutputExists();
+    if (pathChanged) {
+        disarmOverwrite();
+    }
     if (pathChanged || existsChanged) {
         emit outputChanged();
+    }
+}
+
+// A tick of Overwrite answers for the file the output named when it was ticked. Any other output,
+// typed, picked or another track's default, starts unticked, so that the tick cannot carry to a
+// second file that happens to exist. The callers say that canExtract may have changed.
+void ExtractBridge::disarmOverwrite() {
+    if (overwrite_) {
+        overwrite_ = false;
+        emit overwriteChanged();
     }
 }

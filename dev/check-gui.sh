@@ -80,7 +80,7 @@ done <"$listed"
   exit 1
 }
 clang-format --dry-run -Werror "${cpp[@]}"
-run cmake -S gui/qt -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSUBCHECK_COVERAGE=ON
+run cmake -S gui/qt -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSUBCHECK_COVERAGE=ON -DSUBCHECK_WERROR=ON
 run cmake --build "$build" --target all_qmllint
 run cmake --build "$build"
 # The counts an earlier run left in this build directory would add to this run's, and a line only
@@ -94,7 +94,7 @@ run gcovr --root . --filter gui/qt/src/ --exclude gui/qt/src/main.cpp --merge-li
   --fail-under-line "$floor" "$build"
 # As in CI: a Release build of every target, the tests built but not run; optimisation brings out
 # GCC warnings that the Debug build never runs.
-run cmake -S gui/qt -B "$release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+run cmake -S gui/qt -B "$release" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSUBCHECK_WERROR=ON
 run cmake --build "$release"
 
 echo

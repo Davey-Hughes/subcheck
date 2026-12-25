@@ -4,6 +4,7 @@
 #include "words.h"
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -60,6 +61,22 @@ void ToolVideoBridge::openPreview(const QString &file, qint64 atMs, bool exactFr
     }
     const std::string target = file.toStdString();
     const bool sameFile = !loadedFile_.empty() && loadedFile_ == target;
+    const std::optional<uint64_t> sidOpt =
+        sid > 0 ? std::optional<uint64_t>(static_cast<uint64_t>(sid)) : std::nullopt;
+    const std::optional<uint64_t> aidOpt =
+        aid > 0 ? std::optional<uint64_t>(static_cast<uint64_t>(aid)) : std::nullopt;
+    // The command first, before anything of the preview changes: the call can throw, as every call
+    // into the library can (a contract mismatch, a Rust panic), and nothing may throw through Qt's
+    // event loop. A preview that cannot be asked for leaves the one before it as it was, and says
+    // why where a failed open does.
+    std::optional<PlayerCommand> command;
+    try {
+        command = previewCommand(target, static_cast<int64_t>(atMs), exactFrame, sidOpt, aidOpt,
+                                 play, forcePause, sameFile);
+    } catch (const std::exception &e) {
+        setErrorText(QString::fromUtf8(e.what()));
+        return;
+    }
     requestedFile_ = target;
     // Assume the target file is active so back-to-back opens on the same file before the first
     // `shows` arrives coalesce to Seek; failures and closes clear it back to Load.
@@ -77,13 +94,14 @@ void ToolVideoBridge::openPreview(const QString &file, qint64 atMs, bool exactFr
     setCurrentAid(aid > 0 ? aid : 0);
     setErrorText(QString());
     setHasFile(true);
+    player_.run(*command);
+}
 
-    const std::optional<uint64_t> sidOpt =
-        sid > 0 ? std::optional<uint64_t>(static_cast<uint64_t>(sid)) : std::nullopt;
-    const std::optional<uint64_t> aidOpt =
-        aid > 0 ? std::optional<uint64_t>(static_cast<uint64_t>(aid)) : std::nullopt;
-    player_.run(tool_preview_open(target, static_cast<int64_t>(atMs), exactFrame, sidOpt, aidOpt,
-                                  play, forcePause, sameFile));
+PlayerCommand ToolVideoBridge::previewCommand(const std::string &file, int64_t atMs,
+                                              bool exactFrame, std::optional<uint64_t> sid,
+                                              std::optional<uint64_t> aid, bool play,
+                                              bool forcePause, bool sameFile) const {
+    return tool_preview_open(file, atMs, exactFrame, sid, aid, play, forcePause, sameFile);
 }
 
 void ToolVideoBridge::togglePlayPause() {

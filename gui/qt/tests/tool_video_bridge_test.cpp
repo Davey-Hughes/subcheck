@@ -15,7 +15,11 @@
 #include <QtQml/QQmlExtensionPlugin>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
 
 Q_IMPORT_QML_PLUGIN(SubcheckPlugin)
 
@@ -38,6 +42,24 @@ void answerWhere(FakeMpv &mpv, PlayerPort &player, bool paused, double timePos) 
     QCOMPARE(mpv.last(), QStringLiteral("get time-pos"));
     mpv.answer(player, timePos);
 }
+
+class ThrowingPreviewBridge : public ToolVideoBridge {
+public:
+    using ToolVideoBridge::ToolVideoBridge;
+    bool throws = false;
+
+protected:
+    subcheck_ffi::PlayerCommand previewCommand(const std::string &file, int64_t atMs,
+                                               bool exactFrame, std::optional<uint64_t> sid,
+                                               std::optional<uint64_t> aid, bool play,
+                                               bool forcePause, bool sameFile) const override {
+        if (throws) {
+            throw std::runtime_error("preview panicked");
+        }
+        return ToolVideoBridge::previewCommand(file, atMs, exactFrame, sid, aid, play, forcePause,
+                                               sameFile);
+    }
+};
 
 } // namespace
 
@@ -727,6 +749,44 @@ private slots:
         emit player.reported(subcheck_ffi::PlayerReport(subcheck_ffi::PlayerReport::kFailed{
             subcheck_ffi::PlayerError(subcheck_ffi::PlayerError::kCouldNotOpen{"/m/a.mkv"})}));
         verifyClosedInvariants();
+    }
+
+    // A preview whose command throws says so and leaves the open one as it was, instead of throwing
+    // through the caller; the next one that can be asked for clears the error.
+    void openPreviewThatThrowsKeepsTheOpenPreviewAndSaysWhy() {
+        PlayerPort player(50ms, 500ms, 500ms);
+        FakeMpv mpv;
+        ThrowingPreviewBridge bridge(player);
+        player.attach(&mpv);
+        player.ready();
+
+        const QVariantList choices = sampleAudioChoices();
+        bridge.openPreview(QStringLiteral("/m/a.mkv"), 1000, true, 0, 1, false, true,
+                           QStringLiteral("a.mkv"), choices);
+        mpv.answer(player, {}, unavailable);
+        mpv.answer(player);
+        mpv.answer(player);
+        player.restarted();
+        QVERIFY(bridge.showing());
+        const size_t asked = mpv.requests.size();
+
+        bridge.throws = true;
+        bridge.openPreview(QStringLiteral("/m/b.mkv"), 2000, true, 0, 2, true, false,
+                           QStringLiteral("b.mkv"), {});
+        QCOMPARE(bridge.errorText(), QStringLiteral("preview panicked"));
+        QCOMPARE(bridge.titleText(), QStringLiteral("a.mkv"));
+        QCOMPARE(bridge.audioChoices(), choices);
+        QCOMPARE(bridge.currentAid(), 1);
+        QVERIFY(bridge.hasFile());
+        QVERIFY(bridge.showing());
+        QCOMPARE(mpv.requests.size(), asked);
+
+        bridge.throws = false;
+        bridge.openPreview(QStringLiteral("/m/b.mkv"), 2000, true, 0, 2, true, false,
+                           QStringLiteral("b.mkv"), {});
+        QVERIFY(bridge.errorText().isEmpty());
+        QCOMPARE(bridge.titleText(), QStringLiteral("b.mkv"));
+        QVERIFY(mpv.requests.size() > asked);
     }
 
     void qmlTypeRegistersAsUncreatableSubcheckElement() {

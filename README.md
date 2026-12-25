@@ -400,17 +400,26 @@ app (`gui/macos/`) embeds minimal patched `libmpv` directly onto a Metal layer (
 `gpu-api=vulkan`, `gpu-context=macvk` via MoltenVK) and reads `mpv.conf` from
 `~/Library/Application Support/subcheck/mpv/` (or `$SUBCHECK_MPV_CONFIG_DIR`). Both set
 `video-timing-offset` to 0 over any value set there, so that each keeps its own frame rate while a
-video plays. To build and run the Linux Qt app, with the same tools (Xvfb and xdotool among them:
-configuring adds the tests that use them):
+video plays. To build and run the Linux Qt app, with the same tools; `-DBUILD_TESTING=OFF` leaves
+out its tests, and with them the need for Qt Test, Xvfb and xdotool (without it, configuring adds
+the tests that use them):
 
 ```sh
-cmake -S gui/qt -B ~/.cache/subcheck-qt-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S gui/qt -B ~/.cache/subcheck-qt-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build ~/.cache/subcheck-qt-build --target subcheck-qt
 ~/.cache/subcheck-qt-build/subcheck-qt
 ```
 
+A configure that names no build type gets Release.
+`cmake --install ~/.cache/subcheck-qt-build --prefix ~/.local` copies `subcheck-qt` to
+`~/.local/bin`, and a desktop entry and an icon under `~/.local/share`, so that the desktop's
+launcher lists the app and shows its icon for the app's windows. The entry runs `subcheck-qt` by
+name, so `~/.local/bin` must be on the desktop session's `PATH`, not only a shell's: without it
+GNOME leaves the app out of its launcher, and other desktops may list it but fail to start it.
+
 Pass `-DSUBCHECK_ASR_GPU=vulkan` (or `cuda`) when configuring to build `subcheck-qt` with
-GPU-accelerated `whisper.cpp` (default `OFF`).
+GPU-accelerated `whisper.cpp` (default `OFF`). A compiler warning in the app's C++ does not stop
+this build; with `-DSUBCHECK_WERROR=ON`, which `dev/check-gui.sh` and CI pass, it does.
 
 On macOS, `gui/macos/scripts/build-libmpv.sh` builds minimal `libmpv` `v0.42.0` (commit-pinned and
 patched with `gui/macos/patches/mpv-macvk-wid.patch` so `wid` binds a `CAMetalLayer`) into

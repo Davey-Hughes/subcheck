@@ -1,0 +1,11 @@
+# The desktop's entry for the app, which `cmake --install` puts where launchers look, with the
+# icon it names (gui/qt/CMakeLists.txt). Its file name is the program's, as that is the name a
+# window of the app gives the desktop to find this entry by.
+[Desktop Entry]
+Type=Application
+Name=Subcheck
+Comment=Review the fixes an LLM suggests for the subtitles in MKV files
+Exec=subcheck-qt
+Icon=subcheck-qt
+Terminal=false
+Categories=AudioVideo;Video;

@@ -254,8 +254,9 @@ jobs:
       - name: Install uniffi-bindgen-cpp
         run: cargo install uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0 --locked
 
-      # Built for gcov, so that the tests run once and the floor below reads what they reached.
-      - run: cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSUBCHECK_COVERAGE=ON
+      # Built for gcov, so that the tests run once and the floor below reads what they reached,
+      # and with warnings as errors, which gui/qt/CMakeLists.txt leaves off for a person's build.
+      - run: cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSUBCHECK_COVERAGE=ON -DSUBCHECK_WERROR=ON
 
       # Our QML, against the types our C++ gives it, which this builds first, the Rust under it
       # included. A warning fails it, as gui/qt/.qmllint.ini says.
@@ -286,7 +287,7 @@ jobs:
 
       # A Release build of every target, the tests built but not run: optimisation brings out GCC
       # warnings that the Debug build above never runs.
-      - run: cmake -S gui/qt -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake -S gui/qt -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DSUBCHECK_WERROR=ON
       - run: cmake --build build-release
 
   # The tests of dev/forge-commit-message.mjs, the script pr-title.yml and merge-message.yml run.

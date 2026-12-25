@@ -25,6 +25,7 @@ Dialog {
     property string applyMode: "apply"
     property bool userFullCheck: false
 
+    readonly property bool darkPalette: dialog.palette.window.hslLightness < 0.5
     readonly property bool fullCheckForced: dialog.applyMode === "apply"
                                           && !keepBackupCheck.checked
     readonly property bool fullCheckEnabled: (dialog.applyMode === "apply"
@@ -504,6 +505,22 @@ Dialog {
                 objectName: "applyKeepBackupCheck"
                 text: qsTr("Keep .orig backups")
                 enabled: dialog.applyMode === "apply"
+                Layout.fillWidth: true
+            }
+
+            // The box comes back unticked once an apply was started that way, and Apply Fixes then
+            // starts at once: said beside it in a warning's colour, as the Extract dialog's hint
+            // is, where the other notes here are dimmed.
+            Label {
+                id: noBackupNote
+
+                objectName: "applyNoBackupNote"
+                visible: dialog.applyMode === "apply" && !keepBackupCheck.checked
+                text: qsTr("Originals will be replaced with no backup kept.")
+                textFormat: Text.PlainText
+                color: dialog.darkPalette ? "#e3b341" : "#9a6700"
+                wrapMode: Text.Wrap
+                Layout.leftMargin: 24
                 Layout.fillWidth: true
             }
 
