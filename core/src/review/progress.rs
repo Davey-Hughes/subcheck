@@ -1512,6 +1512,7 @@ impl Progress {
                     findings_text(s.findings)
                 ));
                 lines.extend(s.spent.line(", "));
+                lines.extend(scan::unrecorded_warning(s));
                 lines.push(format!("Finish it with: {}", self.resume));
             }
             Scan::Ended(JobEnd::Failed(e)) => {

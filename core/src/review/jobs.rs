@@ -156,7 +156,7 @@ fn check<T: From<Input> + Send + 'static>(
     Ok(())
 }
 
-/// Resolve LLM settings, ready the backend, plan a fresh scan (`plan_until`), size it if needed,
+/// Resolve LLM settings, ready the backend, plan a fresh scan (`plan_found_until`), size it if needed,
 /// switch into its folder view (`ScanPrepared`), and execute `execute_until` on a worker thread.
 pub fn start_scan_until<T: From<Input> + Send + 'static>(
     request: ScanRequest,
@@ -262,7 +262,7 @@ fn preflight_scan_backends<T: From<Input> + Send + 'static>(
     store: &Store,
     tx: &Sender<T>,
     cancel: &AtomicBool,
-) -> Option<(Options, Vec<String>)> {
+) -> Option<(Options, Vec<String>, scan::Found)> {
     let send = |input: Input| {
         let _ = tx.send(input.into());
     };
@@ -273,7 +273,19 @@ fn preflight_scan_backends<T: From<Input> + Send + 'static>(
             send(Input::ScanPrepared(ScanPrepared::Failed(error)));
         }
     };
-    let needs_llm = match scan::needs_llm_for_paths(paths, &opts, store, cancel) {
+    // Found once, for both checks here and for the plan: a share is walked once.
+    let found = match scan::find_until(paths, cancel) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            send(Input::ScanPrepared(ScanPrepared::Cancelled));
+            return None;
+        }
+        Err(error) => {
+            send_err(error.to_string());
+            return None;
+        }
+    };
+    let needs_llm = match found.needs_llm(&opts, store, cancel) {
         Ok(Some(needs)) => needs,
         Ok(None) => {
             send(Input::ScanPrepared(ScanPrepared::Cancelled));
@@ -302,7 +314,7 @@ fn preflight_scan_backends<T: From<Input> + Send + 'static>(
         warnings.extend(ready_warnings.into_iter().map(|w| format!("warning: {w}")));
     }
     if opts.asr.is_some() {
-        let needs_asr = match scan::needs_asr_for_paths(paths, &opts, store, cancel) {
+        let needs_asr = match found.needs_asr(&opts, store, cancel) {
             Ok(Some(needs)) => needs,
             Ok(None) => {
                 send(Input::ScanPrepared(ScanPrepared::Cancelled));
@@ -322,7 +334,7 @@ fn preflight_scan_backends<T: From<Input> + Send + 'static>(
             return None;
         }
     }
-    Some((opts, warnings))
+    Some((opts, warnings, found))
 }
 
 fn prepare_scan<T: From<Input> + Send + 'static>(
@@ -357,14 +369,15 @@ fn prepare_scan<T: From<Input> + Send + 'static>(
         into: None,
         asr,
     };
-    let (opts, mut warnings) = preflight_scan_backends(&request.paths, opts, store, tx, cancel)?;
+    let (opts, mut warnings, found) =
+        preflight_scan_backends(&request.paths, opts, store, tx, cancel)?;
     if cancel.load(Ordering::Acquire) {
         send(Input::ScanPrepared(ScanPrepared::Cancelled));
         return None;
     }
     send(Input::ScanPreparing(PrepareStage::ScanningFolders));
     let mut warn_buf = Vec::new();
-    let planned = scan::plan_until(&request.paths, &opts, store, &mut warn_buf, cancel);
+    let planned = scan::plan_found_until(&found, &opts, store, &mut warn_buf, cancel);
     warnings.extend(
         String::from_utf8_lossy(&warn_buf)
             .lines()

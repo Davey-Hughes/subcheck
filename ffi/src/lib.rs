@@ -2835,7 +2835,10 @@ impl From<scan::Summary> for ScanSummary {
             findings,
             timing,
             asr: _,
+            asr_failed: _,
             spent,
+            // Said in words on the status line, as `Status::Warned`.
+            unrecorded: _,
             paths,
         } = summary;
         ScanSummary {
@@ -6034,7 +6037,9 @@ mod tests {
             findings: 31,
             timing: 4,
             asr: 0,
+            asr_failed: 0,
             spent: core_spent(),
+            unrecorded: 0,
             paths: vec!["/m/K-On!".into(), "/m/E01 字幕.mkv".into()],
         };
         let crossed_scan = ScanSummary {

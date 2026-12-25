@@ -105,7 +105,8 @@ pub enum Status {
     Failed { what: Failure, error: String },
     /// What a scan warned of: as it planned, before the screen opened, the first warning and how
     /// many more; or as a job began ([`Input::Warned`](crate::review::update::Input::Warned)),
-    /// its warning, with none more.
+    /// or as it ended ([`unrecorded_warning`](crate::scan::unrecorded_warning)), its warning,
+    /// with none more.
     Warned { first: String, more: usize },
 }
 

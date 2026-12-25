@@ -1278,7 +1278,7 @@ pub fn render(label: &str, report: &FileRetimeReport, verbose: bool) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -1450,6 +1450,23 @@ mod tests {
             &[info, tracks_el, clusters].concat(),
         );
         [ebml, seg].concat()
+    }
+
+    /// An MKV whose one track is English subtitles, a cue for each of `lines`.
+    pub(crate) fn english_mkv(lines: &[String]) -> Vec<u8> {
+        let track = track_def(
+            1,
+            crate::mkv::TRACK_TYPE_SUBTITLE,
+            "S_TEXT/UTF8",
+            "eng",
+            "English",
+        );
+        let cues: Vec<CueDef<'_>> = (0..)
+            .step_by(2_000)
+            .zip(lines)
+            .map(|(start_ms, line)| cue_def(1, start_ms, 1_000, line))
+            .collect();
+        build_synthetic_mkv(&[track], &cues)
     }
 
     fn stub_ffmpeg(dir: &Path) -> std::path::PathBuf {

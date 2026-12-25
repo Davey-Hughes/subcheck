@@ -1594,8 +1594,10 @@ fn a_size_forced_over_what_fits_is_cut_to_it_and_each_call_capped() {
     // 1400 tokens shared by the default 2 jobs: 700 a call, whose prompt holds fewer than all of
     // typos.mkv's lines, which --chunk-lines asks for.
     let fits = fitting_lines(1400 / 2);
-    let rest = common::TYPOS_LINES - fits;
     assert!(fits < common::TYPOS_LINES);
+    // Two chunks hold the lines, so each has half of them.
+    assert_eq!(common::TYPOS_LINES.div_ceil(fits), 2);
+    let (first, rest) = (common::TYPOS_LINES.div_ceil(2), common::TYPOS_LINES / 2);
     let env = Env::new();
     let fake = common::FakeServer::llm_sized(&["m"], 1400);
     server_entry(&env, &fake.url, "");
@@ -1614,7 +1616,7 @@ fn a_size_forced_over_what_fits_is_cut_to_it_and_each_call_capped() {
     assert_eq!(
         printed,
         [
-            format!("chunk 0, {fits} lines)"),
+            format!("chunk 0, {first} lines)"),
             format!("chunk 1, {rest} lines)")
         ]
     );
@@ -1622,7 +1624,7 @@ fn a_size_forced_over_what_fits_is_cut_to_it_and_each_call_capped() {
     assert!(out.status.success(), "{}", stderr(&out));
     let mut sent = sent_lines(&fake);
     sent.sort_unstable();
-    assert_eq!(sent, [rest, fits]);
+    assert_eq!(sent, [rest, first]);
     // Each reply capped at the last quarter of a call's share.
     let caps: Vec<Option<u64>> = fake
         .completions()
@@ -1935,6 +1937,9 @@ fn ollama_is_called_through_its_api_with_tokens_and_fitted_chunks() {
     // typos.mkv sends, and more than one fitted to half of them.
     let per_call = fitting_lines(700);
     assert!(per_call < common::TYPOS_LINES && per_call > fitting_lines(700 / 2));
+    // Two chunks hold the lines, so each has half of them.
+    assert_eq!(common::TYPOS_LINES.div_ceil(per_call), 2);
+    let (first, rest) = (common::TYPOS_LINES.div_ceil(2), common::TYPOS_LINES / 2);
     let env = Env::new();
     let fake = common::FakeServer::ollama("gemma4:latest", 700);
     let host = [("OLLAMA_HOST", ollama_host(&fake))];
@@ -1944,7 +1949,7 @@ fn ollama_is_called_through_its_api_with_tokens_and_fitted_chunks() {
         // The fake counts each prompt as subcheck estimates it.
         stderr(&out).contains(&format!(
             "LLM: 2 calls, {} in / 80 out tokens",
-            estimate(per_call) + estimate(common::TYPOS_LINES - per_call)
+            estimate(first) + estimate(rest)
         )),
         "{}",
         stderr(&out)
@@ -1959,11 +1964,7 @@ fn ollama_is_called_through_its_api_with_tokens_and_fitted_chunks() {
     let chats = fake.chats();
     let mut sent: Vec<usize> = chats.iter().map(common::prompt_lines).collect();
     sent.sort_unstable();
-    assert_eq!(
-        sent,
-        [common::TYPOS_LINES - per_call, per_call],
-        "{chats:?}"
-    );
+    assert_eq!(sent, [rest, first], "{chats:?}");
     // Each reply capped at the last quarter of the context, in Ollama's words.
     let caps: Vec<Option<u64>> = chats
         .iter()

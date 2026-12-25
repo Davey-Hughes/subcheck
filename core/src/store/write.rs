@@ -331,7 +331,24 @@ impl Store {
     /// findings carry over to the new ones of the same [`CarryKey`] ([`carry`]). Returns the
     /// findings with their IDs, and the decisions carried.
     pub fn save(&mut self, a: &Attempt, made: Vec<Made>) -> rusqlite::Result<Saved> {
+        self.save_beside(a, None, made)
+    }
+
+    /// Save the checks made of a file as [`Store::save`] does, and with them, in the one
+    /// transaction, the failed attempt at a check that could not be made (what it was, the lines
+    /// read for it, and why): saved apart, a busy database could take the checks alone, and leave
+    /// an earlier check of the failed kind fresh, never to be made again. The failed attempt goes
+    /// first, as a file's views show it failed when its latest attempt did.
+    pub fn save_beside(
+        &mut self,
+        a: &Attempt,
+        failed: Option<(&CheckedWith, usize, &str)>,
+        made: Vec<Made>,
+    ) -> rusqlite::Result<Saved> {
         let tx = self.write()?;
+        if let Some((with, lines, error)) = failed {
+            insert_check(&tx, a, with, lines, Some(error))?;
+        }
         let mut saved = Saved::default();
         for m in made {
             let (id, old) = insert_check(&tx, a, &m.with, m.lines, None)?;

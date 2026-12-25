@@ -843,6 +843,9 @@ and by an estimate of its tokens, the prompt takes the rest. `--chunk-lines`, or
 no limit of 400, and exactly that many when it reports none. `ollama:<model>` gives each call the
 whole context, as Ollama does.
 
+That is the most a call sends. A file's lines go in as few calls as that allows, of even size: 401
+lines at 400 a call are sent as 201 and 200, not as 400 and a call for the one line left over.
+
 Each reply is capped at that room (`max_tokens`, or `num_predict` for `ollama:<model>`): a reply
 that outgrew its room would overflow a cache the calls in flight share, and a model that repeats
 itself would run on until the context is full. 4096 tokens is far more than a reply to 400 lines
@@ -1165,6 +1168,16 @@ A failed call's error is the exit status and stderr, then what the backend's JSO
 `HTTP 401: Incorrect API key provided; check the entry's key`. A call that failed on a refused or
 unresolvable connection is not counted.
 
+What a call used is recorded as its answer comes. When another subcheck holds the database longer
+than the 5 s a write waits, the scan goes on, and records the call with the next one's. Should the
+database stay busy to the scan's end, the scan's own summary still counts every call, and it warns
+of those `list` and review will not show, in review's screen and the desktop windows on the status
+line:
+
+```
+warning: the database stayed busy: what 2 LLM calls used is not recorded
+```
+
 ## Where findings are kept
 
 Everything subcheck records is in one SQLite database: `~/.local/state/subcheck/subcheck.db`
@@ -1196,6 +1209,16 @@ not on disk and has nothing recorded is an error, beside other paths too
 
 A scan with nothing to check makes no run. On a terminal it opens the screen on its files; in a
 pipe it says how to (`Nothing to check: 12 unchanged (subcheck review '/m/K-On!')`).
+
+A file is recorded by its path, as text. A file whose path is not valid UTF-8 (a name in an older
+encoding, on Linux) cannot be recorded that way, so a scan leaves it out with a warning, or one for
+all the files of such a folder, and sends nothing of it to the LLM:
+
+```
+warning: /m/Show/ep�02.mkv: skipped: its name is not valid UTF-8, so its findings could not be reviewed or applied; rename it to check it
+```
+
+`timing`, `audio`, `retime` and `extract` record nothing, and read such a file as any other.
 
 The database is in WAL mode, so to back it up copy it with
 `sqlite3 ~/.local/state/subcheck/subcheck.db ".backup 'subcheck-backup.db'"`, not `cp`, which can
@@ -1386,12 +1409,17 @@ audio went through.
   `enabled = false`, `--no-asr` to skip it, `--asr-only` to run ASR and timing without an LLM, and
   `--ffmpeg` to override `[asr].ffmpeg`. In the desktop window's Check a Folder… dialog, the same
   options appear as **Run ASR subtitle retiming** and **ASR + timing only (skip LLM)** whenever
-  `[asr]` is configured. Accepted ASR findings are applied by `subcheck apply` atomically across
-  the primary and the paired subset tracks whose cues fit, compose with accepted wording and
+  `[asr]` is configured. A file whose ASR check fails keeps the other checks the scan makes of it:
+  the scan says `skipped ASR retime: <why>; the next scan makes the check again` under the file, and
+  the next scan makes that check alone, without asking the LLM again. The scan's summary counts such
+  files (`2 without an ASR check`), and they do not make it exit with 1. A file with no other check
+  to make fails for it (`FAILED: ASR: <why>`), as does any file of an `--asr-only` scan, whose timing
+  check is then made again too. A file of which one audio track failed and another went through
+  counts as checked: a note names each subtitle track that was skipped for it, and only a scan with
+  `--force` tries that track again. Accepted ASR findings are applied by `subcheck apply` atomically
+  across the primary and the paired subset tracks whose cues fit, compose with accepted wording and
   line-break fixes (including text fixes on untouched sign lines) in any order, and refuse to apply
-  alongside an accepted frame-shift timing fix on the same track. A file of which one audio track
-  failed and another went through counts as checked: a note names each subtitle track that was
-  skipped for it, and only a scan with `--force` tries that track again.
+  alongside an accepted frame-shift timing fix on the same track.
 - **Review:** Retime findings show word-match rate, move statistics, confidence breakdown (plus any
   untouched non-dialogue count), and flagged cues for spot-checking. In the terminal TUI, `{` and
   `}` step through flagged cues, `o` opens the focused flagged cue in mpv, and `s` toggles skipping

@@ -537,14 +537,16 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
 
     let adding = opts.into.is_some();
     let cancel = AtomicBool::new(false);
-    // Run LLM and ASR preflight checks before `scan::plan` mutates the store (creating a new scan
-    // or adding files / stamping `scans.asr_backend` on `--run`), while skipping them whenever no
-    // target file needs the corresponding check.
-    if scan::needs_llm_for_paths(&paths, &opts, &db, &cancel)? == Some(true) {
+    // Run LLM and ASR preflight checks before `scan::plan_found` mutates the store (creating a
+    // new scan or adding files / stamping `scans.asr_backend` on `--run`), while skipping them
+    // whenever no target file needs the corresponding check. The files are found once for all
+    // three, so a share is walked once as the scan starts.
+    let found = scan::find(&paths)?;
+    if found.needs_llm(&opts, &db, &cancel)? == Some(true) {
         opts.backend = ready(opts.backend, &mut log, waits)?;
     }
     if let Some(asr) = &opts.asr
-        && scan::needs_asr_for_paths(&paths, &opts, &db, &cancel)? == Some(true)
+        && found.needs_asr(&opts, &db, &cancel)? == Some(true)
     {
         decode::check(asr.ffmpeg.as_os_str())
             .and_then(|()| asr.provider.ready())
@@ -552,7 +554,7 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
     }
 
     let screen = !no_tui && std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
-    let planned = scan::plan(&paths, &opts, &mut db, &mut log)?;
+    let planned = scan::plan_found(&found, &opts, &mut db, &mut log)?;
     if let Planned::Scan(plan) = &planned {
         let cleanup_new_scan = |db: &mut Store| {
             if !adding {

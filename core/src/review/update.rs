@@ -658,6 +658,13 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
         Input::Scan(event) => scanned(m, event),
         Input::ScanEnded(end) => {
             let cancelled = matches!(end, JobEnd::Cancelled(_));
+            // On the line in place of the summary, which has no room for it: nothing else on the
+            // screen says that the costs shown fall short.
+            if let JobEnd::Done(s) | JobEnd::Cancelled(s) = &end
+                && let Some(first) = crate::scan::unrecorded_warning(s)
+            {
+                m.status = Some(Status::Warned { first, more: 0 });
+            }
             m.progress.scan_ended(end);
             let effects = if cancelled { Vec::new() } else { next_again(m) };
             settle_quit(m, &effects);
@@ -4343,6 +4350,31 @@ mod tests {
         );
         act(&mut m, Action::Quit);
         assert!(m.should_quit);
+    }
+
+    #[test]
+    fn a_scan_that_could_not_record_its_costs_warns_on_the_line_and_on_leaving() {
+        let warning = "warning: the database stayed busy: what 1 LLM call used is not recorded";
+        let summary = crate::scan::Summary {
+            run: "r".into(),
+            files: 2,
+            checked: 1,
+            unrecorded: 1,
+            ..crate::scan::Summary::default()
+        };
+        for end in [JobEnd::Done(summary.clone()), JobEnd::Cancelled(summary)] {
+            let mut m = scanning();
+            update(&mut m, Input::ScanEnded(end), now());
+            assert_eq!(
+                m.status,
+                Some(Status::Warned {
+                    first: warning.into(),
+                    more: 0
+                })
+            );
+            let outro = m.outro();
+            assert!(outro.contains(&warning.to_string()), "{outro:?}");
+        }
     }
 
     #[test]

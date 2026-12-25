@@ -4,15 +4,17 @@
 //! One reader thread reads files in order (the array's disks are the bottleneck, so never two at
 //! once), `-j` workers run the LLM, and the calling thread collects: it saves a file, in one
 //! transaction, the moment every one of its lines has an answer, and each LLM call's usage as it
-//! comes.
+//! comes. A file fails for the chunks made for it alone: the lines it shares with another
+//! file's chunk that failed are sent again for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use jiff::Timestamp;
 
@@ -196,8 +198,12 @@ pub struct Summary {
     pub timing: usize,
     /// Of the findings, those of the ASR retime check.
     pub asr: usize,
+    /// Of the files checked, those whose ASR check failed, which the next scan makes again.
+    pub asr_failed: usize,
     /// What this scan's LLM calls used.
     pub spent: Spent,
+    /// Of those calls, how many the store lacks: the database was too busy to take what they used.
+    pub unrecorded: usize,
     /// The paths the scan was given, absolute: what `subcheck review` takes to show their files.
     pub paths: Vec<PathBuf>,
 }
@@ -219,7 +225,8 @@ pub enum Event {
     Reading(PathBuf),
     /// Of the LLM chunks that answer a file's lines, how many have answered: said once the file is
     /// read, then as each answers. A line already sent for an earlier file counts that file's
-    /// chunk. Not said of a file with no lines for the LLM.
+    /// chunk, and when that chunk fails, the one the line is sent again in, which has yet to
+    /// answer. Not said of a file with no lines for the LLM.
     Asking {
         path: PathBuf,
         answered: usize,
@@ -382,6 +389,136 @@ fn walk(
     true
 }
 
+/// The files of [`mkv_files_until`] a scan can record, with a warning more for each it cannot:
+/// one whose path is not valid UTF-8. The store names a file by its path as text, and review and
+/// apply open the file by that name: such a path would be checked and paid for, then found by
+/// neither, and two that differ only in the bytes the text cannot hold would share one record.
+/// The files of a folder whose own path is not valid get one warning between them. `timing`,
+/// `audio` and `retime` record nothing, and read these files as any other.
+fn recordable_files_until(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> io::Result<Option<(Vec<PathBuf>, Vec<String>)>> {
+    let Some((all, mut warnings)) = mkv_files_until(paths, cancel)? else {
+        return Ok(None);
+    };
+    let (named, unnamed): (Vec<PathBuf>, Vec<PathBuf>) =
+        all.into_iter().partition(|p| p.to_str().is_some());
+    let mut folders: Vec<(&Path, usize)> = Vec::new();
+    for path in &unnamed {
+        match path.parent().filter(|dir| dir.to_str().is_none()) {
+            None => warnings.push(format!(
+                "{}: skipped: its name is not valid UTF-8, so its findings could not be \
+                 reviewed or applied; rename it to check it",
+                path.display()
+            )),
+            // Looked for among them all: a subfolder's files sort between the folder's own.
+            Some(dir) => match folders.iter_mut().find(|(known, _)| *known == dir) {
+                Some((_, n)) => *n += 1,
+                None => folders.push((dir, 1)),
+            },
+        }
+    }
+    for (dir, n) in folders {
+        warnings.push(format!(
+            "{}: skipped {}: the folder's path is not valid UTF-8, so their findings could not \
+             be reviewed or applied; rename it to check them",
+            dir.display(),
+            files(n)
+        ));
+    }
+    Ok(Some((named, warnings)))
+}
+
+/// A file's size and modification time ([`file_stamp`]).
+type Stamp = (u64, Timestamp);
+
+/// The files a scan of some paths can record, found once as the scan starts, each with its
+/// size and modification time as they were then. A scan's start asks three things of them:
+/// whether any needs the LLM ([`Found::needs_llm`]) or the ASR check ([`Found::needs_asr`]),
+/// before it readies either, and then its plan ([`plan_found_until`]). Each asked by the paths
+/// walks the folders and asks every file's size and time again, which on a network share with
+/// thousands of files is most of the wait before a scan's first line.
+pub struct Found {
+    /// The paths the scan was given.
+    paths: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    /// Each of `files`' stamp: `None` for one that could not be read, which no check is fresh
+    /// for.
+    stamps: Vec<Option<Stamp>>,
+    warnings: Vec<String>,
+}
+
+/// The files under `paths` that a scan can record ([`Found`]). Fails as [`mkv_files`] does.
+pub fn find(paths: &[PathBuf]) -> io::Result<Found> {
+    Ok(find_until(paths, &AtomicBool::new(false))?.expect("uncancelled"))
+}
+
+/// The files under `paths` as [`find`] finds them, returning `Ok(None)` when `cancel` becomes
+/// `true`.
+pub fn find_until(paths: &[PathBuf], cancel: &AtomicBool) -> io::Result<Option<Found>> {
+    let Some((files, warnings)) = recordable_files_until(paths, cancel)? else {
+        return Ok(None);
+    };
+    let mut stamps = Vec::with_capacity(files.len());
+    for path in &files {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        stamps.push(file_stamp(path).ok());
+    }
+    Ok(Some(Found {
+        paths: paths.to_vec(),
+        files,
+        stamps,
+        warnings,
+    }))
+}
+
+impl Found {
+    /// Whether any file found needs `Check::Llm` under `opts`, as [`needs_llm_for_paths`] says
+    /// of the paths.
+    pub fn needs_llm(
+        &self,
+        opts: &Options,
+        store: &Store,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<Option<bool>> {
+        self.needs(opts, store, Check::Llm, cancel)
+    }
+
+    /// Whether any file found needs `Check::Asr` under `opts`, as [`needs_asr_for_paths`] says
+    /// of the paths.
+    pub fn needs_asr(
+        &self,
+        opts: &Options,
+        store: &Store,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<Option<bool>> {
+        self.needs(opts, store, Check::Asr, cancel)
+    }
+
+    fn needs(
+        &self,
+        opts: &Options,
+        store: &Store,
+        check: Check,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<Option<bool>> {
+        if !active_checks(opts).contains(&check) {
+            return Ok(Some(false));
+        }
+        let stamped = self.files.iter().zip(&self.stamps);
+        any_needs(
+            stamped.map(|(path, stamp)| (path, *stamp)),
+            opts,
+            store,
+            check,
+            cancel,
+        )
+    }
+}
+
 /// Whether a track is in one of `langs`. Matroska's rule: LanguageBCP47, when present, overrides
 /// Language, and an absent Language means "eng", so a track tagged only `ja` in BCP 47 is not
 /// English.
@@ -415,6 +552,9 @@ struct Prepared {
     /// The ASR retime check's findings, numbered 0, and its notes (always shown).
     asr: Vec<Finding>,
     asr_notes: Vec<String>,
+    /// Why the ASR retime check could not be made, when the file's other checks go on without
+    /// it: it is not among `checks` then, its notes say so, and the next scan makes it again.
+    asr_failed: Option<String>,
     cancelled: bool,
     error: Option<String>,
     /// The file is shorter than its Segment says. Its check is never fresh, so every scan says so
@@ -437,6 +577,7 @@ impl Prepared {
             timing_notes: Vec::new(),
             asr: Vec::new(),
             asr_notes: Vec::new(),
+            asr_failed: None,
             cancelled: false,
             error: None,
             truncated: None,
@@ -551,6 +692,11 @@ fn prepare(
     p
 }
 
+/// The ASR retime check of one file, into `p`: whether the file's checks go on. They do not when
+/// the scan is cancelled, nor when the check fails and is the only one made of the file, or the
+/// one the scan was asked for (`--asr-only`): the file then fails for it, and the scan's exit
+/// status says so. With another check to make, a failure costs the file that check alone: the
+/// LLM's answers are paid for, and the timing check is already made.
 fn run_asr_check(
     p: &mut Prepared,
     path: &Path,
@@ -578,6 +724,14 @@ fn run_asr_check(
         Ok(None) => {
             p.cancelled = true;
             false
+        }
+        Err(err) if asr.mode != AsrMode::AsrOnly && p.checks.iter().any(|&c| c != Check::Asr) => {
+            p.checks.retain(|&c| c != Check::Asr);
+            p.asr_notes.push(format!(
+                "skipped ASR retime: {err}; the next scan makes the check again"
+            ));
+            p.asr_failed = Some(format!("ASR: {err}"));
+            true
         }
         Err(err) => {
             p.error = Some(format!("ASR: {err}"));
@@ -628,8 +782,9 @@ pub struct Chunk {
     pub lines: Vec<Line>,
 }
 
-/// Packs lines into chunks, sending each distinct text once per run: a text already queued for
-/// an earlier file points at that chunk instead of joining a new one.
+/// Packs lines into chunks of at most `size`, sending each distinct text once per run: a text
+/// already queued for an earlier file points at that chunk instead of joining a new one, until
+/// that chunk fails ([`Chunker::forget`]).
 pub struct Chunker {
     size: usize,
     next_id: usize,
@@ -646,8 +801,20 @@ impl Chunker {
     }
 
     /// For each line, the (chunk ID, index in chunk) that will answer it, and the new chunks to
-    /// send. A file's new lines never share a chunk with another file's.
+    /// send. A file's new lines never share a chunk with another file's. They go in as few
+    /// chunks as hold them, of even size, the first ones a line longer when they do not divide:
+    /// filling each in turn would leave 401 lines a chunk of 400 and one of a single line, a
+    /// call that pays for the whole prompt and shows the model no line around its own.
     pub fn assign(&mut self, lines: &[Line]) -> (Vec<(usize, usize)>, Vec<Chunk>) {
+        // A text the file has twice is new once.
+        let mut seen = HashSet::new();
+        let new = lines
+            .iter()
+            .filter(|l| !self.queued.contains_key(&l.text) && seen.insert(l.text.as_str()))
+            .count();
+        let count = new.div_ceil(self.size);
+        // Asked only of a chunk there is, so `count` is not 0.
+        let holds = |chunk: usize| new / count + usize::from(chunk < new % count);
         let mut refs = Vec::with_capacity(lines.len());
         let mut chunks: Vec<Chunk> = Vec::new();
         for line in lines {
@@ -655,7 +822,8 @@ impl Chunker {
                 refs.push(r);
                 continue;
             }
-            if chunks.last().is_none_or(|c| c.lines.len() >= self.size) {
+            let full = |c: &Chunk| c.lines.len() >= holds(chunks.len() - 1);
+            if chunks.last().is_none_or(full) {
                 chunks.push(Chunk {
                     id: self.next_id,
                     lines: Vec::new(),
@@ -669,6 +837,12 @@ impl Chunker {
             refs.push(r);
         }
         (refs, chunks)
+    }
+
+    /// Stop pointing at chunk `id`, which failed: the texts queued in it are new again to the
+    /// next file that has them, which sends them in a chunk of its own.
+    pub fn forget(&mut self, id: usize) {
+        self.queued.retain(|_, &mut (chunk, _)| chunk != id);
     }
 }
 
@@ -707,22 +881,37 @@ fn needs_check_for_paths(
     if !active_checks(opts).contains(&check) {
         return Ok(Some(false));
     }
-    let Some((all, _)) = mkv_files_until(paths, cancel)? else {
+    let Some((all, _)) = recordable_files_until(paths, cancel)? else {
         return Ok(None);
     };
-    if all.is_empty() {
+    // Stamped as they are asked of: none after the first that needs the check.
+    let stamped = all.iter().map(|path| (path, file_stamp(path).ok()));
+    any_needs(stamped, opts, store, check, cancel)
+}
+
+/// Whether any of `files`, each with its stamp, needs `check` under `opts`: with `--force` any
+/// file does, and else one whose current check of that kind is not fresh. `None` when `cancel`
+/// becomes `true`.
+fn any_needs<'a>(
+    files: impl ExactSizeIterator<Item = (&'a PathBuf, Option<Stamp>)>,
+    opts: &Options,
+    store: &Store,
+    check: Check,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<bool>> {
+    if files.len() == 0 {
         return Ok(Some(false));
     }
     if opts.force {
         return Ok(Some(true));
     }
     let with = checked_with(opts, check);
-    for path in &all {
+    for (path, stamp) in files {
         if cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
         let key = path.to_string_lossy();
-        let fresh = match file_stamp(path).ok() {
+        let fresh = match stamp {
             Some((size, mtime)) => store.is_fresh(&key, size, mtime, &with)?,
             None => false,
         };
@@ -815,7 +1004,7 @@ pub fn resolve_resume_asr(
 /// and prompt, the timing check's with the same languages and rules, and the ASR check's with the
 /// same ASR backend, languages and placement rules. `--force` needs them all.
 fn to_check(
-    all: &[PathBuf],
+    found: &Found,
     opts: &Options,
     store: &Store,
     cancel: &AtomicBool,
@@ -826,12 +1015,12 @@ fn to_check(
         .collect();
     let mut cached = 0;
     let mut todo = Vec::new();
-    for path in all {
+    for (path, stamp) in found.files.iter().zip(&found.stamps) {
         if cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
         let key = path.to_string_lossy();
-        let stamp = file_stamp(path).ok().filter(|_| !opts.force);
+        let stamp = stamp.filter(|_| !opts.force);
         let mut needed = Vec::new();
         for (check, with) in &withs {
             let fresh = match stamp {
@@ -871,12 +1060,12 @@ pub fn dry_run(
     out: &mut dyn Write,
     log: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let (all, warnings) = mkv_files(paths)?;
-    for w in &warnings {
+    let found = find(paths)?;
+    for w in &found.warnings {
         writeln!(log, "warning: {w}")?;
     }
-    let total = all.len();
-    let (todo, _) = to_check(&all, opts, store, &AtomicBool::new(false))?.expect("uncancelled");
+    let total = found.files.len();
+    let (todo, _) = to_check(&found, opts, store, &AtomicBool::new(false))?.expect("uncancelled");
     let todo: Vec<PathBuf> = todo
         .into_iter()
         .filter(|(_, checks)| checks.contains(&Check::Llm))
@@ -954,6 +1143,9 @@ struct FileJob {
     prepared: Prepared,
     /// For each line, the (chunk ID, index in chunk) whose answer covers it.
     refs: Vec<(usize, usize)>,
+    /// The chunks made for its lines. The others in `refs` are other files', whose lines it
+    /// shares.
+    own: Vec<usize>,
 }
 
 enum Msg {
@@ -1141,16 +1333,19 @@ fn work(
     }
 }
 
-/// The reader: files in order, each one's new lines queued as chunks, then the file itself.
+/// The reader: files in order, each one's new lines queued as chunks, then the file itself. `sent`
+/// counts the files it has sent, which is fewer than `todo` holds when it stops early.
+#[allow(clippy::too_many_arguments)]
 fn read(
     todo: &[Todo],
     opts: &Options,
+    chunker: &Mutex<Chunker>,
     queue: &mpsc::SyncSender<Queued>,
     out: &mpsc::Sender<Msg>,
     report: &(dyn Fn(Event) + Sync),
     cancel: &AtomicBool,
+    sent: &mut usize,
 ) {
-    let mut chunker = Chunker::new(opts.lines_per_chunk());
     for (path, checks) in todo {
         if cancel.load(Ordering::Acquire) {
             return;
@@ -1161,10 +1356,15 @@ fn read(
             return;
         }
         let (refs, chunks) = if prepared.error.is_none() {
+            // Held for the packing alone: the collector packs with it too ([`Collector::again`]).
+            let Ok(mut chunker) = chunker.lock() else {
+                return;
+            };
             chunker.assign(&prepared.lines)
         } else {
             (Vec::new(), Vec::new())
         };
+        let own = chunks.iter().map(|c| c.id).collect();
         let file: Arc<str> = path.to_string_lossy().into();
         for chunk in chunks {
             if cancel.load(Ordering::Acquire) {
@@ -1179,11 +1379,16 @@ fn read(
             return;
         }
         if out
-            .send(Msg::File(Box::new(FileJob { prepared, refs })))
+            .send(Msg::File(Box::new(FileJob {
+                prepared,
+                refs,
+                own,
+            })))
             .is_err()
         {
             return;
         }
+        *sent += 1;
     }
 }
 
@@ -1258,13 +1463,13 @@ enum PlanStart {
 /// A new run for the files that need a check, naming every file found; `Nothing` when none needs
 /// one, or `Cancelled` if `cancel` is set before creating the scan row.
 fn start_new(
-    all: &[PathBuf],
+    found: &Found,
     opts: &Options,
     store: &mut Store,
     summary: &mut Summary,
     cancel: &AtomicBool,
 ) -> anyhow::Result<PlanStart> {
-    let Some((todo, cached)) = to_check(all, opts, store, cancel)? else {
+    let Some((todo, cached)) = to_check(found, opts, store, cancel)? else {
         return Ok(PlanStart::Cancelled);
     };
     summary.cached = cached;
@@ -1297,7 +1502,7 @@ fn start_new(
         langs: opts.langs.clone(),
         asr_backend: opts.asr.as_ref().map(|a| a.backend_label.clone()),
     };
-    let scan = store.begin_scan(&header, all)?;
+    let scan = store.begin_scan(&header, &found.files)?;
     Ok(PlanStart::Scan(Start { todo, scan }))
 }
 
@@ -1306,7 +1511,7 @@ fn start_new(
 /// mutating `scan_files`.
 fn start_adding(
     name: &str,
-    all: &[PathBuf],
+    found: &Found,
     opts: &Options,
     store: &mut Store,
     summary: &mut Summary,
@@ -1319,7 +1524,7 @@ fn start_adding(
         .scan_named(name)?
         .ok_or_else(|| anyhow::anyhow!("no run named {name}"))?;
     summary.run.clone_from(&scan.name);
-    let Some((todo, cached)) = to_check(all, opts, store, cancel)? else {
+    let Some((todo, cached)) = to_check(found, opts, store, cancel)? else {
         return Ok(PlanStart::Cancelled);
     };
     summary.cached = cached;
@@ -1343,7 +1548,7 @@ fn start_adding(
     if cancel.load(Ordering::Acquire) {
         return Ok(PlanStart::Cancelled);
     }
-    store.add_files(scan.id, all)?;
+    store.add_files(scan.id, &found.files)?;
     if let Some(asr) = &opts.asr
         && scan.header.asr_backend.is_none()
     {
@@ -1383,23 +1588,53 @@ pub fn plan_until(
     if cancel.load(Ordering::Acquire) {
         return Ok(PlanEnd::Cancelled);
     }
-    let Some((all, warnings)) = mkv_files_until(paths, cancel)? else {
+    let Some(found) = find_until(paths, cancel)? else {
         return Ok(PlanEnd::Cancelled);
     };
-    for w in &warnings {
+    plan_found_until(&found, opts, store, log, cancel)
+}
+
+/// Plan a scan of the files `found` as [`plan`] does of the paths they were found under.
+pub fn plan_found(
+    found: &Found,
+    opts: &Options,
+    store: &mut Store,
+    log: &mut dyn Write,
+) -> anyhow::Result<Planned> {
+    match plan_found_until(found, opts, store, log, &AtomicBool::new(false))? {
+        PlanEnd::Planned(planned) => Ok(planned),
+        PlanEnd::Cancelled => unreachable!("uncancelled plan_found_until cannot cancel"),
+    }
+}
+
+/// Plan a scan of the files `found` as [`plan_until`] does of the paths they were found under,
+/// without walking the paths or asking the files' sizes and times again: a file that changed
+/// since it was found is judged as it was then, and read as it is when the scan comes to it.
+pub fn plan_found_until(
+    found: &Found,
+    opts: &Options,
+    store: &mut Store,
+    log: &mut dyn Write,
+    cancel: &AtomicBool,
+) -> anyhow::Result<PlanEnd> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(PlanEnd::Cancelled);
+    }
+    for w in &found.warnings {
         writeln!(log, "warning: {w}")?;
     }
     let mut summary = Summary {
-        files: all.len(),
-        paths: paths
+        files: found.files.len(),
+        paths: found
+            .paths
             .iter()
             .map(|p| store::absolute(p))
             .collect::<io::Result<_>>()?,
         ..Summary::default()
     };
     let start = match &opts.into {
-        None => start_new(&all, opts, store, &mut summary, cancel)?,
-        Some(name) => start_adding(name, &all, opts, store, &mut summary, cancel)?,
+        None => start_new(found, opts, store, &mut summary, cancel)?,
+        Some(name) => start_adding(name, found, opts, store, &mut summary, cancel)?,
     };
     Ok(match start {
         PlanStart::Cancelled => PlanEnd::Cancelled,
@@ -1445,6 +1680,8 @@ pub fn execute_until(
         return Ok(ExecuteEnd::Cancelled(summary));
     }
     report(Event::Queued(todo.iter().map(|(p, _)| p.clone()).collect()));
+    // The reader's, and the collector's for the lines it sends again.
+    let chunker = Mutex::new(Chunker::new(opts.lines_per_chunk()));
     let mut collector = Collector {
         store,
         scan,
@@ -1455,7 +1692,12 @@ pub fn execute_until(
         done: 0,
         answers: HashMap::new(),
         waiting: Vec::new(),
+        follow: None,
+        unsaved: Vec::new(),
     };
+    // How many files the reader sends: every one, until it stops early and says how many it
+    // sent.
+    let coming = AtomicUsize::new(todo.len());
     thread::scope(|scope| -> anyhow::Result<()> {
         // Created inside the scope so an early return drops the receivers: workers and the
         // reader then fail their next send and stop, instead of running the rest of the queue.
@@ -1463,19 +1705,58 @@ pub fn execute_until(
         let queue_rx = Arc::new(Mutex::new(queue_rx));
         let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
         let budget = opts.backend.budget(opts.jobs);
-        for _ in 0..opts.jobs.max(1) {
-            let queue_rx = Arc::clone(&queue_rx);
-            let msg_tx = msg_tx.clone();
-            scope.spawn(move || {
-                work(&opts.backend, budget, &queue_rx, &msg_tx, report, cancel);
-            });
-        }
+        let workers: Vec<_> = (0..opts.jobs.max(1))
+            .map(|_| {
+                let queue_rx = Arc::clone(&queue_rx);
+                let msg_tx = msg_tx.clone();
+                scope.spawn(move || {
+                    work(&opts.backend, budget, &queue_rx, &msg_tx, report, cancel);
+                })
+            })
+            .collect();
         // Drop the caller's queue handle so all workers exiting on cancel closes queue_rx
         // and unblocks a reader waiting on a full channel.
         drop(queue_rx);
-        let todo = &todo;
-        scope.spawn(move || read(todo, opts, &queue_tx, &msg_tx, report, cancel));
-        collector.collect(&msg_rx, log, cancel)
+        // Lines sent again wait for a place in the queue on a thread of their own: the reader
+        // keeps the queue full, and a collector waiting on it would save and report nothing until
+        // a call ended. The wait is a blocking send, as the reader's is, so that they take turns;
+        // a collector trying now and then would find the reader had taken every place.
+        let (again_tx, again_rx) = mpsc::channel::<Queued>();
+        let again_queue = queue_tx.clone();
+        scope.spawn(move || {
+            for queued in again_rx {
+                if again_queue.send(queued).is_err() {
+                    return;
+                }
+            }
+        });
+        collector.follow = Some(Follow {
+            chunker: &chunker,
+            queue: again_tx,
+        });
+        let (todo, chunker, coming) = (&todo, &chunker, &coming);
+        scope.spawn(move || {
+            // Told after its last file is sent, and if it panics: the collector counts on no
+            // more than these.
+            let mut sent = Sent { files: 0, coming };
+            read(
+                todo,
+                opts,
+                chunker,
+                &queue_tx,
+                &msg_tx,
+                report,
+                cancel,
+                &mut sent.files,
+            );
+        });
+        // The workers run until the queue closes, so one that has ended while the collector
+        // still holds the queue open was cancelled, or panicked.
+        let stopped = || workers.iter().any(thread::ScopedJoinHandle::is_finished);
+        // However it ends, a panic too: the scope waits for the workers, and they for the
+        // queue to close.
+        let collector = LetGo(&mut collector);
+        collector.0.collect(&msg_rx, log, cancel, &stopped, coming)
     })?;
     if cancel.load(Ordering::Acquire) && collector.done < collector.total {
         Ok(ExecuteEnd::Cancelled(collector.summary))
@@ -1507,18 +1788,34 @@ pub fn summary_lines(s: &Summary, adding: bool) -> Vec<String> {
         }];
     }
     let mut lines = vec![format!(
-        "run {}: {} files, {} checked, {} failed, {} unchanged since an earlier scan; {} findings{}",
+        "run {}: {} files, {} checked, {} failed{}, {} unchanged since an earlier scan; {} \
+         findings{}",
         s.run,
         s.files,
         s.checked,
         s.failed,
+        without_asr(s.asr_failed),
         s.cached,
         s.findings,
         of_checks(s.timing, s.asr)
     )];
     lines.extend(s.spent.line(", "));
+    lines.extend(unrecorded_warning(s));
     lines.push(review_hint(&s.run));
     lines
+}
+
+/// The warning that the store lacks what some of a scan's LLM calls used, so `list` and review
+/// show less than its summary counts. `None` when it has them all.
+pub fn unrecorded_warning(s: &Summary) -> Option<String> {
+    let calls = match s.unrecorded {
+        0 => return None,
+        1 => "1 LLM call".to_string(),
+        n => format!("{n} LLM calls"),
+    };
+    Some(format!(
+        "warning: the database stayed busy: what {calls} used is not recorded"
+    ))
 }
 
 /// What `scan --run` says it did.
@@ -1540,16 +1837,26 @@ fn added_lines(s: &Summary) -> Vec<String> {
         format!(" ({} left out)", left.join(", "))
     };
     let mut lines = vec![format!(
-        "run {}: added to {}{left}, {} failed; {} findings{}",
+        "run {}: added to {}{left}, {} failed{}; {} findings{}",
         s.run,
         files(s.checked + s.failed),
         s.failed,
+        without_asr(s.asr_failed),
         s.findings,
         of_checks(s.timing, s.asr)
     )];
     lines.extend(s.spent.line(", "));
+    lines.extend(unrecorded_warning(s));
     lines.push(review_hint(&s.run));
     lines
+}
+
+/// `, 2 without an ASR check`: nothing when no file's failed.
+fn without_asr(files: usize) -> String {
+    match files {
+        0 => String::new(),
+        n => format!(", {n} without an ASR check"),
+    }
 }
 
 /// ` (3 timing)`, ` (1 ASR)`, or ` (3 timing, 1 ASR)`: nothing when neither has findings.
@@ -1566,6 +1873,41 @@ fn review_hint(run: &str) -> String {
     format!("Review them with: subcheck review {run} (or print them: subcheck list {run})")
 }
 
+/// How many files the reader has sent, told to the collector as the reader ends: when it has
+/// read them all, when it stops early, and when it panics, which would otherwise leave the
+/// collector waiting for the rest.
+struct Sent<'a> {
+    files: usize,
+    coming: &'a AtomicUsize,
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        self.coming.store(self.files, Ordering::Release);
+    }
+}
+
+/// The collector while it collects, closing its end of the workers' queue as it is done:
+/// however that is, since a collector that panicked with the queue open would leave the scan
+/// waiting on workers that wait on the queue.
+struct LetGo<'a, 'b>(&'a mut Collector<'b>);
+
+impl Drop for LetGo<'_, '_> {
+    fn drop(&mut self) {
+        self.0.follow = None;
+    }
+}
+
+/// Where the collector sends lines again ([`Collector::again`]): the chunker the reader packs
+/// with, and the way to the workers' queue, which never makes the collector wait.
+struct Follow<'a> {
+    chunker: &'a Mutex<Chunker>,
+    queue: mpsc::Sender<Queued>,
+}
+
+/// How long the collector waits for a message before it looks whether the scan is being stopped.
+const POLL: Duration = Duration::from_millis(100);
+
 /// Saves each file the moment every one of its lines has an answer.
 struct Collector<'a> {
     store: &'a mut Store,
@@ -1578,20 +1920,48 @@ struct Collector<'a> {
     done: usize,
     answers: HashMap<usize, Result<Vec<Suggestion>, String>>,
     waiting: Vec<FileJob>,
+    /// `None` once no file can have lines sent again, which closes the collector's end of the
+    /// queue.
+    follow: Option<Follow<'a>>,
+    /// The LLM calls whose usage the database was too busy to take: saved with the next.
+    unsaved: Vec<LlmCall>,
 }
 
 impl Collector<'_> {
-    /// Runs until the reader and every worker have hung up.
+    /// Runs until the reader and every worker have hung up. `stopped` says whether a worker has
+    /// ended, and `coming` how many files the reader sends: all of them, until a reader that
+    /// stops early says how many it sent.
     fn collect(
         &mut self,
         rx: &mpsc::Receiver<Msg>,
         log: &mut dyn Write,
         cancel: &AtomicBool,
+        stopped: &dyn Fn() -> bool,
+        coming: &AtomicUsize,
     ) -> anyhow::Result<()> {
-        while let Ok(msg) = rx.recv() {
+        let mut received = 0;
+        loop {
+            // The workers end when the queue closes, and the collector holds it open to send
+            // lines again. It lets go once every file has come and none waits, and when the scan
+            // is being stopped, which no message need tell it: so it looks between messages.
+            let settled = received == coming.load(Ordering::Acquire) && self.waiting.is_empty();
+            if self.follow.is_some() && (settled || cancel.load(Ordering::Acquire) || stopped()) {
+                self.follow = None;
+            }
+            let msg = match rx.recv_timeout(POLL) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             match msg {
                 Msg::File(job) => {
+                    received += 1;
+                    let at = self.waiting.len();
+                    self.waiting.push(*job);
                     if !cancel.load(Ordering::Acquire) {
+                        // A chunk it shares may have failed before the file came.
+                        self.again(at);
+                        let job = &self.waiting[at];
                         let (answered, chunks) = self.asked(&job.refs);
                         if chunks > 0 {
                             (self.report)(Event::Asking {
@@ -1601,20 +1971,26 @@ impl Collector<'_> {
                             });
                         }
                     }
-                    self.waiting.push(*job);
                 }
                 Msg::Usage(calls) => self.record_calls(calls)?,
                 Msg::Chunk(c) => {
                     // Saved as they come, so a scan cut short still says what it used.
                     self.record_calls(c.calls)?;
                     let id = c.id;
+                    if c.result.is_err()
+                        && let Some(follow) = &self.follow
+                        && let Ok(mut chunker) = follow.chunker.lock()
+                    {
+                        chunker.forget(id);
+                    }
                     self.answers.insert(id, c.result);
                     if !cancel.load(Ordering::Acquire) {
-                        for job in self
-                            .waiting
-                            .iter()
-                            .filter(|j| j.refs.iter().any(|&(chunk, _)| chunk == id))
-                        {
+                        for at in 0..self.waiting.len() {
+                            if !self.waiting[at].refs.iter().any(|&(chunk, _)| chunk == id) {
+                                continue;
+                            }
+                            self.again(at);
+                            let job = &self.waiting[at];
                             let (answered, chunks) = self.asked(&job.refs);
                             (self.report)(Event::Asking {
                                 path: job.prepared.path.clone(),
@@ -1625,15 +2001,16 @@ impl Collector<'_> {
                     }
                 }
             }
-            while let Some(i) = self.waiting.iter().position(|j| {
-                j.refs
-                    .iter()
-                    .all(|(chunk, _)| self.answers.contains_key(chunk))
-            }) {
+            while let Some(i) = self.waiting.iter().position(|j| self.ready(j)) {
                 let job = self.waiting.remove(i);
                 let done = self.finish(job, log)?;
                 (self.report)(done);
             }
+        }
+        // The last try for usage the database was too busy to take. The summary counts it either
+        // way; only the store, and so `list` and review, would not.
+        if !self.save_usage()? {
+            self.summary.unrecorded = self.unsaved.len();
         }
         if cancel.load(Ordering::Acquire) {
             self.waiting.clear();
@@ -1664,18 +2041,38 @@ impl Collector<'_> {
         Ok(())
     }
 
+    /// Count `calls`, and save what they used with any the database was too busy for before.
     fn record_calls(&mut self, calls: Vec<LlmCall>) -> anyhow::Result<()> {
         if calls.is_empty() {
             return Ok(());
         }
-        for call in &calls {
+        for call in calls {
+            let call = storable(call);
             self.summary.spent.add(call.usage.as_ref());
+            self.unsaved.push(call);
         }
-        self.store.add_usage(self.scan.id, &calls)?;
-        (self.report)(Event::Appended(
-            calls.into_iter().map(Record::Usage).collect(),
-        ));
+        self.save_usage()?;
         Ok(())
+    }
+
+    /// Save the usage not yet saved, and tell the hook: whether it is saved. A database that
+    /// stays too busy for it is no error, as for a file's save, and loses no answer: the calls
+    /// wait for the next to come, or for the scan's end.
+    fn save_usage(&mut self) -> anyhow::Result<bool> {
+        if self.unsaved.is_empty() {
+            return Ok(true);
+        }
+        match self.store.add_usage(self.scan.id, &self.unsaved) {
+            Ok(()) => {
+                let saved = std::mem::take(&mut self.unsaved);
+                (self.report)(Event::Appended(
+                    saved.into_iter().map(Record::Usage).collect(),
+                ));
+                Ok(true)
+            }
+            Err(e) if store::is_busy(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// A file whose lines all have their answers: saved in one transaction (its checks, or its
@@ -1686,6 +2083,7 @@ impl Collector<'_> {
         let FileJob {
             prepared: mut p,
             refs,
+            own,
         } = job;
         self.done += 1;
         let name = p
@@ -1699,9 +2097,12 @@ impl Collector<'_> {
         if let Some(t) = p.truncated {
             say(log, &mut said, t.warning(&p.path))?;
         }
-        let llm_error = refs
+        // The failure of a chunk of its own first: `ready` lets through no file whose only failed
+        // chunk is another file's, and the rest guards that.
+        let llm_error = own
             .iter()
-            .find_map(|(chunk, _)| self.answers[chunk].as_ref().err())
+            .chain(refs.iter().map(|(chunk, _)| chunk))
+            .find_map(|chunk| self.answers[chunk].as_ref().err())
             .map(|e| format!("LLM: {e}"));
         let mut error = p.error.clone().or(llm_error);
         let timing = p.timing.len();
@@ -1723,7 +2124,14 @@ impl Collector<'_> {
                     findings,
                 });
             }
-            match self.store.save(&self.attempt(&p, &path), made) {
+            // The failed attempt at the ASR check makes the file's earlier one stale
+            // ([`Store::is_fresh`]), so the next scan makes that check again, and no other. The
+            // hook is not told of it: the file has not failed.
+            let asr = checked_with(self.opts, Check::Asr);
+            let failed = p.asr_failed.as_ref();
+            let failed = failed.map(|e| (&asr, p.lines.len(), e.as_str()));
+            let attempt = self.attempt(&p, &path);
+            match self.store.save_beside(&attempt, failed, made) {
                 Ok(Saved { findings, carried }) => {
                     found = findings.len();
                     let mut records = vec![Record::File(record(&p, &path, None))];
@@ -1743,6 +2151,7 @@ impl Collector<'_> {
             self.summary.findings += found;
             self.summary.timing += timing;
             self.summary.asr += asr_count;
+            self.summary.asr_failed += usize::from(p.asr_failed.is_some());
             let line = if p.checks.contains(&Check::Llm) {
                 format!(
                     "{progress}: {} lines, {found} findings{}",
@@ -1799,9 +2208,11 @@ impl Collector<'_> {
     /// file's earlier findings stay current. A database too busy to take it is no further error,
     /// as the file has failed already.
     fn failed(&mut self, p: &Prepared, path: &str, error: &str) -> anyhow::Result<()> {
+        // With the ASR check, when it was tried and failed first.
         let tried: Vec<(CheckedWith, usize)> = p
             .checks
             .iter()
+            .chain(p.asr_failed.as_ref().map(|_| &Check::Asr))
             .map(|&c| (checked_with(self.opts, c), p.lines.len()))
             .collect();
         match self.store.fail(&self.attempt(p, path), &tried, error) {
@@ -1812,6 +2223,73 @@ impl Collector<'_> {
             }
             Err(e) if store::is_busy(&e) => Ok(()),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether chunk `id` has answered, and failed.
+    fn lost(&self, id: usize) -> bool {
+        matches!(self.answers.get(&id), Some(Err(_)))
+    }
+
+    /// Whether `job` has lines that went unchecked in another file's chunk, which failed, and
+    /// no failed chunk of its own: a file fails for its own chunks alone, and one that has failed
+    /// has no use for the other lines.
+    fn owed(&self, job: &FileJob) -> bool {
+        !job.own.iter().any(|&id| self.lost(id))
+            && job
+                .refs
+                .iter()
+                .any(|&(id, _)| self.lost(id) && !job.own.contains(&id))
+    }
+
+    /// Whether every one of `job`'s lines has its answer, or a chunk of the file's own failed
+    /// for it. Lines owed to it ([`Collector::owed`]) keep it waiting, so it is never saved as
+    /// checked with a line no answer covers: until they are sent again, and with no queue left
+    /// to send them on, to the end, where the file fails or a cancelled scan drops it.
+    fn ready(&self, job: &FileJob) -> bool {
+        job.refs
+            .iter()
+            .all(|(chunk, _)| self.answers.contains_key(chunk))
+            && !self.owed(job)
+    }
+
+    /// Send again, in chunks of the waiting file `at`'s own, the lines it shares with another
+    /// file whose chunk failed, so that the failure costs it nothing but the wait. A line some
+    /// file has sent again already points at that chunk instead, as a line is sent once
+    /// ([`Chunker`]). Does nothing for a file that is owed no lines.
+    fn again(&mut self, at: usize) {
+        let job = &self.waiting[at];
+        if !self.owed(job) {
+            return;
+        }
+        let Some(follow) = &self.follow else {
+            return;
+        };
+        let owed: Vec<usize> = (0..job.refs.len())
+            .filter(|&i| self.lost(job.refs[i].0) && !job.own.contains(&job.refs[i].0))
+            .collect();
+        let lines: Vec<Line> = owed
+            .iter()
+            .map(|&i| job.prepared.lines[i].clone())
+            .collect();
+        // Every chunk that failed is forgotten as its answer comes, so these point at none.
+        let Ok((refs, chunks)) = follow.chunker.lock().map(|mut c| c.assign(&lines)) else {
+            self.follow = None;
+            return;
+        };
+        let file: Arc<str> = job.prepared.path.to_string_lossy().into();
+        let job = &mut self.waiting[at];
+        for (i, r) in owed.into_iter().zip(refs) {
+            job.refs[i] = r;
+        }
+        job.own.extend(chunks.iter().map(|c| c.id));
+        for chunk in chunks {
+            let file = Arc::clone(&file);
+            // Only with every worker gone: the file then waits to the end.
+            if follow.queue.send(Queued { chunk, file }).is_err() {
+                self.follow = None;
+                return;
+            }
         }
     }
 
@@ -1827,6 +2305,24 @@ impl Collector<'_> {
             .count();
         (answered, ids.len())
     }
+}
+
+/// `call` as the store can hold it. SQLite's integers are signed, and the store refuses a count
+/// past them, which would end the scan: a count that large is a backend's nonsense, cut here to
+/// the largest the store holds.
+fn storable(mut call: LlmCall) -> LlmCall {
+    if let Some(usage) = &mut call.usage {
+        let counts = [
+            Some(&mut usage.input_tokens),
+            Some(&mut usage.output_tokens),
+            usage.cache_read_tokens.as_mut(),
+            usage.cache_write_tokens.as_mut(),
+        ];
+        for tokens in counts.into_iter().flatten() {
+            *tokens = (*tokens).min(i64::MAX.unsigned_abs());
+        }
+    }
+    call
 }
 
 /// The file's record of what this scan made of it, for the hook: the checks it made, or none for a
@@ -1903,13 +2399,14 @@ fn findings(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
+    use crate::asr::run::tests::english_mkv;
     use crate::llm::Context;
     use crate::test_support::{
-        FakeServer, Reply, Request, TYPOS_LINES, copied, fitting_lines, fixture, models_reply,
-        prompt_lines, scan_row,
+        FakeServer, Reply, Request, TYPOS_LINES, answered, copied, fitting_lines, fixture,
+        models_reply, prompt_lines, scan_row,
     };
     use crate::text::Occurrence;
 
@@ -2317,7 +2814,8 @@ mod tests {
                 ),
                 "{extra:?} {flag:?}: {log}"
             );
-            assert!(out.contains("(chunk 0, 3 lines)"), "{out}");
+            // typos.mkv's 4 lines, at most 3 to a chunk: two chunks, of even size.
+            assert!(out.contains("(chunk 0, 2 lines)"), "{out}");
         }
         let requests = server.requests();
         assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
@@ -2361,9 +2859,11 @@ mod tests {
         assert_eq!(opts.lines_per_chunk(), fits);
         let (out, _) = dry_run_of_typos(&opts);
         let chunks = printed(&out);
+        // Two chunks hold the lines, so each has half of them.
+        assert_eq!(TYPOS_LINES.div_ceil(fits), 2);
         let headers = [
-            format!("(chunk 0, {fits} lines)"),
-            format!("(chunk 1, {} lines)", TYPOS_LINES - fits),
+            format!("(chunk 0, {} lines)", TYPOS_LINES.div_ceil(2)),
+            format!("(chunk 1, {} lines)", TYPOS_LINES / 2),
         ];
         assert_eq!(
             chunks.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(),
@@ -2435,12 +2935,14 @@ mod tests {
                 timing_notes: Vec::new(),
                 asr: Vec::new(),
                 asr_notes: Vec::new(),
+                asr_failed: None,
                 cancelled: false,
                 error: None,
                 truncated: None,
                 notes: Vec::new(),
             },
             refs: Vec::new(),
+            own: Vec::new(),
         }
     }
 
@@ -2476,6 +2978,8 @@ mod tests {
             done: 0,
             answers: HashMap::new(),
             waiting: Vec::new(),
+            follow: None,
+            unsaved: Vec::new(),
         };
         let mut log = Vec::new();
 
@@ -2520,6 +3024,548 @@ mod tests {
         assert_eq!(rows, 0, "a busy save leaves no attempt behind either");
     }
 
+    /// Scan `media` through `server` into `store`, one call at a time: its events, and its summary.
+    fn scanned(media: &Path, server: &FakeServer, store: &mut Store) -> (Vec<Event>, Summary) {
+        let opts = through(server, "", 1, None);
+        let Planned::Scan(ready) =
+            plan(&[media.to_path_buf()], &opts, store, &mut io::sink()).unwrap()
+        else {
+            panic!("nothing to check");
+        };
+        let events = Mutex::new(Vec::new());
+        let report = |e: Event| events.lock().unwrap().push(e);
+        let summary = execute(ready, &opts, store, &mut io::sink(), &report).unwrap();
+        (events.into_inner().unwrap(), summary)
+    }
+
+    /// The line typos.mkv and apply.mkv share, with its typo.
+    const SHARED: &str = "We should leave befor it rains.";
+
+    /// The line only typos.mkv has.
+    const TYPOS_ONLY: &str = "The last line.";
+
+    #[test]
+    fn a_failed_chunk_fails_its_file_alone_and_the_lines_others_share_are_sent_again_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let media = dir.path().join("show");
+        std::fs::create_dir(&media).unwrap();
+        // The first episode's one chunk carries the line the next two share with it.
+        let [ep1, ep2, ep3] = ["ep01.mkv", "ep02.mkv", "ep03.mkv"].map(|name| media.join(name));
+        std::fs::copy(fixture("typos.mkv"), &ep1).unwrap();
+        std::fs::copy(fixture("apply.mkv"), &ep2).unwrap();
+        std::fs::copy(fixture("apply.mkv"), &ep3).unwrap();
+        // Every call with the first episode's own line fails, however often it is tried.
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("POST", "/v1/chat/completions") if prompt_of(r).contains(TYPOS_ONLY) => {
+                Reply::status(500, "{}")
+            }
+            ("POST", "/v1/chat/completions") => answered(r),
+            _ => Reply::status(404, "{}"),
+        });
+
+        let (events, summary) = scanned(&media, &server, &mut store);
+
+        assert_eq!((summary.failed, summary.checked), (1, 2), "{events:?}");
+        let run = store
+            .view(&crate::store::Selector::Run(summary.run))
+            .unwrap();
+        let errors: Vec<Option<&str>> = run.files.iter().map(|f| f.error.as_deref()).collect();
+        assert!(
+            matches!(errors[..], [Some(e), None, None] if e.starts_with("LLM: ")),
+            "{errors:?}"
+        );
+        // The shared line was checked for both, though the chunk it first went in failed.
+        for ep in [&ep2, &ep3] {
+            let found = run
+                .findings
+                .iter()
+                .filter(|f| f.file == ep.to_string_lossy() && f.original == SHARED)
+                .count();
+            assert_eq!(found, 1, "{}: {:?}", ep.display(), run.findings);
+        }
+        // And answered in one call, which both took it from.
+        let answered: Vec<String> = server
+            .completions()
+            .iter()
+            .map(prompt_of)
+            .filter(|p| p.contains(SHARED) && !p.contains(TYPOS_ONLY))
+            .collect();
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        // The next scan has only the failed file to check.
+        let opts = through(&server, "", 1, None);
+        let Planned::Scan(next) = plan(&[media], &opts, &mut store, &mut io::sink()).unwrap()
+        else {
+            panic!("nothing to check");
+        };
+        let again: Vec<&PathBuf> = next.todo().iter().map(|(path, _)| path).collect();
+        assert_eq!(again, [&ep1]);
+    }
+
+    /// A file as the reader hands it to the collector: `lines` packed by `chunker`, with the
+    /// chunks made for it.
+    fn read_as(chunker: &Mutex<Chunker>, path: &Path, lines: &[&str]) -> (Msg, Vec<Chunk>) {
+        let mut prepared = Prepared::empty(path, &[Check::Llm]);
+        prepared.lines = lines.iter().map(|l| line(l)).collect();
+        let (refs, chunks) = chunker.lock().unwrap().assign(&prepared.lines);
+        let own = chunks.iter().map(|c| c.id).collect();
+        let job = FileJob {
+            prepared,
+            refs,
+            own,
+        };
+        (Msg::File(Box::new(job)), chunks)
+    }
+
+    /// Chunk `id`'s answer as a worker sends it: a failure, or a fix for each of `fixed`, its
+    /// lines by index.
+    fn chunk_done(id: usize, fixed: Result<&[usize], &str>) -> Msg {
+        let result = match fixed {
+            Ok(fixed) => Ok(fixed
+                .iter()
+                .map(|&index| Suggestion {
+                    index,
+                    corrected: "fixed".into(),
+                    reason: "planted".into(),
+                })
+                .collect()),
+            Err(e) => Err(e.to_string()),
+        };
+        Msg::Chunk(ChunkDone {
+            id,
+            result,
+            calls: Vec::new(),
+        })
+    }
+
+    /// What a collector makes of `msgs`, in a store under `dir`, for the files `paths`: its
+    /// summary, its log, the store, and with `follow` the chunks it queued to send lines again
+    /// (each with its file); without, it has no queue to send them on. The scan is cancelled, or
+    /// a worker has stopped, as the two flags say.
+    fn collected(
+        dir: &Path,
+        paths: &[PathBuf],
+        msgs: Vec<Msg>,
+        follow: Option<&Mutex<Chunker>>,
+        (cancel, stopped): (bool, bool),
+    ) -> (Summary, String, Store, Vec<(String, Vec<String>)>) {
+        let mut store = Store::open_at(&dir.join("subcheck.db")).unwrap();
+        let header = scan_row("claude", &["eng"]).header;
+        let scan = store.begin_scan(&header, paths).unwrap();
+        let opts = with(Backend::shell("true"), 1, None);
+        let (queue_tx, queue_rx) = mpsc::channel();
+        let mut collector = Collector {
+            store: &mut store,
+            scan,
+            opts: &opts,
+            report: &|_| {},
+            summary: Summary::default(),
+            total: paths.len(),
+            done: 0,
+            answers: HashMap::new(),
+            waiting: Vec::new(),
+            follow: follow.map(|chunker| Follow {
+                chunker,
+                queue: queue_tx,
+            }),
+            unsaved: Vec::new(),
+        };
+        let (tx, rx) = mpsc::channel();
+        for msg in msgs {
+            tx.send(msg).unwrap();
+        }
+        drop(tx);
+        let mut log = Vec::new();
+        collector
+            .collect(
+                &rx,
+                &mut log,
+                &AtomicBool::new(cancel),
+                &|| stopped,
+                &AtomicUsize::new(paths.len()),
+            )
+            .unwrap();
+        assert!(collector.follow.is_none(), "the queue is left open");
+        let summary = collector.summary;
+        let queued = queue_rx
+            .try_iter()
+            .map(|q| {
+                let lines = q.chunk.lines.into_iter().map(|l| l.text).collect();
+                (q.file.to_string(), lines)
+            })
+            .collect();
+        (summary, String::from_utf8(log).unwrap(), store, queued)
+    }
+
+    /// The originals of the findings `store` has for `path`.
+    fn found_in(store: &Store, path: &Path) -> Vec<String> {
+        let view = store.file_view(&path.to_string_lossy()).unwrap();
+        view.findings.into_iter().map(|f| f.original).collect()
+    }
+
+    #[test]
+    fn lines_shared_with_a_failed_chunk_go_again_in_one_chunk_for_every_file_that_waits_on_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["a.mkv", "b.mkv", "c.mkv"].map(|name| dir.path().join(name));
+        let chunker = Mutex::new(Chunker::new(10));
+        // Chunk 0 is a's, 1 is b's own line, and c has none of its own.
+        let (file_a, chunks_a) = read_as(&chunker, &a, &["Only in a.", "In all three."]);
+        let (file_b, chunks_b) = read_as(&chunker, &b, &["In all three.", "Only in b."]);
+        let (file_c, chunks_c) = read_as(&chunker, &c, &["In all three."]);
+        assert_eq!(
+            [chunks_a.len(), chunks_b.len(), chunks_c.len()],
+            [1, 1, 0],
+            "chunks made as they are read"
+        );
+        // a's chunk fails with b waiting on it and before c comes; the shared line goes again
+        // as chunk 2, which finds a fix for it.
+        let msgs = vec![
+            file_a,
+            file_b,
+            chunk_done(0, Err("boom")),
+            file_c,
+            chunk_done(1, Ok(&[])),
+            chunk_done(2, Ok(&[0])),
+        ];
+        let paths = [a.clone(), b.clone(), c.clone()];
+        let (summary, log, store, queued) =
+            collected(dir.path(), &paths, msgs, Some(&chunker), (false, false));
+        assert_eq!(
+            queued,
+            [(
+                b.to_string_lossy().into_owned(),
+                vec!["In all three.".to_string()]
+            )]
+        );
+        assert_eq!((summary.failed, summary.checked), (1, 2), "{log}");
+        assert!(log.contains("a.mkv: FAILED: LLM: boom"), "{log}");
+        assert_eq!(found_in(&store, &b), ["In all three."]);
+        assert_eq!(found_in(&store, &c), ["In all three."]);
+        // A file read from here on takes the line from the chunk that answered it.
+        let (_, chunks) = read_as(&chunker, &dir.path().join("d.mkv"), &["In all three."]);
+        assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn lines_sent_again_in_a_chunk_that_fails_fail_its_file_and_go_again_for_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["a.mkv", "b.mkv", "c.mkv"].map(|name| dir.path().join(name));
+        let chunker = Mutex::new(Chunker::new(10));
+        let (file_a, _) = read_as(&chunker, &a, &["In all three."]);
+        let (file_b, _) = read_as(&chunker, &b, &["In all three."]);
+        let (file_c, _) = read_as(&chunker, &c, &["In all three."]);
+        // Chunk 1 is b's, sent for a's failed chunk 0; when it fails too, chunk 2 is c's.
+        let msgs = vec![
+            file_a,
+            file_b,
+            file_c,
+            chunk_done(0, Err("boom")),
+            chunk_done(1, Err("again")),
+            chunk_done(2, Ok(&[0])),
+        ];
+        let paths = [a.clone(), b.clone(), c.clone()];
+        let (summary, log, store, queued) =
+            collected(dir.path(), &paths, msgs, Some(&chunker), (false, false));
+        let sent: Vec<&str> = queued.iter().map(|(file, _)| file.as_str()).collect();
+        assert_eq!(sent, [b.to_string_lossy(), c.to_string_lossy()]);
+        assert_eq!((summary.failed, summary.checked), (2, 1), "{log}");
+        assert!(log.contains("a.mkv: FAILED: LLM: boom"), "{log}");
+        assert!(log.contains("b.mkv: FAILED: LLM: again"), "{log}");
+        assert_eq!(found_in(&store, &c), ["In all three."]);
+    }
+
+    #[test]
+    fn a_file_owed_lines_that_cannot_be_sent_again_is_never_saved_as_checked() {
+        // With no queue to send them on; cancelled; and with a worker gone, as after a panic.
+        for (queue, cancel, stopped) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let [a, b] = ["a.mkv", "b.mkv"].map(|name| dir.path().join(name));
+            let chunker = Mutex::new(Chunker::new(10));
+            let (file_a, _) = read_as(&chunker, &a, &["Only in a.", "In both."]);
+            let (file_b, _) = read_as(&chunker, &b, &["In both.", "Only in b."]);
+            // Every chunk b waits on has answered, its own with nothing to fix.
+            let msgs = vec![
+                file_a,
+                file_b,
+                chunk_done(0, Err("boom")),
+                chunk_done(1, Ok(&[])),
+            ];
+            let paths = [a.clone(), b.clone()];
+            let follow = queue.then_some(&chunker);
+            let (summary, log, store, queued) =
+                collected(dir.path(), &paths, msgs, follow, (cancel, stopped));
+            let case = format!("queue: {queue}, cancelled: {cancel}, stopped: {stopped}: {log}");
+            assert!(queued.is_empty(), "{case}: {queued:?}");
+            assert_eq!(summary.checked, 0, "{case}");
+            let saved = store.file_view(&b.to_string_lossy()).unwrap().files;
+            if cancel {
+                // Dropped as any unfinished file is, for the next scan.
+                assert_eq!(summary.failed, 1, "{case}");
+                assert_eq!(saved, [], "{case}");
+            } else {
+                assert_eq!(summary.failed, 2, "{case}");
+                assert!(
+                    log.contains("b.mkv: FAILED: no answer for some lines"),
+                    "{case}"
+                );
+                assert!(
+                    saved[0].error.is_some() && saved[0].checks.is_empty(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A call for `path` that sent one line and says it used `tokens` in and out.
+    fn call_using(path: &Path, tokens: u64) -> LlmCall {
+        LlmCall {
+            file: path.to_string_lossy().into_owned(),
+            lines: 1,
+            usage: Some(Usage {
+                input_tokens: tokens,
+                output_tokens: tokens,
+                cache_read_tokens: Some(tokens),
+                cache_write_tokens: Some(tokens),
+                cost_usd: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn usage_the_database_is_too_busy_for_waits_for_the_next_and_the_scan_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        store
+            .set_busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let file = dir.path().join("a.mkv");
+        let header = scan_row("claude", &["eng"]).header;
+        let scan = store
+            .begin_scan(&header, std::slice::from_ref(&file))
+            .unwrap();
+        let id = scan.id;
+        let opts = with(Backend::shell("true"), 1, None);
+        let events = Mutex::new(Vec::new());
+        let report = |e: Event| events.lock().unwrap().push(e);
+        let mut collector = Collector {
+            store: &mut store,
+            scan,
+            opts: &opts,
+            report: &report,
+            summary: Summary::default(),
+            total: 1,
+            done: 0,
+            answers: HashMap::new(),
+            waiting: Vec::new(),
+            follow: None,
+            unsaved: Vec::new(),
+        };
+        let (first, second) = (call_using(&file, 10), call_using(&file, 20));
+
+        // Another connection holds the write lock as the first call's usage comes.
+        let other = rusqlite::Connection::open(dir.path().join("subcheck.db")).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        collector.record_calls(vec![first.clone()]).unwrap();
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(collector.summary.spent.calls, 1);
+        assert!(events.lock().unwrap().is_empty(), "nothing is saved yet");
+
+        // The lock is gone: the next call's usage is saved after it, and both are told.
+        collector.record_calls(vec![second.clone()]).unwrap();
+        assert_eq!(collector.summary.spent.calls, 2);
+        let both = vec![first, second];
+        assert_eq!(
+            events.into_inner().unwrap(),
+            [Event::Appended(
+                both.iter().cloned().map(Record::Usage).collect()
+            )]
+        );
+        assert_eq!(store.usage(id).unwrap(), both);
+    }
+
+    #[test]
+    fn usage_the_database_stays_too_busy_for_is_warned_of_as_the_scan_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        store
+            .set_busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let file = dir.path().join("a.mkv");
+        let header = scan_row("claude", &["eng"]).header;
+        let scan = store
+            .begin_scan(&header, std::slice::from_ref(&file))
+            .unwrap();
+        let id = scan.id;
+        let opts = with(Backend::shell("true"), 1, None);
+        let mut collector = Collector {
+            store: &mut store,
+            scan,
+            opts: &opts,
+            report: &|_| {},
+            summary: Summary::default(),
+            total: 0,
+            done: 0,
+            answers: HashMap::new(),
+            waiting: Vec::new(),
+            follow: None,
+            unsaved: Vec::new(),
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Usage(vec![
+            call_using(&file, 10),
+            call_using(&file, 20),
+        ]))
+        .unwrap();
+        drop(tx);
+        let other = rusqlite::Connection::open(dir.path().join("subcheck.db")).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let mut log = Vec::new();
+        collector
+            .collect(
+                &rx,
+                &mut log,
+                &AtomicBool::new(false),
+                &|| false,
+                &AtomicUsize::new(0),
+            )
+            .unwrap();
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(collector.summary.spent.calls, 2);
+        assert_eq!(log, b"", "said with the summary, wherever that shows");
+        let warning = "warning: the database stayed busy: what 2 LLM calls used is not recorded";
+        for adding in [false, true] {
+            let mut summary = collector.summary.clone();
+            (summary.run, summary.checked) = ("r".into(), 1);
+            let lines = summary_lines(&summary, adding);
+            assert!(lines.contains(&warning.to_string()), "{adding}: {lines:?}");
+            summary.unrecorded = 0;
+            let lines = summary_lines(&summary, adding);
+            assert!(!lines.iter().any(|l| l.contains("warning")), "{lines:?}");
+        }
+        assert_eq!(store.usage(id).unwrap(), []);
+    }
+
+    #[test]
+    fn token_counts_past_the_stores_integers_are_cut_to_the_largest_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        let msgs = vec![Msg::Usage(vec![call_using(&file, u64::MAX)])];
+        let (summary, log, store, _) = collected(dir.path(), &[], msgs, None, (false, false));
+        assert_eq!(log, "");
+        let largest = i64::MAX.unsigned_abs();
+        assert_eq!(summary.spent.input_tokens, largest);
+        let scan = store.newest_scan().unwrap().unwrap();
+        assert_eq!(store.usage(scan.id).unwrap(), [call_using(&file, largest)]);
+    }
+
+    #[test]
+    fn lines_sent_again_do_not_hold_up_the_collector_while_the_queue_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("show");
+        std::fs::create_dir(&media).unwrap();
+        // The second episode shares its line with the first, whose one chunk fails. The third has
+        // chunks enough to keep the queue full.
+        std::fs::copy(fixture("typos.mkv"), media.join("ep01.mkv")).unwrap();
+        std::fs::copy(fixture("apply.mkv"), media.join("ep02.mkv")).unwrap();
+        let many: Vec<String> = (0..40).map(|i| format!("Filler line {i}.")).collect();
+        std::fs::write(media.join("ep03.mkv"), english_mkv(&many)).unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+
+        let first_done = Arc::new(AtomicBool::new(false));
+        let held_out = Arc::new(AtomicBool::new(false));
+        let (done, out) = (Arc::clone(&first_done), Arc::clone(&held_out));
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            // Late enough for the reader to have filled the queue.
+            ("POST", _) if prompt_of(r).contains(TYPOS_ONLY) => {
+                Reply::status(400, "{}").after(Duration::from_millis(300))
+            }
+            ("POST", _) => {
+                // The one worker is busy until the first episode is said to be finished.
+                let began = Instant::now();
+                while !done.load(Ordering::Acquire) {
+                    if began.elapsed() > Duration::from_secs(5) {
+                        out.store(true, Ordering::Release);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                answered(r)
+            }
+            _ => Reply::status(404, "{}"),
+        });
+        let opts = through(&server, "", 1, Some(4));
+        let Planned::Scan(ready) = plan(&[media], &opts, &mut store, &mut io::sink()).unwrap()
+        else {
+            panic!("nothing to check");
+        };
+        let report = |event: Event| {
+            if matches!(&event, Event::Finished { path, .. } if path.ends_with("ep01.mkv")) {
+                first_done.store(true, Ordering::Release);
+            }
+        };
+        let summary = execute(ready, &opts, &mut store, &mut io::sink(), &report).unwrap();
+        assert_eq!((summary.failed, summary.checked), (1, 2));
+        assert!(
+            !held_out.load(Ordering::Acquire),
+            "the first episode's failure waited for another call to end"
+        );
+    }
+
+    /// Whether a scan of two files ends with the panic that `report` makes, on whichever thread
+    /// that is. The scan runs on a thread of its own, so that one left waiting fails the test, not
+    /// hangs it.
+    fn ends_with_the_panic(report: fn(&Event)) -> bool {
+        let (ended_tx, ended_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let media = dir.path().join("show");
+            std::fs::create_dir(&media).unwrap();
+            std::fs::copy(fixture("typos.mkv"), media.join("ep01.mkv")).unwrap();
+            std::fs::copy(fixture("srt.mkv"), media.join("ep02.mkv")).unwrap();
+            let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+            let server = FakeServer::llm(&["m"]);
+            let opts = through(&server, "", 1, None);
+            let Planned::Scan(ready) = plan(&[media], &opts, &mut store, &mut io::sink()).unwrap()
+            else {
+                panic!("nothing to check");
+            };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute(ready, &opts, &mut store, &mut io::sink(), &|e| report(&e)).map(|_| ())
+            }));
+            let _ = ended_tx.send(ended.is_err());
+        });
+        ended_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the scan is left waiting after the panic")
+    }
+
+    #[test]
+    fn a_reader_that_panics_ends_the_scan_with_its_panic() {
+        // Only the reader says what it reads.
+        assert!(ends_with_the_panic(|event| {
+            if matches!(event, Event::Reading(path) if path.ends_with("ep02.mkv")) {
+                panic!("the reader panics at its second file");
+            }
+        }));
+    }
+
+    #[test]
+    fn a_collector_that_panics_ends_the_scan_with_its_panic() {
+        // Only the collector says a file is finished. At the last one the worker has no answer left
+        // to send, whose failure would end it.
+        assert!(ends_with_the_panic(|event| {
+            if matches!(event, Event::Finished { path, .. } if path.ends_with("ep02.mkv")) {
+                panic!("the collector panics at its last file");
+            }
+        }));
+    }
+
     #[test]
     fn chunker_splits_by_size_and_sends_each_text_once() {
         let mut c = Chunker::new(2);
@@ -2534,6 +3580,39 @@ mod tests {
         assert_eq!(refs, [(0, 1), (2, 0)]);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].lines[0].text, "d");
+        // Chunk 0 failed: its texts are new to a third file, and chunk 1's are not.
+        c.forget(0);
+        let (refs, chunks) = c.assign(&[line("a"), line("c"), line("b")]);
+        assert_eq!(refs, [(3, 0), (1, 0), (3, 1)]);
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn chunker_splits_a_files_new_lines_into_the_fewest_chunks_of_even_size() {
+        let numbered = |n: usize| -> Vec<Line> { (0..n).map(|i| line(&format!("{i}"))).collect() };
+        let sizes = |size: usize, lines: &[Line]| -> Vec<usize> {
+            let (_, chunks) = Chunker::new(size).assign(lines);
+            chunks.iter().map(|c| c.lines.len()).collect()
+        };
+        // No chunk of one line after a full one.
+        assert_eq!(sizes(400, &numbered(401)), [201, 200]);
+        assert_eq!(sizes(400, &numbered(400)), [400]);
+        assert_eq!(sizes(400, &numbered(1200)), [400, 400, 400]);
+        assert_eq!(sizes(400, &numbered(1201)), [301, 300, 300, 300]);
+        assert_eq!(sizes(2, &numbered(5)), [2, 2, 1]);
+        assert_eq!(sizes(1, &numbered(3)), [1, 1, 1]);
+        assert_eq!(sizes(400, &[]), [] as [usize; 0]);
+        // Only the lines no chunk carries count: not one an earlier file sent, nor a text the
+        // file has again.
+        let mut c = Chunker::new(2);
+        c.assign(&[line("sent")]);
+        let again = [line("a"), line("sent"), line("b"), line("a"), line("c")];
+        let (refs, chunks) = c.assign(&again);
+        assert_eq!(refs, [(1, 0), (0, 0), (1, 1), (1, 0), (2, 0)]);
+        assert_eq!(
+            chunks.iter().map(|c| c.lines.len()).collect::<Vec<_>>(),
+            [2, 1]
+        );
     }
 
     /// llama-server's refusal of a prompt over its context.
@@ -2840,7 +3919,7 @@ mod tests {
         let opts = sharing(holding(4), Some(10));
         let (_, chunks) = Chunker::new(opts.lines_per_chunk()).assign(&ten_lines());
         let sizes: Vec<usize> = chunks.iter().map(|c| c.lines.len()).collect();
-        assert_eq!(sizes, [4, 4, 2]);
+        assert_eq!(sizes, [4, 3, 3]);
         let budget = opts.backend.budget(opts.jobs);
         let backend = serving(None, |_, r| completion(&finding(r), "stop", 600));
         let found: Vec<Vec<usize>> = chunks
@@ -2851,8 +3930,8 @@ mod tests {
                 found_at(result)
             })
             .collect();
-        // The typo on line 7 is found in the second chunk, which starts at line 4.
-        assert_eq!(found, [vec![], vec![3], vec![]]);
+        // The typo on line 7 is found in the third chunk, which starts at line 7.
+        assert_eq!(found, [vec![], vec![], vec![0]]);
         // A line over what its budget leaves the prompt, here nothing, is a chunk of its own, sent
         // anyway: only the server can say it does not fit.
         let none = llm::Budget::new(1000, Some(1000));
@@ -2931,9 +4010,11 @@ mod tests {
             assert!(result.is_ok(), "{result:?}");
         }
         let calls = server.completions();
+        // In two chunks, of even size.
+        assert_eq!(quartered.div_ceil(n), 2);
         assert_eq!(
             calls.iter().map(prompt_lines).collect::<Vec<_>>(),
-            [n, quartered - n]
+            [quartered.div_ceil(2), quartered / 2]
         );
         let caps: Vec<Option<u64>> = calls
             .iter()
@@ -3058,6 +4139,79 @@ mod tests {
             .collect();
         assert_eq!(names, ["Show/Specials/c.mkv", "Show/a.MKV", "Show/b.mkv"]);
         assert!(mkv_files(&[d.join("missing")]).is_err());
+    }
+
+    #[test]
+    fn a_scan_leaves_out_files_whose_paths_are_not_utf_8_with_a_warning_and_the_tools_do_not() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let good = d.join("ep01.mkv");
+        let bad = d.join(OsStr::from_bytes(b"ep\xFF02.mkv"));
+        let folder = d.join(OsStr::from_bytes(b"season\xFF"));
+        std::fs::copy(fixture("typos.mkv"), &good).unwrap();
+        // A file system that takes only UTF-8 names (APFS) has no such file to leave out.
+        if std::fs::copy(fixture("typos.mkv"), &bad).is_err() {
+            return;
+        }
+        // Its subfolder's file sorts between its own two.
+        let sub = folder.join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["a.mkv", "b/1.mkv", "c.mkv"] {
+            std::fs::copy(fixture("typos.mkv"), folder.join(name)).unwrap();
+        }
+        let named = |what: &Path| what.display().to_string();
+        let warnings = format!(
+            "warning: {}: skipped: its name is not valid UTF-8, so its findings could not be \
+             reviewed or applied; rename it to check it\n\
+             warning: {}: skipped 2 files: the folder's path is not valid UTF-8, so their \
+             findings could not be reviewed or applied; rename it to check them\n\
+             warning: {}: skipped 1 file: the folder's path is not valid UTF-8, so their \
+             findings could not be reviewed or applied; rename it to check them\n",
+            named(&bad),
+            named(&folder),
+            named(&sub)
+        );
+        let mut store = Store::open_at(&d.join("subcheck.db")).unwrap();
+        let opts = with(Backend::shell("true"), 1, None);
+        let paths = [d.to_path_buf()];
+
+        let mut log = Vec::new();
+        let Planned::Scan(planned) = plan(&paths, &opts, &mut store, &mut log).unwrap() else {
+            panic!("nothing to check");
+        };
+        assert_eq!(String::from_utf8(log).unwrap(), warnings);
+        assert_eq!(planned.summary.files, 1);
+        let todo: Vec<&PathBuf> = planned.todo().iter().map(|(path, _)| path).collect();
+        assert_eq!(todo, [&good]);
+        // The run names the one file, and none by a name that stands in for the bytes.
+        let run_of = |path: &Path| store.newest_scan_naming(&path.to_string_lossy()).unwrap();
+        assert!(run_of(&good).is_some());
+        assert!(run_of(&bad).is_none() && run_of(&folder.join("a.mkv")).is_none());
+
+        // A dry run prints no prompt for them, and they alone give the LLM nothing to ready for.
+        let (mut out, mut log) = (Vec::new(), Vec::new());
+        dry_run(&paths, &opts, &store, &mut out, &mut log).unwrap();
+        assert_eq!(String::from_utf8(log).unwrap(), warnings);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches("== ").count(), 1, "{out}");
+        let cancel = AtomicBool::new(false);
+        let unnamed = [bad.clone(), folder.clone()];
+        assert_eq!(
+            needs_llm_for_paths(&unnamed, &opts, &store, &cancel).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            needs_llm_for_paths(&paths, &opts, &store, &cancel).unwrap(),
+            Some(true)
+        );
+
+        // What records nothing still finds them all.
+        let (found, warned) = mkv_files(&paths).unwrap();
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert_eq!(warned, [] as [String; 0]);
     }
 
     #[test]
@@ -3571,6 +4725,79 @@ mod tests {
     }
 
     #[test]
+    fn files_found_once_serve_the_needs_and_the_plan_without_being_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let media = dir.path().join("show");
+        std::fs::create_dir(&media).unwrap();
+        let file = media.join("ep01.mkv");
+        std::fs::copy(fixture("typos.mkv"), &file).unwrap();
+        let server = FakeServer::llm(&["m"]);
+        let opts = through(&server, "", 1, None);
+        let cancel = AtomicBool::new(false);
+        let paths = [media.clone()];
+
+        // Found, then gone: nothing asked of what was found walks the folder or stamps the file
+        // again, or it would find none.
+        let found = find(&paths).unwrap();
+        let moved = dir.path().join("moved.mkv");
+        std::fs::rename(&file, &moved).unwrap();
+        assert_eq!(found.needs_llm(&opts, &store, &cancel).unwrap(), Some(true));
+        assert_eq!(
+            found.needs_asr(&opts, &store, &cancel).unwrap(),
+            Some(false)
+        );
+        let Planned::Scan(planned) =
+            plan_found(&found, &opts, &mut store, &mut io::sink()).unwrap()
+        else {
+            panic!("nothing to check");
+        };
+        assert_eq!(planned.summary.files, 1);
+        assert_eq!(planned.summary.paths, paths);
+        assert_eq!(planned.todo(), [(file.clone(), active_checks(&opts))]);
+
+        // Back in its place and scanned, it is found fresh: as the paths say of it too.
+        std::fs::rename(&moved, &file).unwrap();
+        execute(planned, &opts, &mut store, &mut io::sink(), &|_| {}).unwrap();
+        let found = find(&paths).unwrap();
+        assert_eq!(
+            found.needs_llm(&opts, &store, &cancel).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            needs_llm_for_paths(&paths, &opts, &store, &cancel).unwrap(),
+            Some(false)
+        );
+        let forced = Options {
+            force: true,
+            ..through(&server, "", 1, None)
+        };
+        assert_eq!(
+            found.needs_llm(&forced, &store, &cancel).unwrap(),
+            Some(true)
+        );
+        let again = plan_found(&found, &opts, &mut store, &mut io::sink()).unwrap();
+        assert!(matches!(again, Planned::Nothing(s) if s.cached == 1 && s.files == 1));
+
+        // Cancelled, nothing is found, and what was found plans nothing.
+        let found = find(&paths).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(find_until(&paths, &cancelled).unwrap().is_none());
+        assert_eq!(found.needs_llm(&opts, &store, &cancelled).unwrap(), None);
+        let ended = plan_found_until(&found, &forced, &mut store, &mut io::sink(), &cancelled);
+        assert!(matches!(ended.unwrap(), PlanEnd::Cancelled));
+        // A folder with no MKV file needs nothing; a path that is not there fails as it did.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let none = find(&[empty]).unwrap();
+        assert_eq!(
+            none.needs_llm(&forced, &store, &cancel).unwrap(),
+            Some(false)
+        );
+        assert!(find(&[dir.path().join("missing")]).is_err());
+    }
+
+    #[test]
     fn plan_until_returns_cancelled_without_creating_scan_row() {
         let db = tempfile::tempdir().unwrap();
         let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
@@ -3860,36 +5087,255 @@ mod tests {
         assert!(resolve_resume_asr(&llm_only, AsrToggle::On, &unconfigured).is_err());
     }
 
+    /// ASR with the LLM, by a provider called `label` whose every transcription gives `result`.
+    fn asr_with_llm(
+        label: &str,
+        result: Result<crate::asr::AsrOutput, String>,
+        ffmpeg: &Path,
+    ) -> AsrOptions {
+        AsrOptions {
+            mode: crate::asr::AsrMode::WithLlm,
+            backend_label: label.into(),
+            provider: Arc::new(StubAsrProvider {
+                label: label.into(),
+                result,
+            }),
+            place: crate::asr::PlaceConfig::default(),
+            ffmpeg: ffmpeg.to_path_buf(),
+        }
+    }
+
+    /// Scan `mkv` with `opts` into `store`: the scan's summary and its log; `None` with nothing
+    /// to check.
+    fn scan_of(mkv: &Path, opts: &Options, store: &mut Store) -> Option<(Summary, String)> {
+        let paths = [mkv.to_path_buf()];
+        let Planned::Scan(p) = plan(&paths, opts, store, &mut io::sink()).unwrap() else {
+            return None;
+        };
+        let mut log = Vec::new();
+        let summary = execute(p, opts, store, &mut log, &|_| {}).unwrap();
+        Some((summary, String::from_utf8(log).unwrap()))
+    }
+
+    /// The checks a scan of `mkv` with `opts` would make of it now.
+    fn needed(mkv: &Path, opts: &Options, store: &mut Store) -> Vec<Check> {
+        let paths = [mkv.to_path_buf()];
+        match plan(&paths, opts, store, &mut io::sink()).unwrap() {
+            Planned::Scan(p) => p.todo()[0].1.clone(),
+            Planned::Nothing(_) => Vec::new(),
+        }
+    }
+
     #[test]
-    fn scan_asr_provider_error_fails_file_without_spending_llm_chunks() {
+    fn scan_asr_provider_error_is_noted_and_the_files_other_checks_are_made_and_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let (mkv, ffmpeg, _) = make_asr_fixture_mkv(dir.path());
+        let (mkv, ffmpeg, output) = make_asr_fixture_mkv(dir.path());
         let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
         let fake = FakeServer::llm(&["m"]);
         let mut opts = through(&fake, "", 1, None);
-        opts.asr = Some(AsrOptions {
-            mode: crate::asr::AsrMode::WithLlm,
-            backend_label: "mock:failing".into(),
-            provider: Arc::new(StubAsrProvider {
-                label: "mock:failing".into(),
-                result: Err("transcribe boom".into()),
-            }),
-            place: crate::asr::PlaceConfig::default(),
-            ffmpeg,
-        });
+        opts.asr = Some(asr_with_llm(
+            "mock:asr",
+            Err("transcribe boom".into()),
+            &ffmpeg,
+        ));
 
-        let Planned::Scan(p) = plan(
-            std::slice::from_ref(&mkv),
-            &opts,
-            &mut store,
-            &mut io::sink(),
-        )
-        .unwrap() else {
-            panic!("expected Planned::Scan");
+        let (summary, log) = scan_of(&mkv, &opts, &mut store).unwrap();
+        assert_eq!((summary.checked, summary.failed), (1, 0), "{log}");
+        assert_eq!(
+            summary_lines(&summary, false)[0],
+            format!(
+                "run {}: 1 files, 1 checked, 0 failed, 1 without an ASR check, 0 unchanged \
+                 since an earlier scan; 0 findings",
+                summary.run
+            )
+        );
+        assert_eq!(
+            summary_lines(&summary, true)[0],
+            format!(
+                "run {}: added to 1 file, 0 failed, 1 without an ASR check; 0 findings",
+                summary.run
+            )
+        );
+        assert_eq!(
+            log,
+            "[1/1] ep01.mkv: 6 lines, 0 findings\n    skipped ASR retime: transcribe boom; the \
+             next scan makes the check again\n"
+        );
+        assert_eq!(fake.completions().len(), 1);
+        // The file is recorded as checked, by the LLM and for timing.
+        let view = store.file_view(&mkv.to_string_lossy()).unwrap();
+        assert_eq!(view.files[0].error, None);
+        assert_eq!(view.files[0].checks, [Check::Llm, Check::Timing]);
+
+        // The next scan makes the ASR check alone, and asks the LLM nothing.
+        let cancel = AtomicBool::new(false);
+        let paths = [mkv.clone()];
+        assert_eq!(
+            needs_llm_for_paths(&paths, &opts, &store, &cancel).unwrap(),
+            Some(false)
+        );
+        opts.asr = Some(asr_with_llm("mock:asr", Ok(output), &ffmpeg));
+        let (summary, log) = scan_of(&mkv, &opts, &mut store).unwrap();
+        assert_eq!((summary.checked, summary.asr), (1, 1), "{log}");
+        assert_eq!(fake.completions().len(), 1);
+        let view = store.file_view(&mkv.to_string_lossy()).unwrap();
+        assert_eq!(
+            view.files[0].checks,
+            [Check::Llm, Check::Timing, Check::Asr]
+        );
+        assert_eq!(needed(&mkv, &opts, &mut store), []);
+    }
+
+    #[test]
+    fn scan_asr_provider_error_fails_a_file_with_no_other_check_to_make() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, output) = make_asr_fixture_mkv(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let fake = FakeServer::llm(&["m"]);
+        let mut opts = through(&fake, "", 1, None);
+        opts.asr = Some(asr_with_llm("mock:asr", Ok(output), &ffmpeg));
+        scan_of(&mkv, &opts, &mut store).unwrap();
+
+        // Another ASR backend: its check is the only one the file needs, and it fails.
+        opts.asr = Some(asr_with_llm(
+            "mock:failing",
+            Err("transcribe boom".into()),
+            &ffmpeg,
+        ));
+        assert_eq!(needed(&mkv, &opts, &mut store), [Check::Asr]);
+        let (summary, log) = scan_of(&mkv, &opts, &mut store).unwrap();
+        assert_eq!((summary.checked, summary.failed), (0, 1), "{log}");
+        assert_eq!(log, "[1/1] ep01.mkv: FAILED: ASR: transcribe boom\n");
+        // The findings of the checks before it stand, and the ASR check is still to make.
+        let view = store.file_view(&mkv.to_string_lossy()).unwrap();
+        assert_eq!(view.findings.len(), 1);
+        assert_eq!(needed(&mkv, &opts, &mut store), [Check::Asr]);
+        assert_eq!(fake.completions().len(), 1);
+    }
+
+    #[test]
+    fn an_asr_only_scan_whose_asr_check_fails_fails_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, _) = make_asr_fixture_mkv(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let mut opts = with(Backend::asr_only(), 1, None);
+        opts.asr = Some(AsrOptions {
+            mode: crate::asr::AsrMode::AsrOnly,
+            ..asr_with_llm("mock:asr", Err("transcribe boom".into()), &ffmpeg)
+        });
+        // The scan was asked for that check: the timing check it also makes is not enough.
+        let (summary, log) = scan_of(&mkv, &opts, &mut store).unwrap();
+        assert_eq!((summary.checked, summary.failed), (0, 1), "{log}");
+        assert_eq!(log, "[1/1] ep01.mkv: FAILED: ASR: transcribe boom\n");
+        assert_eq!(needed(&mkv, &opts, &mut store), [Check::Timing, Check::Asr]);
+    }
+
+    #[test]
+    fn a_forced_scan_whose_asr_check_fails_leaves_that_check_for_the_next_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, output) = make_asr_fixture_mkv(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let fake = FakeServer::llm(&["m"]);
+        let mut opts = through(&fake, "", 1, None);
+        opts.asr = Some(asr_with_llm("mock:asr", Ok(output), &ffmpeg));
+        scan_of(&mkv, &opts, &mut store).unwrap();
+        assert_eq!(needed(&mkv, &opts, &mut store), []);
+
+        // Every check again, and this time the ASR check fails.
+        opts.force = true;
+        opts.asr = Some(asr_with_llm(
+            "mock:asr",
+            Err("transcribe boom".into()),
+            &ffmpeg,
+        ));
+        let (summary, log) = scan_of(&mkv, &opts, &mut store).unwrap();
+        assert_eq!((summary.checked, summary.failed), (1, 0), "{log}");
+        assert_eq!(fake.completions().len(), 2);
+        // The earlier ASR check's finding stands, in a file shown as checked, and the next scan
+        // makes that check again though the file has not changed: nothing else.
+        let view = store.file_view(&mkv.to_string_lossy()).unwrap();
+        assert_eq!(view.files[0].error, None);
+        assert_eq!(view.findings.len(), 1);
+        assert_eq!(view.findings[0].source, "asr");
+        opts.force = false;
+        assert_eq!(needed(&mkv, &opts, &mut store), [Check::Asr]);
+    }
+
+    #[test]
+    fn a_failed_asr_check_is_never_left_out_of_a_save_for_a_busy_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, output) = make_asr_fixture_mkv(dir.path());
+        let db = dir.path().join("subcheck.db");
+        let mut store = Store::open_at(&db).unwrap();
+        let fake = FakeServer::llm(&["m"]);
+        let mut opts = through(&fake, "", 1, None);
+        opts.asr = Some(asr_with_llm("mock:asr", Ok(output), &ffmpeg));
+        scan_of(&mkv, &opts, &mut store).unwrap();
+
+        opts.force = true;
+        opts.asr = Some(asr_with_llm(
+            "mock:asr",
+            Err("transcribe boom".into()),
+            &ffmpeg,
+        ));
+        store
+            .set_busy_timeout(std::time::Duration::from_millis(100))
+            .unwrap();
+        let paths = [mkv.clone()];
+        let Planned::Scan(ready) = plan(&paths, &opts, &mut store, &mut io::sink()).unwrap() else {
+            panic!("nothing to check");
         };
-        let summary = execute(p, &opts, &mut store, &mut io::sink(), &|_| {}).unwrap();
-        assert_eq!(summary.failed, 1);
-        assert_eq!(summary.checked, 0);
-        assert!(fake.completions().is_empty());
+        // Another connection holds the write lock as the file's save begins, for longer than one
+        // write waits and less than two do.
+        let report = |event: Event| {
+            if matches!(event, Event::Asking { answered, chunks, .. } if answered == chunks) {
+                let other = rusqlite::Connection::open(&db).unwrap();
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(150));
+                    other.execute_batch("ROLLBACK").unwrap();
+                });
+            }
+        };
+        let summary = execute(ready, &opts, &mut store, &mut io::sink(), &report).unwrap();
+
+        // The file is saved with its ASR check left to make, or it fails and nothing is.
+        store
+            .set_busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        opts.force = false;
+        let next = needed(&mkv, &opts, &mut store);
+        assert!(
+            next.contains(&Check::Asr) || summary.failed == 1,
+            "{summary:?}: {next:?}"
+        );
+    }
+
+    #[test]
+    fn an_llm_failure_after_an_asr_failure_fails_the_file_and_leaves_every_check_to_make() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv, ffmpeg, _) = make_asr_fixture_mkv(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let fake = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            _ => Reply::status(500, "{}"),
+        });
+        let mut opts = through(&fake, "", 1, None);
+        opts.asr = Some(asr_with_llm(
+            "mock:asr",
+            Err("transcribe boom".into()),
+            &ffmpeg,
+        ));
+        let (summary, log) = scan_of(&mkv, &opts, &mut store).unwrap();
+        assert_eq!((summary.checked, summary.failed), (0, 1), "{log}");
+        assert!(log.starts_with("[1/1] ep01.mkv: FAILED: LLM: "), "{log}");
+        assert!(
+            log.contains("    skipped ASR retime: transcribe boom"),
+            "{log}"
+        );
+        assert_eq!(
+            needed(&mkv, &opts, &mut store),
+            [Check::Llm, Check::Timing, Check::Asr]
+        );
     }
 }

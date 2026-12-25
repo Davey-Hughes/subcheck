@@ -778,7 +778,9 @@ mod tests {
         assert_eq!(summary.findings, 2);
         let mut sent: Vec<usize> = server.completions().iter().map(prompt_lines).collect();
         sent.sort_unstable();
-        assert_eq!(sent, [TYPOS_LINES - fits, fits]);
+        // Two chunks hold the lines, so each has half of them.
+        assert_eq!(TYPOS_LINES.div_ceil(fits), 2);
+        assert_eq!(sent, [TYPOS_LINES / 2, TYPOS_LINES.div_ceil(2)]);
     }
 
     #[test]
