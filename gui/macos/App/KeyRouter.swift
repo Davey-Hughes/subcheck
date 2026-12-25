@@ -174,13 +174,16 @@ final class KeyRouter {
     }
 
     /// Pure shortcut classifier matching `gui/qt/qml/Main.qml`, suppressed in text fields, sheets, menus, and secondary windows.
+    ///
+    /// `unshifted` is what the key types with no modifier held; left out, what `event` typed stands for it.
     static func shouldRouteKey(
         event: NSEvent,
         isEditingText: Bool,
         hasOpenSheet: Bool,
         isMenuOpen: Bool,
         isMainOrPopOutKey: Bool,
-        isPopOutKey: Bool = false
+        isPopOutKey: Bool = false,
+        unshifted: String? = nil
     ) -> KeyAction? {
         guard event.type == .keyDown else {
             return nil
@@ -190,13 +193,16 @@ final class KeyRouter {
         }
 
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        let chars = event.charactersIgnoringModifiers ?? ""
+        let typed = event.charactersIgnoringModifiers ?? ""
+        let chars = shortcutCharacters(typed: typed, unshifted: unshifted ?? typed, keyCode: event.keyCode)
         let actualChars = event.characters ?? ""
         let lower = chars.lowercased()
         let scalar = chars.unicodeScalars.first?.value
 
         if mods == [.command] {
-            if isPopOutKey && lower == "w" {
+            // With ⌘ held a non-Latin layout gives the Latin letter in `characters`, and its own mark
+            // can be ASCII without it (Hebrew types an apostrophe on W), which has no fallback.
+            if isPopOutKey && (lower == "w" || actualChars.lowercased() == "w") {
                 return .popInVideo
             }
             return nil
@@ -303,6 +309,32 @@ final class KeyRouter {
         }
     }
 
+    // The keys the shortcuts above are spelled with, by where the ANSI layout has them (the
+    // `kVK_ANSI_*` codes of Carbon's Events.h).
+    private static let ansiKeys: [UInt16: String] = [
+        0: "a", 2: "d", 3: "f", 5: "g", 7: "x", 8: "c", 9: "v", 12: "q", 13: "w", 14: "e", 15: "r",
+        31: "o", 32: "u", 35: "p", 37: "l", 38: "j", 40: "k", 45: "n",
+        30: "]", 33: "[", 43: ",", 47: ".",
+    ]
+
+    /// The characters a key press is matched by: what it `typed`, or, under a layout whose letters are not Latin, the key's ANSI one.
+    ///
+    /// A Russian, Greek, Hebrew or Arabic layout types a letter no shortcut is spelled with, so the
+    /// key's place on the keyboard stands for it. The key's `unshifted` character tells the layout,
+    /// since with Shift an Arabic or Hebrew letter key can type a Latin mark or nothing. Only a
+    /// character past the Latin blocks counts: a Latin layout's own letters (ü, ö, ı, some of them
+    /// on these keys) stay what they are, and do nothing here.
+    static func shortcutCharacters(typed: String, unshifted: String, keyCode: UInt16) -> String {
+        guard let first = unshifted.unicodeScalars.first?.value,
+              first >= 0x0370,
+              !(0x1E00...0x1EFF).contains(first),
+              let ansi = ansiKeys[keyCode]
+        else {
+            return typed
+        }
+        return ansi
+    }
+
     private func handle(_ event: NSEvent) -> Bool {
         let keyWindow = NSApp.keyWindow
         let mainWindow = environment.mainWindow()
@@ -328,11 +360,31 @@ final class KeyRouter {
             hasOpenSheet: hasOpenSheet,
             isMenuOpen: isMenuOpen,
             isMainOrPopOutKey: isMainOrPopOutKey,
-            isPopOutKey: isPopOut
+            isPopOutKey: isPopOut,
+            unshifted: event.characters(byApplyingModifiers: [])
         ) else {
             return false
         }
 
+        // Taken all the same, so that the repeat does not go on to the window as a key no one
+        // wanted.
+        if event.isARepeat, !Self.repeatsWhileHeld(action) {
+            return true
+        }
+
         return environment.onAction(action)
+    }
+
+    /// Whether a held key's repeats run `action` again: all but the keys that decide a finding or take a decision back.
+    ///
+    /// Review moves on to the next finding after each decision, so a held A, R or X would decide
+    /// one finding after another down the list, and a held U take a session's decisions back.
+    static func repeatsWhileHeld(_ action: KeyAction) -> Bool {
+        switch action {
+        case .accept, .reject, .clear, .undo:
+            return false
+        default:
+            return true
+        }
     }
 }

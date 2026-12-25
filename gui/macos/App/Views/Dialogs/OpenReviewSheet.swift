@@ -151,7 +151,10 @@ struct OpenReviewSheet: View {
         .onTapGesture {
             selectedIndex = index
             isListFocused = true
-            if NSApp.currentEvent?.clickCount == 2 {
+            // Of a mouse event alone: `clickCount` raises on any other.
+            if let event = NSApp.currentEvent,
+               event.type == .leftMouseDown || event.type == .leftMouseUp,
+               event.clickCount == 2 {
                 acceptCurrent()
             }
         }

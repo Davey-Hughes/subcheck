@@ -55,6 +55,8 @@ final class DialogsAndSettingsTests: IsolatedBridgeTestCase {
         // Adding, deduplicating, and removing paths
         form.addPaths(["", "/tmp/show-a", "/tmp/show-a", "/tmp/show-b"])
         XCTAssertEqual(form.paths, ["/tmp/show-a", "/tmp/show-b"])
+        form.addPaths(["/tmp/show-b", "", "/tmp/show-a"])
+        XCTAssertEqual(form.paths, ["/tmp/show-a", "/tmp/show-b"])
         XCTAssertTrue(form.canStart)
 
         // Empty ollama model disables start unless asrOnly is checked
@@ -424,10 +426,17 @@ final class DialogsAndSettingsTests: IsolatedBridgeTestCase {
         XCTAssertTrue(form.displayedFullCheck)
         XCTAssertFalse(form.fullCheckEnabled)
 
+        // With backups off the sheet warns that originals are replaced, in apply mode only
+        XCTAssertTrue(form.replacesOriginalsWithoutBackup)
+        form.modeChoice = .dryRun
+        XCTAssertFalse(form.replacesOriginalsWithoutBackup)
+        form.modeChoice = .apply
+
         form.keepBackup = true
         XCTAssertFalse(form.fullCheckForced)
         XCTAssertFalse(form.displayedFullCheck)
         XCTAssertTrue(form.fullCheckEnabled)
+        XCTAssertFalse(form.replacesOriginalsWithoutBackup)
 
         // Exporting tracks requires non-empty tracksDir
         form.modeChoice = .tracksOnly

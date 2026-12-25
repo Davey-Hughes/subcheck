@@ -143,7 +143,7 @@ final class DetailViewModelTests: XCTestCase {
             [
                 "This episode's file is missing",
                 "Waiting to be checked again",
-                "Checked from a copy cut short: 512 B of 1.0 KiB",
+                "Checked from a copy cut short: 512 bytes of 1.0 KiB",
             ]
         )
         XCTAssertEqual(model.markText, "Left for a fix by hand: styled line")

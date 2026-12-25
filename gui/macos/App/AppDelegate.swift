@@ -108,6 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        // Before any window exists: with "Prefer tabs when opening documents" set to Always, the
+        // system would open the popped-out video or a report as a tab of the main window, and
+        // each is placed, sized and closed here as a window of its own.
+        NSWindow.allowsAutomaticWindowTabbing = false
 
         let cliSelector = Self.parseSelector(arguments: CommandLine.arguments)
         let initialSelector = cliSelector.isEmpty ? pendingOpenPaths : cliSelector

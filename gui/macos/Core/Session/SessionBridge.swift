@@ -176,6 +176,13 @@ public final class SessionBridge {
         let logs: FileLogs
     }
 
+    // A row menu's action, parked until review has answered the Select sent ahead of it (`at`).
+    private struct PendingRowAction {
+        let at: UInt64
+        let key: EntryKey
+        let action: () -> Void
+    }
+
     private static let noReason = "review ended on an error that gave no reason"
 
     private static let emptySummary = Summary(
@@ -263,6 +270,7 @@ public final class SessionBridge {
     @ObservationIgnored private var quitAskAt: UInt64?
     @ObservationIgnored private var stopQuitAt: UInt64?
     @ObservationIgnored private var wokeFor: Int64?
+    @ObservationIgnored private var pendingRowAction: PendingRowAction?
 
     @ObservationIgnored internal private(set) var asked: UInt64 = 0
     @ObservationIgnored internal var actionInterceptor: ((Action) -> Bool)?
@@ -641,6 +649,33 @@ public final class SessionBridge {
         }
         send(.select(key: key))
         leaveQuietEpisode()
+    }
+
+    /// Runs `action`, which acts on review's selection (accept, reject, edit, clear, play), for the row `key` names.
+    ///
+    /// Review decides the finding it has selected, whichever row the menu was opened on, so the
+    /// action runs only once review is known to have that row selected: at once when it has
+    /// answered everything asked, is saving nothing and its selection is the row, else after its
+    /// answer to a Select sent here, and then only if the selection did land on the row. While a
+    /// decision is being saved it is already answered, but the selection moves on only once the
+    /// save is done, ahead of any action sent meanwhile. Review refuses a Select for
+    /// a row its list no longer shows, and with a question open takes one only as letting the
+    /// question go: either way the action is dropped rather than run on another finding. It is
+    /// dropped too when the person does anything else before that answer comes.
+    public func performOnRow(key: EntryKey, action: @escaping () -> Void) {
+        pendingRowAction = nil
+        guard session != nil, !quitting, quitAskAt == nil, summary.question == nil,
+              let index = findings.index(of: key)
+        else {
+            return
+        }
+        if summary.answered >= asked, !summary.saving, selected == index, !showsQuietEpisode() {
+            action()
+            return
+        }
+        send(.select(key: key))
+        leaveQuietEpisode()
+        pendingRowAction = PendingRowAction(at: asked, key: key, action: action)
     }
 
     public func move(by offset: Int) {
@@ -1078,6 +1113,7 @@ public final class SessionBridge {
         syncDetailEpisodeAndLogs()
         markEpisode()
         setWake()
+        settleRowAction()
     }
 
     private func answered(_ count: UInt64) {
@@ -1099,6 +1135,27 @@ public final class SessionBridge {
             if settled.changed {
                 setWake()
             }
+        }
+        settleRowAction()
+    }
+
+    // Run as each event is applied: the parked row action goes ahead once review has answered its
+    // Select with the selection on its row, and is dropped when a question opened meanwhile (the
+    // Select only let it go, or the action would) or the selection is anywhere else.
+    private func settleRowAction() {
+        guard let pending = pendingRowAction else {
+            return
+        }
+        if summary.question != nil {
+            pendingRowAction = nil
+            return
+        }
+        guard summary.answered >= pending.at else {
+            return
+        }
+        pendingRowAction = nil
+        if let index = findings.index(of: pending.key), selected == index {
+            pending.action()
         }
     }
 
@@ -1335,6 +1392,14 @@ public final class SessionBridge {
         guard let session else {
             return
         }
+        // Anything else the person asks for, a quit included, drops a parked row action: it was
+        // meant for the list as it stood. The bridge's own two actions are not the person's.
+        switch action {
+        case .setFollowing, .wake:
+            break
+        default:
+            pendingRowAction = nil
+        }
         asked += 1
         if let actionInterceptor, !actionInterceptor(action) {
             return
@@ -1392,6 +1457,7 @@ public final class SessionBridge {
         wokeFor = nil
         quitAskAt = nil
         stopQuitAt = nil
+        pendingRowAction = nil
         guard let activeSession = session else {
             noteWait()
             return nil

@@ -215,14 +215,22 @@ private struct SidebarRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .onTapGesture {
-            guard enabled else {
-                return
-            }
-            action()
-        }
+        .onTapGesture(perform: press)
         .opacity(enabled ? 1.0 : 0.45)
         .focusable(false)
+        // One element for VoiceOver, read as the title and what trails it, with the current row
+        // said to be selected: the highlight alone shows it otherwise. A tap gesture gives an
+        // element no press, so the row has an action for it.
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(highlighted ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityAction(.default, press)
+    }
+
+    private func press() {
+        guard enabled else {
+            return
+        }
+        action()
     }
 
     private var titleColor: Color {

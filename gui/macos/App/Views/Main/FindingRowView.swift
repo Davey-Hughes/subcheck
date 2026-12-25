@@ -6,6 +6,7 @@ import SwiftUI
 struct FindingRowView: View {
     let row: FindingRowItem
     let index: Int
+    let isSelected: Bool
     let rich: Bool
     let bridge: SessionBridge
     let palette: PaletteColors
@@ -147,9 +148,21 @@ struct FindingRowView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             bridge.select(index: index)
-            if NSApp.currentEvent?.clickCount == 2 {
+            // Only a mouse button's event has a click count: asking another kind raises.
+            if let event = NSApp.currentEvent,
+               event.type == .leftMouseDown || event.type == .leftMouseUp,
+               event.clickCount == 2 {
                 bridge.play()
             }
+        }
+        // One element for VoiceOver, read as the row's texts in order, with the current row said
+        // to be selected: the highlight alone shows it otherwise. A tap gesture gives an element no
+        // press, so the row has an action for it. The disclosure button, laid over the row below,
+        // stays an element of its own.
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityAction {
+            bridge.select(index: index)
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width

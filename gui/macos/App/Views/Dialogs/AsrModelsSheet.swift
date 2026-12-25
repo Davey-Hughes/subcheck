@@ -152,10 +152,17 @@ struct AsrModelsSheet: View {
                 }
 
                 if !asrBridge.hasAsrFeature {
-                    Text("Note: this build was compiled without `--features asr` (--no-default-features). Rebuild with `--features asr` to use local Whisper (`model`) and Silero VAD (`vad_model`).")
-                        .font(baseFont)
-                        .foregroundStyle(defaultPalette.warn)
-                        .fixedSize(horizontal: false, vertical: true)
+                    // What it means for the person first; how a build gets it is for whoever built this one.
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("This build has no local speech recognition: it cannot run Whisper (`model`) or Silero VAD (`vad_model`) itself.")
+                            .font(baseFont)
+                            .foregroundStyle(defaultPalette.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("It was compiled without `--features asr` (`--no-default-features`); a build with `--features asr` has both.")
+                            .font(baseFont)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 if !asrBridge.snippet.isEmpty {

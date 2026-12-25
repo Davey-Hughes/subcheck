@@ -33,6 +33,12 @@ final class ApplyFixesFormModel {
         modeChoice == .apply && !keepBackup
     }
 
+    /// Whether this run would replace the originals and keep no copy of them: the sheet remembers
+    /// the backups toggle off from the last run, so it says so beside the toggle each time.
+    var replacesOriginalsWithoutBackup: Bool {
+        modeChoice == .apply && !keepBackup
+    }
+
     var fullCheckEnabled: Bool {
         (modeChoice == .apply && keepBackup) || modeChoice == .check
     }
@@ -170,6 +176,7 @@ struct ApplyFixesSheet: View {
     var body: some View {
         let baseFont = FindingRowFormatting.font(size: settings.windowTextSize)
         let boldFont = FindingRowFormatting.font(size: settings.windowTextSize, weight: .semibold)
+        let defaultPalette = PaletteColors.adaptive(for: .default)
         let folders = bridge.sidebar.folders
 
         DialogSheetScaffold(
@@ -274,6 +281,14 @@ struct ApplyFixesSheet: View {
 
                 Toggle("Keep .orig backups", isOn: $form.keepBackup)
                     .disabled(form.modeChoice != .apply)
+
+                if form.replacesOriginalsWithoutBackup {
+                    Text("Originals will be replaced with no backup kept.")
+                        .font(baseFont)
+                        .foregroundStyle(defaultPalette.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 22)
+                }
 
                 Toggle(
                     "Full frame-by-frame verification",

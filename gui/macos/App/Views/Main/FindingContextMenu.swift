@@ -82,13 +82,9 @@ struct FindingContextMenu: View {
         .disabled(!canRecheck)
     }
 
-    private func performOnRow(action: () -> Void) {
-        guard let currentIndex = bridge.findings.index(of: row.key) else {
-            return
-        }
-        if bridge.selected != currentIndex || bridge.showingEpisode {
-            bridge.select(index: currentIndex)
-        }
-        action()
+    // The items above that act on review's selection go through the bridge, which runs each only
+    // once review has this row selected (`SessionBridge.performOnRow`).
+    private func performOnRow(action: @escaping () -> Void) {
+        bridge.performOnRow(key: row.key, action: action)
     }
 }

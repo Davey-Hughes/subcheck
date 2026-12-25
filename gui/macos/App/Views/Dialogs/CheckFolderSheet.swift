@@ -133,10 +133,17 @@ final class CheckFolderFormModel {
     }
 
     func addPaths(_ newPaths: [String]) {
+        // A drop can bring thousands of files: what the list already holds is looked up in a
+        // set, not by a scan of the list for each path, and the list is assigned once.
+        var seen = Set(paths)
+        var merged = paths
         for raw in newPaths where !raw.isEmpty {
-            if !paths.contains(raw) {
-                paths.append(raw)
+            if seen.insert(raw).inserted {
+                merged.append(raw)
             }
+        }
+        if merged.count != paths.count {
+            paths = merged
         }
     }
 

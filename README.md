@@ -241,11 +241,16 @@ and Ctrl+2 choose List and One by One, and Ctrl+W and Ctrl+Q quit (⌘O, ⌘Z, �
 macOS), but Ctrl+W typed in the popped-out video (below) puts the video back. No menu shows the
 others: J and K (or Down and Up) move, Home or G goes to the first finding, End or Shift+G to the
 last, PgUp and PgDn move by the rows the list shows at once (the terminal's page is 10), F steps
-through the filters, U undoes and Q quits; none of these acts while a text field has the keys. No
+through the filters, U undoes and Q quits; none of these acts while a text field has the keys. On
+macOS, under a keyboard layout whose letters are not Latin (Russian, Greek, Hebrew, Arabic), each of
+the window's letter keys, with Shift or without, and `,`, `.`, `[` and `]`, is the key at its place
+on a US keyboard, except that a key which types an ASCII mark without Shift is that mark: Q's in
+Greek and Hebrew, where ⌘Q quits, and `[` and `]` in Hebrew, which has them the other way round. No
 key in the window does what the terminal's Tab does. Help ▸ Keyboard Shortcuts (?) shows a reference
 of the window's keys, and Help ▸ LLM Costs shows what the open review's LLM calls used and cost.
 Accept, Reject, Back to Undecided, Undo and Close Video leave the status line's message until their
-own takes its place, saying what they did or why not (`Not saved: …`). A view shows its rows at
+own takes its place, saying what they did or why not (`Not saved: …`). On macOS, A, R, X and U act
+once however long the key is held, where the keys that move repeat. A view shows its rows at
 once: the details panel's word on an episode's file (`This episode's file is missing`, or
 `This episode changed since it was checked`) comes once that file's check answers, so a share
 that is slow or does not answer holds up no row. Another view, by V
@@ -400,9 +405,11 @@ app (`gui/macos/`) embeds minimal patched `libmpv` directly onto a Metal layer (
 `gpu-api=vulkan`, `gpu-context=macvk` via MoltenVK) and reads `mpv.conf` from
 `~/Library/Application Support/subcheck/mpv/` (or `$SUBCHECK_MPV_CONFIG_DIR`). Both set
 `video-timing-offset` to 0 over any value set there, so that each keeps its own frame rate while a
-video plays. To build and run the Linux Qt app, with the same tools; `-DBUILD_TESTING=OFF` leaves
-out its tests, and with them the need for Qt Test, Xvfb and xdotool (without it, configuring adds
-the tests that use them):
+video plays. The macOS app writes `libmpv`'s warnings and errors to stderr, each after
+`subcheck-macos: mpv:`, and why `libmpv` could not start when it could not: run from a terminal
+(`Subcheck.app/Contents/MacOS/subcheck-macos`), it says there why a video does not show. To build
+and run the Linux Qt app, with the same tools; `-DBUILD_TESTING=OFF` leaves out its tests, and with
+them the need for Qt Test, Xvfb and xdotool (without it, configuring adds the tests that use them):
 
 ```sh
 cmake -S gui/qt -B ~/.cache/subcheck-qt-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF

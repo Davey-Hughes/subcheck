@@ -127,6 +127,7 @@ struct FindingsListView: View {
             CompactRowView(
                 row: row,
                 index: index,
+                isSelected: bridge.selected == index,
                 bridge: bridge,
                 palette: palette,
                 pointSize: pointSize,
@@ -136,6 +137,7 @@ struct FindingsListView: View {
             FindingRowView(
                 row: row,
                 index: index,
+                isSelected: bridge.selected == index,
                 rich: false,
                 bridge: bridge,
                 palette: palette,
@@ -147,6 +149,7 @@ struct FindingsListView: View {
             FindingRowView(
                 row: row,
                 index: index,
+                isSelected: bridge.selected == index,
                 rich: true,
                 bridge: bridge,
                 palette: palette,

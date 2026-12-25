@@ -437,8 +437,9 @@ public final class DetailViewModel {
     }
 
     private static func formatIECSize(_ bytes: UInt64) -> String {
+        // As the Qt window words it (`QLocale::formattedDataSize`), so the two say the same line.
         if bytes < 1024 {
-            return "\(bytes) B"
+            return "\(bytes) bytes"
         }
         let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
         var value = Double(bytes) / 1024.0

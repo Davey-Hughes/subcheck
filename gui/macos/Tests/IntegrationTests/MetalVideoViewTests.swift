@@ -69,6 +69,19 @@ final class MetalVideoViewTests: IsolatedBridgeTestCase {
         XCTAssertEqual(layer.drawableSize, CGSize(width: 960, height: 540))
     }
 
+    // A backend libmpv refuses to set up is not ready and keeps why, which it also says on stderr.
+    func testBackendThatCannotBeSetUpIsNotReadyAndKeepsWhy() {
+        let videoView = MetalVideoView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        let backend = LibMpvBackend(
+            videoView: videoView,
+            extraOptions: [("subcheck-no-such-option", "yes")]
+        )
+        defer { backend.shutdown() }
+        XCTAssertFalse(backend.isReady)
+        let why = backend.initError ?? ""
+        XCTAssertTrue(why.hasPrefix("option subcheck-no-such-option: "), why)
+    }
+
     private func runVoNullLifecycleFallback(
         videoView: MetalVideoView,
         streamURL: String,

@@ -1262,4 +1262,245 @@ final class SessionBridgeTests: IsolatedBridgeTestCase {
         try await waitUntil("rapid clicks quit") { exitStatus != nil }
         XCTAssertEqual(exitStatus, 0)
     }
+
+    // Review's answer as a row menu's tests stand it in: the count of actions taken, the selected
+    // row, and a save under way, a question or a change to the rows where the case has one.
+    private func applyRowMenuAnswer(
+        _ bridge: SessionBridge,
+        answered: UInt64,
+        selected: UInt64,
+        mediaDir: String,
+        saving: Bool = false,
+        question: Question? = nil,
+        rows: Splice? = nil
+    ) {
+        bridge.apply(
+            .changed(
+                rows: rows,
+                summary: makeTestSummary(
+                    hasReview: true,
+                    title: "media",
+                    selected: selected,
+                    pending: 4,
+                    saving: saving,
+                    question: question,
+                    fileSelected: 0,
+                    ofPaths: true,
+                    viewPaths: [mediaDir],
+                    answered: answered
+                ),
+                detail: nil,
+                files: nil,
+                logs: nil,
+                folders: nil
+            )
+        )
+    }
+
+    // A row menu's action goes at once only when review has answered everything and has the row
+    // selected; else it waits for the answer to its own Select, and is dropped when review kept
+    // the selection elsewhere, a question opened, the row went, or another action came first.
+    func testRowMenuActionWaitsForItsSelectAndIsDroppedUnlessTheRowIsSelected() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        bridge.start()
+        try await waitUntil("grouped findings loaded") { bridge.findings.rows.count == 2 }
+        bridge.toggle()
+        try await waitUntil("expanded to 4 rows") { bridge.findings.rows.count == 4 }
+        XCTAssertEqual(bridge.selected, 0)
+
+        var sent: [String] = []
+        bridge.actionInterceptor = { action in
+            sent.append(formatAction(action))
+            return false
+        }
+        let keys = bridge.findings.rows.map(\.key)
+        let mediaDir = seeded.mediaDir
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 0, mediaDir: mediaDir)
+
+        // Everything answered and the row selected: the action goes at once, with no Select.
+        bridge.performOnRow(key: keys[0]) { bridge.accept() }
+        XCTAssertEqual(sent, ["Accept"])
+
+        // Another row: only its Select goes, and the action waits for that Select's answer, which
+        // the answer to the Accept before it is not.
+        sent.removeAll()
+        bridge.performOnRow(key: keys[1]) { bridge.accept() }
+        XCTAssertEqual(sent, ["Select"])
+        var selectAt = bridge.asked
+        applyRowMenuAnswer(bridge, answered: selectAt - 1, selected: 0, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Select"])
+        applyRowMenuAnswer(bridge, answered: selectAt, selected: 1, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Select", "Accept"])
+
+        // The row selected as last heard, but with that Accept unanswered: a Select goes all the
+        // same, and its answer may come alone.
+        sent.removeAll()
+        bridge.performOnRow(key: keys[1]) { bridge.reject() }
+        XCTAssertEqual(sent, ["Select"])
+        bridge.apply(.answered(answered: bridge.asked))
+        XCTAssertEqual(sent, ["Select", "Reject"])
+
+        // Review refused the Select and kept its selection: the action is dropped, for good.
+        sent.removeAll()
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 1, mediaDir: mediaDir)
+        bridge.performOnRow(key: keys[2]) { bridge.clear() }
+        XCTAssertEqual(sent, ["Select"])
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 1, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Select"])
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 2, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Select"])
+
+        // A question opens before the Select is answered: the Select only lets it go, so the
+        // action is dropped wherever the selection lands. With a question known, nothing is asked.
+        sent.removeAll()
+        bridge.performOnRow(key: keys[3]) { bridge.accept() }
+        XCTAssertEqual(sent, ["Select"])
+        selectAt = bridge.asked
+        applyRowMenuAnswer(
+            bridge,
+            answered: selectAt - 1,
+            selected: 2,
+            mediaDir: mediaDir,
+            question: .recheck(label: "E01", backend: "fake")
+        )
+        bridge.performOnRow(key: keys[2]) { bridge.accept() }
+        applyRowMenuAnswer(bridge, answered: selectAt, selected: 3, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Select"])
+
+        // The row goes from the list before the Select is answered; and a row the list no longer
+        // holds asks nothing.
+        sent.removeAll()
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 2, mediaDir: mediaDir)
+        bridge.performOnRow(key: keys[3]) { bridge.clear() }
+        XCTAssertEqual(sent, ["Select"])
+        applyRowMenuAnswer(
+            bridge,
+            answered: bridge.asked,
+            selected: 2,
+            mediaDir: mediaDir,
+            rows: Splice(at: 3, removed: 1, inserted: [])
+        )
+        XCTAssertEqual(bridge.findings.rows.count, 3)
+        bridge.performOnRow(key: keys[3]) { bridge.clear() }
+        XCTAssertEqual(sent, ["Select"])
+
+        // Another action of the person's before the Select is answered drops the parked one.
+        sent.removeAll()
+        bridge.performOnRow(key: keys[1]) { bridge.play() }
+        selectAt = bridge.asked
+        bridge.move(by: 1)
+        applyRowMenuAnswer(bridge, answered: selectAt, selected: 1, mediaDir: mediaDir)
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 2, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Select", "Move 1"])
+
+        // One of the bridge's own does not.
+        sent.removeAll()
+        bridge.performOnRow(key: keys[0]) { bridge.play() }
+        selectAt = bridge.asked
+        bridge.setFollowing(false)
+        applyRowMenuAnswer(bridge, answered: selectAt, selected: 0, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Select", "SetFollowing off", "Play"])
+
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 0, mediaDir: mediaDir)
+        bridge.actionInterceptor = nil
+        bridge.quit()
+        try await waitUntil("row menu quit") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
+
+    // A decision is answered before it is saved, and the selection moves on after: a row menu's
+    // action on the row still selected then waits for its own Select, or it would decide the next.
+    func testRowMenuActionWaitsWhileADecisionIsBeingSaved() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        bridge.start()
+        try await waitUntil("grouped findings loaded") { bridge.findings.rows.count == 2 }
+
+        var sent: [String] = []
+        bridge.actionInterceptor = { action in
+            sent.append(formatAction(action))
+            return false
+        }
+        let keys = bridge.findings.rows.map(\.key)
+        let mediaDir = seeded.mediaDir
+        bridge.accept()
+        let acceptAt = bridge.asked
+        applyRowMenuAnswer(bridge, answered: acceptAt, selected: 0, mediaDir: mediaDir, saving: true)
+        bridge.performOnRow(key: keys[0]) { bridge.reject() }
+        XCTAssertEqual(sent, ["Accept", "Select"])
+        applyRowMenuAnswer(bridge, answered: acceptAt, selected: 1, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Accept", "Select"])
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 0, mediaDir: mediaDir)
+        XCTAssertEqual(sent, ["Accept", "Select", "Reject"])
+
+        bridge.actionInterceptor = nil
+        bridge.quit()
+        try await waitUntil("row menu quit") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
+
+    // Quitting drops a parked row menu action, and the menu asks nothing while the window is
+    // quitting or once review has ended.
+    func testQuitDropsParkedRowMenuActionAndRowMenuAsksNothingAfter() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        bridge.start()
+        try await waitUntil("grouped findings loaded") { bridge.findings.rows.count == 2 }
+        XCTAssertEqual(bridge.selected, 0)
+
+        // Only the quit's Interrupt reaches review.
+        var sent: [String] = []
+        bridge.actionInterceptor = { action in
+            sent.append(formatAction(action))
+            if case .interrupt = action {
+                return true
+            }
+            return false
+        }
+        let keys = bridge.findings.rows.map(\.key)
+        applyRowMenuAnswer(bridge, answered: bridge.asked, selected: 0, mediaDir: seeded.mediaDir)
+
+        var ran = 0
+        bridge.performOnRow(key: keys[1]) { ran += 1 }
+        let selectAt = bridge.asked
+        bridge.quit()
+        XCTAssertEqual(sent, ["Select", "Interrupt"])
+        applyRowMenuAnswer(bridge, answered: selectAt, selected: 1, mediaDir: seeded.mediaDir)
+        bridge.performOnRow(key: keys[1]) { ran += 1 }
+        XCTAssertEqual(sent, ["Select", "Interrupt"])
+        XCTAssertEqual(ran, 0)
+
+        try await waitUntil("quit finished") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+        bridge.performOnRow(key: keys[0]) { ran += 1 }
+        XCTAssertEqual(ran, 0)
+    }
 }

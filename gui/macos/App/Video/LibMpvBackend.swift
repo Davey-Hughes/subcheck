@@ -80,17 +80,20 @@ final class LibMpvBackend: MpvBackend {
     weak var delegate: (any MpvBackendDelegate)?
     var onLogMessage: ((String, String) -> Void)?
 
+    /// `logLevel` is the least severe of mpv's own messages to ask for (`mpv_request_log_messages`).
+    /// They go to `onLogMessage`, or with none set to stderr: by default warnings and errors, which
+    /// are all there is to say why a video does not show.
     init(
         videoView: MetalVideoView,
         extraOptions: [(String, String)] = [],
-        logLevel: String? = nil
+        logLevel: String? = "warn"
     ) {
         self.videoView = videoView
         self.metalLayer = videoView.metalLayer
 
         setlocale(LC_NUMERIC, "C")
         guard let handle = mpv_create() else {
-            initError = "mpv_create() returned nil"
+            failInit("mpv_create() returned nil")
             return
         }
 
@@ -118,7 +121,7 @@ final class LibMpvBackend: MpvBackend {
             check(mpv_set_option(handle, "video-timing-offset", MPV_FORMAT_DOUBLE, &timingOffset))
 
         if !configured {
-            initError = String(cString: mpv_error_string(setupError))
+            failInit(String(cString: mpv_error_string(setupError)))
             mpv_destroy(handle)
             return
         }
@@ -126,7 +129,7 @@ final class LibMpvBackend: MpvBackend {
         for (name, value) in extraOptions {
             let err = mpv_set_option_string(handle, name, value)
             if err < 0 {
-                initError = String(cString: mpv_error_string(err))
+                failInit("option \(name): \(String(cString: mpv_error_string(err)))")
                 mpv_destroy(handle)
                 return
             }
@@ -138,7 +141,7 @@ final class LibMpvBackend: MpvBackend {
 
         let initCode = mpv_initialize(handle)
         if initCode < 0 {
-            initError = String(cString: mpv_error_string(initCode))
+            failInit(String(cString: mpv_error_string(initCode)))
             mpv_destroy(handle)
             return
         }
@@ -297,8 +300,20 @@ final class LibMpvBackend: MpvBackend {
         case let .endFile(reason):
             delegate?.mpvEndFile(reason)
         case let .logMessage(prefix, text):
-            onLogMessage?(prefix, text)
+            if let onLogMessage {
+                onLogMessage(prefix, text)
+            } else {
+                // mpv ends each message with its newline.
+                fputs("subcheck-macos: mpv: [\(prefix)] \(text)", stderr)
+            }
         }
+    }
+
+    // Why libmpv could not be set up: kept in `initError`, and said on stderr, as nothing else
+    // says it. The window only waits out an open and reports that no video came.
+    private func failInit(_ why: String) {
+        initError = why
+        fputs("subcheck-macos: libmpv could not start: \(why)\n", stderr)
     }
 
     private func dispatchAsyncError(replyID: UInt64, message: String) {

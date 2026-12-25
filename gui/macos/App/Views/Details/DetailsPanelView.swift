@@ -25,7 +25,12 @@ final class DecisionClickDebounce {
     }
 
     func shouldAccept(slot: Slot, clickCount: Int? = nil) -> Bool {
-        let resolvedClicks = clickCount ?? (NSApp.currentEvent?.clickCount ?? 1)
+        // Asked of a mouse event alone: `clickCount` raises on any other, and VoiceOver presses a
+        // button with none.
+        let mouseClicks = NSApp.currentEvent.flatMap { event in
+            event.type == .leftMouseDown || event.type == .leftMouseUp ? event.clickCount : nil
+        }
+        let resolvedClicks = clickCount ?? mouseClicks ?? 1
         if resolvedClicks > 1 {
             return false
         }

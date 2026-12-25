@@ -42,6 +42,8 @@ final class KeyRouterTests: XCTestCase {
             (try makeKeyEvent("\r", keyCode: 36), .toggleExpand, false),
             (try makeKeyEvent("O", ignoring: "O", modifiers: [.shift], keyCode: 31), .closeVideo, false),
             (try makeKeyEvent("w", ignoring: "w", modifiers: [.command], keyCode: 13), .popInVideo, true),
+            // Hebrew has an apostrophe on this key.
+            (try makeKeyEvent("w", ignoring: "'", modifiers: [.command], keyCode: 13), .popInVideo, true),
         ]
 
         for (event, expectedAction, popOutKey) in suppressedSamples {
@@ -245,6 +247,135 @@ final class KeyRouterTests: XCTestCase {
         )
     }
 
+    // Under a layout whose letters are not Latin, a key is matched by its place on the keyboard:
+    // the characters here are what the Russian, Greek, Hebrew and Arabic layouts type on the keys
+    // the ANSI layout has A, R, X and the rest on. A character of a Latin layout, ASCII or not, is
+    // matched as itself, as it always was.
+    @MainActor
+    func testNonLatinLayoutKeysAreMatchedByTheirPlaceOnTheKeyboard() throws {
+        let cases: [(NSEvent, KeyAction)] = [
+            // Russian
+            (try makeKeyEvent("\u{0444}", keyCode: 0), .accept),
+            (try makeKeyEvent("\u{043A}", keyCode: 15), .reject),
+            (try makeKeyEvent("\u{0447}", keyCode: 7), .clear),
+            (try makeKeyEvent("\u{0443}", keyCode: 14), .edit),
+            (try makeKeyEvent("\u{0433}", keyCode: 32), .undo),
+            (try makeKeyEvent("\u{043E}", keyCode: 38), .nextFinding),
+            (try makeKeyEvent("\u{043B}", keyCode: 40), .previousFinding),
+            (try makeKeyEvent("\u{0430}", keyCode: 3), .cycleFilter),
+            (try makeKeyEvent("\u{0449}", keyCode: 31), .play),
+            (try makeKeyEvent("\u{0439}", keyCode: 12), .quit),
+            (try makeKeyEvent("\u{0431}", keyCode: 43), .seekBack1),
+            (try makeKeyEvent("\u{044E}", keyCode: 47), .seekForward1),
+            (try makeKeyEvent("\u{0445}", keyCode: 33), .previousFrame),
+            (try makeKeyEvent("\u{044A}", keyCode: 30), .nextFrame),
+            (try makeKeyEvent("\u{0424}", modifiers: [.shift], keyCode: 0), .openApply),
+            (try makeKeyEvent("\u{0429}", modifiers: [.shift], keyCode: 31), .closeVideo),
+            (try makeKeyEvent("\u{041F}", modifiers: [.shift], keyCode: 5), .lastFinding),
+            // Greek, Hebrew, Arabic
+            (try makeKeyEvent("\u{03B1}", keyCode: 0), .accept),
+            (try makeKeyEvent("\u{05E9}", keyCode: 0), .accept),
+            (try makeKeyEvent("\u{0634}", keyCode: 0), .accept),
+            // The Russian layout's own full stop, on the ANSI slash key, is still a full stop.
+            (try makeKeyEvent(".", keyCode: 44), .seekForward1),
+            // AZERTY has Q where ANSI has A: a Latin letter is matched as typed.
+            (try makeKeyEvent("q", keyCode: 0), .quit),
+        ]
+        for (event, expected) in cases {
+            XCTAssertEqual(
+                KeyRouter.shouldRouteKey(
+                    event: event,
+                    isEditingText: false,
+                    hasOpenSheet: false,
+                    isMenuOpen: false,
+                    isMainOrPopOutKey: true
+                ),
+                expected,
+                "Expected \(expected) for keyCode=\(event.keyCode)"
+            )
+        }
+
+        // With Shift, letter keys of Arabic, Arabic - PC and Hebrew type a Latin mark or nothing:
+        // what the key types without Shift tells its place counts. AZERTY's Shift+Q stays a Q.
+        let shifted: [(typed: String, unshifted: String, keyCode: UInt16, expected: KeyAction?)] = [
+            ("\u{00BB}", "\u{0634}", 0, .openApply),
+            ("]", "\u{062E}", 31, .closeVideo),
+            ("", "\u{0644}", 5, .lastFinding),
+            ("]", "\u{064A}", 2, .previewFixes),
+            ("", "\u{05DD}", 31, .closeVideo),
+            ("", "\u{05E2}", 5, .lastFinding),
+            ("Q", "q", 0, nil),
+        ]
+        for (typed, unshifted, keyCode, expected) in shifted {
+            XCTAssertEqual(
+                KeyRouter.shouldRouteKey(
+                    event: try makeKeyEvent(typed, modifiers: [.shift], keyCode: keyCode),
+                    isEditingText: false,
+                    hasOpenSheet: false,
+                    isMenuOpen: false,
+                    isMainOrPopOutKey: true,
+                    unshifted: unshifted
+                ),
+                expected,
+                "Shift with keyCode=\(keyCode), unshifted \(unshifted)"
+            )
+        }
+
+        // Hebrew has the brackets the other way round, and an ASCII mark is matched as typed.
+        XCTAssertEqual(
+            KeyRouter.shouldRouteKey(
+                event: try makeKeyEvent("]", keyCode: 33),
+                isEditingText: false,
+                hasOpenSheet: false,
+                isMenuOpen: false,
+                isMainOrPopOutKey: true,
+                unshifted: "]"
+            ),
+            .nextFrame
+        )
+
+        // Cmd with the Russian letter on the ANSI W key puts the popped-out video back.
+        let cmdW = try makeKeyEvent("w", ignoring: "\u{0446}", modifiers: [.command], keyCode: 13)
+        XCTAssertEqual(
+            KeyRouter.shouldRouteKey(
+                event: cmdW,
+                isEditingText: false,
+                hasOpenSheet: false,
+                isMenuOpen: false,
+                isMainOrPopOutKey: true,
+                isPopOutKey: true
+            ),
+            .popInVideo
+        )
+
+        // A Latin layout's own letters on these keys (German u-umlaut, Turkish dotless i and
+        // o-umlaut), and a letter on a key no shortcut has, do nothing.
+        let unrouted = [
+            try makeKeyEvent("\u{00FC}", keyCode: 33),
+            try makeKeyEvent("\u{0131}", keyCode: 15),
+            try makeKeyEvent("\u{00F6}", keyCode: 7),
+            try makeKeyEvent("\u{044F}", keyCode: 6),
+        ]
+        for event in unrouted {
+            XCTAssertNil(
+                KeyRouter.shouldRouteKey(
+                    event: event,
+                    isEditingText: false,
+                    hasOpenSheet: false,
+                    isMenuOpen: false,
+                    isMainOrPopOutKey: true
+                ),
+                "Expected nothing for keyCode=\(event.keyCode)"
+            )
+        }
+
+        XCTAssertEqual(KeyRouter.shortcutCharacters(typed: "\u{0444}", unshifted: "\u{0444}", keyCode: 0), "a")
+        XCTAssertEqual(KeyRouter.shortcutCharacters(typed: "a", unshifted: "a", keyCode: 12), "a")
+        XCTAssertEqual(KeyRouter.shortcutCharacters(typed: "", unshifted: "", keyCode: 0), "")
+        let upArrow = scalarString(NSUpArrowFunctionKey)
+        XCTAssertEqual(KeyRouter.shortcutCharacters(typed: upArrow, unshifted: upArrow, keyCode: 126), upArrow)
+    }
+
     func testBundledVulkanICDEnvHelperOverridesStaleValues() throws {
         XCTAssertNil(resolveBundledVulkanICD(bundleResourceURL: nil))
         XCTAssertNil(resolveBundledVulkanICD(bundleResourceURL: tempDir))
@@ -303,6 +434,23 @@ final class KeyRouterTests: XCTestCase {
         XCTAssertFalse(router.isMenuOpen)
 
         router.uninstall()
+    }
+
+    // The keys that decide a finding, or take a decision back, act once however long they are
+    // held; the keys that move, seek and step repeat.
+    @MainActor
+    func testHeldDecisionKeysDoNotRepeatWhileMovementKeysDo() {
+        let once: [KeyAction] = [.accept, .reject, .clear, .undo]
+        for action in once {
+            XCTAssertFalse(KeyRouter.repeatsWhileHeld(action), "\(action)")
+        }
+        let repeating: [KeyAction] = [
+            .nextFinding, .previousFinding, .pageUp, .pageDown, .nextEpisode, .previousEpisode,
+            .seekBack5, .seekForward5, .seekBack1, .seekForward1, .previousFrame, .nextFrame,
+        ]
+        for action in repeating {
+            XCTAssertTrue(KeyRouter.repeatsWhileHeld(action), "\(action)")
+        }
     }
 
     private func makeKeyEvent(
