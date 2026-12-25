@@ -1567,7 +1567,9 @@ mod tests {
             karaoke: false,
             state: Path::new("."),
             mkvmerge: OsStr::new(""),
+            version: None,
             report: &|_| {},
+            cancel: &crate::apply::NEVER_CANCELLED,
         };
         let source = mixed_source();
         let planned = |first: &[Block]| {

@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{OutputScopes, shift};
 use crate::audio;
@@ -43,6 +45,7 @@ pub fn compare(
         read,
         languages,
         full,
+        &AtomicBool::new(false),
     )
 }
 
@@ -52,6 +55,9 @@ pub(super) struct Planned<'a> {
     pub scopes: &'a OutputScopes<'a>,
 }
 
+/// [`compare`], with what apply planned for the guarded and the exact tracks. When `cancel` becomes
+/// true while the frames are read end to end, the reading stops there and the check is an error:
+/// one cut short says nothing of the remux.
 pub(super) fn compare_with_scopes(
     original: File,
     remuxed: File,
@@ -59,6 +65,7 @@ pub(super) fn compare_with_scopes(
     read: &BTreeMap<usize, &[Block]>,
     languages: &Languages,
     full: bool,
+    cancel: &AtomicBool,
 ) -> Result<Vec<String>> {
     let (a, b) = (original.layout, remuxed.layout);
     let mut diffs = Vec::new();
@@ -101,7 +108,7 @@ pub(super) fn compare_with_scopes(
         return Ok(diffs);
     }
     subtitles(original, remuxed, plan, read, &mut diffs)?;
-    others(original, remuxed, full, &mut diffs)?;
+    others(original, remuxed, full, cancel, &mut diffs)?;
     audio_times(original, remuxed, &mut diffs)?;
     Ok(diffs)
 }
@@ -886,7 +893,13 @@ pub fn expected(b: &Block, scale: u64, default: Option<i128>) -> (i128, Option<i
 
 /// Every other track (video, audio, image subtitles): its frame count and byte total, from both
 /// files' statistics where both have them; else, and always when `full`, every frame by hash.
-fn others(original: File, remuxed: File, full: bool, diffs: &mut Vec<String>) -> Result<()> {
+fn others(
+    original: File,
+    remuxed: File,
+    full: bool,
+    cancel: &AtomicBool,
+    diffs: &mut Vec<String>,
+) -> Result<()> {
     let (a, b) = (original.layout, remuxed.layout);
     let mut walk = Vec::new();
     for (t, u) in a.tracks.iter().zip(&b.tracks) {
@@ -910,7 +923,7 @@ fn others(original: File, remuxed: File, full: bool, diffs: &mut Vec<String>) ->
     if walk.is_empty() {
         return Ok(());
     }
-    let (x, y) = (digests(original)?, digests(remuxed)?);
+    let (x, y) = (digests(original, cancel)?, digests(remuxed, cancel)?);
     for (t, u) in walk {
         if x.get(&t.number) != y.get(&u.number) {
             diffs.push(format!("track {}: frames differ", t.id));
@@ -1021,15 +1034,29 @@ fn spans(duration_ns: Option<u64>) -> Vec<i128> {
     placed.iter().map(|&(start, _)| i128::from(start)).collect()
 }
 
-/// Per track number: frame count, byte total and a hash of every frame in order.
-fn digests(f: File) -> Result<HashMap<u64, (u64, u64, u64)>> {
+/// What [`digests`] fails with when it is cancelled.
+pub(super) const CANCELLED: &str = "the check was cancelled";
+
+/// Per track number: frame count, byte total and a hash of every frame in order. The whole file
+/// is read, which for a film takes minutes: `cancel` is looked at before each frame, and ends the
+/// reading with an error, since part of a file's frames compare with nothing.
+fn digests(f: File, cancel: &AtomicBool) -> Result<HashMap<u64, (u64, u64, u64)>> {
     let mut state: HashMap<u64, (u64, u64, DefaultHasher)> = HashMap::new();
-    blocks::each_frame(f.r, f.layout, |track, frame| {
+    let mut cancelled = false;
+    blocks::each_frame_while(f.r, f.layout, |track, frame| {
+        cancelled = cancel.load(Ordering::Acquire);
+        if cancelled {
+            return false;
+        }
         let (count, bytes, h) = state.entry(track).or_default();
         *count += 1;
         *bytes += frame.len() as u64;
         frame.hash(h);
+        true
     })?;
+    if cancelled {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED).into());
+    }
     Ok(state
         .into_iter()
         .map(|(track, (count, bytes, h))| (track, (count, bytes, h.finish())))
@@ -1092,6 +1119,7 @@ mod tests {
                 &BTreeMap::new(),
                 &Languages::new(),
                 false,
+                &AtomicBool::new(false),
             )
             .unwrap()
         };
@@ -1152,6 +1180,53 @@ mod tests {
         output.payload = source.payload.clone();
         output.duration = None;
         assert!(check(output).is_some());
+    }
+
+    #[test]
+    fn a_cancelled_check_stops_reading_frames_and_is_an_error() {
+        let path = crate::test_support::fixture("audio.mkv");
+        let (r, layout) = mkv::open(&path).unwrap();
+        let file = File {
+            r: &r,
+            layout: &layout,
+        };
+        let frames = |until: usize| {
+            let mut read = 0;
+            blocks::each_frame_while(&r, &layout, |_, _| {
+                read += 1;
+                read < until
+            })
+            .unwrap();
+            read
+        };
+        let all = frames(usize::MAX);
+        assert!(all > 3, "{all} frames");
+        assert_eq!(frames(3), 3);
+
+        let cancel = AtomicBool::new(false);
+        assert!(digests(file, &cancel).is_ok());
+        cancel.store(true, Ordering::Release);
+        let err = digests(file, &cancel).unwrap_err();
+        assert_eq!(err.to_string(), CANCELLED);
+        // The whole check: a full one reads every frame, and so stops; nothing is told to differ.
+        let compare = |full| {
+            compare_with_scopes(
+                file,
+                file,
+                &Planned {
+                    fixed: &BTreeMap::new(),
+                    exact: &BTreeSet::new(),
+                    scopes: &BTreeMap::new(),
+                },
+                &BTreeMap::new(),
+                &Languages::new(),
+                full,
+                &cancel,
+            )
+        };
+        assert_eq!(compare(true).unwrap_err().to_string(), CANCELLED);
+        cancel.store(false, Ordering::Release);
+        assert_eq!(compare(true).unwrap(), [] as [String; 0]);
     }
 
     #[test]

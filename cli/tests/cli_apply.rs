@@ -2363,6 +2363,82 @@ fn a_stop_during_the_remux_leaves_no_track_file_behind() {
 }
 
 #[test]
+fn a_file_an_apply_is_at_is_refused_to_another_until_its_mkvmerge_ends_too() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    if !have_mkvmerge() {
+        return;
+    }
+    let s = Setup::new();
+    let original = std::fs::read(&s.file).unwrap();
+    let marker = s.root.join("remuxing");
+    // mkvmerge, but the remux says its process and goes on until it is stopped.
+    let slow = script(
+        &s.root,
+        "slow-mkvmerge",
+        &format!(
+            "if [ \"$2\" = -o ]; then echo half > \"$3\"; echo $$ > '{0}.new'; mv '{0}.new' '{0}'; \
+             exec sleep 120; fi\nexec mkvmerge \"$@\"\n",
+            marker.display()
+        ),
+    );
+    let mut first = Command::new(env!("CARGO_BIN_EXE_subcheck"))
+        .arg("apply")
+        .args(["--mkvmerge", slow.to_str().unwrap()])
+        .env("XDG_STATE_HOME", s.root.join("state"))
+        .env("SUBCHECK_DB", s.db())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "apply ended before its remux"
+        );
+        assert!(Instant::now() < deadline, "the remux never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let remuxed = subcheck_core::apply::remux_path(&s.file);
+    let refused = |when: &str| {
+        let o = s.apply(&[]);
+        let text = stdout(&o);
+        assert_eq!(o.status.code(), Some(1), "{when}: {text}");
+        assert!(
+            text.contains("  failed: another apply is working on this file\n"),
+            "{when}: {text}"
+        );
+        assert_eq!(std::fs::read_to_string(&remuxed).unwrap(), "half\n");
+        assert_eq!(std::fs::read(&s.file).unwrap(), original);
+    };
+    refused("while the first apply runs");
+    // `kill -9`, which leaves its mkvmerge writing.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    refused("while the mkvmerge it left runs");
+    let left = std::fs::read_to_string(&marker).unwrap();
+    let left = rustix::process::Pid::from_raw(left.trim().parse().unwrap()).unwrap();
+    rustix::process::kill_process(left, rustix::process::Signal::KILL).unwrap();
+    // Free now, though the lock's file and the half remux are still there. Tried for a while: the
+    // killed mkvmerge takes a moment to go.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let o = loop {
+        let o = s.apply(&[]);
+        if !stdout(&o).contains("another apply is working") || Instant::now() > deadline {
+            break o;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let text = successful(&o);
+    assert!(text.contains("swapped"), "{text}");
+    assert_ne!(std::fs::read(&s.file).unwrap(), original);
+    assert!(!remuxed.exists());
+    let locks = s.root.join("state/subcheck/locks");
+    assert_eq!(std::fs::read_dir(locks).unwrap().count(), 0);
+}
+
+#[test]
 fn no_mkvmerge_stops_before_any_file() {
     let s = Setup::new();
     let o = s.apply(&["--mkvmerge", s.root.join("none").to_str().unwrap()]);
@@ -3762,8 +3838,7 @@ fn a_probe_left_by_an_interrupted_run_is_no_obstacle() {
         return;
     }
     let s = Setup::new();
-    let mut probe = subcheck_core::apply::remux_path(&s.file).into_os_string();
-    probe.push(".link");
+    let probe = subcheck_core::apply::probe_path(&s.file);
     std::fs::write(&probe, "left behind").unwrap();
     let o = s.apply(&[]);
     let text = stdout(&o);

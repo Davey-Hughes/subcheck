@@ -123,7 +123,7 @@ At run time:
 |---|---|
 | `claude` or `codex`, Ollama's server with the model pulled (for `ollama:<model>`), or a server or command of your own (`--llm-cmd`, or an entry in the [settings file](#llm-settings)) | `scan` |
 | `mpv` | `o` in review |
-| mkvtoolnix | `apply` |
+| mkvtoolnix 65.0 or later (84.0 for a track apply writes as `.mks`) | `apply` |
 | ffmpeg | `audio`, `retime`, `scan --asr` |
 
 On an Apple Silicon Mac, [the macOS app](#the-macos-app) is the window with the CLI inside it,
@@ -1618,15 +1618,31 @@ file:
    files end to end.
 4. The original becomes `<name>.mkv.orig` and the remux takes its name. The original is linked to
    that name first, so the file is never missing on the way; a filesystem without hard links
-   needs `--no-backup`.
+   needs `--no-backup`. The remux is flushed to the disk before it takes the name, and the folder
+   after, so a power cut leaves the name on the original or on the whole remux, never on part of
+   one. A remux that cannot be flushed fails the file; a folder that cannot is said in the output,
+   and a filesystem with no flush to make goes on without.
+   The remux takes the original's permissions, and its owner and group where apply may set them:
+   both as root (`sudo subcheck apply` leaves a library's files their owner), the group alone as
+   the file's owner in that group. An owner it could not keep is said in the output and fails
+   nothing; the fixed file is then left without the original's setuid and setgid bits. Extended
+   attributes and ACLs are not carried over. Apply sets these on the file it made and no other:
+   a remux whose name leads to another file by the time of the swap (a link put there, say) fails
+   the file, with nothing swapped.
 
 A file apply swaps keeps its checks: they move to the swapped file, so the next scan leaves it
 alone rather than sending its lines to the LLM again. A remux swapped in by hand (after
 `--tracks-only` or `--check`) is checked again.
 
+A file that is a symlink is not followed: the remux is written beside the link and takes the
+link's place, so the fixed file is a copy there, the link is kept as `<name>.mkv.orig`, and the
+file it led to stays as it was. The output says so for each such file, the dry run's too.
+
 An existing `<name>.mkv.orig` stops a later apply of that file, since an earlier backup is never
 overwritten, and the screen always keeps one. Move or delete the old `.orig`, or use `subcheck
-apply --no-backup`.
+apply --no-backup`. One `.orig` is no earlier backup: the original itself under that second name
+(a hard link to it), which an apply killed in the middle of its swap leaves. The next apply of the
+file keeps it as its backup.
 
 A fixed track's own tags (a `Source` note, say) are carried over to its replacement. The check does
 not compare tags. Any that may not come over exactly are noted in the output, the dry run's too:
@@ -1667,7 +1683,9 @@ say), apply writes the `.ass` or `.ssa` that much early and the remux puts the t
 `--sync`. The output says when it does this.
 
 If ASS needs mixed millisecond times, apply can write a single ASS track in Matroska (`.mks`)
-instead, for either timing or wording edits. This needs an intact UTF-8 ASS header and valid
+instead, for either timing or wording edits. That remux needs mkvmerge 84.0 or later (for
+`--regenerate-track-uids`), where any other needs 65.0 (for `--default-track-flag`); an older
+mkvmerge is refused by its version, before the run or at that file. This needs an intact UTF-8 ASS header and valid
 UTF-8 events with unique ReadOrder values, in chronological order. The source needs an
 unambiguous Matroska TimestampScale. An ASS track that uses CodecState, the Matroska Invisible
 block flag, or nonneutral or ambiguous track timing modifiers cannot use this replacement.
@@ -1697,9 +1715,35 @@ start it moves onto a frame before 0:00 starts at 0:00, and the output names it
 to it.
 
 `--no-backup` keeps no original. `--dry-run` shows each changed event before and after, and writes
-nothing. It also checks what stops apply before it writes, an earlier `.orig` in the way or too
-little free space, and fails such a file as apply would (in review, `D` marks its fixes `would
-fail`). Running apply again is safe: a fix already in its file is reported and left alone.
+nothing. It also checks what stops apply before it writes, an earlier `.orig` in the way, too
+little free space, or a file name too long for the remux's (`.<name>.subcheck` is 10 bytes longer,
+and most filesystems take 255), and fails such a file as apply would (in review, `D` marks its
+fixes `would fail`). Running apply again is safe: a fix already in its file is reported and left alone.
+
+Cancelling an apply (a GUI's Cancel Job) stops it between files, and also while a file is being
+remuxed or checked: mkvmerge is ended, the remux removed, and that file is reported as failed with
+`cancelled: the file is as it was`. A swap that has begun is finished first. Quitting while an apply
+runs (the terminal's quit question, a GUI's Stop and Quit) waits for no swap: mkvmerge is ended, the
+remux removed, and a file not yet swapped in is as it was. The next apply makes what is left.
+
+If apply's output goes away while it runs (a pager that quit, `| head`, a dropped ssh session),
+a file it has just swapped still has its fixes recorded, and apply stops there, before the next
+file, with an error that names the file.
+
+An apply that is killed outright (`kill -9`, a crash, the power) can leave its hidden
+`.<name>.mkv.subcheck` beside the file. The next apply of that file removes it and counts the
+space it holds as free; when there is still too little, the error names it.
+
+One apply works on a file at a time. A second apply of the same file while the first is at it
+(the command beside a GUI, say) fails that file with `another apply is working on this file` and
+touches nothing of the first one's. The lock is a small file of subcheck's own in its state
+directory, `locks/<hash>.lock`, removed when the file is done (one that a killed apply left is
+empty, and locks nothing). Nothing is locked in the library, and no file is made there for it, so
+it holds between applies that share a state directory: one by another user, or from another machine
+that has the folder mounted, is not kept out. mkvmerge holds the lock too, so after a `kill -9` of
+subcheck the file stays locked until the mkvmerge it leaves behind is done. A folder apply makes in
+the state directory as root takes the owner of the folder it is in, so a `sudo` apply that uses your
+state directory does not stop your next one.
 
 Some fixes are left for a hand fix, with the reason: per-letter karaoke (one event per letter)
 without `--karaoke`, signs set letter by letter (three characters or more besides spaces, half or

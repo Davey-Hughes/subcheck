@@ -204,6 +204,8 @@ final class SessionBridgeJobTests: IsolatedBridgeTestCase {
         bridge.apply(.changed(rows: nil, summary: synth, detail: nil, files: nil, logs: nil, folders: nil))
         XCTAssertEqual(bridge.jobProgress, .determinate(0.4))
         XCTAssertTrue(bridge.jobCancelling)
+        XCTAssertTrue(bridge.toolbarSubtitle.hasPrefix("Cancelling check…"), bridge.toolbarSubtitle)
+        XCTAssertFalse(bridge.canRecheck)
 
         synth.job = .applying(
             kind: .apply,
@@ -344,13 +346,12 @@ final class SessionBridgeJobTests: IsolatedBridgeTestCase {
         try await waitUntil("Question.Quit dismissed") { bridge.activeQuestion == nil }
         XCTAssertTrue(bridge.jobRunning)
 
-        // CancelJob sets cancelling and stops scan cleanly once the in-flight chunk finishes
+        // CancelJob ends the call under way, so the scan finishes with the LLM's gate still shut. The
+        // cancelling state can be over before a poll sees it: made-up summaries test what it shows.
         bridge.cancelJob()
-        try await waitUntil("jobCancelling") { bridge.jobCancelling }
-        XCTAssertTrue(bridge.toolbarSubtitle.hasPrefix("Cancelling check…"), bridge.toolbarSubtitle)
-        XCTAssertFalse(bridge.canRecheck)
-        FileManager.default.createFile(atPath: gateFile.path, contents: nil)
         try await waitUntil("scan finished", timeout: .seconds(15)) { !bridge.jobRunning }
+        XCTAssertTrue(bridge.toolbarSubtitle.hasPrefix("Check cancelled"), bridge.toolbarSubtitle)
+        FileManager.default.createFile(atPath: gateFile.path, contents: nil)
 
         // Now verify Question.Quit confirmation -> Interrupt -> outro + counts via synthetic job state while core is idle
         var actions: [String] = []

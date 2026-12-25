@@ -715,7 +715,9 @@ fn job<'a>(path: &'a Path, timing: &'a [&'a Finding], mode: &'a Mode, tool: &'a 
         karaoke: false,
         state: path.parent().unwrap(),
         mkvmerge: tool,
+        version: None,
         report: &|_| {},
+        cancel: &NEVER_CANCELLED,
     }
 }
 
@@ -2015,9 +2017,7 @@ fn review_refused_timing_keeps_ordinary_export_and_probe_behavior() {
     ];
     let export = dir.path().join("synthetic.track2.srt");
     fs::write(&export, b"stale ordinary export").unwrap();
-    let mut probe = remux_path(&path).into_os_string();
-    probe.push(".link");
-    let probe = PathBuf::from(probe);
+    let probe = probe_path(&path);
     fs::write(&probe, b"old ordinary backup probe").unwrap();
     let results: Vec<_> = modes
         .iter()

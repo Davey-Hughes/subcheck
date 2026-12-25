@@ -440,6 +440,7 @@ mod tests {
             &BTreeMap::new(),
             &verify::Languages::new(),
             false,
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
         assert_eq!(diffs, [] as [String; 0]);

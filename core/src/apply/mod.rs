@@ -7,6 +7,7 @@ pub mod exact;
 mod guard_tests;
 pub mod karaoke;
 mod line_break;
+mod lock;
 mod mks;
 pub mod patch;
 pub mod remux;
@@ -25,6 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
+use rustix::fs::OFlags;
+use rustix::io::Errno;
 
 use crate::asr::pair::UNFITTED;
 use crate::blocks::{self, Block};
@@ -94,7 +97,8 @@ pub struct Summary {
     pub failed: usize,
 }
 
-/// How [`run_until`] ended: every file finished, or cancellation stopped it between files.
+/// How [`run_until`] ended: every file finished, or cancellation stopped it, between files or
+/// during one's remux or check (that file is then reported failed, and is as it was).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyEnd {
     Done(Summary),
@@ -205,6 +209,16 @@ pub fn remux_path(file: &Path) -> PathBuf {
     file.with_file_name(name)
 }
 
+/// Where apply links the original for a moment before it remuxes, to see that a backup can be
+/// made: hidden, and exactly as long as the backup's own name ([`backup_path`]), so that it asks
+/// no more of a long file name than the backup will.
+pub fn probe_path(file: &Path) -> PathBuf {
+    let mut name = OsStr::new(".").to_owned();
+    name.push(file.file_name().unwrap_or_default());
+    name.push(".sck");
+    file.with_file_name(name)
+}
+
 /// Where the original is kept: `<name>.mkv.orig`.
 pub fn backup_path(file: &Path) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
@@ -243,8 +257,10 @@ pub fn run(
     }
 }
 
-/// Make `run`'s accepted fixes as [`run`] does, stopping between files when `cancel` becomes
-/// `true`.
+/// Make `run`'s accepted fixes as [`run`] does, stopping when `cancel` becomes `true`: between
+/// files, and during a file's remux and its check, which reads both files end to end when it
+/// compares frames. A file stopped there is as it was: mkvmerge is killed, its remux removed, and
+/// the file reported as failed ([`CANCELLED`]). A swap that has begun is finished.
 #[allow(clippy::too_many_arguments)] // the command's flags, the screen's hook, and cancellation
 #[allow(clippy::too_many_lines)] // each file's job, its summary, then its event, in order
 pub fn run_until(
@@ -270,9 +286,15 @@ pub fn run_until(
         writeln!(out, "No accepted fixes in {}.", run.called())?;
         return Ok(ApplyEnd::Done(summary));
     }
-    // The check reads the original's languages as mkvmerge does.
+    // The check reads the original's languages as mkvmerge does. One too old for the remux's
+    // options is refused here by its version, not at each file by an option it does not know; a
+    // check of a remux made elsewhere needs none of them.
+    let mut version = None;
     if matches!(mode, Mode::Apply { .. } | Mode::Check { .. }) {
-        remux::run(mkvmerge, &["--version".into()]).map_err(anyhow::Error::msg)?;
+        version = remux::version(mkvmerge).map_err(anyhow::Error::msg)?;
+    }
+    if matches!(mode, Mode::Apply { .. }) {
+        remux::too_old(version, false).map_err(anyhow::Error::msg)?;
     }
     let marking = matches!(mode, Mode::Apply { .. });
     let paths = with_fixes(run, &accepted, &timing, &retimes);
@@ -317,7 +339,9 @@ pub fn run_until(
             karaoke,
             state,
             mkvmerge,
+            version,
             report,
+            cancel,
         };
         let findings: Vec<u64> = mine
             .iter()
@@ -325,6 +349,7 @@ pub fn run_until(
             .chain(shifts.iter().map(|f| f.id))
             .chain(my_retimes.iter().map(|r| r.finding.id))
             .collect();
+        let (mut cancelled, mut unsaid) = (false, None);
         let event = match job.run(&mut out) {
             Ok(done) => {
                 for (_, o) in &done.outcomes {
@@ -372,7 +397,13 @@ pub fn run_until(
                     marked = applied.iter().map(|a| a.finding).collect();
                     restamped = swapped.filter(|_| moved).map(|s| s.to);
                 }
-                writeln!(out)?;
+                // Output that fails once a file is swapped (Rust ignores SIGPIPE, so a pager
+                // that quit or `| head` is an error on the next write) is no failure of the
+                // file: it is told only here, after the marks, and after the hook has the file.
+                unsaid = done
+                    .unsaid
+                    .or_else(|| writeln!(out).err().map(|e| e.to_string()))
+                    .map(|e| (done.remuxed, e));
                 Event::Done {
                     path: (*path).to_string(),
                     outcomes: done.outcomes,
@@ -387,6 +418,7 @@ pub fn run_until(
                 writeln!(out, "  failed: {e}")?;
                 summary.failed += 1;
                 writeln!(out)?;
+                cancelled = e == CANCELLED;
                 Event::Failed {
                     path: (*path).to_string(),
                     error: e,
@@ -396,6 +428,20 @@ pub fn run_until(
             }
         };
         report(event);
+        // Not left to the next file's turn: the last file has none.
+        if cancelled {
+            return Ok(ApplyEnd::Cancelled(summary));
+        }
+        // With nowhere to write, the run stops before the next file rather than change files
+        // unseen.
+        if let Some((remuxed, e)) = unsaid {
+            let done = if remuxed {
+                "is swapped in and marked"
+            } else {
+                "is done"
+            };
+            anyhow::bail!("writing the output: {e} ({path} {done}; stopped before the next file)");
+        }
     }
     let s = summary;
     writeln!(out, "{}", summary_line(&s, marking))?;
@@ -471,6 +517,10 @@ fn track_names(paths: &[&str]) -> Vec<String> {
     out
 }
 
+/// For a test's job that nothing cancels.
+#[cfg(test)]
+static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+
 /// One file's fixes.
 struct Job<'a> {
     path: &'a Path,
@@ -487,24 +537,32 @@ struct Job<'a> {
     karaoke: bool,
     state: &'a Path,
     mkvmerge: &'a OsStr,
+    /// Its version, where the mode runs it and it says one ([`remux::version`]).
+    version: Option<remux::Version>,
     /// Where each stage and mkvmerge's warning are told ([`run`]'s `report`).
     report: &'a dyn Fn(Event),
+    /// Set to stop the run ([`run_until`]'s `cancel`).
+    cancel: &'a AtomicBool,
 }
 
 /// A file done: each fix's outcome, whether it was remuxed, for a file swapped in its size and
-/// mtime before and after when both could be read, and for `TracksOnly` the emitted `mkvmerge`
-/// command.
+/// mtime before and after when both could be read, for `TracksOnly` the emitted `mkvmerge`
+/// command, and for a file swapped in, why saying so failed, when it did.
 struct Done {
     outcomes: Vec<(u64, Outcome)>,
     remuxed: bool,
     stamps: Option<((u64, Timestamp), (u64, Timestamp))>,
     command: Option<String>,
+    unsaid: Option<String>,
 }
 
 /// What [`Job::act`] did for the file.
 struct Acted {
     remuxed: bool,
     command: Option<String>,
+    /// Why the swap's line could not be written (the output is a pipe whose reader has gone,
+    /// say). The file is swapped all the same, so this is not its failure.
+    unsaid: Option<String>,
 }
 
 /// How far after its time a video frame may be stored: one shown before a keyframe can come after
@@ -652,6 +710,8 @@ pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String>
 }
 
 const SOURCE_CHANGED: &str = "the source changed; make a fresh line-break preview";
+/// Why a file failed that was being remuxed or checked when the run was cancelled.
+pub const CANCELLED: &str = "cancelled: the file is as it was";
 const TIMING_AFTER_TEXT: &str = "recheck timing after text fixes";
 
 /// Only compared within an operation. The recorded scan stamp and the approval's event match
@@ -749,6 +809,18 @@ impl Source<'_> {
     fn check_stamp(&self, path: &Path, stamp: Option<SourceStamp>) -> Result<(), String> {
         check_layout_reader(&self.r, stamp)?;
         check_layout_source(path, stamp)
+    }
+
+    /// That `path` still names the file the fixes were planned from, asked once this apply has the
+    /// lock: another that had it until then may have swapped that file out, and this one's tracks,
+    /// made from the old file, would undo its fixes.
+    fn check_unswapped(&self, path: &Path) -> Result<(), String> {
+        let read = self.r.metadata().map_err(|e| e.to_string())?;
+        let named = fs::metadata(path).map_err(|e| e.to_string())?;
+        if (read.dev(), read.ino()) != (named.dev(), named.ino()) {
+            return Err("the file was replaced since it was read: run apply again".into());
+        }
+        Ok(())
     }
 
     fn open(
@@ -1034,6 +1106,14 @@ fn remove_written(removing: Vec<(PathBuf, group::Removing)>) {
 }
 
 impl Job<'_> {
+    /// Whether the run was cancelled: asked up to the swap, never once it has begun.
+    fn cancelled(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        Ok(())
+    }
+
     /// Tell the hook the file's next stage.
     fn stage(&self, stage: Stage) {
         (self.report)(Event::Stage(
@@ -1185,6 +1265,7 @@ impl Job<'_> {
             Acted {
                 remuxed: false,
                 command: None,
+                unsaid: None,
             }
         } else {
             self.act(&source, &fixed, stamp, out)?
@@ -1200,6 +1281,7 @@ impl Job<'_> {
             remuxed: acted.remuxed,
             stamps,
             command: acted.command,
+            unsaid: acted.unsaid,
         })
     }
 
@@ -1762,6 +1844,7 @@ fn timing_shift(
 
 impl Job<'_> {
     /// What the mode does with a file that has fixes to make.
+    #[allow(clippy::too_many_lines)] // one arm per mode
     fn act(
         &self,
         o: &Source,
@@ -1775,9 +1858,13 @@ impl Job<'_> {
             Mode::DryRun => {
                 self.preflight(true)?;
                 o.check_stamp(self.path, stamp)?;
+                if let Some(note) = symlink_note(self.path) {
+                    say(out, &note)?;
+                }
                 Ok(Acted {
                     remuxed: false,
                     command: None,
+                    unsaid: None,
                 })
             }
             Mode::TracksOnly(dir) => {
@@ -1828,6 +1915,7 @@ impl Job<'_> {
                 Ok(Acted {
                     remuxed: false,
                     command: Some(cmd),
+                    unsaid: None,
                 })
             }
             Mode::Check { full } => {
@@ -1835,9 +1923,11 @@ impl Job<'_> {
                 if !remuxed.exists() {
                     return Err(format!("not built yet: {}", remuxed.display()));
                 }
-                let diffs = remux::languages(self.mkvmerge, self.path)
-                    .and_then(|languages| verify(o, &remuxed, fixed, *full, &languages));
+                let diffs = remux::languages(self.mkvmerge, self.path).and_then(|languages| {
+                    verify(o, &remuxed, fixed, *full, &languages, self.cancel)
+                });
                 o.check_stamp(self.path, stamp)?;
+                self.cancelled()?;
                 let diffs = diffs?;
                 if !diffs.is_empty() {
                     return Err(differs(&remuxed, &diffs));
@@ -1853,25 +1943,22 @@ impl Job<'_> {
                 Ok(Acted {
                     remuxed: false,
                     command: None,
+                    unsaid: None,
                 })
             }
             Mode::Apply { backup, full } => {
                 let full = *full || !backup;
-                let kept = self.apply(o, fixed, *backup, full, stamp)?;
-                say(
-                    out,
-                    &format!(
-                        "remuxed, verified ({}), swapped; {}",
-                        quick_or_full(full),
-                        kept.map_or("no backup kept".into(), |b| format!(
-                            "backup: {}",
-                            b.display()
-                        ))
-                    ),
-                )?;
+                // Read before the swap, which leaves a file where the link was.
+                let link = symlink_note(self.path);
+                let (kept, mut notes) = self.apply(o, fixed, *backup, full, stamp)?;
+                notes.extend(link);
+                // From here the file is swapped: an error would report it failed and leave its
+                // fixes unmarked, for the next scan to send to the LLM again.
+                let unsaid = say_swapped(out, full, kept.as_deref(), &notes).err();
                 Ok(Acted {
                     remuxed: true,
                     command: None,
+                    unsaid,
                 })
             }
         }
@@ -2168,11 +2255,12 @@ impl Job<'_> {
     }
 
     /// What stops apply before it writes anything: with `backup`, an earlier backup where this one
-    /// would go; and too little free space beside the file for its remux. A dry run checks these
-    /// too, so that it says a file would fail where apply will.
+    /// would go; a file name too long for the remux's, which is longer; and too little free space
+    /// beside the file for its remux. A dry run checks these too, so that it says a file would
+    /// fail where apply will.
     fn preflight(&self, backup: bool) -> Result<(), String> {
         let kept = backup_path(self.path);
-        if backup && kept.exists() {
+        if backup && kept.exists() && !second_name(self.path, &kept) {
             return Err(format!(
                 "{} exists: an earlier backup is never overwritten",
                 kept.display()
@@ -2180,18 +2268,21 @@ impl Job<'_> {
         }
         let size = fs::metadata(self.path).map_err(|e| e.to_string())?.len();
         let dir = dir_of(self.path);
-        if let Some(free) = free_space(dir)
-            && free < size
+        let remuxed = remux_path(self.path);
+        // Asking after a name the filesystem cannot hold fails as making it would.
+        if let Err(e) = fs::symlink_metadata(&remuxed)
+            && e.raw_os_error() == Some(libc::ENAMETOOLONG)
         {
-            return Err(format!(
-                "not enough space in {}: the remux needs {size} bytes, {free} are free",
-                dir.display()
-            ));
+            return Err(name_too_long(self.path, &remuxed));
         }
-        Ok(())
+        match free_space(dir) {
+            Some(free) => too_little_space(dir, size, free, leftover(&remuxed)),
+            None => Ok(()),
+        }
     }
 
-    /// Remux beside the original, check it, and swap it in. The backup's path when one is kept.
+    /// Remux beside the original, check it, and swap it in. The backup's path when one is kept,
+    /// and what the swap has to say of a file it did swap ([`swap`]).
     fn apply(
         &self,
         o: &Source,
@@ -2199,7 +2290,13 @@ impl Job<'_> {
         backup: bool,
         full: bool,
         mut stamp: Option<SourceStamp>,
-    ) -> Result<Option<PathBuf>, String> {
+    ) -> Result<(Option<PathBuf>, Vec<String>), String> {
+        remux::too_old(self.version, fixed.iter().any(|f| f.output == Output::Mks))?;
+        // One apply of the file at a time, from here to the end of its swap: a second one (the
+        // command beside a window) would remove this one's remux for its own. Before the checks,
+        // which would take that remux for a leftover.
+        let held = lock::hold_for(self.state, self.path)?;
+        o.check_unswapped(self.path)?;
         self.preflight(backup)?;
         o.check_stamp(self.path, stamp)?;
         let kept = backup_path(self.path);
@@ -2207,54 +2304,57 @@ impl Job<'_> {
         let remuxed = remux_path(self.path);
         // Created here first: an unwritable directory says so before any work. Held through the
         // swap too: once the remux is renamed into place, removing it by its old name finds
-        // nothing.
-        let _removing =
-            match group::create_removing(&remuxed, |path| fs::File::create(path).map(drop)) {
-                Ok(removing) => removing,
-                Err(e) => {
-                    return Err(format!(
-                        "cannot write in {}: {e} (use --tracks-only)",
-                        dir.display()
-                    ));
-                }
-            };
+        // nothing. And kept open: the swap changes the file made here, not what has its name.
+        let mut made = None;
+        let created = group::create_removing(&remuxed, |path| {
+            made = Some(create_remux(path)?);
+            Ok(())
+        });
+        let (_removing, made) = created
+            .and_then(|removing| Ok((removing, made.ok_or(io::ErrorKind::NotFound)?)))
+            .map_err(|e| format!("cannot write in {}: {e} (use --tracks-only)", dir.display()))?;
+        let made = Made {
+            path: &remuxed,
+            file: made,
+        };
         // And the original can be linked as the backup: a refusal (a filesystem without links,
         // or an original another user owns) says so now, not after the remux.
         if backup {
-            let mut probe = remuxed.as_os_str().to_owned();
-            probe.push(".link");
-            let probe = PathBuf::from(probe);
-            stamp = probe_backup(self.path, &probe, stamp, link_source).inspect_err(|_| {
-                let _ = fs::remove_file(&remuxed);
-            })?;
+            let probe = probe_path(self.path);
+            stamp = probe_backup(self.path, &probe, stamp, link_source)
+                .inspect_err(|_| made.remove())?;
         }
         // mkvmerge's reading of the languages goes into the remux and its check: read before the
         // remux, so a file it cannot read is told before many GB are written, not after.
         self.stage(Stage::Remux);
         let result = check_layout_source(self.path, stamp)
             .and_then(|()| remux::languages(self.mkvmerge, self.path))
-            .and_then(|languages| self.remux_and_check(o, fixed, &remuxed, &languages, full, stamp))
+            .and_then(|languages| {
+                self.remux_and_check(o, fixed, &remuxed, &held, &languages, full, stamp)
+            })
             .and_then(|()| {
                 self.stage(Stage::Swap);
                 swap(
                     self.path,
-                    &remuxed,
+                    &made,
                     backup.then_some(kept.as_path()),
                     stamp,
                     link_source,
                 )
             });
         if result.is_err() {
-            let _ = fs::remove_file(&remuxed);
+            made.remove();
         }
-        result.map(|()| backup.then_some(kept))
+        result.map(|notes| (backup.then_some(kept), notes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn remux_and_check(
         &self,
         o: &Source,
         fixed: &[Fixed],
         remuxed: &Path,
+        held: &lock::Held,
         languages: &Languages,
         full: bool,
         stamp: Option<SourceStamp>,
@@ -2262,7 +2362,7 @@ impl Job<'_> {
         check_layout_source(self.path, stamp)?;
         let staging = self.state.join("apply");
         let creating = |e: io::Error| format!("creating {}: {e}", staging.display());
-        fs::create_dir_all(&staging).map_err(creating)?;
+        state_folder(&staging).map_err(creating)?;
         // A retry must be able to stage its tracks even if an earlier attempt left files behind.
         let (tracks, removing_dir) = group::create_removing_dir(|| {
             tempfile::Builder::new()
@@ -2273,9 +2373,15 @@ impl Job<'_> {
         let ran = (|| {
             let Written { files, removing } = self.write_tracks(tracks.path(), o, fixed, false)?;
             let args = remux::args(self.path, &o.layout, &files, languages, remuxed);
+            // Killed when the run is cancelled: what it wrote of the remux is removed with any
+            // other remux that fails.
             let ran = o
                 .check_stamp(self.path, stamp)
-                .and_then(|()| remux::run(self.mkvmerge, &args));
+                .and_then(|()| remux::run_until(self.mkvmerge, &args, Some(held.fd()), self.cancel))
+                .and_then(|ran| match ran {
+                    remux::Ran::Done(warnings) => Ok(warnings),
+                    remux::Ran::Cancelled => Err(CANCELLED.into()),
+                });
             remove_written(removing);
             o.check_stamp(self.path, stamp)?;
             ran
@@ -2290,14 +2396,93 @@ impl Job<'_> {
         }
         self.stage(Stage::Check);
         o.check_stamp(self.path, stamp)?;
-        let diffs = verify(o, remuxed, fixed, full, languages);
+        let diffs = verify(o, remuxed, fixed, full, languages, self.cancel);
         o.check_stamp(self.path, stamp)?;
+        // The last place a cancel is taken: the swap comes next, and is finished once begun.
+        self.cancelled()?;
         let diffs = diffs?;
         if !diffs.is_empty() {
             return Err(differs(remuxed, &diffs));
         }
         Ok(())
     }
+}
+
+/// Why `file` cannot be applied when the filesystem will not take the name of its remux, which
+/// is the file's and some bytes more: said as that, since `--tracks-only` and `--no-backup` write
+/// the same name and fail the same way.
+fn name_too_long(file: &Path, remuxed: &Path) -> String {
+    let bytes = |path: &Path| path.file_name().map_or(0, OsStr::len);
+    let (name, longer) = (bytes(file), bytes(remuxed));
+    format!(
+        "the file's name is too long: apply writes the remux beside it as .<name>.subcheck, and \
+         those {longer} bytes are more than a name may have here; rename the file ({} bytes \
+         shorter is enough)",
+        longer.saturating_sub(name)
+    )
+}
+
+/// The bytes held by a remux that an apply left at `remuxed` when it was killed (mkvmerge, in a
+/// group of its own, writes on to the end): the next apply of the file removes it for its own, so
+/// they are that remux's to use. `None` when nothing is there, or something that is no file.
+fn leftover(remuxed: &Path) -> Option<(&Path, u64)> {
+    let meta = fs::symlink_metadata(remuxed).ok()?;
+    meta.is_file()
+        .then(|| (remuxed, meta.blocks().saturating_mul(512)))
+}
+
+/// Why a remux of `size` bytes does not fit in `dir`, with `free` bytes free and a `leftover`
+/// remux's bytes, which count as free: named, since nothing else says the hidden file is there.
+fn too_little_space(
+    dir: &Path,
+    size: u64,
+    free: u64,
+    leftover: Option<(&Path, u64)>,
+) -> Result<(), String> {
+    let held = leftover.map_or(0, |(_, held)| held);
+    if free.saturating_add(held) >= size {
+        return Ok(());
+    }
+    let more = leftover.map_or_else(String::new, |(remuxed, held)| {
+        format!(
+            ", and writing over {}, an earlier remux left there, frees only {held} more",
+            remuxed.display()
+        )
+    });
+    Err(format!(
+        "not enough space in {}: the remux needs {size} bytes, {free} are free{more}",
+        dir.display()
+    ))
+}
+
+/// Whether `name` is `file` itself under a second name: one inode, as a hard link makes it, and
+/// one that says it has more names than one. Some mounts make inode numbers up, and an earlier
+/// backup must not pass for the original for a number the two share.
+fn second_name(file: &Path, name: &Path) -> bool {
+    let linked = |path: &Path| {
+        let meta = fs::symlink_metadata(path).ok()?;
+        (meta.nlink() > 1).then(|| (meta.dev(), meta.ino(), meta.is_symlink()))
+    };
+    linked(file).is_some_and(|file| linked(name) == Some(file))
+}
+
+/// Remove `probe` if it is `file` itself under a second name ([`second_name`]): what an apply
+/// killed after it linked the original there, and before it removed the link, left. Removing that
+/// name loses nothing, the original has its own, and left there it would stop every later apply of
+/// the file. Anything else at the name is not ours to judge, and stays. The stamp to go on from,
+/// which the removal changes.
+fn remove_second_name(
+    file: &Path,
+    probe: &Path,
+    stamp: SourceStamp,
+) -> Result<SourceStamp, String> {
+    if !second_name(file, probe) {
+        return Ok(stamp);
+    }
+    let removing = |e: io::Error| format!("removing backup probe {}: {e}", probe.display());
+    let source = BackupEntry::read(file).map_err(removing)?;
+    fs::remove_file(probe).map_err(removing)?;
+    stamp.after_link_change(file, -i64::from(!source.is_symlink))
 }
 
 fn probe_backup(
@@ -2317,6 +2502,8 @@ fn probe_backup(
         }
     };
     if let Some(stamp) = stamp {
+        // What a run killed between the probe's link and its removal left.
+        let stamp = remove_second_name(file, probe, stamp)?;
         let linked = guarded_backup_link(file, probe, stamp, link, backup_error)?;
         fs::remove_file(probe)
             .map_err(|e| format!("removing backup probe {}: {e}", probe.display()))?;
@@ -2383,22 +2570,238 @@ fn guarded_backup_link(
     result.map_err(|e| format!("{e}; {} left untouched", dest.display()))
 }
 
-/// Put `remuxed` in `file`'s place with `file`'s permissions, keeping the original at `kept` when
-/// there is one. The original is linked there first and the remux then renamed over it, so `file`
-/// is never missing: a backup needs a filesystem with hard links. One that is there already is never
-/// replaced. The stamp check is a checkpoint; `rename` does not lock out other writers.
+/// Put `remuxed` in `file`'s place with `file`'s permissions, and its owner and group where they
+/// can be set, keeping the original at `kept` when there is one. The original is linked there
+/// first and the remux then renamed over it, so `file` is never missing: a backup needs a
+/// filesystem with hard links. One that is there already is never replaced, and is the backup
+/// only where it is the original itself ([`second_name`]). The stamp check is a checkpoint;
+/// `rename` does not lock out other writers.
+///
+/// The remux is flushed to the disk before it takes the name, and the directory after: mkvmerge
+/// flushes nothing, and the check read the remux back from memory, so without it a power cut soon
+/// after could leave a file cut short under the original's name. Owner, permissions and flush go
+/// to the file apply made, through the descriptor it made it with, and a name that no longer
+/// leads to that file is not swapped in ([`Made::check_named`]). Ok with what there is to say of
+/// a swap that was made: an owner that could not be kept, a directory that could not be flushed.
 fn swap(
+    file: &Path,
+    remuxed: &Made,
+    kept: Option<&Path>,
+    stamp: Option<SourceStamp>,
+    link: impl FnOnce(&Path, &Path, Option<SourceStamp>) -> io::Result<()>,
+) -> Result<Vec<String>, String> {
+    swap_flushing(file, remuxed, kept, stamp, link, &flush, &flush)
+}
+
+/// Flush `file`, a file or a directory, to the disk. `sync_all` is F_FULLFSYNC on macOS, which a
+/// network or foreign filesystem can refuse where it takes a plain fsync, so that is tried there.
+/// Only then: on Linux a second fsync after one that failed can succeed with the data lost.
+fn flush(file: &fs::File) -> io::Result<()> {
+    match file.sync_all() {
+        Err(e) if no_flush(&e) => rustix::fs::fsync(file).map_err(io::Error::from),
+        flushed => flushed,
+    }
+}
+
+/// Whether a flush failed because the filesystem has none to make (some network and FUSE mounts,
+/// and many refuse it for a directory), not because the bytes could not be written.
+fn no_flush(e: &io::Error) -> bool {
+    // ENOTSUP and EOPNOTSUPP are one number on Linux and two on macOS, where F_FULLFSYNC also
+    // says ENOTTY.
+    e.raw_os_error().is_some_and(|code| {
+        [
+            libc::EINVAL,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::ENOTTY,
+        ]
+        .contains(&code)
+    })
+}
+
+/// [`swap`], flushing the remux with `flush_file` and the directory with `flush_dir`. Before the
+/// rename a remux that cannot be flushed fails the file, with the original untouched; a filesystem
+/// with no flush to make goes on, as every one did before. After the rename nothing fails it: the
+/// file is swapped, and saying otherwise would lose its marks.
+fn swap_flushing(
+    file: &Path,
+    remuxed: &Made,
+    kept: Option<&Path>,
+    stamp: Option<SourceStamp>,
+    link: impl FnOnce(&Path, &Path, Option<SourceStamp>) -> io::Result<()>,
+    flush_file: &dyn Fn(&fs::File) -> io::Result<()>,
+    flush_dir: &dyn Fn(&fs::File) -> io::Result<()>,
+) -> Result<Vec<String>, String> {
+    check_layout_source(file, stamp)?;
+    let original = fs::metadata(file).map_err(|e| e.to_string())?;
+    // All of it through the descriptor the remux was made with, none by its name: whoever may
+    // write in the directory can put a link there once the check has read the remux, and apply
+    // as root would give the link's target away, with the original's mode.
+    let made = remuxed.file.metadata().map_err(|e| e.to_string())?;
+    // The owner before the permissions: giving a file away can clear some of its mode bits.
+    let unkept = keep_owner(
+        (made.uid(), made.gid()),
+        (original.uid(), original.gid()),
+        |uid, gid| std::os::unix::fs::fchown(&remuxed.file, uid, gid),
+    );
+    let (bits, unkept) = kept_mode(original.mode(), unkept);
+    let mut notes = Vec::from_iter(unkept);
+    // Flushed after, so that owner and mode are on the disk with its bytes.
+    remuxed
+        .file
+        .set_permissions(fs::Permissions::from_mode(bits))
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = flush_file(&remuxed.file)
+        && !no_flush(&e)
+    {
+        return Err(format!("flushing the remux to the disk: {e}"));
+    }
+    remuxed.check_named()?;
+    replace(file, remuxed.path, kept, stamp, link)?;
+    let dir = dir_of(file);
+    if let Err(e) = fs::File::open(dir).and_then(|dir| flush_dir(&dir))
+        && !no_flush(&e)
+    {
+        notes.push(format!(
+            "{} could not be flushed to the disk ({e}): a power cut now could undo the swap",
+            dir.display()
+        ));
+    }
+    Ok(notes)
+}
+
+/// The remux: its hidden name, and the descriptor [`create_remux`] made it through.
+struct Made<'a> {
+    path: &'a Path,
+    file: fs::File,
+}
+
+impl Made<'_> {
+    /// That the remux's name still leads to the file made here, asked last before the swap takes
+    /// it by that name: mkvmerge wrote it and the check read it by name, and what they found
+    /// there is only this file if this file is still there. (mkvmerge writes its output in
+    /// place: it does not make a file of its own and rename it.)
+    fn check_named(&self) -> Result<(), String> {
+        let made = self.file.metadata().map_err(|e| e.to_string())?;
+        let named = fs::symlink_metadata(self.path);
+        if named.is_ok_and(|named| (named.dev(), named.ino()) == (made.dev(), made.ino())) {
+            return Ok(());
+        }
+        Err(format!(
+            "the remux was replaced while it was checked: {} is not the file apply made",
+            self.path.display()
+        ))
+    }
+
+    /// Remove the remux of an apply that failed: the file made here alone. What someone else put
+    /// at its name is not ours to remove.
+    fn remove(&self) {
+        if self.check_named().is_ok() {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+/// How many times [`create_remux`] makes the file while something else takes its name.
+const CREATE_TRIES: usize = 3;
+
+/// Make the remux's file at `path`, new and empty, and keep it open for the swap ([`Made`]). A
+/// file there already is what an apply that was killed left ([`leftover`]): removed, not written
+/// over, so that the file is one made here whatever names that one had, and an mkvmerge that
+/// outlived its apply writes on into that file and not this one. Anything else at the name, a
+/// link or a directory, is no leftover of ours: it stays, and fails the file.
+fn create_remux(path: &Path) -> io::Result<fs::File> {
+    for _ in 0..CREATE_TRIES {
+        // `create_new` follows no link at the name.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made,
+        }
+        match fs::symlink_metadata(path) {
+            Ok(there) if there.is_file() => match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            },
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is in the way, and is no file", path.display()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// The mode the remux takes, the original's `mode`, and what there is to say of its owner. Where
+/// the owner or the group could not be kept (`unkept` says which), without the original's setuid
+/// and setgid bits: they would make the file run as whoever applied, or in their group.
+fn kept_mode(mode: u32, unkept: Option<String>) -> (u32, Option<String>) {
+    let mode = mode & 0o7777;
+    match unkept {
+        Some(unkept) if mode & 0o6000 != 0 => (
+            mode & !0o6000,
+            Some(format!(
+                "{unkept}; the original's setuid and setgid bits are left off it"
+            )),
+        ),
+        unkept => (mode, unkept),
+    }
+}
+
+/// Give the remux, `made` by this user and group, the `original`'s, with `chown`: mkvmerge writes
+/// it as whoever runs apply, so under sudo a library's file would come out root's, and unreadable
+/// to a media server its mode shuts out. Both when that is allowed (root); else the group alone,
+/// which a file's owner may change to a group of their own. What could not be kept is said, and
+/// fails nothing: the file is right, and who owns it is the user's to put right.
+fn keep_owner(
+    made: (u32, u32),
+    original: (u32, u32),
+    chown: impl Fn(Option<u32>, Option<u32>) -> io::Result<()>,
+) -> Option<String> {
+    if made == original {
+        return None;
+    }
+    let (user, group) = original;
+    let Err(e) = chown(Some(user), Some(group)) else {
+        return None;
+    };
+    // The owner cannot be given away; the group may still be one of ours.
+    let mut now = made;
+    if made.1 != group && chown(None, Some(group)).is_ok() {
+        if made.0 == user {
+            return None;
+        }
+        now.1 = group;
+    }
+    Some(format!(
+        "the fixed file is owned by {}:{} (user:group), not {user}:{group} as the original \
+         was: {e}",
+        now.0, now.1
+    ))
+}
+
+/// The link and the rename of [`swap`].
+fn replace(
     file: &Path,
     remuxed: &Path,
     kept: Option<&Path>,
     stamp: Option<SourceStamp>,
     link: impl FnOnce(&Path, &Path, Option<SourceStamp>) -> io::Result<()>,
 ) -> Result<(), String> {
-    check_layout_source(file, stamp)?;
-    let perms = fs::metadata(file).map_err(|e| e.to_string())?.permissions();
-    fs::set_permissions(remuxed, perms).map_err(|e| e.to_string())?;
     let swapped = |e| format!("swapping in the remux: {e}");
-    let Some(kept) = kept else {
+    // A swap killed between its link and its rename left the original its backup's name already:
+    // no earlier backup, but this one, made. It is used as it is, not removed and linked again: an
+    // apply this one does not know of (another user's) could be at its rename, and the name would
+    // be the only one its original has left.
+    let Some(kept) = kept.filter(|kept| !second_name(file, kept)) else {
         check_layout_source(file, stamp)?;
         return fs::rename(remuxed, file).map_err(swapped);
     };
@@ -2437,13 +2840,14 @@ fn swap(
 }
 
 /// `remuxed` against the original, with `fixed` in place of its tracks, and the original's
-/// `languages` as mkvmerge reads them.
+/// `languages` as mkvmerge reads them. An error once `cancel` is true while it reads the frames.
 fn verify(
     o: &Source,
     remuxed: &Path,
     fixed: &[Fixed],
     full: bool,
     languages: &Languages,
+    cancel: &AtomicBool,
 ) -> Result<Vec<String>, String> {
     let (r2, layout2) =
         mkv::open(remuxed).map_err(|e| format!("reading {}: {e}", remuxed.display()))?;
@@ -2478,6 +2882,7 @@ fn verify(
         &read,
         languages,
         full,
+        cancel,
     )
     .map_err(|e| e.to_string())
 }
@@ -2613,6 +3018,34 @@ fn tags_data(r: &crate::ebml::Reader, layout: &Layout) -> Result<Option<(Vec<u8>
 /// One indented line of a file's report.
 fn say(out: &mut impl Write, line: &str) -> Result<(), String> {
     writeln!(out, "  {line}").map_err(|e| e.to_string())
+}
+
+/// What a file that is a symlink is told: the swap renames the remux over the link, so the fixed
+/// file is a copy in the link's place and the file the link led to is not fixed. Said, since a
+/// library of links otherwise fills with copies unannounced; where the fixed file should go
+/// instead is not apply's to decide.
+fn symlink_note(file: &Path) -> Option<String> {
+    let target = fs::read_link(file).ok()?;
+    let target = target.display();
+    Some(format!(
+        "a symlink to {target}: the fixed file takes the link's place, and {target} stays as it is"
+    ))
+}
+
+/// A file swapped in: how it was checked, where its original is kept, and what the swap had to
+/// say ([`swap`]).
+fn say_swapped(
+    out: &mut impl Write,
+    full: bool,
+    kept: Option<&Path>,
+    notes: &[String],
+) -> Result<(), String> {
+    let kept = kept.map_or("no backup kept".into(), |b| {
+        format!("backup: {}", b.display())
+    });
+    let how = quick_or_full(full);
+    say(out, &format!("remuxed, verified ({how}), swapped; {kept}"))?;
+    notes.iter().try_for_each(|note| say(out, note))
 }
 
 /// What a re-spaced karaoke row's letters did, the counts that are not zero.
@@ -2751,6 +3184,83 @@ fn dir_of(file: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Make `dir`, a folder of subcheck's own in the state directory, and those above it that are
+/// missing. One made as root is given the owner of the folder it is in: under sudo the state
+/// directory can be the user's own, and a folder of root's there would refuse every later apply of
+/// theirs.
+fn state_folder(dir: &Path) -> io::Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return fs::create_dir_all(dir);
+    }
+    state_folder_with(dir, &|made, uid, gid| {
+        std::os::unix::fs::fchown(made, Some(uid), Some(gid))
+    })
+}
+
+/// How a folder is opened to make another in it, or to give it away.
+const FOLDER: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
+/// [`state_folder`] as root, giving each folder it makes to a user and group with `chown`.
+///
+/// The user can write in these folders while root works in them, and could swap one between two
+/// uses of its path for a folder of root's, to be given that. So the folder above is opened once,
+/// and the new one is made and opened in it, and takes its owner, through that descriptor: whatever
+/// folder it turns out to be, what is made there goes to no one but its owner.
+fn state_folder_with(
+    dir: &Path,
+    chown: &dyn Fn(&fs::File, u32, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.is_dir())
+        .collect();
+    for folder in missing.into_iter().rev() {
+        // A `..` has none, and is there once the folder before it is.
+        let Some(name) = folder.file_name() else {
+            continue;
+        };
+        let none = rustix::fs::Mode::empty();
+        let above = fs::File::from(rustix::fs::open(dir_of(folder), FOLDER, none)?);
+        match rustix::fs::mkdirat(&above, name, rustix::fs::Mode::from_raw_mode(0o777)) {
+            // Another apply made it meanwhile, and gives it its owner.
+            Err(Errno::EXIST) if folder.is_dir() => {}
+            Err(e) => return Err(e.into()),
+            Ok(()) => give_folder(&above, name, chown),
+        }
+    }
+    Ok(())
+}
+
+/// Give the folder just made as `name` in `above` to the owner of `above`, if it is still the one
+/// at the name: no link is followed, and one that is not this user's, or has something in it, is
+/// not the one made. An empty folder of root's put there instead costs nothing: the owner of
+/// `above` could remove it and make their own. An owner that cannot be set fails nothing: the
+/// folder serves this apply as it is.
+fn give_folder(
+    above: &fs::File,
+    name: &OsStr,
+    chown: &dyn Fn(&fs::File, u32, u32) -> io::Result<()>,
+) {
+    let flags = FOLDER | OFlags::NOFOLLOW;
+    let made = rustix::fs::openat(above, name, flags, rustix::fs::Mode::empty());
+    let (Ok(made), Ok(owner)) = (made.map(fs::File::from), above.metadata()) else {
+        return;
+    };
+    let ours = made
+        .metadata()
+        .is_ok_and(|m| m.uid() == rustix::process::geteuid().as_raw());
+    let empty = || {
+        rustix::fs::Dir::read_from(&made).is_ok_and(|mut entries| {
+            entries.all(|e| e.is_ok_and(|e| matches!(e.file_name().to_bytes(), b"." | b"..")))
+        })
+    };
+    if ours && empty() {
+        let _ = chown(&made, owner.uid(), owner.gid());
+    }
+}
+
 /// Bytes free to an ordinary user in the filesystem holding `dir`; `None` when it cannot be told.
 fn free_space(dir: &Path) -> Option<u64> {
     free_blocks(dir).map(|(blocks, size)| blocks.saturating_mul(size))
@@ -2784,6 +3294,80 @@ mod tests {
         assert_eq!(dir_of(Path::new("s1/ep01.mkv")), Path::new("s1"));
         assert_eq!(dir_of(Path::new("/m/ep01.mkv")), Path::new("/m"));
         assert!(free_space(dir_of(Path::new("ep01.mkv"))).is_some());
+    }
+
+    #[test]
+    fn a_folder_made_in_the_state_directory_goes_to_the_owner_of_the_one_it_is_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(dir.path()).unwrap();
+        let locks = dir.path().join("state/subcheck/locks");
+        let given = std::cell::RefCell::new(Vec::new());
+        let make = |refused: bool| {
+            state_folder_with(&locks, &|made, uid, gid| {
+                assert_eq!((uid, gid), (owner.uid(), owner.gid()));
+                given.borrow_mut().push(made.metadata().unwrap().ino());
+                if refused {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })
+        };
+        let ino = |path: &Path| fs::metadata(path).unwrap().ino();
+        make(false).unwrap();
+        let folders = [
+            locks.parent().unwrap().parent().unwrap(),
+            locks.parent().unwrap(),
+            &locks,
+        ];
+        assert_eq!(given.take(), folders.map(ino));
+        // One that is there keeps the owner it has.
+        make(false).unwrap();
+        assert_eq!(given.take(), [] as [u64; 0]);
+        // An owner that cannot be set is no failure, and something else at the name is one.
+        fs::remove_dir(&locks).unwrap();
+        make(true).unwrap();
+        assert!(locks.is_dir());
+        fs::remove_dir(&locks).unwrap();
+        fs::write(&locks, "no folder").unwrap();
+        assert!(make(false).is_err());
+    }
+
+    #[test]
+    fn only_the_folder_just_made_is_given_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let above = fs::File::open(&state).unwrap();
+        let ino = |path: &Path| fs::metadata(path).unwrap().ino();
+        let given = |name: &str| {
+            let to = std::cell::Cell::new(None);
+            give_folder(&above, OsStr::new(name), &|made, _, _| {
+                to.set(Some(made.metadata().unwrap().ino()));
+                Ok(())
+            });
+            to.get()
+        };
+        for name in ["made", "used", "target", "theirs"] {
+            fs::create_dir(state.join(name)).unwrap();
+        }
+        assert_eq!(given("made"), Some(ino(&state.join("made"))));
+        // What the user can put at the name instead: a folder in use, a link to another, a file.
+        fs::write(state.join("used/file"), "").unwrap();
+        std::os::unix::fs::symlink(state.join("target"), state.join("link")).unwrap();
+        fs::write(state.join("file"), "").unwrap();
+        for name in ["used", "link", "file", "missing"] {
+            assert_eq!(given(name), None, "{name}");
+        }
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(state.join("theirs"), Some(1234), None).unwrap();
+            assert_eq!(given("theirs"), None);
+        }
+        // Or at the folder above's: the new folder is the one in the folder that was opened.
+        let (moved, other) = (dir.path().join("moved"), dir.path().join("other"));
+        fs::rename(&state, &moved).unwrap();
+        fs::create_dir_all(other.join("made")).unwrap();
+        std::os::unix::fs::symlink(&other, &state).unwrap();
+        assert_eq!(given("made"), Some(ino(&moved.join("made"))));
     }
 
     #[test]
@@ -3021,7 +3605,9 @@ mod tests {
                 karaoke: true,
                 state: Path::new("state"),
                 mkvmerge: OsStr::new("mkvmerge"),
+                version: None,
                 report: &|_| {},
+                cancel: &NEVER_CANCELLED,
             };
             let mut out = Vec::new();
             job.report(&plan, &views, None, &mut out).unwrap();
@@ -3058,7 +3644,7 @@ mod tests {
         std::fs::write(&file, "original").unwrap();
         std::fs::write(&remuxed, "remux").unwrap();
         std::fs::write(&kept, "an earlier backup").unwrap();
-        let err = swap(&file, &remuxed, Some(&kept), None, link_source).unwrap_err();
+        let err = swap(&file, &made(&remuxed), Some(&kept), None, link_source).unwrap_err();
         assert!(
             err.ends_with("exists: an earlier backup is never overwritten"),
             "{err}"
@@ -3067,10 +3653,409 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "an earlier backup");
         // Without one there, the original is kept and the remux takes its place.
         std::fs::remove_file(&kept).unwrap();
-        swap(&file, &remuxed, Some(&kept), None, link_source).unwrap();
+        swap(&file, &made(&remuxed), Some(&kept), None, link_source).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "remux");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "original");
         assert!(!remuxed.exists());
+    }
+
+    /// A folder with an original, its remux, and where its backup goes.
+    fn to_swap() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        let (remuxed, kept) = (remux_path(&file), backup_path(&file));
+        fs::write(&file, "original").unwrap();
+        fs::write(&remuxed, "remux").unwrap();
+        (dir, file, remuxed, kept)
+    }
+
+    /// The remux at `path`, as the apply that made it holds it.
+    fn made(path: &Path) -> Made<'_> {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        Made { path, file }
+    }
+
+    #[test]
+    fn the_remux_is_flushed_before_it_takes_the_name_and_the_directory_after() {
+        for backup in [true, false] {
+            let (_dir, file, remuxed, kept) = to_swap();
+            let flushed = std::cell::RefCell::new(Vec::new());
+            let notes = swap_flushing(
+                &file,
+                &made(&remuxed),
+                backup.then_some(kept.as_path()),
+                None,
+                link_source,
+                &|f| {
+                    // Still beside the original, which has its name and no backup yet.
+                    assert!(f.metadata().unwrap().is_file());
+                    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+                    assert!(remuxed.exists() && !kept.exists());
+                    flushed.borrow_mut().push("file");
+                    flush(f)
+                },
+                &|d| {
+                    assert!(d.metadata().unwrap().is_dir());
+                    assert_eq!(fs::read_to_string(&file).unwrap(), "remux");
+                    assert_eq!(kept.exists(), backup);
+                    flushed.borrow_mut().push("directory");
+                    flush(d)
+                },
+            )
+            .unwrap();
+            assert_eq!(*flushed.borrow(), ["file", "directory"], "backup: {backup}");
+            assert_eq!(notes, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_remux_that_cannot_be_flushed_is_not_swapped_in() {
+        let (_dir, file, remuxed, kept) = to_swap();
+        let err = swap_flushing(
+            &file,
+            &made(&remuxed),
+            Some(&kept),
+            None,
+            link_source,
+            &|_| Err(io::Error::from_raw_os_error(libc::EIO)),
+            &|_| panic!("the directory is flushed only after a swap"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("flushing the remux to the disk: "), "{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert!(!kept.exists());
+        // Left for apply to remove, as after a check that failed.
+        assert_eq!(fs::read_to_string(&remuxed).unwrap(), "remux");
+    }
+
+    #[test]
+    fn a_filesystem_with_no_flush_to_make_still_swaps() {
+        let (_dir, file, remuxed, kept) = to_swap();
+        let refused = |_: &fs::File| Err(io::Error::from_raw_os_error(libc::EINVAL));
+        let notes = swap_flushing(
+            &file,
+            &made(&remuxed),
+            Some(&kept),
+            None,
+            link_source,
+            &refused,
+            &refused,
+        )
+        .unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "remux");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "original");
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_flushed_is_said_of_a_file_that_is_swapped() {
+        let (dir, file, remuxed, kept) = to_swap();
+        let notes = swap_flushing(
+            &file,
+            &made(&remuxed),
+            Some(&kept),
+            None,
+            link_source,
+            &flush,
+            &|_| Err(io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(&format!(
+                "{} could not be flushed to the disk (",
+                dir.path().display()
+            )) && notes[0].ends_with("): a power cut now could undo the swap"),
+            "{notes:?}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "remux");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "original");
+    }
+
+    #[test]
+    fn only_a_flush_the_filesystem_cannot_make_is_let_go() {
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::ENOSYS, libc::ENOTTY] {
+            assert!(no_flush(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EROFS] {
+            assert!(!no_flush(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!no_flush(&io::Error::other("no code")));
+    }
+
+    #[test]
+    fn a_remux_keeps_the_originals_permissions_though_they_forbid_writing() {
+        let (_dir, file, remuxed, kept) = to_swap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        swap(&file, &made(&remuxed), Some(&kept), None, link_source).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "remux");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
+
+    #[test]
+    fn a_remux_takes_the_originals_owner_and_group_when_root_applies() {
+        if !rustix::process::geteuid().is_root() {
+            eprintln!("skipped: only root can give a file away");
+            return;
+        }
+        let (_dir, file, remuxed, kept) = to_swap();
+        std::os::unix::fs::chown(&file, Some(12_345), Some(23_456)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let notes = swap(&file, &made(&remuxed), Some(&kept), None, link_source).unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+        let swapped = fs::metadata(&file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "remux");
+        assert_eq!((swapped.uid(), swapped.gid()), (12_345, 23_456));
+        assert_eq!(swapped.permissions().mode() & 0o7777, 0o640);
+    }
+
+    /// What [`keep_owner`] says and asks of a `chown` that allows what `allowed` does, given the
+    /// user it is asked to set.
+    #[allow(clippy::type_complexity)] // a call's two arguments, as they are
+    fn kept_owner(
+        made: (u32, u32),
+        original: (u32, u32),
+        allowed: fn(Option<u32>) -> bool,
+    ) -> (Option<String>, Vec<(Option<u32>, Option<u32>)>) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let note = keep_owner(made, original, |uid, gid| {
+            calls.borrow_mut().push((uid, gid));
+            if allowed(uid) {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
+        });
+        (note, calls.into_inner())
+    }
+
+    #[test]
+    fn an_owner_that_cannot_be_kept_is_said_and_the_group_kept_where_it_can_be() {
+        let root: fn(Option<u32>) -> bool = |_| true;
+        let own_group_only: fn(Option<u32>) -> bool = |uid| uid.is_none();
+        let nothing: fn(Option<u32>) -> bool = |_| false;
+
+        // The same already: nothing is asked.
+        assert_eq!(
+            kept_owner((1000, 1000), (1000, 1000), nothing),
+            (None, vec![])
+        );
+        // Root gives it away whole.
+        assert_eq!(
+            kept_owner((0, 0), (997, 995), root),
+            (None, vec![(Some(997), Some(995))])
+        );
+        // Our own file in another group of ours: the group alone, and nothing to say.
+        assert_eq!(
+            kept_owner((1000, 1000), (1000, 995), own_group_only),
+            (None, vec![(Some(1000), Some(995)), (None, Some(995))])
+        );
+        // Someone else's file in a group of ours: the group is kept, the owner said.
+        let (note, _) = kept_owner((1000, 1000), (997, 995), own_group_only);
+        let note = note.unwrap();
+        assert!(
+            note.starts_with(
+                "the fixed file is owned by 1000:995 (user:group), not 997:995 as the original \
+                 was: "
+            ),
+            "{note}"
+        );
+        // Neither.
+        let (note, calls) = kept_owner((1000, 1000), (997, 995), nothing);
+        let note = note.unwrap();
+        assert!(
+            note.starts_with("the fixed file is owned by 1000:1000 (user:group), not 997:995 "),
+            "{note}"
+        );
+        assert_eq!(calls.len(), 2);
+        // Only the owner differs: no second try, which could change nothing.
+        let (note, calls) = kept_owner((1000, 995), (997, 995), nothing);
+        assert!(note.unwrap().contains("owned by 1000:995"));
+        assert_eq!(calls, [(Some(997), Some(995))]);
+    }
+
+    #[test]
+    fn the_setuid_and_setgid_bits_go_only_with_the_owner_and_group_they_were_for() {
+        // Kept whole with its owner, or with nothing of them to lose.
+        assert_eq!(kept_mode(0o106_755, None), (0o6755, None));
+        assert_eq!(
+            kept_mode(0o644, Some("unkept".into())),
+            (0o644, Some("unkept".into()))
+        );
+        // Not on a file that is now someone else's.
+        for (mode, left) in [(0o4755, 0o755), (0o2664, 0o664), (0o7777, 0o1777)] {
+            assert_eq!(
+                kept_mode(mode, Some("unkept".into())),
+                (
+                    left,
+                    Some("unkept; the original's setuid and setgid bits are left off it".into())
+                )
+            );
+        }
+    }
+
+    /// Who owns `path`, and its mode.
+    fn owner_and_mode(path: &Path) -> (u32, u32, u32) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        (meta.uid(), meta.gid(), meta.mode())
+    }
+
+    /// A folder to swap in, the original another user's where the test can make it so (as root:
+    /// then the swap gives the remux away), and a file of someone else's that no swap may touch.
+    fn to_swap_beside_theirs() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let (dir, file, remuxed, kept) = to_swap();
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(&file, Some(12_345), Some(23_456)).unwrap();
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        let theirs = dir.path().join("theirs");
+        fs::write(&theirs, "theirs").unwrap();
+        fs::set_permissions(&theirs, fs::Permissions::from_mode(0o600)).unwrap();
+        (dir, file, remuxed, kept, theirs)
+    }
+
+    #[test]
+    fn a_link_put_at_the_remuxs_name_after_the_check_is_not_followed_by_the_swap() {
+        let (_dir, file, remuxed, kept, theirs) = to_swap_beside_theirs();
+        let (original, before) = (owner_and_mode(&file), owner_and_mode(&theirs));
+        let held = made(&remuxed);
+        // Whoever may write in the folder, once the check has read the remux.
+        fs::remove_file(&remuxed).unwrap();
+        std::os::unix::fs::symlink(&theirs, &remuxed).unwrap();
+        let err = swap(&file, &held, Some(&kept), None, link_source).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "the remux was replaced while it was checked: {} is not the file apply made",
+                remuxed.display()
+            )
+        );
+        // Their file is theirs still, with its mode, and nothing is swapped.
+        assert_eq!(owner_and_mode(&theirs), before);
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert_eq!(owner_and_mode(&file), original);
+        assert!(!kept.exists());
+        assert!(remuxed.is_symlink());
+    }
+
+    #[test]
+    fn a_remux_replaced_by_another_file_is_not_swapped_in_whenever_it_was_replaced() {
+        for during_the_flush in [false, true] {
+            let (_dir, file, remuxed, kept, theirs) = to_swap_beside_theirs();
+            let before = owner_and_mode(&theirs);
+            let held = made(&remuxed);
+            let replace = || fs::rename(&theirs, &remuxed).unwrap();
+            if !during_the_flush {
+                replace();
+            }
+            let err = swap_flushing(
+                &file,
+                &held,
+                Some(&kept),
+                None,
+                link_source,
+                &|_| {
+                    // The last of what the swap does to the remux before it takes it by name.
+                    if during_the_flush {
+                        replace();
+                    }
+                    Ok(())
+                },
+                &|_| panic!("the directory is flushed only after a swap"),
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("the remux was replaced while it was checked: "),
+                "{err}"
+            );
+            assert_eq!(owner_and_mode(&remuxed), before);
+            assert_eq!(fs::read_to_string(&remuxed).unwrap(), "theirs");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+            assert!(!kept.exists());
+        }
+    }
+
+    #[test]
+    fn an_apply_whose_remux_was_replaced_fails_and_leaves_what_replaced_it() {
+        use std::cell::RefCell;
+
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        let file = dir.path().join("ep01.mkv");
+        let (original, remuxed) = (fs::read(&file).unwrap(), remux_path(&file));
+        // mkvmerge, and then another file at the remux's name: as good a remux, so the check
+        // finds nothing wrong with it, but not the file apply made.
+        let tool = crate::test_support::script(
+            dir.path(),
+            "replaced-mkvmerge",
+            "mkvmerge \"$@\" || exit $?\nif [ \"$2\" = -o ]; then cp \"$3\" \"$3.new\" && mv \"$3.new\" \
+             \"$3\"; fi\n",
+        );
+        let events = RefCell::new(Vec::new());
+        run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: true,
+                full: false,
+            },
+            false,
+            tool.as_os_str(),
+            &mut Vec::new(),
+            &|e| events.borrow_mut().push(e),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        let why = events.iter().find_map(|e| match e {
+            Event::Failed { error, .. } => Some(error.as_str()),
+            _ => None,
+        });
+        assert!(
+            why.is_some_and(|why| why.starts_with("the remux was replaced while it was checked: ")),
+            "{why:?}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(!backup_path(&file).exists());
+        assert!(remuxed.exists(), "it is not apply's to remove");
+    }
+
+    #[test]
+    fn the_remux_is_made_anew_where_one_was_left_and_nothing_else_there_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (remuxed, other) = (dir.path().join(".a.mkv.subcheck"), dir.path().join("other"));
+        // None there: made.
+        drop(create_remux(&remuxed).unwrap());
+        assert_eq!(fs::read_to_string(&remuxed).unwrap(), "");
+        // What a killed apply left, here with a second name: removed, not written over.
+        fs::write(&remuxed, "a leftover").unwrap();
+        fs::hard_link(&remuxed, &other).unwrap();
+        let made = create_remux(&remuxed).unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "a leftover");
+        assert_eq!(fs::read_to_string(&remuxed).unwrap(), "");
+        let (held, named) = (made.metadata().unwrap(), fs::metadata(&remuxed).unwrap());
+        assert_eq!((held.ino(), held.nlink()), (named.ino(), 1));
+        // A link at the name is not followed, and a directory is no leftover: both stay.
+        fs::remove_file(&remuxed).unwrap();
+        std::os::unix::fs::symlink(&other, &remuxed).unwrap();
+        let err = create_remux(&remuxed).unwrap_err();
+        assert!(
+            err.to_string().ends_with("is in the way, and is no file"),
+            "{err}"
+        );
+        assert!(remuxed.is_symlink());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "a leftover");
+        fs::remove_file(&remuxed).unwrap();
+        fs::create_dir(&remuxed).unwrap();
+        assert!(create_remux(&remuxed).is_err());
+        assert!(remuxed.is_dir());
     }
 
     #[test]
@@ -3094,7 +4079,7 @@ mod tests {
         let displaced = dir.path().join("displaced");
         let err = swap(
             &file,
-            &remuxed,
+            &made(&remuxed),
             Some(&kept),
             Some(stamp),
             |file, link, stamp| {
@@ -3163,13 +4148,436 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_an_interrupted_guarded_run_left_is_cleared_when_it_is_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        let probe = dir.path().join(".a.mkv.subcheck.link");
+        fs::write(&file, "original").unwrap();
+        // Killed between the probe's link and its removal: the original has two names.
+        fs::hard_link(&file, &probe).unwrap();
+        let stamp = SourceStamp::read(&file).unwrap();
+        assert_eq!(stamp.links, 2);
+        let after = probe_backup(&file, &probe, Some(stamp), link_source)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .expect("a guarded probe gives the stamp to go on from");
+        assert!(!probe.exists());
+        assert_eq!(after.links, 1);
+        check_layout_source(&file, Some(after)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    }
+
+    #[test]
+    fn a_backup_name_an_interrupted_swap_left_on_the_original_is_the_backup_and_no_other_is() {
+        let mode = Mode::Apply {
+            backup: true,
+            full: false,
+        };
+        for guarded in [true, false] {
+            let (_dir, file, remuxed, kept) = to_swap();
+            // Killed between the backup's link and the rename: the original has two names.
+            fs::hard_link(&file, &kept).unwrap();
+            job_for(&file, &mode).preflight(true).unwrap();
+            let stamp = guarded.then(|| SourceStamp::read(&file).unwrap());
+            swap(&file, &made(&remuxed), Some(&kept), stamp, |_, _, _| {
+                panic!("the backup is there: nothing to link")
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), "remux");
+            assert_eq!(fs::read_to_string(&kept).unwrap(), "original");
+            assert_eq!(fs::metadata(&kept).unwrap().nlink(), 1);
+        }
+        // Anything else at the name is an earlier backup, stays, and stops the check and the swap:
+        // another file, whatever is in it or however many names it has, and a link to the
+        // original, which is no second name of it.
+        let other: fn(&Path, &Path) = |_, kept| fs::write(kept, "original").unwrap();
+        let linked: fn(&Path, &Path) = |file, kept| {
+            fs::write(kept, "original").unwrap();
+            fs::hard_link(kept, kept.with_extension("2")).unwrap();
+            fs::hard_link(file, file.with_extension("2")).unwrap();
+        };
+        let symlink: fn(&Path, &Path) =
+            |file, kept| std::os::unix::fs::symlink(file, kept).unwrap();
+        for earlier in [other, linked, symlink] {
+            let (_dir, file, remuxed, kept) = to_swap();
+            earlier(&file, &kept);
+            let there = fs::symlink_metadata(&kept).unwrap().ino();
+            for err in [
+                job_for(&file, &mode).preflight(true).unwrap_err(),
+                swap(&file, &made(&remuxed), Some(&kept), None, link_source).unwrap_err(),
+            ] {
+                assert!(
+                    err.ends_with("exists: an earlier backup is never overwritten"),
+                    "{err}"
+                );
+            }
+            assert_eq!(fs::symlink_metadata(&kept).unwrap().ino(), there);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        }
+        // Two names that share a number on a mount that makes them up, each saying it is its
+        // file's only one: the file beside itself looks the same.
+        let (_dir, file, ..) = to_swap();
+        assert_eq!(fs::metadata(&file).unwrap().nlink(), 1);
+        assert!(!second_name(&file, &file));
+    }
+
+    #[test]
+    fn a_file_whose_swap_was_interrupted_after_the_backups_link_is_applied_again() {
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        let file = dir.path().join("ep01.mkv");
+        let (original, kept) = (fs::read(&file).unwrap(), backup_path(&file));
+        fs::hard_link(&file, &kept).unwrap();
+        let mut out = Vec::new();
+        let ended = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: true,
+                full: false,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            ended,
+            ApplyEnd::Done(Summary {
+                fixed: 1,
+                remuxed: 1,
+                ..Summary::default()
+            }),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        // The original is the backup again, and the fixed file has the name.
+        assert_eq!(fs::read(&kept).unwrap(), original);
+        assert_ne!(fs::read(&file).unwrap(), original);
+        assert!(!second_name(&file, &kept));
+    }
+
+    #[test]
+    fn a_leftover_remux_counts_as_free_space_and_is_named_when_that_is_too_little() {
+        let (dir, remuxed) = (Path::new("/m"), Path::new("/m/.a.mkv.subcheck"));
+        assert_eq!(too_little_space(dir, 100, 100, None), Ok(()));
+        assert_eq!(
+            too_little_space(dir, 100, 99, None).unwrap_err(),
+            "not enough space in /m: the remux needs 100 bytes, 99 are free"
+        );
+        // What the next apply writes over is its to use.
+        assert_eq!(too_little_space(dir, 100, 40, Some((remuxed, 60))), Ok(()));
+        assert_eq!(
+            too_little_space(dir, 100, 40, Some((remuxed, 59))).unwrap_err(),
+            "not enough space in /m: the remux needs 100 bytes, 40 are free, and writing over \
+             /m/.a.mkv.subcheck, an earlier remux left there, frees only 59 more"
+        );
+        assert_eq!(
+            too_little_space(dir, 100, u64::MAX, Some((remuxed, 60))),
+            Ok(())
+        );
+    }
+
+    /// 64 KiB at `path`, flushed: a filesystem that allocates late counts no blocks until then.
+    fn write_flushed(path: &Path) {
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&vec![1; 1 << 16]).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn only_a_file_where_the_remux_goes_is_a_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        let remuxed = dir.path().join(".a.mkv.subcheck");
+        assert_eq!(leftover(&remuxed), None);
+        write_flushed(&remuxed);
+        let (path, held) = leftover(&remuxed).expect("a file there is a leftover");
+        assert_eq!(path, remuxed);
+        // The bytes it holds on the disk, which a filesystem may round up or compress.
+        assert_eq!(held, fs::metadata(&remuxed).unwrap().blocks() * 512);
+        fs::remove_file(&remuxed).unwrap();
+        fs::create_dir(&remuxed).unwrap();
+        assert_eq!(leftover(&remuxed), None);
+        fs::remove_dir(&remuxed).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &remuxed).unwrap();
+        assert_eq!(leftover(&remuxed), None);
+    }
+
+    /// A job for `path` that does nothing but stand for it.
+    fn job_for<'a>(path: &'a Path, mode: &'a Mode) -> Job<'a> {
+        Job {
+            path,
+            name: "a".into(),
+            fixes: &[],
+            timing: &[],
+            retimes: &[],
+            applied_retimes: &[],
+            mode,
+            karaoke: false,
+            state: path.parent().unwrap(),
+            mkvmerge: OsStr::new("mkvmerge"),
+            version: None,
+            report: &|_| {},
+            cancel: &NEVER_CANCELLED,
+        }
+    }
+
+    #[test]
+    fn too_little_space_names_the_leftover_remux_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        let remuxed = remux_path(&file);
+        write_flushed(&remuxed);
+        // A sparse original a GiB past what is free, the leftover counted: it holds no space
+        // itself, and nothing frees a GiB between here and the check.
+        let (_, held) = leftover(&remuxed).unwrap();
+        let free = free_space(dir.path()).unwrap();
+        let original = fs::File::create(&file).unwrap();
+        if original.set_len(free + held + (1 << 30)).is_err() {
+            eprintln!("skipped: no file that large here");
+            return;
+        }
+        let err = job_for(&file, &Mode::DryRun).preflight(true).unwrap_err();
+        assert!(
+            err.starts_with(&format!("not enough space in {}: ", dir.path().display()))
+                && err.contains(&format!(
+                    ", and writing over {}, an earlier remux left there, frees only {held} more",
+                    remuxed.display()
+                )),
+            "{err}"
+        );
+        // And without one, as before.
+        fs::remove_file(&remuxed).unwrap();
+        let err = job_for(&file, &Mode::DryRun).preflight(true).unwrap_err();
+        assert!(err.ends_with(" are free"), "{err}");
+    }
+
+    #[test]
+    fn a_second_apply_of_a_file_fails_it_and_touches_nothing_of_the_firsts() {
+        use std::cell::RefCell;
+
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        let file = dir.path().join("ep01.mkv");
+        let original = fs::read(&file).unwrap();
+        let remuxed = remux_path(&file);
+        // Another apply has the file, under the same state directory: its remux is half written.
+        let lock = lock::path_for(dir.path(), &file).unwrap();
+        let theirs = lock::hold(&lock).unwrap().expect("no one has it yet");
+        fs::write(&remuxed, "half a remux").unwrap();
+        let tool = crate::test_support::script(dir.path(), "any-mkvmerge", "exit 0\n");
+        let events = RefCell::new(Vec::new());
+        let ended = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: true,
+                full: false,
+            },
+            false,
+            tool.as_os_str(),
+            &mut Vec::new(),
+            &|e| events.borrow_mut().push(e),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            ended,
+            ApplyEnd::Done(Summary {
+                failed: 1,
+                ..Summary::default()
+            })
+        );
+        let events = events.into_inner();
+        let why = events.iter().find_map(|e| match e {
+            Event::Failed { error, .. } => Some(error.as_str()),
+            _ => None,
+        });
+        assert_eq!(why, Some("another apply is working on this file"));
+        assert_eq!(fs::read_to_string(&remuxed).unwrap(), "half a remux");
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(!backup_path(&file).exists());
+        // And the lock is the first one's still.
+        assert!(lock.exists());
+        assert!(lock::hold(&lock).unwrap().is_none());
+        drop(theirs);
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn a_file_another_apply_swapped_since_it_was_read_is_not_remuxed_over() {
+        use std::cell::RefCell;
+
+        /// An output that puts `other` at `file` once it is given a fix's line: after the file is
+        /// read, and before this apply asks for its lock.
+        struct SwapOnWrite<'a> {
+            file: &'a Path,
+            other: Option<PathBuf>,
+        }
+
+        impl Write for SwapOnWrite<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if String::from_utf8_lossy(buf).contains('→')
+                    && let Some(other) = self.other.take()
+                {
+                    fs::rename(other, self.file)?;
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        let file = dir.path().join("ep01.mkv");
+        // The other apply's fixed file. A copy will do: this one's check compares its remux with
+        // the file it read, and would find nothing wrong with another's fix undone.
+        let other = dir.path().join("other");
+        fs::copy(&file, &other).unwrap();
+        let theirs = fs::metadata(&other).unwrap().ino();
+        let events = RefCell::new(Vec::new());
+        run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: false,
+                full: false,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut SwapOnWrite {
+                file: &file,
+                other: Some(other),
+            },
+            &|e| events.borrow_mut().push(e),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let events = events.into_inner();
+        let why = events.iter().find_map(|e| match e {
+            Event::Failed { error, .. } => Some(error.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            why,
+            Some("the file was replaced since it was read: run apply again")
+        );
+        assert_eq!(fs::metadata(&file).unwrap().ino(), theirs);
+        assert!(!remux_path(&file).exists());
+        assert!(!lock::path_for(dir.path(), &file).unwrap().exists());
+    }
+
+    #[test]
     fn the_remux_is_hidden_beside_the_original_and_the_backup_ends_in_orig() {
         let file = Path::new("/m/K-On!! - E01.mkv");
         assert_eq!(remux_path(file), Path::new("/m/.K-On!! - E01.mkv.subcheck"));
         assert_eq!(backup_path(file), Path::new("/m/K-On!! - E01.mkv.orig"));
+        // The probe stands for the backup: hidden, and no longer a name.
+        assert_eq!(probe_path(file), Path::new("/m/.K-On!! - E01.mkv.sck"));
+        assert_eq!(
+            probe_path(file).file_name().unwrap().len(),
+            backup_path(file).file_name().unwrap().len()
+        );
+    }
+
+    /// A file name of `bytes` bytes, the most common limit being 255.
+    fn long_name(bytes: usize) -> String {
+        format!("{}.mkv", "n".repeat(bytes - 4))
+    }
+
+    #[test]
+    fn a_name_too_long_for_its_remux_is_said_as_that_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // The file's own name fits, and its remux's, 10 bytes longer, does not.
+        let file = dir.path().join(long_name(250));
+        if fs::write(&file, "original").is_err() {
+            eprintln!("skipped: no name of 250 bytes here");
+            return;
+        }
+        if fs::symlink_metadata(remux_path(&file))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            eprintln!("skipped: a name of 260 bytes fits here");
+            return;
+        }
+        for mode in [
+            Mode::DryRun,
+            Mode::Apply {
+                backup: false,
+                full: false,
+            },
+        ] {
+            let err = job_for(&file, &mode).preflight(false).unwrap_err();
+            assert_eq!(
+                err,
+                "the file's name is too long: apply writes the remux beside it as \
+                 .<name>.subcheck, and those 260 bytes are more than a name may have here; \
+                 rename the file (10 bytes shorter is enough)"
+            );
+        }
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [file.file_name().unwrap()]);
+    }
+
+    #[test]
+    fn a_name_as_long_as_its_remux_allows_is_applied_with_its_backup() {
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        // 245 bytes: the remux's name is 255, and the probe's and the backup's 250.
+        let name = long_name(245);
+        let (dir, mut store, run) = accepted_typos_run(&[&name]);
+        let file = dir.path().join(&name);
+        let original = fs::read(&file).unwrap();
+        let mut out = Vec::new();
+        let ended = run_until(
+            &run,
+            &mut store,
+            dir.path(),
+            &Mode::Apply {
+                backup: true,
+                full: false,
+            },
+            false,
+            OsStr::new("mkvmerge"),
+            &mut out,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            ended,
+            ApplyEnd::Done(Summary {
+                fixed: 1,
+                remuxed: 1,
+                ..Summary::default()
+            }),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(fs::read(backup_path(&file)).unwrap(), original);
+        assert!(!probe_path(&file).exists() && !remux_path(&file).exists());
     }
 
     fn accepted_typos_run(files: &[&str]) -> (tempfile::TempDir, Store, Run) {
+        let (dir, store, _, run) = accepted_typos_scan(files);
+        (dir, store, run)
+    }
+
+    fn accepted_typos_scan(files: &[&str]) -> (tempfile::TempDir, Store, store::ScanRow, Run) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
         let langs = vec!["eng".to_string()];
@@ -3246,7 +4654,196 @@ mod tests {
                 .unwrap();
         }
         let run = store.run_view(&scan).unwrap();
-        (dir, store, run)
+        (dir, store, scan, run)
+    }
+
+    /// An output whose reader goes away once what it is given has `at` in it: that write and
+    /// every one after fail, as a pipe's do.
+    struct GoneAt {
+        at: &'static str,
+        given: String,
+    }
+
+    impl Write for GoneAt {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.given += &String::from_utf8_lossy(buf);
+            if self.given.contains(self.at) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_that_fails_after_a_swap_keeps_the_files_marks_and_stops_the_run() {
+        use std::cell::RefCell;
+
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        // The swap's own line, and the blank line after the file's block.
+        for at in ["swapped", "\n\n"] {
+            let (dir, mut store, scan, run) = accepted_typos_scan(&["ep01.mkv", "ep02.mkv"]);
+            let (first, second) = (dir.path().join("ep01.mkv"), dir.path().join("ep02.mkv"));
+            let original = fs::read(&first).unwrap();
+            let events = RefCell::new(Vec::new());
+            let mut out = GoneAt {
+                at,
+                given: String::new(),
+            };
+            let err = run_until(
+                &run,
+                &mut store,
+                dir.path(),
+                &Mode::Apply {
+                    backup: true,
+                    full: false,
+                },
+                false,
+                OsStr::new("mkvmerge"),
+                &mut out,
+                &|e| events.borrow_mut().push(e),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.starts_with("writing the output: ")
+                    && err.ends_with(&format!(
+                        "({} is swapped in and marked; stopped before the next file)",
+                        first.display()
+                    )),
+                "{at:?}: {err}"
+            );
+            // The first file is swapped, told to the hook as done, and its fix is marked.
+            assert_eq!(fs::read(backup_path(&first)).unwrap(), original, "{at:?}");
+            assert_ne!(fs::read(&first).unwrap(), original, "{at:?}");
+            let events = events.into_inner();
+            let ends: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::File(path) => Some((path.as_str(), Vec::new())),
+                    Event::Done { path, marked, .. } => Some((path.as_str(), marked.clone())),
+                    Event::Failed { path, .. } => Some((path.as_str(), vec![u64::MAX])),
+                    _ => None,
+                })
+                .collect();
+            let path = first.to_str().unwrap();
+            let fix = run.findings.iter().find(|f| f.file == path).unwrap().id;
+            assert_eq!(ends, [(path, vec![]), (path, vec![fix])], "{at:?}");
+            assert_eq!(
+                store.run_view(&scan).unwrap().applied,
+                HashSet::from([fix]),
+                "{at:?}"
+            );
+            // The second is not begun.
+            assert!(!backup_path(&second).exists() && !remux_path(&second).exists());
+            assert_eq!(fs::read(&second).unwrap(), original, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn an_mkvmerge_too_old_for_the_remux_stops_apply_before_any_file() {
+        use std::cell::RefCell;
+
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        let old = crate::test_support::script(
+            dir.path(),
+            "old-mkvmerge",
+            "echo \"mkvmerge v52.0.0 ('Secret For The Mad') 64-bit\"\n",
+        );
+        let mut ran = |mode: &Mode| {
+            let events = RefCell::new(Vec::new());
+            let ended = run_until(
+                &run,
+                &mut store,
+                dir.path(),
+                mode,
+                false,
+                old.as_os_str(),
+                &mut Vec::new(),
+                &|e| events.borrow_mut().push(e),
+                &AtomicBool::new(false),
+            );
+            (ended, events.into_inner())
+        };
+        let (ended, events) = ran(&Mode::Apply {
+            backup: true,
+            full: false,
+        });
+        assert_eq!(
+            ended.unwrap_err().to_string(),
+            "mkvmerge 52.0 is too old: apply needs 65.0 or later (for --default-track-flag)"
+        );
+        assert_eq!(events, []);
+        // A check of a remux made elsewhere only has it read the languages.
+        let (ended, events) = ran(&Mode::Check { full: false });
+        assert_eq!(
+            ended.unwrap(),
+            ApplyEnd::Done(Summary {
+                failed: 1,
+                ..Summary::default()
+            })
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Failed { error, .. } if error.starts_with("not built yet: ")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_file_is_told_that_its_fixed_copy_takes_the_links_place() {
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv"]);
+        // The library's file is a link into a folder of the files themselves.
+        let (link, target) = (dir.path().join("ep01.mkv"), dir.path().join("real.mkv"));
+        fs::rename(&link, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let original = fs::read(&target).unwrap();
+        let said = format!(
+            "  a symlink to {0}: the fixed file takes the link's place, and {0} stays as it is\n",
+            target.display()
+        );
+        for mode in [
+            Mode::DryRun,
+            Mode::Apply {
+                backup: true,
+                full: false,
+            },
+        ] {
+            let mut out = Vec::new();
+            run_until(
+                &run,
+                &mut store,
+                dir.path(),
+                &mode,
+                false,
+                OsStr::new("mkvmerge"),
+                &mut out,
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains(&said), "{mode:?}: {out}");
+        }
+        // As it says: a fixed file where the link was, the link kept as the backup, and the
+        // file it led to untouched.
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_ne!(fs::read(&link).unwrap(), original);
+        assert_eq!(fs::read_link(backup_path(&link)).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), original);
+        // And a file that is no link is told nothing.
+        assert_eq!(symlink_note(&target), None);
     }
 
     #[test]
@@ -3359,6 +4956,159 @@ mod tests {
                 events.borrow()
             );
             assert!(out.is_empty(), "{mode:?}");
+        }
+    }
+
+    /// What apply left in the folder of `file`, a file it did not swap: nothing.
+    fn assert_as_it_was(file: &Path, original: &[u8], state: &Path) {
+        assert_eq!(fs::read(file).unwrap(), original);
+        assert!(!remux_path(file).exists(), "the remux is still there");
+        assert!(!backup_path(file).exists(), "a backup was made");
+        let staged: Vec<_> = fs::read_dir(state.join("apply"))
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert_eq!(staged, [] as [PathBuf; 0], "fixed tracks are still staged");
+    }
+
+    #[test]
+    fn a_cancel_during_the_remux_kills_mkvmerge_and_leaves_the_file_as_it_was() {
+        use std::cell::RefCell;
+        use std::time::{Duration, Instant};
+
+        let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv", "ep02.mkv"]);
+        // A remux that has written part of its output and would take a minute more.
+        let tool = crate::test_support::script(
+            dir.path(),
+            "slow-mkvmerge",
+            "case \"$1\" in\n  --version) exit 0 ;;\n  -J) printf '%s\\n' '{\"tracks\":[]}' ;;\n  \
+             *) echo partial > \"$3\"; echo > \"$(dirname \"$0\")/remuxing\"; exec sleep 60 ;;\nesac\n",
+        );
+        let remuxing = dir.path().join("remuxing");
+        let file = dir.path().join("ep01.mkv");
+        let original = fs::read(&file).unwrap();
+        let cancel = AtomicBool::new(false);
+        let events = RefCell::new(Vec::new());
+        let began = Instant::now();
+        let ended = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !remuxing.exists() && began.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::Release);
+            });
+            run_until(
+                &run,
+                &mut store,
+                dir.path(),
+                &Mode::Apply {
+                    backup: true,
+                    full: false,
+                },
+                false,
+                tool.as_os_str(),
+                &mut Vec::new(),
+                &|e| events.borrow_mut().push(e),
+                &cancel,
+            )
+        })
+        .unwrap();
+        assert!(remuxing.exists(), "cancelled before the remux started");
+        assert!(began.elapsed() < Duration::from_secs(30), "ran to its end");
+        assert_eq!(
+            ended,
+            ApplyEnd::Cancelled(Summary {
+                failed: 1,
+                ..Summary::default()
+            })
+        );
+        assert_as_it_was(&file, &original, dir.path());
+        let events = events.into_inner();
+        let ends: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::File(path) => Some((path.as_str(), "file")),
+                Event::Failed { path, error, .. } => Some((path.as_str(), error.as_str())),
+                Event::Done { path, .. } => Some((path.as_str(), "done")),
+                _ => None,
+            })
+            .collect();
+        let path = file.to_str().unwrap();
+        assert_eq!(ends, [(path, "file"), (path, CANCELLED)]);
+    }
+
+    #[test]
+    fn a_cancel_during_the_check_swaps_nothing_and_one_during_the_swap_is_too_late() {
+        use std::cell::RefCell;
+
+        if !crate::test_support::have_mkvmerge() {
+            return;
+        }
+        for (at, full) in [
+            (Stage::Check, true),
+            (Stage::Check, false),
+            (Stage::Swap, false),
+        ] {
+            let (dir, mut store, run) = accepted_typos_run(&["ep01.mkv", "ep02.mkv"]);
+            let file = dir.path().join("ep01.mkv");
+            let original = fs::read(&file).unwrap();
+            let cancel = AtomicBool::new(false);
+            let events = RefCell::new(Vec::new());
+            let ended = run_until(
+                &run,
+                &mut store,
+                dir.path(),
+                &Mode::Apply { backup: true, full },
+                false,
+                OsStr::new("mkvmerge"),
+                &mut Vec::new(),
+                &|e| {
+                    if matches!(e, Event::Stage(_, stage) if stage == at) {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    events.borrow_mut().push(e);
+                },
+                &cancel,
+            )
+            .unwrap();
+            let events = events.into_inner();
+            let files = events.iter().filter(|e| matches!(e, Event::File(_)));
+            assert_eq!(files.count(), 1, "{at:?}: the second file was started");
+            if at == Stage::Check {
+                assert_eq!(
+                    ended,
+                    ApplyEnd::Cancelled(Summary {
+                        failed: 1,
+                        ..Summary::default()
+                    }),
+                    "full: {full}"
+                );
+                assert_as_it_was(&file, &original, dir.path());
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, Event::Failed { error, .. } if error == CANCELLED)),
+                    "{events:?}"
+                );
+            } else {
+                // A swap that has begun is finished, and its fix marked.
+                assert_eq!(
+                    ended,
+                    ApplyEnd::Cancelled(Summary {
+                        fixed: 1,
+                        remuxed: 1,
+                        ..Summary::default()
+                    })
+                );
+                assert_eq!(fs::read(backup_path(&file)).unwrap(), original);
+                assert_ne!(fs::read(&file).unwrap(), original);
+                assert!(!remux_path(&file).exists());
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, Event::Done { marked, .. } if marked.len() == 1)),
+                    "{events:?}"
+                );
+            }
         }
     }
 
@@ -3567,7 +5317,9 @@ mod tests {
                 karaoke: false,
                 state: Path::new("."),
                 mkvmerge: OsStr::new("mkvmerge"),
+                version: None,
                 report: &|_| {},
+                cancel: &NEVER_CANCELLED,
             };
             let mut known = Vec::new();
             let mut retime_maps = BTreeMap::new();
@@ -3626,7 +5378,9 @@ mod tests {
             karaoke: false,
             state: Path::new("."),
             mkvmerge: OsStr::new("mkvmerge"),
+            version: None,
             report: &|_| {},
+            cancel: &NEVER_CANCELLED,
         };
         let mut unsafe_marker = marker.clone();
         unsafe_marker.payload[0] = b'2';
@@ -3727,7 +5481,9 @@ mod tests {
                     karaoke: false,
                     state: Path::new("."),
                     mkvmerge: OsStr::new("mkvmerge"),
+                    version: None,
                     report: &|_| {},
+                    cancel: &NEVER_CANCELLED,
                 };
                 let (mut known, mut retime_maps) = (Vec::new(), BTreeMap::new());
                 let (plan, _) = job
@@ -3819,7 +5575,9 @@ mod tests {
             karaoke: false,
             state: Path::new("."),
             mkvmerge: OsStr::new("mkvmerge"),
+            version: None,
             report: &|_| {},
+            cancel: &NEVER_CANCELLED,
         };
         let (mut known, mut retime_maps) = (Vec::new(), BTreeMap::new());
         let (plan, _) = job
@@ -3893,7 +5651,9 @@ mod tests {
             karaoke: false,
             state: Path::new("."),
             mkvmerge: OsStr::new("mkvmerge"),
+            version: None,
             report: &|_| {},
+            cancel: &NEVER_CANCELLED,
         };
 
         let mut known = Vec::new();

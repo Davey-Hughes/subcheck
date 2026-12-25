@@ -1248,6 +1248,19 @@ fn block_body(id: u32, at: u64, child: &[u8]) -> Result<Option<Body<'_>>> {
 /// Every frame of every track, in file order, as `(track number, frame)`: lacing and content
 /// encodings undone. Reads the whole file, a Cluster at a time: for checking a remux frame by frame.
 pub fn each_frame(r: &Reader, layout: &Layout, mut f: impl FnMut(u64, &[u8])) -> Result<()> {
+    each_frame_while(r, layout, |track, frame| {
+        f(track, frame);
+        true
+    })
+}
+
+/// As [`each_frame`], for as long as `f` says to go on: a check that was cancelled stops reading
+/// the file there.
+pub fn each_frame_while(
+    r: &Reader,
+    layout: &Layout,
+    mut f: impl FnMut(u64, &[u8]) -> bool,
+) -> Result<()> {
     let encodings: HashMap<u64, &[ContentEncoding]> = layout
         .tracks
         .iter()
@@ -1264,7 +1277,9 @@ pub fn each_frame(r: &Reader, layout: &Layout, mut f: impl FnMut(u64, &[u8])) ->
             let (track, frames) = frames(body.data, body.at)?;
             let enc = encodings.get(&track).copied().unwrap_or_default();
             for frame in frames {
-                f(track, &decode(frame.to_vec(), enc, mkv::SCOPE_FRAMES)?);
+                if !f(track, &decode(frame.to_vec(), enc, mkv::SCOPE_FRAMES)?) {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
