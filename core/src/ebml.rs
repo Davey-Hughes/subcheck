@@ -1,10 +1,12 @@
 //! EBML primitives: element IDs and sizes, element headers, and positioned reads that count bytes.
 
 use std::cell::Cell;
-use std::fs::File;
 use std::io;
+#[cfg(not(target_family = "wasm"))]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+use crate::disk::{self, File};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -181,7 +183,7 @@ impl Reader {
         self.size
     }
 
-    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+    pub(crate) fn metadata(&self) -> io::Result<disk::Metadata> {
         self.file.metadata()
     }
 

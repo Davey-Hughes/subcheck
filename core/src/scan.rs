@@ -7,12 +7,14 @@
 //! comes. A file fails for the chunks made for it alone: the lines it shares with another
 //! file's chunk that failed are sent again for it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
@@ -21,8 +23,10 @@ use jiff::Timestamp;
 use crate::asr::provider::{self, AsrProvider};
 use crate::asr::{self, AsrMode, AsrToggle, PlaceConfig};
 use crate::blocks::{self, ReadPath};
+use crate::disk;
 use crate::ebml::Reader;
 use crate::list::shell_quote;
+use crate::llm::wire::{Blocking, Wire, now};
 use crate::llm::{self, Answer, Backend, Spent, Suggestion, TooBig, Usage, Used, Via, Waits};
 use crate::mkv::{self, Layout, TRACK_TYPE_SUBTITLE, Track, Truncated};
 use crate::settings::{AsrSettings, Settings};
@@ -321,11 +325,11 @@ pub fn mkv_files_until(
             return Ok(None);
         }
         let p = crate::store::absolute(p)?;
-        if p.is_dir() {
+        if disk::is_dir(&p) {
             if !walk(&p, &mut out, &mut warnings, cancel) {
                 return Ok(None);
             }
-        } else if p.is_file() {
+        } else if disk::is_file(&p) {
             out.push(p);
         } else {
             return Err(io::Error::new(
@@ -351,7 +355,7 @@ fn walk(
     if cancel.load(Ordering::Acquire) {
         return false;
     }
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match disk::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             warnings.push(format!("{}: skipped: {e}", dir.display()));
@@ -592,7 +596,7 @@ impl Prepared {
 
 /// A file's size and modification time: what a check's freshness and review compare.
 pub fn file_stamp(path: &Path) -> io::Result<(u64, Timestamp)> {
-    let meta = std::fs::metadata(path)?;
+    let meta = disk::metadata(path)?;
     let mtime = Timestamp::try_from(meta.modified()?).map_err(io::Error::other)?;
     Ok((meta.len(), mtime))
 }
@@ -1139,6 +1143,42 @@ struct Queued {
     again: bool,
 }
 
+impl Queued {
+    /// The chunk through the LLM ([`ask`]), as the collector takes it; `None` when `cancel` came
+    /// before any call.
+    async fn asked(
+        self,
+        backend: &Backend,
+        budget: Option<llm::Budget>,
+        wire: &impl Wire,
+        waits: Waits<'_>,
+        cancel: &AtomicBool,
+        outage: &llm::Outage,
+    ) -> Option<Msg> {
+        let Queued { chunk, file, again } = self;
+        let watch = outage.watch(&file, again);
+        let asked = ask(backend, &chunk.lines, budget, wire, waits, cancel, &watch);
+        let (outcome, made) = asked.await;
+        let calls: Vec<LlmCall> = made
+            .into_iter()
+            .map(|(lines, usage)| LlmCall {
+                file: file.to_string(),
+                lines,
+                usage,
+            })
+            .collect();
+        match outcome {
+            Some(result) => Some(Msg::Chunk(ChunkDone {
+                id: chunk.id,
+                result,
+                calls,
+            })),
+            // Keep partial usage from attempts before cancel, without posting a fake error.
+            None => (!calls.is_empty()).then_some(Msg::Usage(calls)),
+        }
+    }
+}
+
 struct ChunkDone {
     id: usize,
     result: Result<Vec<Suggestion>, String>,
@@ -1187,31 +1227,27 @@ enum Msg {
 /// `outage` hears of each answer and of how the chunk ended, as one of its file's
 /// ([`llm::Watch`]), and once it takes the LLM to be down ([`llm::Outage`]), a chunk makes no
 /// further call, nor waits any longer for one, and fails saying so.
-fn ask(
+async fn ask(
     backend: &Backend,
     lines: &[Line],
     budget: Option<llm::Budget>,
+    wire: &impl Wire,
     waits: Waits<'_>,
     cancel: &AtomicBool,
     outage: &llm::Watch<'_>,
 ) -> (Option<Result<Vec<Suggestion>, String>>, Vec<Call>) {
-    ask_at(
-        backend,
-        lines,
-        budget,
-        waits,
-        cancel,
-        outage,
-        llm::Pace::SCAN,
-    )
+    let pace = llm::Pace::SCAN;
+    ask_at(backend, lines, budget, wire, waits, cancel, outage, pace).await
 }
 
 /// [`ask`], its waits for a busy LLM spaced as `pace` says: a scan's own, but in tests, which
 /// cannot wait that long.
-fn ask_at(
+#[allow(clippy::too_many_arguments)]
+async fn ask_at(
     backend: &Backend,
     lines: &[Line],
     budget: Option<llm::Budget>,
+    wire: &impl Wire,
     waits: Waits<'_>,
     cancel: &AtomicBool,
     outage: &llm::Watch<'_>,
@@ -1220,6 +1256,7 @@ fn ask_at(
     let mut asker = Asker {
         backend,
         budget,
+        wire,
         waits,
         cancel,
         outage,
@@ -1228,7 +1265,7 @@ fn ask_at(
         answered_since: false,
         calls: Vec::new(),
     };
-    let result = asker.part(lines, true);
+    let result = asker.chunk(lines).await;
     // A chunk cancelled on the way has no outcome to tell, and one turned away by a server that
     // answered another since says nothing of whether it is down.
     if let Some(result) = &result
@@ -1243,9 +1280,11 @@ fn ask_at(
 type Call = (usize, Option<Usage>);
 
 /// One chunk's calls ([`ask`]).
-struct Asker<'a> {
+struct Asker<'a, W> {
     backend: &'a Backend,
     budget: Option<llm::Budget>,
+    /// What carries a server's calls, and the waits between them.
+    wire: &'a W,
     /// Where each call reports what it waits on.
     waits: Waits<'a>,
     cancel: &'a AtomicBool,
@@ -1262,14 +1301,65 @@ struct Asker<'a> {
     calls: Vec<Call>,
 }
 
-impl Asker<'_> {
-    /// `lines`, a chunk or part of one, through the LLM; a reply cut off halves them only when
-    /// `may_split_reply`. Returns `None` when cancelled before a call, or during a wait for one.
-    fn part(
-        &mut self,
-        lines: &[Line],
+/// A chunk, or a part of one, to be asked in one call ([`Asker::chunk`]).
+struct Part {
+    /// Its lines, of the chunk's.
+    lines: Range<usize>,
+    /// Whether a reply cut off may still halve it.
+    may_split_reply: bool,
+}
+
+/// What [`Asker::part`] came to.
+enum Asked {
+    Found(Vec<Suggestion>),
+    /// Too big in one call: it is to be asked as two halves, a reply cut off halving those in
+    /// turn only when `may_split_reply`.
+    Halve {
         may_split_reply: bool,
-    ) -> Option<Result<Vec<Suggestion>, String>> {
+    },
+    Failed(String),
+    /// Cancelled before a call, during one, or during a wait for one.
+    Cancelled,
+}
+
+impl<W: Wire> Asker<'_, W> {
+    /// `lines`, a chunk, through the LLM, in halves where it is too big, the first sent first; the
+    /// suggestions keep their lines' indexes in `lines`. A half that fails fails them all, and the
+    /// parts after it are not sent. `None` when cancelled.
+    async fn chunk(&mut self, lines: &[Line]) -> Option<Result<Vec<Suggestion>, String>> {
+        let mut found = Vec::new();
+        // What is still to be asked, the next last: a list, since a future cannot hold itself, as
+        // one that asked for its own halves would.
+        let mut parts = vec![Part {
+            lines: 0..lines.len(),
+            may_split_reply: true,
+        }];
+        while let Some(part) = parts.pop() {
+            let Range { start, end } = part.lines;
+            match self.part(&lines[start..end], part.may_split_reply).await {
+                Asked::Found(suggestions) => {
+                    found.extend(suggestions.into_iter().map(|s| Suggestion {
+                        index: s.index + start,
+                        ..s
+                    }));
+                }
+                Asked::Halve { may_split_reply } => {
+                    let mid = start + (end - start) / 2;
+                    parts.extend([mid..end, start..mid].map(|lines| Part {
+                        lines,
+                        may_split_reply,
+                    }));
+                }
+                Asked::Failed(why) => return Some(Err(why)),
+                Asked::Cancelled => return None,
+            }
+        }
+        Some(Ok(found))
+    }
+
+    /// `lines`, a chunk or part of one, through the LLM; a reply cut off halves them only when
+    /// `may_split_reply`.
+    async fn part(&mut self, lines: &[Line], may_split_reply: bool) -> Asked {
         let several = lines.len() > 1;
         let refs: Vec<&Line> = lines.iter().collect();
         let prompt = llm::prompt(&refs);
@@ -1279,24 +1369,26 @@ impl Asker<'_> {
         let mut answers = None;
         loop {
             if self.cancel.load(Ordering::Acquire) {
-                return None;
+                return Asked::Cancelled;
             }
             if let Some(down) = self.outage.down() {
-                return Some(Err(down));
+                return Asked::Failed(down);
             }
             let calling = self.outage.calling();
-            let Answer {
-                reply,
-                used,
-                too_big,
-                fault,
-            } = self.backend.call_until(
+            let called = self.backend.call_over(
+                self.wire,
                 &prompt,
                 self.backend.timeout,
                 self.budget,
                 self.waits,
                 self.cancel,
             );
+            let Answer {
+                reply,
+                used,
+                too_big,
+                fault,
+            } = called.await;
             drop(calling);
             match used {
                 Used::Reported(usage) => self.calls.push((lines.len(), Some(usage))),
@@ -1308,14 +1400,14 @@ impl Asker<'_> {
                 self.outage.answered();
             }
             let failed = match (too_big, reply) {
-                (Some(TooBig::Prompt), _) if several => {
-                    return self.halves(lines, may_split_reply);
-                }
+                (Some(TooBig::Prompt), _) if several => return Asked::Halve { may_split_reply },
                 (Some(TooBig::Reply), _) if several && may_split_reply => {
-                    return self.halves(lines, false);
+                    return Asked::Halve {
+                        may_split_reply: false,
+                    };
                 }
                 (_, reply) => match reply.and_then(|reply| llm::parse(&reply, &refs)) {
-                    Ok(parsed) => return Some(Ok(parsed.suggestions)),
+                    Ok(parsed) => return Asked::Found(parsed.suggestions),
                     Err(e) => e,
                 },
             };
@@ -1323,7 +1415,7 @@ impl Asker<'_> {
             // no outcome, whichever of its attempts that was: its file is left as cancelled, not
             // recorded as failed.
             if self.cancel.load(Ordering::Acquire) {
-                return None;
+                return Asked::Cancelled;
             }
             // A refusal for the chunk's size is the chunk's own, whatever its status: a single
             // line refused that way has its second attempt, as before, and says nothing of the
@@ -1339,15 +1431,15 @@ impl Asker<'_> {
                 (llm::Again::Later(asked), Some(fault)) if waited < self.pace.tries(fault) => {
                     let Some(wait) = self.pace.wait(waited, asked) else {
                         let asked = asked.map_or(0, |asked| asked.as_secs());
-                        return Some(Err(format!("{failed}; it said to wait {asked}s")));
+                        return Asked::Failed(format!("{failed}; it said to wait {asked}s"));
                     };
                     waited += 1;
-                    if !self.wait(wait, fault) {
-                        return None;
+                    if !self.wait(wait, fault).await {
+                        return Asked::Cancelled;
                     }
                 }
                 (llm::Again::Once, _) if attempts == 0 => attempts += 1,
-                _ => return Some(Err(failed)),
+                _ => return Asked::Failed(failed),
             }
         }
     }
@@ -1356,61 +1448,20 @@ impl Asker<'_> {
     /// for a wait the cancel ended. One that the LLM being taken to be down ended is over like
     /// one that ran its length: the chunk then fails unsent, without the rest of a wait that can
     /// be minutes. Reported through the waits as it starts and as it ends, like the other things
-    /// a call waits on. Only this worker waits, holding nothing the others need.
-    fn wait(&self, wait: std::time::Duration, fault: llm::Fault) -> bool {
+    /// a call waits on. Only this chunk waits, holding nothing the others need.
+    async fn wait(&self, wait: Duration, fault: llm::Fault) -> bool {
         // Rounded up, so a wait under a second is not said as none.
         let secs = wait.as_millis().div_ceil(1000).max(1);
-        (self.waits)(Some(llm::Wait::Asking(format!(
+        let line = format!(
             "{}: {}, asking again in {secs}s",
             self.backend.label,
             fault.said()
-        ))));
-        let until = std::time::Instant::now() + wait;
-        let ran = loop {
-            if self.cancel.load(Ordering::Acquire) {
-                break false;
-            }
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() || self.outage.is_down() {
-                break true;
-            }
-            thread::sleep(left.min(std::time::Duration::from_millis(50)));
-        };
-        (self.waits)(None);
-        ran
-    }
-
-    /// `lines` as two halves, the first sent first ([`Asker::in_pieces`]).
-    fn halves(
-        &mut self,
-        lines: &[Line],
-        may_split_reply: bool,
-    ) -> Option<Result<Vec<Suggestion>, String>> {
-        let mid = lines.len() / 2;
-        self.in_pieces(lines, vec![0..mid, mid..lines.len()], may_split_reply)
-    }
-
-    /// `lines` as `pieces`, each through the LLM in turn; the suggestions keep their lines'
-    /// indexes in `lines`. A piece that fails fails them all, and the pieces after it are not sent.
-    fn in_pieces(
-        &mut self,
-        lines: &[Line],
-        pieces: Vec<Range<usize>>,
-        may_split_reply: bool,
-    ) -> Option<Result<Vec<Suggestion>, String>> {
-        let mut found = Vec::new();
-        for piece in pieces {
-            let start = piece.start;
-            let suggestions = match self.part(&lines[piece], may_split_reply)? {
-                Ok(suggestions) => suggestions,
-                Err(e) => return Some(Err(e)),
-            };
-            found.extend(suggestions.into_iter().map(|s| Suggestion {
-                index: s.index + start,
-                ..s
-            }));
-        }
-        Some(Ok(found))
+        );
+        let _waiting = llm::Waiting::start(self.waits, llm::Wait::Asking(line));
+        let cancelled = || self.cancel.load(Ordering::Acquire);
+        let over = || cancelled() || self.outage.is_down();
+        self.wire.pause(wait, &over).await;
+        !cancelled()
     }
 }
 
@@ -1433,34 +1484,15 @@ fn work(
             return;
         }
         let next = queue.lock().map(|rx| rx.recv());
-        let Ok(Ok(Queued { chunk, file, again })) = next else {
+        let Ok(Ok(queued)) = next else {
             return;
         };
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let watch = outage.watch(&file, again);
-        let (outcome, made) = ask(backend, &chunk.lines, budget, &waits, cancel, &watch);
-        let calls: Vec<LlmCall> = made
-            .into_iter()
-            .map(|(lines, usage)| LlmCall {
-                file: file.to_string(),
-                lines,
-                usage,
-            })
-            .collect();
-        let msg = if let Some(result) = outcome {
-            Msg::Chunk(ChunkDone {
-                id: chunk.id,
-                result,
-                calls,
-            })
-        } else {
-            // Keep partial usage from attempts before cancel, without posting a fake error.
-            if calls.is_empty() {
-                return;
-            }
-            Msg::Usage(calls)
+        let asked = queued.asked(backend, budget, &Blocking, &waits, cancel, outage);
+        let Some(msg) = now(asked) else {
+            return;
         };
         if out.send(msg).is_err() {
             return;
@@ -1484,59 +1516,74 @@ fn read(
     outage: &llm::Outage,
     sent: &mut usize,
 ) {
-    for (path, checks) in todo {
+    for todo in todo {
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        // The timing and the ASR check ask the LLM nothing.
-        if checks.contains(&Check::Llm) && outage.is_down() {
+        if needs_a_down_llm(todo, outage) {
             continue;
         }
-        report(Event::Reading(path.clone()));
-        let prepared = prepare(path, &opts.langs, checks, opts.asr.as_ref(), cancel);
-        if prepared.cancelled {
+        report(Event::Reading(todo.0.clone()));
+        let Some((job, chunks)) = read_one(todo, opts, chunker, cancel) else {
             return;
-        }
-        let (refs, chunks) = if prepared.error.is_none() {
-            // Held for the packing alone: the collector packs with it too ([`Collector::again`]).
-            let Ok(mut chunker) = chunker.lock() else {
-                return;
-            };
-            chunker.assign(&prepared.lines)
-        } else {
-            (Vec::new(), Vec::new())
         };
-        let own = chunks.iter().map(|c| c.id).collect();
-        let file: Arc<str> = path.to_string_lossy().into();
         for chunk in chunks {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            let file = Arc::clone(&file);
-            let queued = Queued {
-                chunk,
-                file,
-                again: false,
-            };
-            if queue.send(queued).is_err() {
+            if queue.send(chunk).is_err() {
                 return;
             }
         }
-        if prepared.error.is_some() && cancel.load(Ordering::Acquire) {
+        if job.prepared.error.is_some() && cancel.load(Ordering::Acquire) {
             return;
         }
-        if out
-            .send(Msg::File(Box::new(FileJob {
-                prepared,
-                refs,
-                own,
-            })))
-            .is_err()
-        {
+        if out.send(Msg::File(Box::new(job))).is_err() {
             return;
         }
         *sent += 1;
     }
+}
+
+/// Whether a file is left unread, since a check it needs is an LLM's that `outage` takes to be
+/// down. The timing and the ASR check ask the LLM nothing.
+fn needs_a_down_llm((_, checks): &Todo, outage: &llm::Outage) -> bool {
+    checks.contains(&Check::Llm) && outage.is_down()
+}
+
+/// One file read, with the chunks its new lines make; `None` when `cancel` stopped it.
+fn read_one(
+    (path, checks): &Todo,
+    opts: &Options,
+    chunker: &Mutex<Chunker>,
+    cancel: &AtomicBool,
+) -> Option<(FileJob, Vec<Queued>)> {
+    let prepared = prepare(path, &opts.langs, checks, opts.asr.as_ref(), cancel);
+    if prepared.cancelled {
+        return None;
+    }
+    let (refs, chunks) = if prepared.error.is_none() {
+        // Held for the packing alone: the collector packs with it too ([`Collector::again`]).
+        chunker.lock().ok()?.assign(&prepared.lines)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let own = chunks.iter().map(|c| c.id).collect();
+    let file: Arc<str> = path.to_string_lossy().into();
+    let queued = chunks
+        .into_iter()
+        .map(|chunk| Queued {
+            chunk,
+            file: Arc::clone(&file),
+            again: false,
+        })
+        .collect();
+    let job = FileJob {
+        prepared,
+        refs,
+        own,
+    };
+    Some((job, queued))
 }
 
 /// The backend and languages for adding to the run `scan` (`scan --run`): the run's own, which
@@ -1922,16 +1969,125 @@ pub fn execute_until(
         let collector = LetGo(&mut collector);
         collector.0.collect(&msg_rx, log, cancel, &stopped, coming)
     })?;
-    let unread = collector.total - collector.done;
-    if cancel.load(Ordering::Acquire) && unread > 0 {
-        Ok(ExecuteEnd::Cancelled(collector.summary))
-    } else if unread > 0
-        && let Some(stopped) = outage.stopped(unread, collector.total)
-    {
-        Ok(ExecuteEnd::Stopped(collector.summary, stopped))
-    } else {
-        Ok(ExecuteEnd::Done(collector.summary))
+    Ok(collector.ended(cancel, &outage))
+}
+
+/// Run `plan` as [`execute_until`] does, on the one thread a browser has: a file is read whenever
+/// fewer than `-j` calls are out, each sent over `wire`, and `rest` is awaited before each, so
+/// that what else the thread does gets its turn. `cancel` is looked at each time this is polled:
+/// the calls still out are then given up, each counted as one that did not say what it used.
+pub async fn execute_over(
+    plan: Plan,
+    opts: &Options,
+    store: &mut Store,
+    report: &(dyn Fn(Event) + Sync),
+    cancel: &AtomicBool,
+    wire: &impl Wire,
+    rest: impl AsyncFn(),
+) -> anyhow::Result<ExecuteEnd> {
+    let Plan {
+        start: Start { todo, scan },
+        summary,
+    } = plan;
+    if cancel.load(Ordering::Acquire) && !todo.is_empty() {
+        return Ok(ExecuteEnd::Cancelled(summary));
     }
+    report(Event::Queued(todo.iter().map(|(p, _)| p.clone()).collect()));
+    // The collector's for the lines it sends again, which wait here for a call to be over.
+    let (again_tx, again_rx) = mpsc::channel::<Queued>();
+    let chunker = Mutex::new(Chunker::new(opts.lines_per_chunk()));
+    let mut collector = Collector {
+        store,
+        scan,
+        opts,
+        report,
+        summary,
+        total: todo.len(),
+        done: 0,
+        answers: HashMap::new(),
+        waiting: Vec::new(),
+        follow: Some(Follow {
+            chunker: &chunker,
+            queue: again_tx,
+        }),
+        unsaved: Vec::new(),
+    };
+    let log = &mut io::sink();
+    let budget = opts.backend.budget(opts.jobs);
+    let jobs = opts.jobs.max(1);
+    let waits = |wait| report(Event::Waiting(wait));
+    let outage = llm::Outage::new();
+    let mut unread = todo.iter();
+    let mut queue: VecDeque<Queued> = VecDeque::new();
+    let mut calls = Vec::new();
+    while !cancel.load(Ordering::Acquire) {
+        queue.extend(again_rx.try_iter());
+        while calls.len() < jobs
+            && let Some(queued) = queue.pop_front()
+        {
+            calls.push(Box::pin(queued.asked(
+                &opts.backend,
+                budget,
+                wire,
+                &waits,
+                cancel,
+                &outage,
+            )));
+        }
+        // Polled even with a file to read, since a call goes out when it is first polled.
+        let wait = calls.len() == jobs || unread.len() == 0;
+        match first(&mut calls, wait, cancel).await {
+            Some(Some(msg)) => collector.take(msg, log, cancel)?,
+            Some(None) => {}
+            None if cancel.load(Ordering::Acquire) => {}
+            None => {
+                let Some(todo) = unread.next() else {
+                    break;
+                };
+                if needs_a_down_llm(todo, &outage) {
+                    continue;
+                }
+                report(Event::Reading(todo.0.clone()));
+                rest().await;
+                let Some((job, chunks)) = read_one(todo, opts, &chunker, cancel) else {
+                    break;
+                };
+                queue.extend(chunks);
+                collector.take(Msg::File(Box::new(job)), log, cancel)?;
+            }
+        }
+    }
+    // Left only by a cancel, which each call ends by.
+    while let Some(done) = first(&mut calls, false, cancel).await {
+        if let Some(msg) = done {
+            collector.take(msg, log, cancel)?;
+        }
+    }
+    collector.end(log, cancel)?;
+    Ok(collector.ended(cancel, &outage))
+}
+
+/// Polls each of `calls`, and takes out the first that is done. `None` when there is none to wait
+/// for, or none is done and `wait` is off or `cancel` came.
+async fn first<T, F: Future<Output = T>>(
+    calls: &mut Vec<Pin<Box<F>>>,
+    wait: bool,
+    cancel: &AtomicBool,
+) -> Option<T> {
+    std::future::poll_fn(|cx| {
+        for i in 0..calls.len() {
+            if let Poll::Ready(done) = calls[i].as_mut().poll(cx) {
+                drop(calls.remove(i));
+                return Poll::Ready(Some(done));
+            }
+        }
+        if wait && !calls.is_empty() && !cancel.load(Ordering::Acquire) {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    })
+    .await
 }
 
 /// What `scan` says when it is done, line by line (each to stderr): of a new run, or with
@@ -2122,60 +2278,85 @@ impl Collector<'_> {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            match msg {
-                Msg::File(job) => {
-                    received += 1;
-                    let at = self.waiting.len();
-                    self.waiting.push(*job);
-                    if !cancel.load(Ordering::Acquire) {
-                        // A chunk it shares may have failed before the file came.
+            received += usize::from(matches!(msg, Msg::File(_)));
+            self.take(msg, log, cancel)?;
+        }
+        self.end(log, cancel)
+    }
+
+    /// Takes what the reader or a worker did, and saves each file that has its last answer by it.
+    fn take(&mut self, msg: Msg, log: &mut dyn Write, cancel: &AtomicBool) -> anyhow::Result<()> {
+        match msg {
+            Msg::File(job) => {
+                let at = self.waiting.len();
+                self.waiting.push(*job);
+                if !cancel.load(Ordering::Acquire) {
+                    // A chunk it shares may have failed before the file came.
+                    self.again(at);
+                    let job = &self.waiting[at];
+                    let (answered, chunks) = self.asked(&job.refs);
+                    if chunks > 0 {
+                        (self.report)(Event::Asking {
+                            path: job.prepared.path.clone(),
+                            answered,
+                            chunks,
+                        });
+                    }
+                }
+            }
+            Msg::Usage(calls) => self.record_calls(calls)?,
+            Msg::Chunk(c) => {
+                // Saved as they come, so a scan cut short still says what it used.
+                self.record_calls(c.calls)?;
+                let id = c.id;
+                if c.result.is_err()
+                    && let Some(follow) = &self.follow
+                    && let Ok(mut chunker) = follow.chunker.lock()
+                {
+                    chunker.forget(id);
+                }
+                self.answers.insert(id, c.result);
+                if !cancel.load(Ordering::Acquire) {
+                    for at in 0..self.waiting.len() {
+                        if !self.waiting[at].refs.iter().any(|&(chunk, _)| chunk == id) {
+                            continue;
+                        }
                         self.again(at);
                         let job = &self.waiting[at];
                         let (answered, chunks) = self.asked(&job.refs);
-                        if chunks > 0 {
-                            (self.report)(Event::Asking {
-                                path: job.prepared.path.clone(),
-                                answered,
-                                chunks,
-                            });
-                        }
+                        (self.report)(Event::Asking {
+                            path: job.prepared.path.clone(),
+                            answered,
+                            chunks,
+                        });
                     }
                 }
-                Msg::Usage(calls) => self.record_calls(calls)?,
-                Msg::Chunk(c) => {
-                    // Saved as they come, so a scan cut short still says what it used.
-                    self.record_calls(c.calls)?;
-                    let id = c.id;
-                    if c.result.is_err()
-                        && let Some(follow) = &self.follow
-                        && let Ok(mut chunker) = follow.chunker.lock()
-                    {
-                        chunker.forget(id);
-                    }
-                    self.answers.insert(id, c.result);
-                    if !cancel.load(Ordering::Acquire) {
-                        for at in 0..self.waiting.len() {
-                            if !self.waiting[at].refs.iter().any(|&(chunk, _)| chunk == id) {
-                                continue;
-                            }
-                            self.again(at);
-                            let job = &self.waiting[at];
-                            let (answered, chunks) = self.asked(&job.refs);
-                            (self.report)(Event::Asking {
-                                path: job.prepared.path.clone(),
-                                answered,
-                                chunks,
-                            });
-                        }
-                    }
-                }
-            }
-            while let Some(i) = self.waiting.iter().position(|j| self.ready(j)) {
-                let job = self.waiting.remove(i);
-                let done = self.finish(job, log)?;
-                (self.report)(done);
             }
         }
+        while let Some(i) = self.waiting.iter().position(|j| self.ready(j)) {
+            let job = self.waiting.remove(i);
+            let done = self.finish(job, log)?;
+            (self.report)(done);
+        }
+        Ok(())
+    }
+
+    /// How the scan ended, once all is taken and saved.
+    fn ended(self, cancel: &AtomicBool, outage: &llm::Outage) -> ExecuteEnd {
+        let unread = self.total - self.done;
+        if cancel.load(Ordering::Acquire) && unread > 0 {
+            ExecuteEnd::Cancelled(self.summary)
+        } else if unread > 0
+            && let Some(stopped) = outage.stopped(unread, self.total)
+        {
+            ExecuteEnd::Stopped(self.summary, stopped)
+        } else {
+            ExecuteEnd::Done(self.summary)
+        }
+    }
+
+    /// Once nothing more comes: fails the files left without an answer, unless `cancel` came.
+    fn end(&mut self, log: &mut dyn Write, cancel: &AtomicBool) -> anyhow::Result<()> {
         // The last try for usage the database was too busy to take. The summary counts it either
         // way; only the store, and so `list` and review, would not.
         if !self.save_usage()? {
@@ -2590,7 +2771,7 @@ mod tests {
         budget: Option<llm::Budget>,
         waits: Waits<'_>,
     ) -> (Result<Vec<Suggestion>, String>, Vec<Call>) {
-        let (result, calls) = super::ask(
+        let (result, calls) = asked_until(
             backend,
             lines,
             budget,
@@ -2599,6 +2780,41 @@ mod tests {
             &llm::Outage::new().watch("ep01.mkv", false),
         );
         (result.expect("not cancelled"), calls)
+    }
+
+    /// [`super::ask`] over a real connection, until `cancel`.
+    fn asked_until(
+        backend: &Backend,
+        lines: &[Line],
+        budget: Option<llm::Budget>,
+        waits: Waits<'_>,
+        cancel: &AtomicBool,
+        outage: &llm::Watch<'_>,
+    ) -> Asked {
+        asked_at(
+            backend,
+            lines,
+            budget,
+            waits,
+            cancel,
+            outage,
+            llm::Pace::SCAN,
+        )
+    }
+
+    /// [`super::ask_at`] over a real connection.
+    fn asked_at(
+        backend: &Backend,
+        lines: &[Line],
+        budget: Option<llm::Budget>,
+        waits: Waits<'_>,
+        cancel: &AtomicBool,
+        outage: &llm::Watch<'_>,
+        pace: llm::Pace,
+    ) -> Asked {
+        now(super::ask_at(
+            backend, lines, budget, &Blocking, waits, cancel, outage, pace,
+        ))
     }
 
     fn line(text: &str) -> Line {
@@ -3966,7 +4182,7 @@ mod tests {
     ) {
         let heard = Mutex::new(Vec::new());
         let waits: Waits = &|wait| heard.lock().unwrap().push(wait);
-        let (result, calls) = super::ask_at(
+        let (result, calls) = asked_at(
             backend,
             lines,
             None,
@@ -4079,7 +4295,8 @@ mod tests {
         }
         let chunk = outage.watch("ep03.mkv", false);
         let no_cancel = AtomicBool::new(false);
-        let (result, calls) = super::ask(&backend, &ten_lines(), None, &|_| {}, &no_cancel, &chunk);
+        let (result, calls) =
+            asked_until(&backend, &ten_lines(), None, &|_| {}, &no_cancel, &chunk);
         assert_eq!(result, Some(Err("HTTP 400: refused".into())));
         assert_eq!(sent(&calls), [10, 5, 5]);
         assert_eq!(outage.down(), None);
@@ -4119,7 +4336,7 @@ mod tests {
                 return n;
             }
             let chunk = outage.watch("ep01.mkv", false);
-            let (result, _) = super::ask_at(
+            let (result, _) = asked_at(
                 backend,
                 &ten_lines(),
                 None,
@@ -4230,8 +4447,7 @@ mod tests {
         let began = Instant::now();
         let outage = llm::Outage::new();
         let chunk = outage.watch("ep01.mkv", false);
-        let (result, calls) =
-            super::ask_at(&backend, &ten_lines(), None, waits, &cancel, &chunk, slow);
+        let (result, calls) = asked_at(&backend, &ten_lines(), None, waits, &cancel, &chunk, slow);
         assert_eq!(result, None);
         assert_eq!(sent(&calls), [10]);
         assert!(began.elapsed() < Duration::from_secs(30));
@@ -4261,7 +4477,7 @@ mod tests {
         let began = Instant::now();
         let chunk = outage.watch("ep01.mkv", false);
         let no_cancel = AtomicBool::new(false);
-        let (result, calls) = super::ask_at(
+        let (result, calls) = asked_at(
             &backend,
             &ten_lines(),
             None,
@@ -4298,7 +4514,7 @@ mod tests {
             });
             let outage = llm::Outage::new();
             let chunk = outage.watch("ep01.mkv", false);
-            super::ask(backend, &ten_lines(), None, &|_| {}, &cancel, &chunk)
+            asked_until(backend, &ten_lines(), None, &|_| {}, &cancel, &chunk)
         });
         (asked, began.elapsed())
     }
@@ -4341,7 +4557,7 @@ mod tests {
             });
             let outage = llm::Outage::new();
             let chunk = outage.watch("ep01.mkv", false);
-            super::ask(&backend, &ten_lines(), None, &|_| {}, &cancel, &chunk)
+            asked_until(&backend, &ten_lines(), None, &|_| {}, &cancel, &chunk)
         });
         // Not the failure of a call that was killed: the file would be saved as failed for it.
         assert_eq!(result, None);

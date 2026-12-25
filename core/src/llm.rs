@@ -7,7 +7,9 @@
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,12 +22,15 @@ use serde::Deserialize;
 use crate::group;
 use crate::settings::{Entry, EntryKind, MAX_TIMEOUT_MINUTES, Settings};
 use crate::text::{Line, timestamp};
+use wire::{Blocking, Wire, now};
 
 pub(crate) mod key;
 pub(crate) mod server;
 mod wait;
-pub(crate) use server::same_model;
+pub mod wire;
+pub use key::Key;
 pub use server::{Context, Server};
+pub(crate) use server::{Waiting, same_model};
 pub use wait::{HOLD, Wait, WaitLines, Waits};
 
 /// Stored with every scan and every LLM check, so findings can be traced to the prompt that
@@ -424,10 +429,20 @@ impl Backend {
     /// A server reports through `waits` its key command while it runs, then its check, each
     /// ended on every path; a command, or an LLM that cannot be built again, reports nothing.
     pub fn ready(self, waits: Waits<'_>) -> Result<(Backend, Vec<String>), String> {
+        now(self.ready_over(&Blocking, waits))
+    }
+
+    /// [`Backend::ready`], a server asked over `wire`.
+    pub async fn ready_over(
+        self,
+        wire: &impl Wire,
+        waits: Waits<'_>,
+    ) -> Result<(Backend, Vec<String>), String> {
         match self.via {
             Via::Server(server) => {
                 let (server, warnings) = server
-                    .ready(waits)
+                    .ready(wire, waits)
+                    .await
                     .map_err(|why| format!("{}: {why}", self.label))?;
                 let ready = Backend {
                     label: server.label(),
@@ -437,6 +452,10 @@ impl Backend {
                 Ok((ready, warnings))
             }
             Via::Command { argv, output } => {
+                if cfg!(target_family = "wasm") {
+                    let label = &self.label;
+                    return Err(format!("{label}: a browser cannot start a program"));
+                }
                 if let Some(program) = missing(&argv) {
                     return Err(not_installed(&self.label, program));
                 }
@@ -547,10 +566,16 @@ impl Backend {
     /// starts with the label. A load is reported through `waits` until it and the second
     /// `/api/ps` are over, or it has failed; nothing else is.
     pub fn sized(self, waits: Waits<'_>) -> Result<Backend, String> {
+        now(self.sized_over(&Blocking, waits))
+    }
+
+    /// [`Backend::sized`], a server asked over `wire`.
+    pub async fn sized_over(self, wire: &impl Wire, waits: Waits<'_>) -> Result<Backend, String> {
         match self.via {
             Via::Server(server) => {
                 let server = server
-                    .sized(self.timeout, waits)
+                    .sized(wire, self.timeout, waits)
+                    .await
                     .map_err(|why| format!("{}: {why}", self.label))?;
                 Ok(Backend {
                     via: Via::Server(server),
@@ -599,9 +624,25 @@ impl Backend {
         waits: Waits<'_>,
         cancel: &AtomicBool,
     ) -> Answer {
+        now(self.call_over(&Blocking, prompt, timeout, budget, waits, cancel))
+    }
+
+    /// [`Backend::call_until`], a server's call sent over `wire`.
+    pub async fn call_over(
+        &self,
+        wire: &impl Wire,
+        prompt: &str,
+        timeout: Duration,
+        budget: Option<Budget>,
+        waits: Waits<'_>,
+        cancel: &AtomicBool,
+    ) -> Answer {
         match &self.via {
             Via::Command { argv, output } => call_command(argv, *output, prompt, timeout, cancel),
-            Via::Server(server) => server.call(prompt, timeout, budget, waits, cancel),
+            Via::Server(server) => {
+                let called = server.call(wire, prompt, timeout, budget, waits, cancel);
+                called.await
+            }
             Via::Unknown(why) => Answer {
                 reply: Err(why.clone()),
                 used: Used::Untracked,
@@ -644,6 +685,7 @@ fn missing(argv: &[String]) -> Option<&str> {
 
 /// Whether the OS would find `program` to run: a path as it is, a name in a directory `PATH`
 /// lists. With no `PATH` the OS searches a default of its own, so nothing is said to be missing.
+#[cfg(not(target_family = "wasm"))]
 fn installed(program: &str) -> bool {
     let runs = |path: &Path| {
         path.metadata()
@@ -656,6 +698,12 @@ fn installed(program: &str) -> bool {
         Some(path) => std::env::split_paths(&path).any(|dir| runs(&dir.join(program))),
         None => true,
     }
+}
+
+/// A browser has no programs, and [`Backend::ready`] says so before it asks this.
+#[cfg(target_family = "wasm")]
+fn installed(_: &str) -> bool {
+    false
 }
 
 /// Whether `sh` finds `word` as a command: a program on `PATH`, a path it can run, a builtin, a

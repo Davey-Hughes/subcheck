@@ -7,6 +7,7 @@ pub mod exact;
 mod guard_tests;
 pub mod karaoke;
 mod line_break;
+#[cfg(not(target_family = "wasm"))]
 mod lock;
 mod mks;
 pub mod patch;
@@ -18,19 +19,20 @@ pub mod verify;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
+#[cfg(not(target_family = "wasm"))]
 use rustix::fs::OFlags;
+#[cfg(not(target_family = "wasm"))]
 use rustix::io::Errno;
 
 use crate::asr::pair::UNFITTED;
 use crate::blocks::{self, Block};
+use crate::disk::{self as fs, MetadataExt};
 use crate::group;
 use crate::list::shell_quote;
 use crate::mkv::{self, Layout, Track};
@@ -1920,7 +1922,7 @@ impl Job<'_> {
             }
             Mode::Check { full } => {
                 let remuxed = remux_path(self.path);
-                if !remuxed.exists() {
+                if !fs::is_there(&remuxed) {
                     return Err(format!("not built yet: {}", remuxed.display()));
                 }
                 let diffs = remux::languages(self.mkvmerge, self.path).and_then(|languages| {
@@ -2253,14 +2255,18 @@ impl Job<'_> {
         files.sort_by_key(|f| f.id);
         Ok(files)
     }
+}
 
+/// Changing a file in place, which a browser cannot do.
+#[cfg(not(target_family = "wasm"))]
+impl Job<'_> {
     /// What stops apply before it writes anything: with `backup`, an earlier backup where this one
     /// would go; a file name too long for the remux's, which is longer; and too little free space
     /// beside the file for its remux. A dry run checks these too, so that it says a file would
     /// fail where apply will.
     fn preflight(&self, backup: bool) -> Result<(), String> {
         let kept = backup_path(self.path);
-        if backup && kept.exists() && !second_name(self.path, &kept) {
+        if backup && fs::is_there(&kept) && !second_name(self.path, &kept) {
             return Err(format!(
                 "{} exists: an earlier backup is never overwritten",
                 kept.display()
@@ -2364,12 +2370,8 @@ impl Job<'_> {
         let creating = |e: io::Error| format!("creating {}: {e}", staging.display());
         state_folder(&staging).map_err(creating)?;
         // A retry must be able to stage its tracks even if an earlier attempt left files behind.
-        let (tracks, removing_dir) = group::create_removing_dir(|| {
-            tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(&staging)
-        })
-        .map_err(creating)?;
+        let (tracks, removing_dir) =
+            group::create_removing_dir(|| own_dir(&staging)).map_err(creating)?;
         let ran = (|| {
             let Written { files, removing } = self.write_tracks(tracks.path(), o, fixed, false)?;
             let args = remux::args(self.path, &o.layout, &files, languages, remuxed);
@@ -2408,6 +2410,25 @@ impl Job<'_> {
     }
 }
 
+#[cfg(target_family = "wasm")]
+#[allow(clippy::unused_self)] // as the ones above are called
+impl Job<'_> {
+    fn preflight(&self, _backup: bool) -> Result<(), String> {
+        Err(fs::ONLY_READ.into())
+    }
+
+    fn apply(
+        &self,
+        _: &Source,
+        _: &[Fixed],
+        _backup: bool,
+        _full: bool,
+        _: Option<SourceStamp>,
+    ) -> Result<(Option<PathBuf>, Vec<String>), String> {
+        Err(fs::ONLY_READ.into())
+    }
+}
+
 /// Why `file` cannot be applied when the filesystem will not take the name of its remux, which
 /// is the file's and some bytes more: said as that, since `--tracks-only` and `--no-backup` write
 /// the same name and fail the same way.
@@ -2425,6 +2446,7 @@ fn name_too_long(file: &Path, remuxed: &Path) -> String {
 /// The bytes held by a remux that an apply left at `remuxed` when it was killed (mkvmerge, in a
 /// group of its own, writes on to the end): the next apply of the file removes it for its own, so
 /// they are that remux's to use. `None` when nothing is there, or something that is no file.
+#[cfg(not(target_family = "wasm"))]
 fn leftover(remuxed: &Path) -> Option<(&Path, u64)> {
     let meta = fs::symlink_metadata(remuxed).ok()?;
     meta.is_file()
@@ -2483,6 +2505,15 @@ fn remove_second_name(
     let source = BackupEntry::read(file).map_err(removing)?;
     fs::remove_file(probe).map_err(removing)?;
     stamp.after_link_change(file, -i64::from(!source.is_symlink))
+}
+
+/// A new directory in `staging` that only this user can read.
+#[cfg(not(target_family = "wasm"))]
+fn own_dir(staging: &Path) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(staging)
 }
 
 fn probe_backup(
@@ -2583,6 +2614,7 @@ fn guarded_backup_link(
 /// to the file apply made, through the descriptor it made it with, and a name that no longer
 /// leads to that file is not swapped in ([`Made::check_named`]). Ok with what there is to say of
 /// a swap that was made: an owner that could not be kept, a directory that could not be flushed.
+#[cfg(not(target_family = "wasm"))]
 fn swap(
     file: &Path,
     remuxed: &Made,
@@ -2596,6 +2628,7 @@ fn swap(
 /// Flush `file`, a file or a directory, to the disk. `sync_all` is F_FULLFSYNC on macOS, which a
 /// network or foreign filesystem can refuse where it takes a plain fsync, so that is tried there.
 /// Only then: on Linux a second fsync after one that failed can succeed with the data lost.
+#[cfg(not(target_family = "wasm"))]
 fn flush(file: &fs::File) -> io::Result<()> {
     match file.sync_all() {
         Err(e) if no_flush(&e) => rustix::fs::fsync(file).map_err(io::Error::from),
@@ -2605,6 +2638,7 @@ fn flush(file: &fs::File) -> io::Result<()> {
 
 /// Whether a flush failed because the filesystem has none to make (some network and FUSE mounts,
 /// and many refuse it for a directory), not because the bytes could not be written.
+#[cfg(not(target_family = "wasm"))]
 fn no_flush(e: &io::Error) -> bool {
     // ENOTSUP and EOPNOTSUPP are one number on Linux and two on macOS, where F_FULLFSYNC also
     // says ENOTTY.
@@ -2624,6 +2658,7 @@ fn no_flush(e: &io::Error) -> bool {
 /// rename a remux that cannot be flushed fails the file, with the original untouched; a filesystem
 /// with no flush to make goes on, as every one did before. After the rename nothing fails it: the
 /// file is swapped, and saying otherwise would lose its marks.
+#[cfg(not(target_family = "wasm"))]
 fn swap_flushing(
     file: &Path,
     remuxed: &Made,
@@ -2702,6 +2737,7 @@ const CREATE_TRIES: usize = 3;
 /// over, so that the file is one made here whatever names that one had, and an mkvmerge that
 /// outlived its apply writes on into that file and not this one. Anything else at the name, a
 /// link or a directory, is no leftover of ours: it stays, and fails the file.
+#[cfg(not(target_family = "wasm"))]
 fn create_remux(path: &Path) -> io::Result<fs::File> {
     for _ in 0..CREATE_TRIES {
         // `create_new` follows no link at the name.
@@ -2734,11 +2770,13 @@ fn create_remux(path: &Path) -> io::Result<fs::File> {
 /// Give `file`, which stands as `made` says, the owner, group and mode of the `original` it is to
 /// replace: what there is to say of an owner or a group that could not be kept, and whether the
 /// mode could be set. Through the open file, never by its name.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn keep_owner_and_mode(
     file: &fs::File,
     made: &fs::Metadata,
     original: &fs::Metadata,
 ) -> (Option<String>, io::Result<()>) {
+    use std::os::unix::fs::PermissionsExt;
     // The owner before the permissions: giving a file away can clear some of its mode bits.
     let unkept = keep_owner(
         (made.uid(), made.gid()),
@@ -2748,7 +2786,7 @@ pub(crate) fn keep_owner_and_mode(
     let (bits, unkept) = kept_mode(original.mode(), unkept);
     (
         unkept,
-        file.set_permissions(fs::Permissions::from_mode(bits)),
+        file.set_permissions(PermissionsExt::from_mode(bits)),
     )
 }
 
@@ -3200,6 +3238,7 @@ fn dir_of(file: &Path) -> &Path {
 /// missing. One made as root is given the owner of the folder it is in: under sudo the state
 /// directory can be the user's own, and a folder of root's there would refuse every later apply of
 /// theirs.
+#[cfg(not(target_family = "wasm"))]
 fn state_folder(dir: &Path) -> io::Result<()> {
     if !rustix::process::geteuid().is_root() {
         return fs::create_dir_all(dir);
@@ -3210,6 +3249,7 @@ fn state_folder(dir: &Path) -> io::Result<()> {
 }
 
 /// How a folder is opened to make another in it, or to give it away.
+#[cfg(not(target_family = "wasm"))]
 const FOLDER: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
@@ -3220,6 +3260,7 @@ const FOLDER: OFlags = OFlags::RDONLY
 /// uses of its path for a folder of root's, to be given that. So the folder above is opened once,
 /// and the new one is made and opened in it, and takes its owner, through that descriptor: whatever
 /// folder it turns out to be, what is made there goes to no one but its owner.
+#[cfg(not(target_family = "wasm"))]
 fn state_folder_with(
     dir: &Path,
     chown: &dyn Fn(&fs::File, u32, u32) -> io::Result<()>,
@@ -3250,6 +3291,7 @@ fn state_folder_with(
 /// not the one made. An empty folder of root's put there instead costs nothing: the owner of
 /// `above` could remove it and make their own. An owner that cannot be set fails nothing: the
 /// folder serves this apply as it is.
+#[cfg(not(target_family = "wasm"))]
 fn give_folder(
     above: &fs::File,
     name: &OsStr,
@@ -3274,6 +3316,7 @@ fn give_folder(
 }
 
 /// Bytes free to an ordinary user in the filesystem holding `dir`; `None` when it cannot be told.
+#[cfg(not(target_family = "wasm"))]
 fn free_space(dir: &Path) -> Option<u64> {
     free_blocks(dir).map(|(blocks, size)| blocks.saturating_mul(size))
 }
@@ -3282,6 +3325,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 ///
 /// On macOS from statfs: its statvfs casts statfs's 64-bit block counts to 32 bits, so with 2^32
 /// blocks or more free (16 TiB at 4 KiB) it tells only the remainder.
+#[cfg(not(target_family = "wasm"))]
 fn free_blocks(dir: &Path) -> Option<(u64, u64)> {
     #[cfg(target_os = "macos")]
     let free = {
@@ -3298,6 +3342,8 @@ fn free_blocks(dir: &Path) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]

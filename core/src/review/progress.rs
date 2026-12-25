@@ -1468,6 +1468,12 @@ impl Progress {
         }
     }
 
+    /// What the running scan waits on, which [`Progress::line`] names.
+    pub fn waiting(&self) -> Option<&Wait> {
+        let running = matches!(self.scan, Scan::Running) && !self.scan_cancelling;
+        self.waiting.as_ref().filter(|_| running)
+    }
+
     /// The status line's own text: while the scan runs, how far it is (`scan 7/24 · 31 findings ·
     /// 1 failed · $0.84 at API prices`), a wait under way named in place of `scan 7/24`; once it
     /// ends, the first line of `scan`'s summary, cancelled counts, or why it failed, whatever wait

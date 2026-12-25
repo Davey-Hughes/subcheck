@@ -2492,6 +2492,8 @@ impl From<session::Summary> for Summary {
             line_break_preview,
             question,
             job,
+            // The windows word the job by its counts alone.
+            waiting: _,
             file_selected,
             spent,
             of_paths,
@@ -5019,6 +5021,7 @@ mod tests {
             line_break_preview: None,
             question: None,
             job: None,
+            waiting: None,
             file_selected: None,
             spent: llm::Spent::default(),
             of_paths: false,
@@ -5402,6 +5405,7 @@ mod tests {
                     label: "E02".into(),
                     backend: "claude".into(),
                 }),
+                waiting: None,
                 job: Some(progress::Job::Scanning {
                     run: "r".into(),
                     adding: true,

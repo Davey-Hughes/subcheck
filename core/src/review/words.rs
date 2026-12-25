@@ -1,9 +1,9 @@
-//! Review's status message as the terminal words it, naming the keys that answer it.
+//! Review's status message in words, naming the keys that answer it: the terminal's.
 
-use subcheck_core::list::label;
-use subcheck_core::review::progress::findings_text;
-use subcheck_core::review::status::{Asked, Failure, Kept, Refusal, Status};
-use subcheck_core::text::timestamp_ms;
+use crate::list::label;
+use crate::review::progress::findings_text;
+use crate::review::status::{Asked, Failure, Kept, Refusal, Status};
+use crate::text::timestamp_ms;
 
 /// `status` as the status line says it.
 pub fn words(status: &Status) -> String {
@@ -155,8 +155,8 @@ fn refused(why: &Refusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subcheck_core::player::PlayState;
-    use subcheck_core::store::State;
+    use crate::player::PlayState;
+    use crate::store::State;
 
     // Every form of every message, with values made up and unlike each other, so that a word
     // taken from the wrong field shows; one row each, so that a change to any wording fails here.

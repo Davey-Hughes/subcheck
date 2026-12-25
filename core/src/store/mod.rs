@@ -24,6 +24,7 @@ use crate::apply::shift;
 use crate::asr::CueInput;
 use crate::asr::pair::{self, TwinMapping};
 use crate::asr::place::{self, CueFlag, PlaceSummary, PlacedCue, PlacementClass, SkipConflict};
+use crate::disk;
 use crate::llm::{Spent, Usage};
 use crate::mkv::{self, Truncated};
 use crate::text::Occurrence;
@@ -55,7 +56,7 @@ pub fn state_dir_from(home: &Path, xdg_state: Option<&Path>, macos: bool) -> Pat
 pub fn absolute(path: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
     let mut out = PathBuf::new();
-    for c in std::path::absolute(path)?.components() {
+    for c in disk::absolute(path)?.components() {
         match c {
             Component::CurDir => {}
             Component::ParentDir => {

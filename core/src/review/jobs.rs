@@ -11,13 +11,19 @@ use std::ffi::OsStr;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::task::Poll;
+use std::time::Duration;
 
 use super::progress::{self, PrepareStage};
 use super::update::{ApplyPrepared, ApplyTarget, Input, Job, ScanPrepared, ScanRequest};
 use crate::apply::{self, ApplyEnd, Mode};
+use crate::disk;
+use crate::llm::wire::{Blocking, NoAnswer, Request, Response, Wire, now};
 use crate::llm::{self, Backend};
 use crate::scan::{self, ExecuteEnd, Options, Plan, PlanEnd, Planned};
 use crate::settings::Settings;
@@ -29,6 +35,143 @@ pub enum JobEnd<T> {
     Done(T),
     Cancelled(T),
     Failed(String),
+}
+
+/// A browser page that review runs in ([`super::session::Turns`]), where a scan has no threads: it
+/// is a future the page polls, whose requests are the page's own.
+pub trait Page {
+    /// Polls `job` until it is done: when it asks to be, and whenever review has taken an input,
+    /// which may have cancelled it. What it sent review waits in review's queue
+    /// ([`super::session::Turns::take`]).
+    fn run(&self, job: Later<()>);
+
+    /// Sends `request`; letting go of the answer gives the request up.
+    fn send(&self, request: Request) -> Later<Result<Response, NoAnswer>>;
+
+    /// Is done once the page has done what else it had to.
+    fn rest(&self) -> Later<()>;
+
+    /// Is done once `wait` is over: before a busy server is asked again.
+    fn pause(&self, wait: Duration) -> Later<()>;
+
+    /// The person's settings as the page has them, in place of a settings file.
+    fn settings(&self) -> Settings;
+}
+
+/// What a [`Page`] answers once it can.
+pub type Later<T> = Pin<Box<dyn Future<Output = T>>>;
+
+/// What a scan's job runs by: threads that wait for each answer, or a page's own requests.
+trait Host: Wire {
+    fn execute(
+        &self,
+        plan: Plan,
+        opts: &Options,
+        store: &mut Store,
+        report: &(dyn Fn(scan::Event) + Sync),
+        cancel: &AtomicBool,
+    ) -> impl Future<Output = anyhow::Result<ExecuteEnd>>;
+}
+
+struct Threads;
+
+impl Wire for Threads {
+    fn send(
+        &self,
+        request: Request,
+        cancel: Option<&AtomicBool>,
+    ) -> impl Future<Output = Result<Response, NoAnswer>> {
+        Blocking.send(request, cancel)
+    }
+
+    fn pause(&self, wait: Duration, over: &dyn Fn() -> bool) -> impl Future<Output = ()> {
+        Blocking.pause(wait, over)
+    }
+}
+
+impl Host for Threads {
+    fn execute(
+        &self,
+        plan: Plan,
+        opts: &Options,
+        store: &mut Store,
+        report: &(dyn Fn(scan::Event) + Sync),
+        cancel: &AtomicBool,
+    ) -> impl Future<Output = anyhow::Result<ExecuteEnd>> {
+        let ended = scan::execute_until(plan, opts, store, &mut io::sink(), report, cancel);
+        std::future::ready(ended)
+    }
+}
+
+struct OnPage(Rc<dyn Page>);
+
+impl Wire for OnPage {
+    async fn send(
+        &self,
+        request: Request,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Response, NoAnswer> {
+        // It may have cost what it would have: the service can have taken it.
+        let cancelled = NoAnswer {
+            why: format!("{}: cancelled", request.shown()),
+            untracked: false,
+            fault: None,
+        };
+        let sent = self.0.send(request);
+        match cancel {
+            Some(cancel) => unless(cancel, sent).await.unwrap_or(Err(cancelled)),
+            None => sent.await,
+        }
+    }
+
+    async fn pause(&self, wait: Duration, over: &dyn Fn() -> bool) {
+        let mut paused = self.0.pause(wait);
+        std::future::poll_fn(|cx| {
+            if over() {
+                return Poll::Ready(());
+            }
+            paused.as_mut().poll(cx)
+        })
+        .await;
+    }
+}
+
+impl Host for OnPage {
+    async fn execute(
+        &self,
+        plan: Plan,
+        opts: &Options,
+        store: &mut Store,
+        report: &(dyn Fn(scan::Event) + Sync),
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<ExecuteEnd> {
+        scan::execute_over(plan, opts, store, report, cancel, self, async || {
+            self.0.rest().await;
+        })
+        .await
+    }
+}
+
+/// `work`, unless `cancel` comes first, which is looked at each time this is polled.
+async fn unless<T>(cancel: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if cancel.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// `job` on a thread of its own named `name`; in a browser, which has none for it, here and now.
+fn start(name: &str, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    if cfg!(target_family = "wasm") {
+        job();
+        return Ok(());
+    }
+    std::thread::Builder::new().name(name.into()).spawn(job)?;
+    Ok(())
 }
 
 /// Run `plan` on a thread of its own, saving through `store`, a connection of its own: each step
@@ -83,79 +226,106 @@ pub fn recheck_until<T: From<Input> + Send + 'static>(
     check(plan, opts, store, tx, true, cancel)
 }
 
+/// [`recheck()`] in `page`, which runs it.
+pub fn recheck_on<T: From<Input> + Send + 'static>(
+    page: &Rc<dyn Page>,
+    plan: Plan,
+    opts: Options,
+    mut store: Store,
+    tx: Sender<T>,
+    cancel: Arc<AtomicBool>,
+) {
+    let host = OnPage(Rc::clone(page));
+    page.run(Box::pin(async move {
+        let ended = run_check(&host, plan, opts, &mut store, &tx, true, &cancel).await;
+        let _ = tx.send(Input::ScanEnded(ended).into());
+    }));
+}
+
 /// [`scan()`], or with `ready_first` [`recheck()`].
 fn check<T: From<Input> + Send + 'static>(
     plan: Plan,
-    mut opts: Options,
+    opts: Options,
     mut store: Store,
     tx: Sender<T>,
     ready_first: bool,
     cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name(if ready_first { "recheck" } else { "scan" }.into())
-        .spawn(move || {
-            let report = |event: scan::Event| {
-                let _ = tx.send(Input::Scan(event).into());
-            };
-            let ran = panic::catch_unwind(AssertUnwindSafe(|| -> JobEnd<scan::Summary> {
-                if ready_first && !cancel.load(Ordering::Acquire) {
-                    if plan.needs_llm() {
-                        let waits = |wait| report(scan::Event::Waiting(wait));
-                        let ready = match opts.backend.ready(&waits) {
-                            Ok((backend, _)) => backend,
-                            Err(e) => return JobEnd::Failed(e),
-                        };
-                        if cancel.load(Ordering::Acquire) {
-                            opts.backend = ready;
-                        } else {
-                            let sized = match ready.sized(&waits) {
-                                Ok(backend) => backend,
-                                Err(e) => return JobEnd::Failed(e),
-                            };
-                            opts.backend = sized;
-                            if !cancel.load(Ordering::Acquire)
-                                && let Some(w) = opts.size_warning()
-                            {
-                                let _ = tx.send(Input::Warned(format!("warning: {w}")).into());
-                            }
-                        }
-                    }
-                    if plan.needs_asr()
-                        && !cancel.load(Ordering::Acquire)
-                        && let Some(asr) = &opts.asr
-                    {
-                        if let Err(e) = crate::audio::decode::check(asr.ffmpeg.as_os_str()) {
-                            return JobEnd::Failed(e);
-                        }
-                        if let Err(e) = asr.provider.ready() {
-                            return JobEnd::Failed(e);
-                        }
-                    }
-                }
-                match scan::execute_until(
-                    plan,
-                    &opts,
-                    &mut store,
-                    &mut io::sink(),
-                    &report,
-                    &cancel,
-                ) {
-                    Ok(ExecuteEnd::Done(s)) => JobEnd::Done(s),
-                    Ok(ExecuteEnd::Cancelled(s)) => JobEnd::Cancelled(s),
-                    Ok(ExecuteEnd::Stopped(s, why)) => JobEnd::Failed(why_stopped(&s, why)),
-                    Err(e) => JobEnd::Failed(format!("{e:#}")),
-                }
-            }));
-            let last = match ran {
-                Ok(ended) => Input::ScanEnded(ended),
-                Err(panic) => {
-                    Input::Fatal(format!("the scan panicked: {}", panic_text(panic.as_ref())))
-                }
-            };
-            let _ = tx.send(last.into());
-        })?;
-    Ok(())
+    start(if ready_first { "recheck" } else { "scan" }, move || {
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+            now(run_check(
+                &Threads,
+                plan,
+                opts,
+                &mut store,
+                &tx,
+                ready_first,
+                &cancel,
+            ))
+        }));
+        let last = match ran {
+            Ok(ended) => Input::ScanEnded(ended),
+            Err(panic) => {
+                Input::Fatal(format!("the scan panicked: {}", panic_text(panic.as_ref())))
+            }
+        };
+        let _ = tx.send(last.into());
+    })
+}
+
+/// What [`check`] runs, by `host`.
+async fn run_check<T: From<Input> + Send + 'static>(
+    host: &impl Host,
+    plan: Plan,
+    mut opts: Options,
+    store: &mut Store,
+    tx: &Sender<T>,
+    ready_first: bool,
+    cancel: &AtomicBool,
+) -> JobEnd<scan::Summary> {
+    let report = |event: scan::Event| {
+        let _ = tx.send(Input::Scan(event).into());
+    };
+    if ready_first && plan.needs_llm() {
+        let waits = |wait| report(scan::Event::Waiting(wait));
+        // Cancelled on the way, the backend is as it was: nothing is asked of it again. Looked at
+        // between the two, since sizing one can load a model.
+        let ready = opts.backend.clone().ready_over(host, &waits);
+        match unless(cancel, ready).await {
+            Some(Ok((backend, _))) => opts.backend = backend,
+            Some(Err(e)) => return JobEnd::Failed(e),
+            None => {}
+        }
+        let sized = opts.backend.clone().sized_over(host, &waits);
+        match unless(cancel, sized).await {
+            Some(Ok(backend)) => opts.backend = backend,
+            Some(Err(e)) => return JobEnd::Failed(e),
+            None => {}
+        }
+        if !cancel.load(Ordering::Acquire)
+            && let Some(w) = opts.size_warning()
+        {
+            let _ = tx.send(Input::Warned(format!("warning: {w}")).into());
+        }
+    }
+    if ready_first
+        && plan.needs_asr()
+        && !cancel.load(Ordering::Acquire)
+        && let Some(asr) = &opts.asr
+    {
+        if let Err(e) = crate::audio::decode::check(asr.ffmpeg.as_os_str()) {
+            return JobEnd::Failed(e);
+        }
+        if let Err(e) = asr.provider.ready() {
+            return JobEnd::Failed(e);
+        }
+    }
+    match host.execute(plan, &opts, store, &report, cancel).await {
+        Ok(ExecuteEnd::Done(s)) => JobEnd::Done(s),
+        Ok(ExecuteEnd::Cancelled(s)) => JobEnd::Cancelled(s),
+        Ok(ExecuteEnd::Stopped(s, why)) => JobEnd::Failed(why_stopped(&s, why)),
+        Err(e) => JobEnd::Failed(format!("{e:#}")),
+    }
 }
 
 /// What the screens say of a scan the LLM stopped: `why`, and of the calls whose cost the store
@@ -176,21 +346,38 @@ pub fn start_scan_until<T: From<Input> + Send + 'static>(
     tx: Sender<T>,
     cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("scan".into())
-        .spawn(move || {
-            let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-                run_start_scan(&request, settings_path.as_deref(), &mut store, &tx, &cancel);
-            }));
-            if let Err(panic) = ran {
-                let _ = tx.send(
-                    Input::Fatal(format!("the scan panicked: {}", panic_text(panic.as_ref())))
-                        .into(),
-                );
-            }
-        })?;
-    Ok(())
+    start("scan", move || {
+        let read = || read_settings(settings_path.as_deref());
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+            now(run_start_scan(
+                &Threads, &request, &read, &mut store, &tx, &cancel,
+            ));
+        }));
+        if let Err(panic) = ran {
+            let _ = tx.send(
+                Input::Fatal(format!("the scan panicked: {}", panic_text(panic.as_ref()))).into(),
+            );
+        }
+    })
 }
+
+/// [`start_scan_until`] in `page`, which runs it, with the page's settings.
+pub fn start_scan_on<T: From<Input> + Send + 'static>(
+    page: &Rc<dyn Page>,
+    request: ScanRequest,
+    mut store: Store,
+    tx: Sender<T>,
+    cancel: Arc<AtomicBool>,
+) {
+    let host = OnPage(Rc::clone(page));
+    page.run(Box::pin(async move {
+        let read = || Ok(host.0.settings());
+        run_start_scan(&host, &request, &read, &mut store, &tx, &cancel).await;
+    }));
+}
+
+/// The settings a scan goes by, read when it needs them.
+type ReadSettings<'a> = &'a dyn Fn() -> Result<Settings, String>;
 
 fn read_settings(settings_path: Option<&Path>) -> Result<Settings, String> {
     match settings_path {
@@ -218,7 +405,7 @@ fn resolve_llm_with_settings(llm: Option<&str>, settings: &Settings) -> Result<B
 
 fn resolve_scan_backend(
     llm: Option<&str>,
-    settings_path: Option<&Path>,
+    read_settings: ReadSettings<'_>,
 ) -> Result<Backend, String> {
     let explicit = llm.map(str::trim).filter(|s| !s.is_empty());
     // Built-in presets (`claude`, `gpt`, `ollama:<model>`) do not depend on `config.toml`, so they
@@ -228,21 +415,21 @@ fn resolve_scan_backend(
     {
         return Ok(preset);
     }
-    let settings = read_settings(settings_path)?;
+    let settings = read_settings()?;
     resolve_llm_with_settings(explicit, &settings)
 }
 
 fn resolve_scan_backends(
     request: &ScanRequest,
-    settings_path: Option<&Path>,
+    read_settings: ReadSettings<'_>,
 ) -> Result<(Backend, Option<scan::AsrOptions>), String> {
     if !request.asr_only && !request.asr_enabled {
         return Ok((
-            resolve_scan_backend(request.llm.as_deref(), settings_path)?,
+            resolve_scan_backend(request.llm.as_deref(), read_settings)?,
             None,
         ));
     }
-    let settings = read_settings(settings_path)?;
+    let settings = read_settings()?;
     let asr_settings = settings.asr.as_ref().ok_or_else(|| {
         format!(
             "{}: ASR requested, but [asr] is not configured",
@@ -267,7 +454,8 @@ struct PreparedScan {
     warnings: Vec<String>,
 }
 
-fn preflight_scan_backends<T: From<Input> + Send + 'static>(
+async fn preflight_scan_backends<T: From<Input> + Send + 'static>(
+    host: &impl Host,
     paths: &[PathBuf],
     mut opts: Options,
     store: &Store,
@@ -314,10 +502,15 @@ fn preflight_scan_backends<T: From<Input> + Send + 'static>(
                 send(Input::ScanPreparing(PrepareStage::Waiting(wait)));
             }
         };
-        let (backend, ready_warnings) = match opts.backend.ready(&waits) {
-            Ok(res) => res,
-            Err(error) => {
+        let ready = opts.backend.clone().ready_over(host, &waits);
+        let (backend, ready_warnings) = match unless(cancel, ready).await {
+            Some(Ok(res)) => res,
+            Some(Err(error)) => {
                 send_err(error);
+                return None;
+            }
+            None => {
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
                 return None;
             }
         };
@@ -348,9 +541,10 @@ fn preflight_scan_backends<T: From<Input> + Send + 'static>(
     Some((opts, warnings, found))
 }
 
-fn prepare_scan<T: From<Input> + Send + 'static>(
+async fn prepare_scan<T: From<Input> + Send + 'static>(
+    host: &impl Host,
     request: &ScanRequest,
-    settings_path: Option<&Path>,
+    read_settings: ReadSettings<'_>,
     store: &mut Store,
     tx: &Sender<T>,
     cancel: &AtomicBool,
@@ -358,7 +552,7 @@ fn prepare_scan<T: From<Input> + Send + 'static>(
     let send = |input: Input| {
         let _ = tx.send(input.into());
     };
-    let (backend, asr) = match resolve_scan_backends(request, settings_path) {
+    let (backend, asr) = match resolve_scan_backends(request, read_settings) {
         Ok(resolved) => resolved,
         Err(error) => {
             send(Input::ScanPrepared(ScanPrepared::Failed(error)));
@@ -381,7 +575,7 @@ fn prepare_scan<T: From<Input> + Send + 'static>(
         asr,
     };
     let (opts, mut warnings, found) =
-        preflight_scan_backends(&request.paths, opts, store, tx, cancel)?;
+        preflight_scan_backends(host, &request.paths, opts, store, tx, cancel).await?;
     if cancel.load(Ordering::Acquire) {
         send(Input::ScanPrepared(ScanPrepared::Cancelled));
         return None;
@@ -458,7 +652,8 @@ fn finish_planned<T: From<Input> + Send + 'static>(
     })
 }
 
-fn size_scan<T: From<Input> + Send + 'static>(
+async fn size_scan<T: From<Input> + Send + 'static>(
+    host: &impl Host,
     mut prepared: PreparedScan,
     store: &mut Store,
     tx: &Sender<T>,
@@ -479,9 +674,15 @@ fn size_scan<T: From<Input> + Send + 'static>(
                 send(Input::ScanPreparing(PrepareStage::Waiting(wait)));
             }
         };
-        prepared.opts.backend = match prepared.opts.backend.sized(&waits) {
-            Ok(backend) => backend,
-            Err(error) => {
+        let sized = prepared.opts.backend.clone().sized_over(host, &waits);
+        prepared.opts.backend = match unless(cancel, sized).await {
+            Some(Ok(backend)) => backend,
+            None => {
+                let _ = store.delete_empty_scan(scan_id);
+                send(Input::ScanPrepared(ScanPrepared::Cancelled));
+                return None;
+            }
+            Some(Err(error)) => {
                 let _ = store.delete_empty_scan(scan_id);
                 if cancel.load(Ordering::Acquire) {
                     send(Input::ScanPrepared(ScanPrepared::Cancelled));
@@ -503,16 +704,18 @@ fn size_scan<T: From<Input> + Send + 'static>(
     Some(prepared)
 }
 
-fn run_start_scan<T: From<Input> + Send + 'static>(
+async fn run_start_scan<T: From<Input> + Send + 'static>(
+    host: &impl Host,
     request: &ScanRequest,
-    settings_path: Option<&Path>,
+    read_settings: ReadSettings<'_>,
     store: &mut Store,
     tx: &Sender<T>,
     cancel: &AtomicBool,
 ) {
-    let Some(prepared) = prepare_scan(request, settings_path, store, tx, cancel)
-        .and_then(|p| size_scan(p, store, tx, cancel))
-    else {
+    let Some(prepared) = prepare_scan(host, request, read_settings, store, tx, cancel).await else {
+        return;
+    };
+    let Some(prepared) = size_scan(host, prepared, store, tx, cancel).await else {
         return;
     };
     let PreparedScan {
@@ -548,7 +751,7 @@ fn run_start_scan<T: From<Input> + Send + 'static>(
     let report = |event: scan::Event| {
         send(Input::Scan(event));
     };
-    let ended = match scan::execute_until(plan, &opts, store, &mut io::sink(), &report, cancel) {
+    let ended = match host.execute(plan, &opts, store, &report, cancel).await {
         Ok(ExecuteEnd::Done(s)) => {
             if s.checked == 0 {
                 let _ = store.delete_empty_scan(scan_id);
@@ -621,21 +824,16 @@ pub fn apply_until<T: From<Input> + Send + 'static>(
     tx: Sender<T>,
     cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("apply".into())
-        .spawn(move || {
-            let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-                run_apply_until(&run, &mode, karaoke, &mut store, &state, &tx, &cancel)
-            }));
-            let last = match ran {
-                Ok(ended) => ended,
-                Err(panic) => {
-                    Input::Fatal(format!("apply panicked: {}", panic_text(panic.as_ref())))
-                }
-            };
-            let _ = tx.send(last.into());
-        })?;
-    Ok(())
+    start("apply", move || {
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_apply_until(&run, &mode, karaoke, &mut store, &state, &tx, &cancel)
+        }));
+        let last = match ran {
+            Ok(ended) => ended,
+            Err(panic) => Input::Fatal(format!("apply panicked: {}", panic_text(panic.as_ref()))),
+        };
+        let _ = tx.send(last.into());
+    })
 }
 
 /// Load `target`'s view on a worker thread, verify accepted fixes exist, emit
@@ -649,19 +847,16 @@ pub fn start_apply_target_until<T: From<Input> + Send + 'static>(
     tx: Sender<T>,
     cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("apply".into())
-        .spawn(move || {
-            let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-                run_start_apply_target(&target, &mode, karaoke, &mut store, &state, &tx, &cancel);
-            }));
-            if let Err(panic) = ran {
-                let _ = tx.send(
-                    Input::Fatal(format!("apply panicked: {}", panic_text(panic.as_ref()))).into(),
-                );
-            }
-        })?;
-    Ok(())
+    start("apply", move || {
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_start_apply_target(&target, &mode, karaoke, &mut store, &state, &tx, &cancel);
+        }));
+        if let Err(panic) = ran {
+            let _ = tx.send(
+                Input::Fatal(format!("apply panicked: {}", panic_text(panic.as_ref()))).into(),
+            );
+        }
+    })
 }
 
 fn run_apply_until<T: From<Input> + Send + 'static>(
@@ -705,7 +900,7 @@ fn load_apply_target(store: &Store, target: &ApplyTarget) -> Result<Run, String>
             }
             let mut abs = Vec::with_capacity(paths.len());
             for path in paths {
-                if !path.exists() {
+                if !disk::is_there(path) {
                     return Err(format!("{}: no such file or directory", path.display()));
                 }
                 abs.push(store::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?);

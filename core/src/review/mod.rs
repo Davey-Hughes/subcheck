@@ -13,6 +13,7 @@ pub mod runner;
 pub mod session;
 pub mod status;
 pub mod update;
+pub mod words;
 
 use crate::scan;
 use crate::store::{Run, Selector, Store};

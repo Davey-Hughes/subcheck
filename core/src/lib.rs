@@ -7,21 +7,27 @@
 
 // Said once, ahead of the unresolved imports a Windows build goes on to list: `group`'s process
 // groups and signals, review's socket to mpv and the rest are written to Unix alone.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_family = "wasm")))]
 compile_error!(
-    "subcheck builds on Linux and macOS only: it is written to Unix's process groups, signals \
-     and sockets"
+    "subcheck builds on Linux and macOS only, and its library for a browser: it is written to \
+     Unix's process groups, signals and sockets"
 );
 
+// A browser makes the fixed tracks and changes no file, so what puts a remux in the original's
+// place is reached by nothing there.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub mod apply;
 pub mod asr;
 pub mod audio;
 pub mod blocks;
+pub mod disk;
 pub mod ebml;
+#[cfg_attr(target_family = "wasm", path = "group_none.rs")]
 pub mod group;
 pub mod iso639;
 pub mod list;
 pub mod llm;
+#[cfg(not(target_family = "wasm"))]
 pub mod login_env;
 pub mod mkv;
 pub mod player;
@@ -34,4 +40,5 @@ pub mod subs;
 pub mod test_support;
 pub mod text;
 pub mod timing;
+#[cfg(not(target_family = "wasm"))]
 pub mod tools;

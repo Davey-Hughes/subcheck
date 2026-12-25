@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 
 use super::write::{CALL_COLUMNS, call, from_json, state_of, time};
 use super::{Check, Decision, FileRecord, Finding, Run, ScanRow, Store};
+use crate::disk;
 use crate::list::shell_quote;
 
 /// What `review`, `list` and `apply` are given: `[run | paths…]`.
@@ -33,7 +34,8 @@ impl Selector {
         // A path need not be on disk now: the files recorded under a share that is not mounted,
         // or a folder since deleted, are still there to show. A run's name has no separator in
         // it, so one decides, without asking a dead share, which may never answer.
-        let is_path = |a: &str| a.chars().any(std::path::is_separator) || Path::new(a).exists();
+        let is_path =
+            |a: &str| a.chars().any(std::path::is_separator) || disk::is_there(Path::new(a));
         match args {
             [] => Ok(Selector::NewestFolders),
             [one] if !is_path(one) => Ok(Selector::Run(one.clone())),
@@ -247,7 +249,7 @@ impl Store {
                     params![text, from, to],
                     |r| r.get(0),
                 )?;
-                if !recorded && !p.exists() {
+                if !recorded && !disk::is_there(p) {
                     missing.push(p.clone());
                 }
             }

@@ -848,10 +848,12 @@ dependencies = [
  "jiff-core",
  "jiff-static",
  "jiff-tzdb-platform",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -2083,6 +2085,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "http",
  "jiff",
  "libc",
  "rusqlite",

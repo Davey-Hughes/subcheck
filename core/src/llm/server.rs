@@ -12,36 +12,26 @@
 //! fit and answers the rest without a word, where its own refuses it, so the chunk can be split.
 
 use std::fmt::{self, Write as _};
-use std::io::ErrorKind;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
-use std::thread;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use http::Uri;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use ureq::http::{Response, Uri};
-use ureq::tls::{RootCerts, TlsConfig};
-use ureq::{Agent, Body, RequestBuilder};
 
 use super::key::{self, Key};
-use super::{
-    Answer, Budget, CANCEL_POLL, Fault, Output, SYSTEM, TooBig, Usage, Used, Wait, Waits, classify,
-};
-use crate::settings::{KeySource, ServerEntry, Thinking, without_secrets};
+use super::wire::{NoAnswer, Request, Response, Wire};
+use super::{Answer, Budget, Fault, Output, SYSTEM, TooBig, Usage, Used, Wait, Waits, classify};
+use crate::settings::{self, KeySource, ServerEntry, Thinking};
 
 #[cfg(test)]
 mod live_replies;
 
 /// How long the start-up check waits for the list of models. A server that is up answers at once;
 /// a scan should soon say that one is stuck, not wait the limit a chunk has.
-const MODELS_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long any request waits for its connection. A server that is up takes one at once; an
-/// address that drops what is sent to it would otherwise hold each call for its whole limit,
-/// ten minutes or more, before the scan can say that nothing is there.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MODELS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many tokens a server's context holds, as far as it says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,11 +157,11 @@ struct Ask<'a> {
 
 /// A wait reported as started, and reported as ended once this is dropped: on every way out of
 /// what it names, a `?` included, so nothing that shows waits keeps showing one that is over.
-struct Waiting<'a>(Waits<'a>);
+pub(crate) struct Waiting<'a>(Waits<'a>);
 
 impl<'a> Waiting<'a> {
     /// `wait` reported through `waits` as started.
-    fn start(waits: Waits<'a>, wait: Wait) -> Self {
+    pub(crate) fn start(waits: Waits<'a>, wait: Wait) -> Self {
         waits(Some(wait));
         Waiting(waits)
     }
@@ -214,17 +204,27 @@ enum Api {
     OpenAi,
     /// Ollama's own `<url without /v1>/api/chat`, for `ollama:<model>`.
     Ollama,
+    /// Claude's `<url>/messages`, for an entry that says so ([`settings::Api::Anthropic`]).
+    Anthropic,
 }
 
+/// The version of Claude's API the requests are written for.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+/// Lets [`claude_body`] ask for `fallbacks`.
+const ANTHROPIC_BETA: &str = "server-side-fallback-2026-07-01";
+
 impl Server {
-    pub(super) fn new(name: &str, entry: &ServerEntry, model: Option<&str>) -> Server {
+    pub fn new(name: &str, entry: &ServerEntry, model: Option<&str>) -> Server {
         Server {
             name: name.to_string(),
             entry: entry.clone(),
             model: model.map(ToString::to_string),
             key: SharedKey::new(KeyState::None),
             context: Context::Unknown,
-            api: Api::OpenAi,
+            api: match entry.api {
+                settings::Api::OpenAi => Api::OpenAi,
+                settings::Api::Anthropic => Api::Anthropic,
+            },
         }
     }
 
@@ -238,6 +238,7 @@ impl Server {
             url: url.to_string(),
             model: Some(model.to_string()),
             key: KeySource::None,
+            api: settings::Api::OpenAi,
             thinking: Thinking::Off,
             request: Map::new(),
             shared_context: false,
@@ -274,9 +275,10 @@ impl Server {
     /// refused sends nothing, so it has nothing to count. A 2xx marks the key as one that has
     /// worked ([`key::worked`]), which no other request's does. The one wait it reports through
     /// `waits` is a key command a 401 runs. Once `cancel` is set the call fails within a moment,
-    /// its request left to end unread ([`Server::send`]).
-    pub(super) fn call(
+    /// its request left to end unread ([`Wire::send`]).
+    pub(super) async fn call(
         &self,
+        wire: &impl Wire,
         prompt: &str,
         timeout: Duration,
         budget: Option<Budget>,
@@ -302,6 +304,7 @@ impl Server {
                 &self.entry.request,
             ),
             Api::Ollama => ollama_body(model, prompt, max_reply),
+            Api::Anthropic => claude_body(model, prompt, max_reply, &self.entry.request),
         }
         .to_string();
         let ask = Ask {
@@ -320,7 +323,7 @@ impl Server {
             self.thinking_hint(status, text, &mut why);
             why
         };
-        match self.asked(&ask, says, waits) {
+        match self.asked(wire, &ask, says, waits).await {
             Told::Answer(text, key) => {
                 // Only a chat's answer shows that a key works. Some servers (llama-server,
                 // OpenRouter) list their models without checking the key: a wrong key marked at
@@ -400,7 +403,13 @@ impl Server {
     /// again ([`key::forbidden`]). Both say to check the entry's key. A request that sent no key
     /// changes nothing and says nothing of one. A key command a 401 runs is reported through
     /// `waits` ([`Server::once`]).
-    fn asked(&self, ask: &Ask<'_>, says: impl Fn(u16, &str) -> String, waits: Waits<'_>) -> Told {
+    async fn asked(
+        &self,
+        wire: &impl Wire,
+        ask: &Ask<'_>,
+        says: impl Fn(u16, &str) -> String,
+        waits: Waits<'_>,
+    ) -> Told {
         let key = match self.sending() {
             Ok(key) => key,
             Err(why) => {
@@ -408,8 +417,8 @@ impl Server {
                 return Told::Unsent(why, refused);
             }
         };
-        match self.once(ask, key, &says, waits) {
-            (_, Some(fetched)) => self.once(ask, Some(fetched), &says, waits).0,
+        match self.once(wire, ask, key, &says, waits).await {
+            (_, Some(fetched)) => self.once(wire, ask, Some(fetched), &says, waits).await.0,
             (told, None) => told,
         }
     }
@@ -418,19 +427,27 @@ impl Server {
     /// the key. With how it ended, the key a 401 fetched to send in its place, when the server
     /// still sends one. A key command the 401 runs is reported through `waits` as it starts, and
     /// once it ends, the wait `ask` belongs to as under way again, or none.
-    fn once(
+    async fn once(
         &self,
+        wire: &impl Wire,
         ask: &Ask<'_>,
         key: Option<Key>,
         says: &impl Fn(u16, &str) -> String,
         waits: Waits<'_>,
     ) -> (Told, Option<Key>) {
         let source = &self.entry.key;
-        match (self.send(ask, key.as_ref()), key) {
-            (Ok((status, text, _)), key) if (200..300).contains(&status) => {
+        match (self.send(wire, ask, key.as_ref()).await, key) {
+            (Ok(Response { status, text, .. }), key) if (200..300).contains(&status) => {
                 (Told::Answer(text, key), None)
             }
-            (Ok((status, text, retry_after)), None) => {
+            (
+                Ok(Response {
+                    status,
+                    text,
+                    retry_after,
+                }),
+                None,
+            ) => {
                 let why = says(status, &text);
                 let told = Told::Status {
                     status,
@@ -440,7 +457,14 @@ impl Server {
                 };
                 (told, None)
             }
-            (Ok((status, text, retry_after)), Some(sent)) => {
+            (
+                Ok(Response {
+                    status,
+                    text,
+                    retry_after,
+                }),
+                Some(sent),
+            ) => {
                 // Hidden before `says` cuts the server's words, so no part of a key is left that
                 // `hide` cannot find.
                 let mut why = says(status, &sent.hide(&text));
@@ -494,62 +518,61 @@ impl Server {
                 (told(why), fetched)
             }
             (Err(e), key) => {
-                let (why, used) = failed(ask.base, ask.path, &e, ask.timeout);
+                let used = if e.untracked {
+                    Used::Untracked
+                } else {
+                    Used::Unreported
+                };
                 (
-                    Told::Nothing(hide(key.as_ref(), why), used, fault(&e)),
+                    Told::Nothing(hide(key.as_ref(), e.why), used, e.fault),
                     None,
                 )
             }
         }
     }
 
-    /// `ask` sent with `key`, when there is one: the answer's status and text, and how long it
-    /// says to wait before the server is asked again ([`retry_after`]).
-    ///
-    /// A request that can be cancelled is made on a thread of its own, through an agent of its
-    /// own, and waited for here. Once its `cancel` is set the wait ends with an error, and the
-    /// agent is shut down, which closes the connection: the thread's request ends, and a server
-    /// that looks can stop generating what nobody will read. The agent is the call's alone since
-    /// one that is shut down makes no further request. The thread is not joined: a host's lookup
-    /// and a connection being made are not interrupted, and end by themselves.
-    fn send(
+    /// `ask` sent over `wire` with `key`, when there is one: its answer, given up once
+    /// `ask`'s cancel is set, when it has one.
+    async fn send(
         &self,
+        wire: &impl Wire,
         ask: &Ask<'_>,
         key: Option<&Key>,
-    ) -> Result<(u16, String, Option<Duration>), ureq::Error> {
-        let url = format!("{}/{}", ask.base, ask.path);
-        let Some(cancel) = ask.cancel else {
-            return request(agent(&self.entry.url), url, ask.body, key, ask.timeout);
+    ) -> Result<Response, NoAnswer> {
+        let request = Request {
+            base: ask.base.to_string(),
+            path: ask.path.to_string(),
+            headers: self.headers(key),
+            body: ask
+                .body
+                .map(|body| ("application/json".to_string(), Arc::new(body.into()))),
+            timeout: ask.timeout,
+            direct: on_this_machine(&self.entry.url),
         };
-        let agent = new_agent(on_this_machine(&self.entry.url));
-        let (body, sends, timeout) = (ask.body.map(str::to_string), key.cloned(), ask.timeout);
-        let (answered, answer) = mpsc::channel();
-        let sent = thread::Builder::new().spawn({
-            let (agent, url) = (agent.clone(), url.clone());
-            move || {
-                let told = request(&agent, url, body.as_deref(), sends.as_ref(), timeout);
-                // Nobody is listening once the call was cancelled.
-                let _ = answered.send(told);
-            }
-        });
-        if sent.is_err() {
-            // No thread to be had: the request is made here, and a cancel waits for it.
-            return request(&agent, url, ask.body, key, ask.timeout);
+        wire.send(request, ask.cancel).await
+    }
+
+    /// What every request to the server carries: its key, when it has one, as its API takes it.
+    fn headers(&self, key: Option<&Key>) -> Vec<(&'static str, String)> {
+        if self.api != Api::Anthropic {
+            return key
+                .map(|key| ("Authorization", key.bearer()))
+                .into_iter()
+                .collect();
         }
-        loop {
-            match answer.recv_timeout(CANCEL_POLL) {
-                Ok(told) => return told,
-                Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Acquire) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    agent.shutdown();
-                    return Err(std::io::Error::new(ErrorKind::Interrupted, "cancelled").into());
-                }
-                // The thread ended without a word, which only a panic in the request does.
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(std::io::Error::other("the request was lost").into());
-                }
-            }
+        let mut headers = vec![
+            ("anthropic-version", ANTHROPIC_VERSION.to_string()),
+            // Without it the API answers no page.
+            (
+                "anthropic-dangerous-direct-browser-access",
+                "true".to_string(),
+            ),
+        ];
+        if self.entry.model.as_deref().is_some_and(falls_back) {
+            headers.push(("anthropic-beta", ANTHROPIC_BETA.to_string()));
         }
+        headers.extend(key.map(|key| ("x-api-key", key.bare())));
+        headers
     }
 
     /// The key a request sends now, `None` for an entry without one; or why nothing is sent: the
@@ -579,7 +602,7 @@ impl Server {
                 "the reply was cut off at the entry's request.{field} of {cap} tokens or the \
                  server's length limit"
             ),
-            (None, Some(budget), Api::OpenAi) => format!(
+            (None, Some(budget), Api::OpenAi | Api::Anthropic) => format!(
                 "the reply was cut off at subcheck's cap of {} tokens; the entry's \
                  request.max_tokens sets another",
                 budget.cap()
@@ -617,7 +640,11 @@ impl Server {
     /// warnings to show. An error has the key hidden, since a server may echo back the key it
     /// refused. It reports through `waits` the key command while it runs, then the check from
     /// before `/models` is asked to after `/api/ps` is, or to whatever fails first.
-    pub(super) fn ready(mut self, waits: Waits<'_>) -> Result<(Server, Vec<String>), String> {
+    pub(super) async fn ready(
+        mut self,
+        wire: &impl Wire,
+        waits: Waits<'_>,
+    ) -> Result<(Server, Vec<String>), String> {
         let key_wait = self.key_wait();
         let running = |on: bool| waits(on.then(|| key_wait.clone()));
         let key = key::fetch(&self.entry.key, &running)?;
@@ -628,7 +655,7 @@ impl Server {
         let line = format!("{}: asking {} what it serves", self.name, self.entry.url);
         let asking = Wait::Asking(self.hidden(line));
         let _checking = Waiting::start(waits, asking.clone());
-        let models = self.models(&asking, waits)?;
+        let models = self.models(wire, &asking, waits).await?;
         let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
         // The ids are the server's, so the key is hidden: the one sent to `/models`.
         let model = settle(&self.entry.url, self.model.as_deref(), &ids).map_err(|mut why| {
@@ -640,26 +667,43 @@ impl Server {
             .find(|m| m.id == model)
             .and_then(Listed::context);
         self.model = Some(model);
-        self.context = context.map_or_else(|| self.ps(), Context::Tokens);
+        self.context = match context {
+            Some(tokens) => Context::Tokens(tokens),
+            None => self.ps(wire).await,
+        };
         let warning = keyed
             .then(|| key_warning(&self.label(), &self.entry.url))
             .flatten();
         Ok((self, warning.into_iter().collect()))
     }
 
+    /// The names of the models it lists, with none of them settled on.
+    pub async fn lists(mut self, wire: &impl Wire) -> Result<Vec<String>, String> {
+        let key = key::fetch(&self.entry.key, &|_| {})?;
+        self.key = SharedKey::new(key.map_or(KeyState::None, KeyState::Sending));
+        let asking = Wait::Asking(String::new());
+        let models = self.models(wire, &asking, &|_| {}).await?;
+        Ok(models.into_iter().map(|m| m.id).collect())
+    }
+
     /// The server sized, as [`Backend::sized`](super::Backend::sized) says: with a context that is
     /// `NotLoaded`, its model loaded within `timeout` and `/api/ps` asked again. An error has the
     /// key hidden, since a server may echo back the key it refused. The load is reported through
     /// `waits` from before it starts to after `/api/ps` is asked again, or to its failure.
-    pub(super) fn sized(mut self, timeout: Duration, waits: Waits<'_>) -> Result<Server, String> {
+    pub(super) async fn sized(
+        mut self,
+        wire: &impl Wire,
+        timeout: Duration,
+        waits: Waits<'_>,
+    ) -> Result<Server, String> {
         if let Some((root, model)) = self.to_load() {
             // The model's name is the server's, so the key is hidden.
             let line = self.hidden(format!("loading {model} into Ollama at {root}"));
             let _loading = Waiting::start(waits, Wait::Loading(line));
-            self.load(root, model, timeout)?;
+            self.load(wire, root, model, timeout).await?;
             // A model still not listed once loaded leaves the context `Unknown`, not `NotLoaded`,
             // so nothing loads it again.
-            self.context = match self.ps() {
+            self.context = match self.ps(wire).await {
                 Context::Tokens(tokens) => Context::Tokens(tokens),
                 _ => Context::Unknown,
             };
@@ -687,7 +731,13 @@ impl Server {
     /// which loads it and generates nothing. Any 2xx answer within `timeout` is a load. A 401 or
     /// 403 changes nothing about the key: the refusal may be of the path alone, and the chats
     /// settle whether the server takes the key.
-    fn load(&self, root: &str, model: &str, timeout: Duration) -> Result<(), String> {
+    async fn load(
+        &self,
+        wire: &impl Wire,
+        root: &str,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let key = self.sending()?;
         let key = key.as_ref();
         let body = serde_json::json!({"model": model}).to_string();
@@ -699,10 +749,10 @@ impl Server {
             during: None,
             cancel: None,
         };
-        let why = match self.send(&ask, key) {
-            Ok((status, ..)) if (200..300).contains(&status) => return Ok(()),
-            Ok((status, text, _)) => error_text(status, &hide(key, text)),
-            Err(e) => hide(key, failed(root, ask.path, &e, timeout).0),
+        let why = match self.send(wire, &ask, key).await {
+            Ok(Response { status, .. }) if (200..300).contains(&status) => return Ok(()),
+            Ok(Response { status, text, .. }) => error_text(status, &hide(key, text)),
+            Err(e) => hide(key, e.why),
         };
         Err(format!("Ollama could not load {model}: {why}"))
     }
@@ -723,7 +773,7 @@ impl Server {
     /// context; `Unknown` for a server not asked ([`Server::ps_root`]) or any failure. A 401 or
     /// 403 changes nothing about the key: a server that is no Ollama may well refuse the path
     /// alone, and the chats settle whether the server takes the key.
-    fn ps(&self) -> Context {
+    async fn ps(&self, wire: &impl Wire) -> Context {
         let (Some(root), Some(model)) = (self.ps_root(), &self.model) else {
             return Context::Unknown;
         };
@@ -738,8 +788,10 @@ impl Server {
             during: None,
             cancel: None,
         };
-        match self.send(&ask, key.as_ref()) {
-            Ok((status, text, _)) if (200..300).contains(&status) => ps_context(&text, model),
+        match self.send(wire, &ask, key.as_ref()).await {
+            Ok(Response { status, text, .. }) if (200..300).contains(&status) => {
+                ps_context(&text, model)
+            }
             _ => Context::Unknown,
         }
     }
@@ -748,8 +800,8 @@ impl Server {
     /// model is not settled and, always, for Ollama's (`ollama:<model>`).
     pub(super) fn label(&self) -> String {
         match (self.api, &self.model) {
-            (Api::OpenAi, Some(model)) => format!("{}@{model}", self.name),
-            (Api::OpenAi, None) | (Api::Ollama, _) => self.name.clone(),
+            (Api::OpenAi | Api::Anthropic, Some(model)) => format!("{}@{model}", self.name),
+            (Api::OpenAi | Api::Anthropic, None) | (Api::Ollama, _) => self.name.clone(),
         }
     }
 
@@ -757,7 +809,7 @@ impl Server {
     /// `--chunk-lines` for Ollama's, which has no entry.
     pub(super) fn size_setting(&self) -> &'static str {
         match self.api {
-            Api::OpenAi => "chunk_lines",
+            Api::OpenAi | Api::Anthropic => "chunk_lines",
             Api::Ollama => "--chunk-lines",
         }
     }
@@ -776,6 +828,7 @@ impl Server {
             Api::OpenAi => (url, "chat/completions"),
             // `ollama_url` ends every url it gives in `/v1`.
             Api::Ollama => (root(url).unwrap_or(url), "api/chat"),
+            Api::Anthropic => (url, "messages"),
         }
     }
 
@@ -814,11 +867,20 @@ impl Server {
     /// The models `GET <url>/models` lists, asked as the key's rule says ([`Server::asked`]). An
     /// error has hidden the key its request sent. `asking` is the check's wait, under way again
     /// once a key command a 401 runs through `waits` has ended.
-    fn models(&self, asking: &Wait, waits: Waits<'_>) -> Result<Vec<Listed>, String> {
+    async fn models(
+        &self,
+        wire: &impl Wire,
+        asking: &Wait,
+        waits: Waits<'_>,
+    ) -> Result<Vec<Listed>, String> {
         let url = &self.entry.url;
         let ask = Ask {
             base: url,
-            path: "models",
+            // Claude's list comes in pages of 20 unless asked for more.
+            path: match self.api {
+                Api::Anthropic => "models?limit=1000",
+                Api::OpenAi | Api::Ollama => "models",
+            },
             body: None,
             timeout: MODELS_TIMEOUT,
             during: Some(asking),
@@ -828,7 +890,7 @@ impl Server {
             Some(said) => format!("HTTP {status} from {url}/models: {said}"),
             None => format!("HTTP {status} from {url}/models"),
         };
-        match self.asked(&ask, says, waits) {
+        match self.asked(wire, &ask, says, waits).await {
             Told::Answer(text, key) => {
                 // Read before the key is hidden: a model's id may hold it.
                 let Ok(list) = serde_json::from_str::<ModelList>(&text) else {
@@ -851,6 +913,7 @@ impl Server {
         let read = |text: &str| match self.api {
             Api::OpenAi => Output::OpenAi.read(text),
             Api::Ollama => read_ollama(text),
+            Api::Anthropic => read_claude(text),
         };
         let answer = read(&text);
         if answer.reply.is_ok() {
@@ -877,66 +940,12 @@ impl Server {
     }
 }
 
-/// One request through `agent`: a `POST` of `body` as JSON to `url` when there is one, else a
-/// `GET`, with `key` when there is one, answered within `timeout`.
-fn request(
-    agent: &Agent,
-    url: String,
-    body: Option<&str>,
-    key: Option<&Key>,
-    timeout: Duration,
-) -> Result<(u16, String, Option<Duration>), ureq::Error> {
-    let answer = match body {
-        Some(body) => prepared(agent.post(url), key, timeout)
-            .header("Content-Type", "application/json")
-            .send(body),
-        None => prepared(agent.get(url), key, timeout).call(),
-    }?;
-    let wait = retry_after(&answer);
-    let (status, text) = status_and_text(answer)?;
-    Ok((status, text, wait))
-}
-
-/// `request` with what every request to a server carries: `timeout` for the whole of it, of which
-/// its connection may take [`CONNECT_TIMEOUT`], and `key` when there is one.
-fn prepared<B>(
-    request: RequestBuilder<B>,
-    key: Option<&Key>,
-    timeout: Duration,
-) -> RequestBuilder<B> {
-    let request = request
-        .config()
-        .timeout_global(Some(timeout))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .build();
-    match key {
-        Some(key) => request.header("Authorization", key.bearer()),
-        None => request,
-    }
-}
-
 /// `text` with `key` hidden, when there is one.
 fn hide(key: Option<&Key>, text: String) -> String {
     match key {
         Some(key) => key.hide(&text),
         None => text,
     }
-}
-
-/// How long a response says to wait before its server is asked again: its `Retry-After`, in whole
-/// seconds. One written as a date is not read, and the wait is then subcheck's own
-/// ([`Pace`](super::Pace)): the APIs that send the header to a call turned away send seconds.
-fn retry_after(response: &Response<Body>) -> Option<Duration> {
-    let value = response.headers().get("retry-after")?.to_str().ok()?;
-    value.trim().parse().ok().map(Duration::from_secs)
-}
-
-/// A response's status and body, the body read whatever the status, since an error's says why.
-/// The key is left in: each path that turns the body into a message hides it there, before any cut.
-pub(crate) fn status_and_text(mut response: Response<Body>) -> Result<(u16, String), ureq::Error> {
-    let status = response.status().as_u16();
-    let text = response.body_mut().read_to_string()?;
-    Ok((status, text))
 }
 
 /// What `GET <url>/models` answers, as far as it is read: each model's id and context.
@@ -959,14 +968,19 @@ struct Listed {
     /// Some hosted APIs'.
     #[serde(default)]
     context_length: Value,
+    /// Claude's.
+    #[serde(default)]
+    max_input_tokens: Value,
 }
 
 impl Listed {
-    /// The first field that gives a size: `meta.n_ctx`, `max_model_len`, `context_length`.
+    /// The first field that gives a size: `meta.n_ctx`, `max_model_len`, `context_length`,
+    /// `max_input_tokens`.
     fn context(&self) -> Option<u64> {
         tokens(&self.meta["n_ctx"])
             .or_else(|| tokens(&self.max_model_len))
             .or_else(|| tokens(&self.context_length))
+            .or_else(|| tokens(&self.max_input_tokens))
     }
 }
 
@@ -1110,111 +1124,6 @@ pub(super) fn key_warning(label: &str, url: &str) -> Option<String> {
     ))
 }
 
-/// Why a request to `<url>/<path>` got no answer, and whether the connection failed before any
-/// work ran (true for connection refused / host not found).
-pub(crate) fn transport_error(
-    url: &str,
-    path: &str,
-    error: &ureq::Error,
-    timeout: Duration,
-) -> (String, bool) {
-    // The message is printed and stored with the check that failed, and the url may hold a key.
-    let url = without_secrets(url);
-    let nothing = || format!("nothing answering at {url}: is the server running?");
-    match error {
-        // No connection within the time one may take ([`CONNECT_TIMEOUT`]), which is not the
-        // request's own limit: nothing took the request, so nothing ran.
-        ureq::Error::Timeout(ureq::Timeout::Connect) => (
-            format!("no connection to {url}: is the server running, and its address right?"),
-            true,
-        ),
-        ureq::Error::Timeout(_) => (
-            format!("{url}/{path} timed out after {}s", timeout.as_secs()),
-            false,
-        ),
-        error if lookup_failed(error) => (
-            format!("cannot look up the host of {url}: is the network up, and the address right?"),
-            true,
-        ),
-        ureq::Error::ConnectionFailed => (nothing(), true),
-        ureq::Error::Io(io) if io.kind() == ErrorKind::ConnectionRefused => (nothing(), true),
-        _ => (format!("{url}: {error}"), false),
-    }
-}
-
-/// Whether `error` is a host name that could not be looked up. std gives a failed lookup no
-/// [`ErrorKind`] of its own that can be named, only its words, the same on every Unix.
-fn lookup_failed(error: &ureq::Error) -> bool {
-    match error {
-        ureq::Error::HostNotFound => true,
-        ureq::Error::Io(io) => io
-            .to_string()
-            .starts_with("failed to lookup address information"),
-        _ => false,
-    }
-}
-
-/// Why a request to `<url>/<path>` got no answer, and what it may have used: a refused or
-/// unresolvable connection cost nothing; anything else, a timeout too, may have.
-fn failed(url: &str, path: &str, error: &ureq::Error, timeout: Duration) -> (String, Used) {
-    let (message, untracked) = transport_error(url, path, error, timeout);
-    let used = if untracked {
-        Used::Untracked
-    } else {
-        Used::Unreported
-    };
-    (message, used)
-}
-
-/// What a request that got no answer says of the server ([`Fault`]): nothing answering at its
-/// address, or a connection lost on the way. `None` for anything else, a request's own timeout
-/// too: a server that took the request and ran out of time is not known to be away.
-fn fault(error: &ureq::Error) -> Option<Fault> {
-    match error {
-        error if lookup_failed(error) => Some(Fault::NoAnswer),
-        ureq::Error::ConnectionFailed | ureq::Error::Timeout(ureq::Timeout::Connect) => {
-            Some(Fault::NoAnswer)
-        }
-        ureq::Error::Io(io) => match io.kind() {
-            ErrorKind::ConnectionRefused
-            | ErrorKind::HostUnreachable
-            | ErrorKind::NetworkUnreachable => Some(Fault::NoAnswer),
-            ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::BrokenPipe
-            | ErrorKind::UnexpectedEof => Some(Fault::Dropped),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// The agent for requests to `url` that nothing cancels, one for this machine and one for the rest,
-/// each made once so that they share its connections.
-pub(crate) fn agent(url: &str) -> &'static Agent {
-    static DIRECT: OnceLock<Agent> = OnceLock::new();
-    static PROXIED: OnceLock<Agent> = OnceLock::new();
-    let direct = on_this_machine(url);
-    let agent = if direct { &DIRECT } else { &PROXIED };
-    agent.get_or_init(|| new_agent(direct))
-}
-
-/// An agent for a server on this machine (`direct`) or any other. One on this machine is called
-/// directly, as most tools call one: a proxy set in the environment for the web would otherwise
-/// take calls to 127.0.0.1 unless `NO_PROXY` names it. Others go through the environment's proxy,
-/// which honours `NO_PROXY`.
-fn new_agent(direct: bool) -> Agent {
-    let tls = TlsConfig::builder()
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-    // An error status is an answer like any other, so its body, which says why, can be read.
-    let config = Agent::config_builder()
-        .http_status_as_error(false)
-        .tls_config(tls);
-    let config = if direct { config.proxy(None) } else { config };
-    config.build().new_agent()
-}
-
 /// Whether `url`'s host is this machine: `localhost` in any case, a loopback address, or the
 /// unspecified one (`0.0.0.0`, `[::]`), which a server's start-up log can print as its address
 /// and which a connection takes as this machine.
@@ -1353,6 +1262,129 @@ fn read_ollama(text: &str) -> Answer {
     }
 }
 
+/// How long a Claude reply may run when neither the entry nor the call says: the API takes no
+/// request without a limit, and the model's thinking counts against it.
+const CLAUDE_REPLY: u64 = 32_000;
+
+/// A call's request body for Claude's API: the chat, streamed, since a long reply sent whole can
+/// outlast what a connection waits; `fallbacks`, so that a prompt the model's safety check turns
+/// down by mistake is answered by another Claude model instead; then each field of the entry's
+/// `request` over the top.
+fn claude_body(
+    model: &str,
+    prompt: &str,
+    max_reply: Option<u64>,
+    request: &Map<String, Value>,
+) -> Value {
+    let mut body = Map::new();
+    body.insert("model".into(), model.into());
+    body.insert("system".into(), SYSTEM.into());
+    body.insert(
+        "messages".into(),
+        serde_json::json!([{"role": "user", "content": prompt}]),
+    );
+    body.insert("stream".into(), true.into());
+    if falls_back(model) {
+        body.insert("fallbacks".into(), "default".into());
+    }
+    body.insert(
+        "max_tokens".into(),
+        max_reply.unwrap_or(CLAUDE_REPLY).into(),
+    );
+    body.extend(request.clone());
+    Value::Object(body)
+}
+
+/// Whether the API takes `fallbacks` for `model`: it has none for a Haiku.
+fn falls_back(model: &str) -> bool {
+    !model.contains("haiku")
+}
+
+/// A 2xx answer of Claude's `/messages`, its events read once they have all come: the text they
+/// add up to, with a newline after it. A reply that ran into its limit is [`TooBig::Reply`]; one
+/// the model refused, or whose events stop before its end, fails. The API can fail once the reply
+/// has begun, its status long sent: the event that says so names the error, and the [`Fault`] is
+/// the one its status would have been.
+fn read_claude(text: &str) -> Answer {
+    let mut content = None::<String>;
+    let mut usage = None::<Usage>;
+    let mut stopped = None;
+    let mut ended = false;
+    let mut error = None;
+    let mut fault = None;
+    let events = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok());
+    for event in events {
+        match event["type"].as_str() {
+            Some("message_start") => count(&event["message"]["usage"], &mut usage),
+            Some("content_block_delta") => {
+                if let Some(more) = event["delta"]["text"].as_str() {
+                    content.get_or_insert_default().push_str(more);
+                }
+            }
+            Some("message_delta") => {
+                count(&event["usage"], &mut usage);
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    stopped = Some(reason.to_string());
+                }
+            }
+            Some("message_stop") => ended = true,
+            Some("error") => {
+                let said = event["error"]["message"].as_str();
+                error = Some(said.unwrap_or("the API gave no reason").to_string());
+                let status = match event["error"]["type"].as_str() {
+                    Some("rate_limit_error") => Some(429),
+                    Some("api_error") => Some(500),
+                    Some("timeout_error") => Some(504),
+                    Some("overloaded_error") => Some(529),
+                    _ => None,
+                };
+                fault = status.map(|status| Fault::Status {
+                    status,
+                    retry_after: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    if !ended && error.is_none() {
+        error = Some("it stopped before its end".into());
+        fault = Some(Fault::Dropped);
+    }
+    let stopped = match stopped.as_deref() {
+        Some("max_tokens" | "model_context_window_exceeded") => Some("length"),
+        other => other,
+    };
+    let (reply, too_big) = classify(error, stopped, &["refusal"], content);
+    Answer {
+        reply,
+        used: usage.map_or(Used::Unreported, Used::Reported),
+        too_big,
+        fault,
+    }
+}
+
+/// Take into `usage` what a Claude event says was used so far. Its `input_tokens` leaves out what
+/// the prompt cache held, as claude's own does.
+fn count(said: &Value, usage: &mut Option<Usage>) {
+    if !said.is_object() {
+        return;
+    }
+    let usage = usage.get_or_insert_with(Usage::default);
+    let read = said["cache_read_input_tokens"].as_u64();
+    let written = said["cache_creation_input_tokens"].as_u64();
+    if let Some(input) = said["input_tokens"].as_u64() {
+        usage.input_tokens = input + read.unwrap_or(0) + written.unwrap_or(0);
+        usage.cache_read_tokens = read;
+        usage.cache_write_tokens = written;
+    }
+    if let Some(output) = said["output_tokens"].as_u64() {
+        usage.output_tokens = output;
+    }
+}
+
 /// The server's own words in an error body, cut at 200 characters: `error.message`, as OpenAI
 /// sends it, else `error` when it is a string, else a top-level `message`, else `detail`, as
 /// vLLM's FastAPI words some (`Not Found` for a url without `/v1`), else the body's first line
@@ -1394,6 +1426,8 @@ fn refused_for_context(status: u16, body: &str) -> bool {
             "context size",
             "context window",
             "maximum context",
+            // Claude's.
+            "prompt is too long",
         ]
         .iter()
         .any(|words| said.contains(words))
@@ -1418,9 +1452,11 @@ pub(crate) fn error_text(status: u16, body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, OnceLock, mpsc};
+    use std::thread;
     use std::time::Instant;
 
     use super::*;
@@ -1588,6 +1624,140 @@ mod tests {
             &Settings::parse(Path::new("/c/config.toml"), &text).unwrap(),
         )
         .unwrap()
+    }
+
+    /// A Claude reply as the API streams it: `text` in two pieces after some thinking, then
+    /// `stop`.
+    fn streamed(text: &str, stop: &str) -> String {
+        let (first, rest) = text.split_at(text.len() / 2);
+        let events = [
+            serde_json::json!({"type": "message_start", "message": {"usage": {
+                "input_tokens": 100, "cache_read_input_tokens": 20,
+                "cache_creation_input_tokens": 5, "output_tokens": 1,
+            }}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "hm"}}),
+            serde_json::json!({"type": "content_block_delta", "index": 1,
+                "delta": {"type": "text_delta", "text": first}}),
+            serde_json::json!({"type": "content_block_delta", "index": 1,
+                "delta": {"type": "text_delta", "text": rest}}),
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": stop},
+                "usage": {"output_tokens": 40}}),
+            serde_json::json!({"type": "message_stop"}),
+        ];
+        let mut out = String::new();
+        for event in events {
+            let kind = event["type"].as_str().unwrap();
+            write!(out, "event: {kind}\ndata: {event}\n\n").unwrap();
+        }
+        out
+    }
+
+    /// The backend of an entry `claude-api` for Claude's `model` at `url`.
+    fn claude(url: &str, model: &str) -> Backend {
+        let entry = ServerEntry {
+            url: url.to_string(),
+            model: Some(model.into()),
+            key: KeySource::Held(Key::new("sk-test").unwrap()),
+            api: crate::settings::Api::Anthropic,
+            thinking: Thinking::Server,
+            request: Map::new(),
+            shared_context: false,
+        };
+        Backend {
+            via: Via::Server(Server::new("anthropic", &entry, None)),
+            ..backend(url, "")
+        }
+    }
+
+    #[test]
+    fn a_claude_call_posts_a_message_and_reads_its_events() {
+        let fake = FakeServer::start(|r| match r.path.as_str() {
+            "/v1/messages" => Reply::ok(streamed("L1\tfixed", "end_turn")),
+            _ => Reply::ok(r#"{"data": [{"id": "claude-opus-5-6", "max_input_tokens": 1000000}]}"#),
+        });
+        let (b, _) = claude(&fake.url, "claude-opus-5-6").ready(&|_| {}).unwrap();
+        let a = b.call("PROMPT", TIMEOUT, None, &|_| {});
+        assert_eq!(a.reply.as_deref(), Ok("L1\tfixed\n"));
+        assert_eq!(
+            a.used,
+            Used::Reported(Usage {
+                input_tokens: 125,
+                output_tokens: 40,
+                cache_read_tokens: Some(20),
+                cache_write_tokens: Some(5),
+                cost_usd: None
+            })
+        );
+        let sent = fake.requests();
+        let r = sent.iter().find(|r| r.path == "/v1/messages").unwrap();
+        assert_eq!(r.header("x-api-key"), Some("sk-test"));
+        assert_eq!(r.header("authorization"), None);
+        assert_eq!(r.header("anthropic-version"), Some(ANTHROPIC_VERSION));
+        assert_eq!(r.header("anthropic-beta"), Some(ANTHROPIC_BETA));
+        assert_eq!(
+            r.json(),
+            serde_json::json!({
+                "model": "claude-opus-5-6",
+                "system": SYSTEM,
+                "messages": [{"role": "user", "content": "PROMPT"}],
+                "stream": true,
+                "fallbacks": "default",
+                "max_tokens": CLAUDE_REPLY,
+            })
+        );
+    }
+
+    #[test]
+    fn a_server_lists_its_models_before_one_is_chosen() {
+        let fake = FakeServer::start(|_| models_reply(&["a", "b"]));
+        let list = |b: &Backend| {
+            let listing = server(b).clone().lists(&super::super::wire::Blocking);
+            super::super::wire::now(listing)
+        };
+        assert_eq!(list(&any(&fake.url)), Ok(vec!["a".into(), "b".into()]));
+        assert!(list(&any(&closed_port_url())).is_err());
+    }
+
+    #[test]
+    fn a_haiku_is_asked_for_no_fallback() {
+        let fake = FakeServer::start(|r| match r.path.as_str() {
+            "/v1/messages" => Reply::ok(streamed("NONE", "end_turn")),
+            _ => Reply::ok(r#"{"data": [{"id": "claude-haiku-5-5"}]}"#),
+        });
+        let (b, _) = claude(&fake.url, "claude-haiku-5-5")
+            .ready(&|_| {})
+            .unwrap();
+        b.call("P", TIMEOUT, None, &|_| {});
+        let sent = fake.requests();
+        let r = sent.iter().find(|r| r.path == "/v1/messages").unwrap();
+        assert_eq!(r.header("anthropic-beta"), None);
+        assert_eq!(r.json().get("fallbacks"), None);
+    }
+
+    #[test]
+    fn a_claude_reply_cut_short_refused_or_broken_off_fails() {
+        let cut = read_claude(&streamed("L1\thalf", "max_tokens"));
+        assert!(cut.reply.is_err());
+        assert_eq!(cut.too_big, Some(TooBig::Reply));
+        assert!(read_claude(&streamed("no", "refusal")).reply.is_err());
+        let whole = streamed("L1\tfixed", "end_turn");
+        let broken = read_claude(whole.split("event: message_delta").next().unwrap());
+        assert!(broken.reply.is_err());
+        assert_eq!((broken.too_big, broken.fault), (None, Some(Fault::Dropped)));
+        let error = "event: error\ndata: {\"type\": \"error\", \"error\": \
+                     {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}\n\n";
+        let overloaded = read_claude(error);
+        let said = overloaded.reply.unwrap_err();
+        assert!(said.contains("Overloaded"), "{said}");
+        // As the 529 it would have been, so that the scan waits and asks again.
+        assert_eq!(
+            overloaded.fault,
+            Some(Fault::Status {
+                status: 529,
+                retry_after: None
+            })
+        );
     }
 
     #[test]
@@ -2430,27 +2600,6 @@ mod tests {
         let slow = FakeServer::start(|_| Reply::ok(OPENAI).after(Duration::from_secs(5)));
         let a = backend(&slow.url, "").call("P", Duration::from_secs(1), None, &|_| {});
         assert_eq!(a.fault, None);
-        let io = |kind: ErrorKind| ureq::Error::Io(kind.into());
-        for (error, said) in [
-            (
-                ureq::Error::Timeout(ureq::Timeout::Connect),
-                Some(Fault::NoAnswer),
-            ),
-            (ureq::Error::Timeout(ureq::Timeout::Global), None),
-            (ureq::Error::HostNotFound, Some(Fault::NoAnswer)),
-            (ureq::Error::ConnectionFailed, Some(Fault::NoAnswer)),
-            (io(ErrorKind::ConnectionRefused), Some(Fault::NoAnswer)),
-            (io(ErrorKind::HostUnreachable), Some(Fault::NoAnswer)),
-            (io(ErrorKind::NetworkUnreachable), Some(Fault::NoAnswer)),
-            (io(ErrorKind::ConnectionReset), Some(Fault::Dropped)),
-            (io(ErrorKind::ConnectionAborted), Some(Fault::Dropped)),
-            (io(ErrorKind::BrokenPipe), Some(Fault::Dropped)),
-            (io(ErrorKind::UnexpectedEof), Some(Fault::Dropped)),
-            (io(ErrorKind::PermissionDenied), None),
-            (ureq::Error::TooManyRedirects, None),
-        ] {
-            assert_eq!(fault(&error), said, "{error}");
-        }
     }
 
     #[test]
@@ -2847,31 +2996,6 @@ mod tests {
         assert!(
             seen.recv_timeout(Duration::from_secs(10)).is_ok(),
             "the connection is still open"
-        );
-    }
-
-    #[test]
-    fn a_connection_that_is_not_made_in_time_is_nothing_answering_and_costs_nothing() {
-        // The time a connection may take is the same for every request, and far under a call's.
-        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(30));
-        assert!(CONNECT_TIMEOUT < TIMEOUT && CONNECT_TIMEOUT <= MODELS_TIMEOUT);
-        let unmade = ureq::Error::Timeout(ureq::Timeout::Connect);
-        // Said of the address, not as the call's own limit running out.
-        assert_eq!(
-            failed("http://h/v1", "chat/completions", &unmade, TIMEOUT),
-            (
-                "no connection to http://h/v1: is the server running, and its address right?"
-                    .to_string(),
-                Used::Untracked
-            )
-        );
-        let out_of_time = ureq::Error::Timeout(ureq::Timeout::Global);
-        assert_eq!(
-            failed("http://h/v1", "chat/completions", &out_of_time, TIMEOUT),
-            (
-                "http://h/v1/chat/completions timed out after 600s".to_string(),
-                Used::Unreported
-            )
         );
     }
 

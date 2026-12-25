@@ -8,7 +8,6 @@ pub mod files;
 pub mod keymap;
 pub mod layout;
 pub mod screen;
-pub mod status;
 pub mod view;
 
 use std::collections::{HashMap, VecDeque};

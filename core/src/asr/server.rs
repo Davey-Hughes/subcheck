@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -13,7 +13,8 @@ use crate::asr::{AsrOutput, AsrWord};
 use crate::group;
 use crate::llm::TIMEOUT;
 use crate::llm::key::{self, Key};
-use crate::llm::server::{CHECK_KEY, agent, error_text, status_and_text, transport_error};
+use crate::llm::server::{CHECK_KEY, error_text, on_this_machine};
+use crate::llm::wire::{Blocking, Request, Wire, now};
 use crate::settings::ServerAsrEntry;
 
 static BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -98,35 +99,34 @@ impl ServerProvider {
     fn post_once(
         &self,
         boundary: &str,
-        body: &[u8],
+        body: &Arc<Vec<u8>>,
         key: Option<&Key>,
         timeout: Duration,
     ) -> Result<(u16, String), String> {
-        let base = self.entry.url.trim_end_matches('/');
-        let endpoint = format!("{base}/audio/transcriptions");
-        let mut req = agent(&self.entry.url)
-            .post(&endpoint)
-            .config()
-            .timeout_global(Some(timeout))
-            .build()
-            .header(
-                "Content-Type",
+        let request = Request {
+            base: self.entry.url.trim_end_matches('/').to_string(),
+            path: "audio/transcriptions".into(),
+            headers: key
+                .map(|key| ("Authorization", key.bearer()))
+                .into_iter()
+                .collect(),
+            body: Some((
                 format!("multipart/form-data; boundary={boundary}"),
-            );
-        if let Some(k) = key {
-            req = req.header("Authorization", k.bearer());
-        }
-        let response = req.send(body).map_err(|e| {
-            let (msg, _) = transport_error(base, "audio/transcriptions", &e, timeout);
-            hide(key, msg)
-        })?;
-        status_and_text(response).map_err(|e| {
-            let (msg, _) = transport_error(base, "audio/transcriptions", &e, timeout);
-            hide(key, msg)
-        })
+                Arc::clone(body),
+            )),
+            timeout,
+            direct: on_this_machine(&self.entry.url),
+        };
+        now(Blocking.send(request, None))
+            .map(|answer| (answer.status, answer.text))
+            .map_err(|e| hide(key, e.why))
     }
 
-    fn post_with_auth(&self, boundary: &str, body: &[u8]) -> Result<(String, Option<Key>), String> {
+    fn post_with_auth(
+        &self,
+        boundary: &str,
+        body: &Arc<Vec<u8>>,
+    ) -> Result<(String, Option<Key>), String> {
         let timeout = self.entry.timeout.unwrap_or(TIMEOUT);
         let initial_key = self.ensure_key()?;
         match self.attempt(boundary, body, initial_key, timeout, true)? {
@@ -143,7 +143,7 @@ impl ServerProvider {
     fn attempt(
         &self,
         boundary: &str,
-        body: &[u8],
+        body: &Arc<Vec<u8>>,
         key: Option<Key>,
         timeout: Duration,
         allow_refetch: bool,
@@ -205,7 +205,7 @@ impl ServerProvider {
             ));
         }
         let (boundary, body) = build_multipart(&self.entry.model, lang, &audio.samples);
-        let reply = self.post_with_auth(&boundary, &body);
+        let reply = self.post_with_auth(&boundary, &Arc::new(body));
         if scope.is_some_and(group::CancelScope::is_cancelled) {
             return Ok(None);
         }

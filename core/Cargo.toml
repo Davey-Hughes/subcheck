@@ -20,25 +20,36 @@ asr-metal = ["asr", "whisper-rs/metal"]
 asr-cuda = ["asr", "whisper-rs/cuda"]
 
 [dependencies]
-libc.workspace = true
 anyhow.workspace = true
 flate2.workspace = true
 thiserror.workspace = true
 jiff.workspace = true
+http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 rustfft.workspace = true
-signal-hook.workspace = true
-rustix.workspace = true
 rusqlite.workspace = true
-ureq.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 whisper-rs = { workspace = true, optional = true }
 
+# What a browser has none of: processes, signals, sockets. `group`, `disk` and `llm::server` say
+# what stands in for each there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libc.workspace = true
+signal-hook.workspace = true
+rustix.workspace = true
+ureq.workspace = true
+
+# The browser's clock.
+[target.'cfg(target_family = "wasm")'.dependencies]
+jiff = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
 subcheck-core = { path = ".", features = ["test-support"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 # `group`'s tests point a child's stderr elsewhere.
 rustix = { workspace = true, features = ["stdio"] }
 
