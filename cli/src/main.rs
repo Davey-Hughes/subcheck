@@ -17,7 +17,7 @@ use subcheck_core::list::{self, Filter};
 use subcheck_core::llm::{self, Backend, WaitLines, Waits};
 use subcheck_core::mkv;
 use subcheck_core::review;
-use subcheck_core::scan::{self, Planned};
+use subcheck_core::scan::{self, ExecuteEnd, Planned};
 use subcheck_core::settings::{MAX_TIMEOUT_MINUTES, Settings, config_path};
 use subcheck_core::store::{self, Selector, State, Store};
 use subcheck_core::subs;
@@ -524,7 +524,11 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
     } = args;
 
     if dry_run {
-        opts.backend = ready(opts.backend, &mut log, waits)?;
+        // A dry run calls no LLM, so only a server is readied, whose context sizes the chunks it
+        // prints: a command that is not installed can still show its prompts.
+        if opts.backend.context().is_some() {
+            opts.backend = ready(opts.backend, &mut log, waits)?;
+        }
         scan::dry_run(
             &paths,
             &opts,
@@ -575,16 +579,16 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
         }
     }
 
-    let s = match planned {
+    let (s, stopped) = match planned {
         Planned::Nothing(s) if screen => {
             match review::nothing_to_check(&db, &s, opts.into.as_deref())? {
                 Some(shown) => {
                     return tui::run(tui::Open::View(shown), db, &state, karaoke);
                 }
-                None => s,
+                None => (s, None),
             }
         }
-        Planned::Nothing(s) => s,
+        Planned::Nothing(s) => (s, None),
         Planned::Scan(plan) if screen => {
             let warnings = log.into_lines();
             let open = tui::Open::Scan {
@@ -595,23 +599,43 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
             };
             return tui::run(open, db, &state, karaoke);
         }
-        Planned::Scan(plan) => {
-            let report = |event| {
-                if let scan::Event::Waiting(wait) = event {
-                    waits(wait);
-                }
-            };
-            scan::execute(plan, &opts, &mut db, &mut std::io::stderr(), &report)?
-        }
+        Planned::Scan(plan) => scan_without_screen(plan, &opts, &mut db, waits, &cancel)?,
     };
     for line in scan::summary_lines(&s, adding) {
         eprintln!("{line}");
+    }
+    // Last, so that it is not lost above the summary of what was checked before it.
+    if let Some(why) = stopped {
+        anyhow::bail!(why);
     }
     Ok(if s.failed == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Run `plan`, each file's line on stderr as it ends: its summary, and why the LLM stopped it when
+/// it did.
+fn scan_without_screen(
+    plan: scan::Plan,
+    opts: &scan::Options,
+    db: &mut Store,
+    waits: Waits<'_>,
+    cancel: &AtomicBool,
+) -> Result<(scan::Summary, Option<String>)> {
+    let report = |event| {
+        if let scan::Event::Waiting(wait) = event {
+            waits(wait);
+        }
+    };
+    let log = &mut std::io::stderr();
+    Ok(
+        match scan::execute_until(plan, opts, db, log, &report, cancel)? {
+            ExecuteEnd::Done(s) | ExecuteEnd::Cancelled(s) => (s, None),
+            ExecuteEnd::Stopped(s, why) => (s, Some(why)),
+        },
+    )
 }
 
 fn extract(

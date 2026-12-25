@@ -208,11 +208,14 @@ pub struct Summary {
     pub paths: Vec<PathBuf>,
 }
 
-/// How [`execute_until`] ended: every planned file finished, or cancellation stopped it early.
+/// How [`execute_until`] ended: every planned file finished, cancellation stopped it early, or an
+/// LLM taken to be down did ([`llm::Outage`]), with why. What was checked by then is saved, so
+/// each has its summary.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecuteEnd {
     Done(Summary),
     Cancelled(Summary),
+    Stopped(Summary, String),
 }
 
 /// What a scan tells the hook [`execute`] is given, as it goes: enough for review's screen to show
@@ -244,7 +247,8 @@ pub enum Event {
         lines: Vec<String>,
     },
     /// A wait on the LLM began (`Some`) or the one under way ended (`None`). In a scan, the key
-    /// command a 401 runs again, which every call waits on, said from a worker's thread; a recheck
+    /// command a 401 runs again, which every call waits on, or a worker's wait before it asks a
+    /// busy server again, each said from a worker's thread; a recheck
     /// also sends its start-up waits (the key command, the server check, a model's load) through
     /// this event before the scan's first step.
     Waiting(Option<llm::Wait>),
@@ -1130,6 +1134,9 @@ pub fn dry_run(
 struct Queued {
     chunk: Chunk,
     file: Arc<str>,
+    /// Its lines failed already as a chunk of another file's, and are sent again as this
+    /// file's own ([`Collector::again`]).
+    again: bool,
 }
 
 struct ChunkDone {
@@ -1159,7 +1166,10 @@ enum Msg {
 /// costs too).
 ///
 /// A chunk, or a part of one, has two attempts, where a failed run and an unreadable reply both
-/// count as failures. A chunk is sent whole: when it was made, it was cut to the lines whose
+/// count as failures. A failure that says the LLM is busy or away, or that the request itself is
+/// refused, is not one of the two ([`llm::Fault::again`]): the one waits and is sent again a few
+/// times over ([`llm::Pace::SCAN`]), each wait reported through `waits` and ended at once by
+/// `cancel`, and the other fails the chunk without a second call. A chunk is sent whole: when it was made, it was cut to the lines whose
 /// [`llm::estimate`] fits what `budget`, each call's part of the server's context
 /// ([`Backend::budget`]), leaves the prompt, whatever size was set
 /// ([`Backend::lines_per_chunk`]). One too big for the server all the same is halved, each half
@@ -1173,21 +1183,59 @@ enum Msg {
 /// at any size, and halving it down to single lines would cost about two calls a line. A half that
 /// fails fails its chunk, and the other half is not sent. Each call reports what it waits on
 /// through `waits`.
+///
+/// `outage` hears of each answer and of how the chunk ended, as one of its file's
+/// ([`llm::Watch`]), and once it takes the LLM to be down ([`llm::Outage`]), a chunk makes no
+/// further call, nor waits any longer for one, and fails saying so.
 fn ask(
     backend: &Backend,
     lines: &[Line],
     budget: Option<llm::Budget>,
     waits: Waits<'_>,
     cancel: &AtomicBool,
+    outage: &llm::Watch<'_>,
+) -> (Option<Result<Vec<Suggestion>, String>>, Vec<Call>) {
+    ask_at(
+        backend,
+        lines,
+        budget,
+        waits,
+        cancel,
+        outage,
+        llm::Pace::SCAN,
+    )
+}
+
+/// [`ask`], its waits for a busy LLM spaced as `pace` says: a scan's own, but in tests, which
+/// cannot wait that long.
+fn ask_at(
+    backend: &Backend,
+    lines: &[Line],
+    budget: Option<llm::Budget>,
+    waits: Waits<'_>,
+    cancel: &AtomicBool,
+    outage: &llm::Watch<'_>,
+    pace: llm::Pace,
 ) -> (Option<Result<Vec<Suggestion>, String>>, Vec<Call>) {
     let mut asker = Asker {
         backend,
         budget,
         waits,
         cancel,
+        outage,
+        pace,
+        fault: None,
+        answered_since: false,
         calls: Vec::new(),
     };
     let result = asker.part(lines, true);
+    // A chunk cancelled on the way has no outcome to tell, and one turned away by a server that
+    // answered another since says nothing of whether it is down.
+    if let Some(result) = &result
+        && !(result.is_err() && asker.answered_since)
+    {
+        outage.chunk(result.as_ref().err().map(|why| (asker.fault, why.as_str())));
+    }
     (result, asker.calls)
 }
 
@@ -1201,13 +1249,22 @@ struct Asker<'a> {
     /// Where each call reports what it waits on.
     waits: Waits<'a>,
     cancel: &'a AtomicBool,
+    /// Whether the scan's chunks have shown the LLM to be down.
+    outage: &'a llm::Watch<'a>,
+    /// How the calls are spaced while the LLM is busy or away.
+    pace: llm::Pace,
+    /// What the last call's failure said of the LLM, if it failed and said anything.
+    fault: Option<llm::Fault>,
+    /// Whether that failure was a busy server's, which has answered another call since it first
+    /// turned these lines away ([`llm::Watch::answered_since`]).
+    answered_since: bool,
     /// Each call made so far, in the order they went.
     calls: Vec<Call>,
 }
 
 impl Asker<'_> {
     /// `lines`, a chunk or part of one, through the LLM; a reply cut off halves them only when
-    /// `may_split_reply`. Returns `None` when cancelled before a call.
+    /// `may_split_reply`. Returns `None` when cancelled before a call, or during a wait for one.
     fn part(
         &mut self,
         lines: &[Line],
@@ -1216,24 +1273,41 @@ impl Asker<'_> {
         let several = lines.len() > 1;
         let refs: Vec<&Line> = lines.iter().collect();
         let prompt = llm::prompt(&refs);
-        let mut last = String::new();
-        for _ in 0..2 {
+        // The attempts that count against the two, and the waits for a busy LLM, which do not.
+        let (mut attempts, mut waited) = (0, 0);
+        // How many calls the LLM had answered when it first turned these lines away as busy.
+        let mut answers = None;
+        loop {
             if self.cancel.load(Ordering::Acquire) {
                 return None;
             }
+            if let Some(down) = self.outage.down() {
+                return Some(Err(down));
+            }
+            let calling = self.outage.calling();
             let Answer {
                 reply,
                 used,
                 too_big,
-            } = self
-                .backend
-                .call(&prompt, self.backend.timeout, self.budget, self.waits);
+                fault,
+            } = self.backend.call_until(
+                &prompt,
+                self.backend.timeout,
+                self.budget,
+                self.waits,
+                self.cancel,
+            );
+            drop(calling);
             match used {
                 Used::Reported(usage) => self.calls.push((lines.len(), Some(usage))),
                 Used::Unreported => self.calls.push((lines.len(), None)),
                 Used::Untracked => {}
             }
-            match (too_big, reply) {
+            // A reply cut off is an answer too.
+            if reply.is_ok() || too_big == Some(TooBig::Reply) {
+                self.outage.answered();
+            }
+            let failed = match (too_big, reply) {
                 (Some(TooBig::Prompt), _) if several => {
                     return self.halves(lines, may_split_reply);
                 }
@@ -1242,11 +1316,68 @@ impl Asker<'_> {
                 }
                 (_, reply) => match reply.and_then(|reply| llm::parse(&reply, &refs)) {
                     Ok(parsed) => return Some(Ok(parsed.suggestions)),
-                    Err(e) => last = e,
+                    Err(e) => e,
                 },
+            };
+            // A call the cancel ended has failed for no reason of the chunk's, so the chunk has
+            // no outcome, whichever of its attempts that was: its file is left as cancelled, not
+            // recorded as failed.
+            if self.cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            // A refusal for the chunk's size is the chunk's own, whatever its status: a single
+            // line refused that way has its second attempt, as before, and says nothing of the
+            // LLM.
+            let fault = fault.filter(|_| too_big.is_none());
+            self.fault = fault;
+            self.answered_since = fault.is_some_and(llm::Fault::busy) && {
+                let answers = *answers.get_or_insert_with(|| self.outage.answers());
+                self.outage.answered_since(answers)
+            };
+            let again = fault.map_or(llm::Again::Once, llm::Fault::again);
+            match (again, fault) {
+                (llm::Again::Later(asked), Some(fault)) if waited < self.pace.tries(fault) => {
+                    let Some(wait) = self.pace.wait(waited, asked) else {
+                        let asked = asked.map_or(0, |asked| asked.as_secs());
+                        return Some(Err(format!("{failed}; it said to wait {asked}s")));
+                    };
+                    waited += 1;
+                    if !self.wait(wait, fault) {
+                        return None;
+                    }
+                }
+                (llm::Again::Once, _) if attempts == 0 => attempts += 1,
+                _ => return Some(Err(failed)),
             }
         }
-        Some(Err(last))
+    }
+
+    /// Waits `wait` before the chunk is sent again after `fault`, unless cancelled first: `false`
+    /// for a wait the cancel ended. One that the LLM being taken to be down ended is over like
+    /// one that ran its length: the chunk then fails unsent, without the rest of a wait that can
+    /// be minutes. Reported through the waits as it starts and as it ends, like the other things
+    /// a call waits on. Only this worker waits, holding nothing the others need.
+    fn wait(&self, wait: std::time::Duration, fault: llm::Fault) -> bool {
+        // Rounded up, so a wait under a second is not said as none.
+        let secs = wait.as_millis().div_ceil(1000).max(1);
+        (self.waits)(Some(llm::Wait::Asking(format!(
+            "{}: {}, asking again in {secs}s",
+            self.backend.label,
+            fault.said()
+        ))));
+        let until = std::time::Instant::now() + wait;
+        let ran = loop {
+            if self.cancel.load(Ordering::Acquire) {
+                break false;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || self.outage.is_down() {
+                break true;
+            }
+            thread::sleep(left.min(std::time::Duration::from_millis(50)));
+        };
+        (self.waits)(None);
+        ran
     }
 
     /// `lines` as two halves, the first sent first ([`Asker::in_pieces`]).
@@ -1285,6 +1416,8 @@ impl Asker<'_> {
 
 /// A worker: runs chunks through the LLM until the queue closes or the collector hangs up. Each
 /// call may take `budget` of the server's context ([`ask`]); what it waits on goes to `report`.
+/// Once `outage` takes the LLM to be down, the chunks still queued are answered with that, unsent,
+/// so each file already read ends with its reason.
 fn work(
     backend: &Backend,
     budget: Option<llm::Budget>,
@@ -1292,6 +1425,7 @@ fn work(
     out: &mpsc::Sender<Msg>,
     report: &(dyn Fn(Event) + Sync),
     cancel: &AtomicBool,
+    outage: &llm::Outage,
 ) {
     let waits = |wait| report(Event::Waiting(wait));
     loop {
@@ -1299,13 +1433,14 @@ fn work(
             return;
         }
         let next = queue.lock().map(|rx| rx.recv());
-        let Ok(Ok(Queued { chunk, file })) = next else {
+        let Ok(Ok(Queued { chunk, file, again })) = next else {
             return;
         };
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let (outcome, made) = ask(backend, &chunk.lines, budget, &waits, cancel);
+        let watch = outage.watch(&file, again);
+        let (outcome, made) = ask(backend, &chunk.lines, budget, &waits, cancel, &watch);
         let calls: Vec<LlmCall> = made
             .into_iter()
             .map(|(lines, usage)| LlmCall {
@@ -1333,8 +1468,10 @@ fn work(
     }
 }
 
-/// The reader: files in order, each one's new lines queued as chunks, then the file itself. `sent`
-/// counts the files it has sent, which is fewer than `todo` holds when it stops early.
+/// The reader: files in order, each one's new lines queued as chunks, then the file itself. It
+/// reads no further file that needs the LLM once `outage` takes that to be down: those left stay
+/// unread, as a cancelled scan leaves them, not failed one by one. `sent` counts the files it has
+/// sent, which is fewer than `todo` holds when it left some or stopped early.
 #[allow(clippy::too_many_arguments)]
 fn read(
     todo: &[Todo],
@@ -1344,11 +1481,16 @@ fn read(
     out: &mpsc::Sender<Msg>,
     report: &(dyn Fn(Event) + Sync),
     cancel: &AtomicBool,
+    outage: &llm::Outage,
     sent: &mut usize,
 ) {
     for (path, checks) in todo {
         if cancel.load(Ordering::Acquire) {
             return;
+        }
+        // The timing and the ASR check ask the LLM nothing.
+        if checks.contains(&Check::Llm) && outage.is_down() {
+            continue;
         }
         report(Event::Reading(path.clone()));
         let prepared = prepare(path, &opts.langs, checks, opts.asr.as_ref(), cancel);
@@ -1371,7 +1513,12 @@ fn read(
                 return;
             }
             let file = Arc::clone(&file);
-            if queue.send(Queued { chunk, file }).is_err() {
+            let queued = Queued {
+                chunk,
+                file,
+                again: false,
+            };
+            if queue.send(queued).is_err() {
                 return;
             }
         }
@@ -1648,7 +1795,8 @@ pub fn plan_found_until(
 
 /// Run `plan`: one reader thread, `-j` workers, and the collector on this thread, which saves
 /// each file the moment its lines are all answered. `report` hears each step (see [`Event`]),
-/// from the reader's thread, the workers' and this one.
+/// from the reader's thread, the workers' and this one. An LLM taken to be down is an error, which
+/// has no summary: [`execute_until`] gives both.
 pub fn execute(
     plan: Plan,
     opts: &Options,
@@ -1658,12 +1806,17 @@ pub fn execute(
 ) -> anyhow::Result<Summary> {
     match execute_until(plan, opts, store, log, report, &AtomicBool::new(false))? {
         ExecuteEnd::Done(summary) | ExecuteEnd::Cancelled(summary) => Ok(summary),
+        ExecuteEnd::Stopped(_, why) => Err(anyhow::anyhow!(why)),
     }
 }
 
 /// Run `plan` as [`execute`] does, stopping early when `cancel` becomes `true`. Finished files
 /// stay saved; unfinished files are dropped without marking them failed while keeping completed
 /// LLM call usage.
+///
+/// It stops early too once chunks or files in a row show the LLM to be down ([`llm::Outage`]): the
+/// files already read are saved as they ended, those that need no LLM are checked, and the rest
+/// are left unread.
 pub fn execute_until(
     plan: Plan,
     opts: &Options,
@@ -1695,6 +1848,7 @@ pub fn execute_until(
         follow: None,
         unsaved: Vec::new(),
     };
+    let outage = llm::Outage::new();
     // How many files the reader sends: every one, until it stops early and says how many it
     // sent.
     let coming = AtomicUsize::new(todo.len());
@@ -1705,12 +1859,21 @@ pub fn execute_until(
         let queue_rx = Arc::new(Mutex::new(queue_rx));
         let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
         let budget = opts.backend.budget(opts.jobs);
+        let outage = &outage;
         let workers: Vec<_> = (0..opts.jobs.max(1))
             .map(|_| {
                 let queue_rx = Arc::clone(&queue_rx);
                 let msg_tx = msg_tx.clone();
                 scope.spawn(move || {
-                    work(&opts.backend, budget, &queue_rx, &msg_tx, report, cancel);
+                    work(
+                        &opts.backend,
+                        budget,
+                        &queue_rx,
+                        &msg_tx,
+                        report,
+                        cancel,
+                        outage,
+                    );
                 })
             })
             .collect();
@@ -1747,6 +1910,7 @@ pub fn execute_until(
                 &msg_tx,
                 report,
                 cancel,
+                outage,
                 &mut sent.files,
             );
         });
@@ -1758,8 +1922,13 @@ pub fn execute_until(
         let collector = LetGo(&mut collector);
         collector.0.collect(&msg_rx, log, cancel, &stopped, coming)
     })?;
-    if cancel.load(Ordering::Acquire) && collector.done < collector.total {
+    let unread = collector.total - collector.done;
+    if cancel.load(Ordering::Acquire) && unread > 0 {
         Ok(ExecuteEnd::Cancelled(collector.summary))
+    } else if unread > 0
+        && let Some(stopped) = outage.stopped(unread, collector.total)
+    {
+        Ok(ExecuteEnd::Stopped(collector.summary, stopped))
     } else {
         Ok(ExecuteEnd::Done(collector.summary))
     }
@@ -1930,7 +2099,7 @@ struct Collector<'a> {
 impl Collector<'_> {
     /// Runs until the reader and every worker have hung up. `stopped` says whether a worker has
     /// ended, and `coming` how many files the reader sends: all of them, until a reader that
-    /// stops early says how many it sent.
+    /// stops early (an LLM that is down, [`read`]) says how many it sent.
     fn collect(
         &mut self,
         rx: &mpsc::Receiver<Msg>,
@@ -2285,8 +2454,13 @@ impl Collector<'_> {
         job.own.extend(chunks.iter().map(|c| c.id));
         for chunk in chunks {
             let file = Arc::clone(&file);
+            let queued = Queued {
+                chunk,
+                file,
+                again: true,
+            };
             // Only with every worker gone: the file then waits to the end.
-            if follow.queue.send(Queued { chunk, file }).is_err() {
+            if follow.queue.send(queued).is_err() {
                 self.follow = None;
                 return;
             }
@@ -2416,7 +2590,14 @@ mod tests {
         budget: Option<llm::Budget>,
         waits: Waits<'_>,
     ) -> (Result<Vec<Suggestion>, String>, Vec<Call>) {
-        let (result, calls) = super::ask(backend, lines, budget, waits, &AtomicBool::new(false));
+        let (result, calls) = super::ask(
+            backend,
+            lines,
+            budget,
+            waits,
+            &AtomicBool::new(false),
+            &llm::Outage::new().watch("ep01.mkv", false),
+        );
         (result.expect("not cancelled"), calls)
     }
 
@@ -3055,11 +3236,12 @@ mod tests {
         std::fs::copy(fixture("typos.mkv"), &ep1).unwrap();
         std::fs::copy(fixture("apply.mkv"), &ep2).unwrap();
         std::fs::copy(fixture("apply.mkv"), &ep3).unwrap();
-        // Every call with the first episode's own line fails, however often it is tried.
+        // Every call with the first episode's own line fails, however often it is tried: with a
+        // status that is not waited out.
         let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/v1/models") => models_reply(&["m"]),
             ("POST", "/v1/chat/completions") if prompt_of(r).contains(TYPOS_ONLY) => {
-                Reply::status(500, "{}")
+                Reply::status(400, "{}")
             }
             ("POST", "/v1/chat/completions") => answered(r),
             _ => Reply::status(404, "{}"),
@@ -3763,6 +3945,1030 @@ mod tests {
         assert_eq!(fake.completions().len(), 1);
     }
 
+    /// Waits short enough for a test: up to 40 ms, then twice that, and at most a second when
+    /// the server says how long.
+    const QUICK: llm::Pace = llm::Pace {
+        first: Duration::from_millis(40),
+        waits: 2,
+        limited: 2,
+        longest: Duration::from_secs(1),
+    };
+
+    /// [`ask`] of `lines` with waits spaced as [`QUICK`], and each wait it reported.
+    #[allow(clippy::type_complexity)] // a test's three results, named where they are taken
+    fn ask_quickly(
+        backend: &Backend,
+        lines: &[Line],
+    ) -> (
+        Result<Vec<Suggestion>, String>,
+        Vec<Call>,
+        Vec<Option<llm::Wait>>,
+    ) {
+        let heard = Mutex::new(Vec::new());
+        let waits: Waits = &|wait| heard.lock().unwrap().push(wait);
+        let (result, calls) = super::ask_at(
+            backend,
+            lines,
+            None,
+            waits,
+            &AtomicBool::new(false),
+            &llm::Outage::new().watch("ep01.mkv", false),
+            QUICK,
+        );
+        (
+            result.expect("not cancelled"),
+            calls,
+            heard.into_inner().unwrap(),
+        )
+    }
+
+    /// A backend whose server answers its first `busy` chats with `turned_away`, then as a model
+    /// that finds the one typo.
+    fn busy_for(busy: usize, turned_away: Reply) -> Backend {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        serving(None, move |_, r| {
+            if seen.fetch_add(1, Ordering::SeqCst) < busy {
+                turned_away.clone()
+            } else {
+                completion(&finding(r), "stop", 600)
+            }
+        })
+    }
+
+    #[test]
+    fn a_busy_server_is_waited_for_and_asked_again_and_each_wait_is_reported() {
+        for status in [429, 500, 503, 529, 408] {
+            let backend = busy_for(2, Reply::status(status, "{}"));
+            let began = Instant::now();
+            let (result, calls, waits) = ask_quickly(&backend, &ten_lines());
+            assert_eq!(found_at(result), [7], "{status}");
+            // Both waits of the pace, each at least half its most: 20 ms, then 40.
+            assert_eq!(sent(&calls), [10, 10, 10], "{status}");
+            assert!(began.elapsed() >= Duration::from_millis(60), "{status}");
+            let wait = Some(llm::Wait::Asking(format!(
+                "srv@m: HTTP {status}, asking again in 1s"
+            )));
+            assert_eq!(waits, [wait.clone(), None, wait, None], "{status}");
+        }
+    }
+
+    #[test]
+    fn a_server_busy_for_longer_than_the_waits_fails_its_chunk() {
+        let backend = busy_for(usize::MAX, Reply::status(503, r#"{"error":"overloaded"}"#));
+        let (result, calls, waits) = ask_quickly(&backend, &ten_lines());
+        assert_eq!(result, Err("HTTP 503: overloaded".to_string()));
+        // The first call, then one after each of the pace's two waits.
+        assert_eq!(sent(&calls), [10, 10, 10]);
+        assert_eq!(waits.len(), 4);
+    }
+
+    #[test]
+    fn a_server_that_says_how_long_to_wait_is_asked_again_after_that() {
+        let turned_away = Reply::status(429, "{}").with_header("Retry-After", "1");
+        let backend = busy_for(1, turned_away);
+        let began = Instant::now();
+        let (result, calls, waits) = ask_quickly(&backend, &ten_lines());
+        assert_eq!(found_at(result), [7]);
+        assert_eq!(sent(&calls), [10, 10]);
+        // The second it asked for, not the pace's 40 ms.
+        assert!(began.elapsed() >= Duration::from_secs(1));
+        assert_eq!(
+            waits[0],
+            Some(llm::Wait::Asking(
+                "srv@m: HTTP 429, asking again in 1s".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_server_that_asks_for_a_longer_wait_than_the_pace_allows_fails_its_chunk_now() {
+        let turned_away =
+            Reply::status(429, r#"{"error":"quota"}"#).with_header("Retry-After", "3600");
+        let backend = busy_for(usize::MAX, turned_away);
+        let began = Instant::now();
+        let (result, calls, waits) = ask_quickly(&backend, &ten_lines());
+        assert_eq!(
+            result,
+            Err("HTTP 429: quota; it said to wait 3600s".to_string())
+        );
+        assert_eq!(sent(&calls), [10]);
+        assert_eq!(waits, []);
+        assert!(began.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn an_answered_half_of_a_chunk_starts_the_count_of_refused_files_again() {
+        // Too big whole; then the first half answered and the second refused.
+        let calls = AtomicUsize::new(0);
+        let backend = serving(None, move |_, _| {
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Reply::status(400, r#"{"error":{"code":"context_length_exceeded"}}"#),
+                1 => completion("NONE", "stop", 600),
+                _ => Reply::status(400, r#"{"error":{"message":"refused"}}"#),
+            }
+        });
+        let refused = llm::Fault::Status {
+            status: 400,
+            retry_after: None,
+        };
+        let outage = llm::Outage::new();
+        for file in ["ep01.mkv", "ep02.mkv"] {
+            outage
+                .watch(file, false)
+                .chunk(Some((Some(refused), "refused")));
+        }
+        let chunk = outage.watch("ep03.mkv", false);
+        let no_cancel = AtomicBool::new(false);
+        let (result, calls) = super::ask(&backend, &ten_lines(), None, &|_| {}, &no_cancel, &chunk);
+        assert_eq!(result, Some(Err("HTTP 400: refused".into())));
+        assert_eq!(sent(&calls), [10, 5, 5]);
+        assert_eq!(outage.down(), None);
+        // The refusal after the answer is the first of a new count.
+        outage
+            .watch("ep04.mkv", false)
+            .chunk(Some((Some(refused), "refused")));
+        assert!(!outage.is_down());
+        outage
+            .watch("ep05.mkv", false)
+            .chunk(Some((Some(refused), "refused")));
+        assert!(outage.is_down());
+    }
+
+    #[test]
+    fn a_proxys_timeout_is_sent_once_more_and_not_waited_for() {
+        for status in [504, 524] {
+            let backend = busy_for(usize::MAX, Reply::status(status, r#"{"error":"gave up"}"#));
+            let (result, calls, waits) = ask_quickly(&backend, &ten_lines());
+            assert_eq!(result, Err(format!("HTTP {status}: gave up")));
+            assert_eq!(sent(&calls), [10, 10], "{status}");
+            assert_eq!(waits, [], "{status}");
+        }
+    }
+
+    /// Chunks of `backend`'s, each asked for through `waits` and failed, until `outage` takes the
+    /// LLM to be down or `most` have: how many it took.
+    fn chunks_until_down(
+        backend: &Backend,
+        outage: &llm::Outage,
+        waits: Waits<'_>,
+        most: usize,
+    ) -> usize {
+        let no_cancel = AtomicBool::new(false);
+        for n in 0..most {
+            if outage.is_down() {
+                return n;
+            }
+            let chunk = outage.watch("ep01.mkv", false);
+            let (result, _) = super::ask_at(
+                backend,
+                &ten_lines(),
+                None,
+                waits,
+                &no_cancel,
+                &chunk,
+                QUICK,
+            );
+            assert!(matches!(result, Some(Err(_))), "{result:?}");
+        }
+        most
+    }
+
+    #[test]
+    fn a_busy_server_with_a_call_under_way_is_not_taken_to_be_down() {
+        for status in [429, 503, 504, 524, 529] {
+            let backend = busy_for(usize::MAX, Reply::status(status, "{}"));
+            let outage = llm::Outage::new();
+            let other = outage.watch("ep02.mkv", false);
+            let under_way = other.calling();
+            assert_eq!(chunks_until_down(&backend, &outage, &|_| {}, 5), 5);
+            assert!(!outage.is_down(), "{status}");
+            // The five count once that call is over with no answer.
+            drop(under_way);
+            assert_eq!(chunks_until_down(&backend, &outage, &|_| {}, 5), 1);
+        }
+        // A server that is not there is, whatever the other call waits for.
+        let away = busy_for(usize::MAX, Reply::status(500, "{}"));
+        let outage = llm::Outage::new();
+        let other = outage.watch("ep02.mkv", false);
+        let _under_way = other.calling();
+        assert_eq!(chunks_until_down(&away, &outage, &|_| {}, 5), 3);
+    }
+
+    #[test]
+    fn a_call_begun_once_a_busy_server_refuses_all_does_not_keep_it_from_being_down() {
+        let backend = busy_for(usize::MAX, Reply::status(503, "{}"));
+        let outage = llm::Outage::new();
+        assert_eq!(chunks_until_down(&backend, &outage, &|_| {}, 1), 1);
+        let other = outage.watch("ep02.mkv", false);
+        let _under_way = other.calling();
+        assert_eq!(chunks_until_down(&backend, &outage, &|_| {}, 5), 2);
+    }
+
+    #[test]
+    fn a_busy_chunk_that_fails_after_another_is_answered_is_not_counted() {
+        let backend = busy_for(usize::MAX, Reply::status(503, "{}"));
+        let outage = llm::Outage::new();
+        // Another chunk's call is answered during this one's waits.
+        let other = outage.watch("ep02.mkv", false);
+        let answered: Waits = &|wait| {
+            if wait.is_some() {
+                other.answered();
+            }
+        };
+        assert_eq!(chunks_until_down(&backend, &outage, answered, 1), 1);
+        // So it takes three more, not two.
+        assert_eq!(chunks_until_down(&backend, &outage, &|_| {}, 5), 3);
+    }
+
+    #[test]
+    fn a_request_the_server_refuses_is_not_sent_again() {
+        for status in [400, 403, 404, 422] {
+            let backend = busy_for(usize::MAX, Reply::status(status, r#"{"error":"no"}"#));
+            let (result, calls, waits) = ask_quickly(&backend, &ten_lines());
+            assert_eq!(result, Err(format!("HTTP {status}: no")), "{status}");
+            assert_eq!(sent(&calls), [10], "{status}");
+            assert_eq!(waits, [], "{status}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_went_away_mid_scan_is_waited_for_like_a_busy_one() {
+        let closed = crate::test_support::closed_port_url();
+        let text = format!("[llm.srv]\nurl = \"{closed}\"\nmodel = \"m\"\n");
+        let settings = Settings::parse(Path::new("/c/config.toml"), &text).unwrap();
+        // Not readied: nothing answers there, as when a server stops once the scan has begun.
+        let backend = Backend::named("srv", &settings).unwrap();
+        let (result, calls, waits) = ask_quickly(&backend, &ten_lines());
+        assert_eq!(
+            result,
+            Err(format!(
+                "nothing answering at {closed}: is the server running?"
+            ))
+        );
+        // A refused connection cost nothing, so no call is counted; the waits show the tries.
+        assert_eq!(sent(&calls), Vec::<usize>::new());
+        let wait = Some(llm::Wait::Asking(
+            "srv@m: nothing answering, asking again in 1s".into(),
+        ));
+        assert_eq!(waits, [wait.clone(), None, wait, None]);
+    }
+
+    #[test]
+    fn a_wait_for_a_busy_server_ends_at_once_when_the_scan_is_cancelled() {
+        let backend = busy_for(usize::MAX, Reply::status(503, "{}"));
+        let slow = llm::Pace {
+            first: Duration::from_mins(2),
+            ..QUICK
+        };
+        let cancel = AtomicBool::new(false);
+        let heard = Mutex::new(Vec::new());
+        // Cancelled as the wait is reported: the worker is in it, or about to be.
+        let waits: Waits = &|wait| {
+            cancel.store(true, Ordering::Release);
+            heard.lock().unwrap().push(wait);
+        };
+        let began = Instant::now();
+        let outage = llm::Outage::new();
+        let chunk = outage.watch("ep01.mkv", false);
+        let (result, calls) =
+            super::ask_at(&backend, &ten_lines(), None, waits, &cancel, &chunk, slow);
+        assert_eq!(result, None);
+        assert_eq!(sent(&calls), [10]);
+        assert!(began.elapsed() < Duration::from_secs(30));
+        // The wait is ended for whatever shows it, cancelled or not.
+        assert_eq!(heard.into_inner().unwrap().last(), Some(&None));
+    }
+
+    #[test]
+    fn a_wait_for_a_busy_server_ends_once_the_llm_is_taken_to_be_down() {
+        let backend = busy_for(usize::MAX, Reply::status(503, "{}"));
+        let slow = llm::Pace {
+            first: Duration::from_mins(2),
+            ..QUICK
+        };
+        let outage = llm::Outage::new();
+        let heard = Mutex::new(Vec::new());
+        // As the wait is reported, three other chunks end their own tries the same way.
+        let waits: Waits = &|wait| {
+            if wait.is_some() {
+                for _ in 0..3 {
+                    let away = Some((Some(llm::Fault::NoAnswer), "nothing answering"));
+                    outage.watch("ep02.mkv", false).chunk(away);
+                }
+            }
+            heard.lock().unwrap().push(wait);
+        };
+        let began = Instant::now();
+        let chunk = outage.watch("ep01.mkv", false);
+        let no_cancel = AtomicBool::new(false);
+        let (result, calls) = super::ask_at(
+            &backend,
+            &ten_lines(),
+            None,
+            waits,
+            &no_cancel,
+            &chunk,
+            slow,
+        );
+        // Failed unsent, not left to the two minutes its wait had to run.
+        assert_eq!(
+            result,
+            Some(Err(
+                "the LLM looks to be down: 3 chunks in a row failed with: nothing answering"
+                    .to_string()
+            ))
+        );
+        assert_eq!(sent(&calls), [10]);
+        assert!(began.elapsed() < Duration::from_secs(30));
+        assert_eq!(heard.into_inner().unwrap().last(), Some(&None));
+    }
+
+    /// What [`super::ask`] gives back.
+    type Asked = (Option<Result<Vec<Suggestion>, String>>, Vec<Call>);
+
+    /// `backend` asked for [`ten_lines`] and cancelled a moment into its first call: what came
+    /// back with the calls counted, and how long it took.
+    fn cancelled_mid_call(backend: &Backend) -> (Asked, Duration) {
+        let cancel = AtomicBool::new(false);
+        let began = Instant::now();
+        let asked = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Release);
+            });
+            let outage = llm::Outage::new();
+            let chunk = outage.watch("ep01.mkv", false);
+            super::ask(backend, &ten_lines(), None, &|_| {}, &cancel, &chunk)
+        });
+        (asked, began.elapsed())
+    }
+
+    #[test]
+    fn a_cancel_ends_a_commands_call_under_way_and_asks_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        // Each call leaves a line, then answers only after a minute.
+        let slow = format!("echo call >> '{}'; sleep 60; echo NONE", started.display());
+        let ((result, calls), took) = cancelled_mid_call(&Backend::shell(&slow));
+        assert_eq!(result, None);
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        // The one call, not made again once it was killed; a plain command's usage is not counted.
+        assert_eq!(std::fs::read_to_string(&started).unwrap(), "call\n");
+        assert_eq!(sent(&calls), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn a_cancel_during_a_chunks_second_try_leaves_it_with_no_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        // The first call fails at once, so the chunk has its one more try, which answers only
+        // after a minute.
+        let script = format!(
+            "echo call >> '{0}'; [ \"$(wc -l < '{0}')\" -gt 1 ] || exit 1; sleep 60; echo NONE",
+            started.display()
+        );
+        let backend = Backend::shell(&script);
+        let cancel = AtomicBool::new(false);
+        let began = Instant::now();
+        let (result, _) = thread::scope(|scope| {
+            scope.spawn(|| {
+                // Cancelled once the second call is under way.
+                while std::fs::read_to_string(&started).unwrap_or_default() != "call\ncall\n" {
+                    assert!(began.elapsed() < Duration::from_secs(30), "no second call");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::Release);
+            });
+            let outage = llm::Outage::new();
+            let chunk = outage.watch("ep01.mkv", false);
+            super::ask(&backend, &ten_lines(), None, &|_| {}, &cancel, &chunk)
+        });
+        // Not the failure of a call that was killed: the file would be saved as failed for it.
+        assert_eq!(result, None);
+        assert!(
+            began.elapsed() < Duration::from_secs(50),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(std::fs::read_to_string(&started).unwrap(), "call\ncall\n");
+    }
+
+    #[test]
+    fn a_cancel_ends_the_wait_for_a_servers_answer_and_counts_the_call() {
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("POST", _) => completion("NONE", "stop", 600).after(Duration::from_secs(8)),
+            _ => Reply::status(404, "{}"),
+        });
+        let opts = through(&server, "", 1, None);
+        let ((result, calls), took) = cancelled_mid_call(&opts.backend);
+        assert_eq!(result, None);
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // Sent once, and counted as a call that may have cost: the server goes on with it.
+        assert_eq!(server.completions().len(), 1);
+        assert_eq!(calls, [(10, None)]);
+    }
+
+    /// A folder of three files for a scan with one line to a chunk and one call at a time:
+    /// `ep01.mkv` with four lines, `ep02.mkv` with two others, and `ep03.mkv` with ep01's four.
+    fn three_episodes() -> (tempfile::TempDir, [PathBuf; 3]) {
+        episodes([
+            ("ep01.mkv", "typos.mkv"),
+            ("ep02.mkv", "srt.mkv"),
+            ("ep03.mkv", "typos.mkv"),
+        ])
+    }
+
+    /// The scan of `media` through `server`, a line to a chunk and a call at a time: how it
+    /// ended, and its store.
+    fn scanned_singly(
+        media: &Path,
+        server: &FakeServer,
+    ) -> (anyhow::Result<ExecuteEnd>, tempfile::TempDir, Store) {
+        scanned_by(1, media, server, &|_| {})
+    }
+
+    /// [`scanned_singly`] with `jobs` calls at a time, each of the scan's events told to
+    /// `report`.
+    fn scanned_by(
+        jobs: usize,
+        media: &Path,
+        server: &FakeServer,
+        report: &(dyn Fn(Event) + Sync),
+    ) -> (anyhow::Result<ExecuteEnd>, tempfile::TempDir, Store) {
+        scanned_as(jobs, media, server, report, |_| {})
+    }
+
+    /// [`scanned_by`], its plan as `change` leaves it.
+    fn scanned_as(
+        jobs: usize,
+        media: &Path,
+        server: &FakeServer,
+        report: &(dyn Fn(Event) + Sync),
+        change: impl FnOnce(&mut Plan),
+    ) -> (anyhow::Result<ExecuteEnd>, tempfile::TempDir, Store) {
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+        let opts = through(server, "", jobs, Some(1));
+        let Planned::Scan(mut ready) =
+            plan(&[media.to_path_buf()], &opts, &mut store, &mut io::sink()).unwrap()
+        else {
+            panic!("nothing to check");
+        };
+        change(&mut ready);
+        let no_cancel = AtomicBool::new(false);
+        let ended = execute_until(
+            ready,
+            &opts,
+            &mut store,
+            &mut io::sink(),
+            report,
+            &no_cancel,
+        );
+        (ended, db, store)
+    }
+
+    /// What a scan the LLM stopped ended with: its summary, and why.
+    fn stopped(ended: anyhow::Result<ExecuteEnd>) -> (Summary, String) {
+        match ended {
+            Ok(ExecuteEnd::Stopped(summary, why)) => (summary, why),
+            other => panic!("the scan was not stopped: {other:?}"),
+        }
+    }
+
+    /// The error the store has for `path`'s one record.
+    fn recorded_error(store: &Store, path: &Path) -> Option<String> {
+        let files = store.file_view(&path.to_string_lossy()).unwrap().files;
+        assert_eq!(files.len(), 1, "{}", path.display());
+        files[0].error.clone()
+    }
+
+    /// A folder for [`scanned_singly`], `files` copied into it under the names beside them.
+    fn episodes<const N: usize>(files: [(&str, &str); N]) -> (tempfile::TempDir, [PathBuf; N]) {
+        let media = tempfile::tempdir().unwrap();
+        let episodes = files.map(|(name, from)| {
+            let path = media.path().join(name);
+            std::fs::copy(fixture(from), &path).unwrap();
+            path
+        });
+        (media, episodes)
+    }
+
+    /// Words of each line of three fixtures, by which a call for it is told.
+    const TYPOS_TEXTS: [&str; 4] = [
+        "befor it rains",
+        "Nothing wrong",
+        "go trough it",
+        "The last line",
+    ];
+    const SRT_TEXTS: [&str; 2] = ["Hello", "Two"];
+    const TIMED_TEXTS: [&str; 2] = ["Over tehre", "And back"];
+
+    /// Whether `r`'s prompt sends a line that holds one of `texts`.
+    fn sends(r: &Request, texts: &[&str]) -> bool {
+        texts.iter().any(|text| r.body.contains(text))
+    }
+
+    /// A server that refuses with a 400 every call for a line that holds one of `texts`, as one
+    /// that moderates what it is sent might, and finds nothing in any other.
+    fn refusing(texts: &'static [&'static str]) -> FakeServer {
+        FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            _ if sends(r, texts) => Reply::status(400, r#"{"error":{"message":"refused"}}"#),
+            _ => completion("NONE", "stop", 600),
+        })
+    }
+
+    #[test]
+    fn a_scan_stops_once_three_files_in_a_row_fail_alike_and_leaves_the_rest_unread() {
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            _ => Reply::status(404, r#"{"error":{"message":"no such model"}}"#),
+        });
+        // Two lines, two lines, then four: the reader is at most two chunks ahead of the worker,
+        // so it is still on ep03 when that file's first chunk is answered.
+        let (media, [ep1, ep2, ep3, ep4]) = episodes([
+            ("ep01.mkv", "srt.mkv"),
+            ("ep02.mkv", "timed.mkv"),
+            ("ep03.mkv", "typos.mkv"),
+            ("ep04.mkv", "multi.mkv"),
+        ]);
+        let (ended, _db, store) = scanned_singly(media.path(), &server);
+        let down = "the LLM looks to be down: 3 files in a row failed with: HTTP 404: no such \
+                    model";
+        let (summary, why) = stopped(ended);
+        assert_eq!((summary.failed, summary.checked), (3, 0));
+        assert_eq!(summary.spent.calls, 5);
+        assert_eq!(
+            why,
+            format!(
+                "{down}; the scan stopped with 1 of its 4 files unread, which the next scan \
+                 checks"
+            )
+        );
+        // Every chunk of the first two files, the third's first, and not one call after it.
+        assert_eq!(server.completions().len(), 5);
+        // The files already read end with their reason; the one never read has no record, so the
+        // next scan checks it as it would after a cancel.
+        for failed in [&ep1, &ep2, &ep3] {
+            assert_eq!(
+                recorded_error(&store, failed).as_deref(),
+                Some("LLM: HTTP 404: no such model"),
+                "{}",
+                failed.display()
+            );
+        }
+        assert_eq!(
+            store.file_view(&ep4.to_string_lossy()).unwrap().files,
+            [] as [FileRecord; 0]
+        );
+    }
+
+    #[test]
+    fn files_that_need_no_llm_are_checked_once_it_is_down() {
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            _ => Reply::status(404, r#"{"error":{"message":"no such model"}}"#),
+        });
+        let (media, [.., ep4, ep5]) = episodes([
+            ("ep01.mkv", "srt.mkv"),
+            ("ep02.mkv", "timed.mkv"),
+            ("ep03.mkv", "typos.mkv"),
+            ("ep04.mkv", "multi.mkv"),
+            ("ep05.mkv", "srt.mkv"),
+        ]);
+        // As after new timing rules: the last file's lines are checked already.
+        let timing_alone = |plan: &mut Plan| plan.start.todo[4].1 = vec![Check::Timing];
+        let (ended, _db, store) = scanned_as(1, media.path(), &server, &|_| {}, timing_alone);
+        let (summary, why) = stopped(ended);
+        assert_eq!((summary.failed, summary.checked), (3, 1));
+        assert!(why.contains("with 1 of its 5 files unread"), "{why}");
+        assert_eq!(
+            store.file_view(&ep4.to_string_lossy()).unwrap().files,
+            [] as [FileRecord; 0]
+        );
+        assert_eq!(recorded_error(&store, &ep5), None);
+    }
+
+    #[test]
+    fn a_file_whose_every_chunk_is_refused_fails_alone_and_the_files_after_it_are_checked() {
+        let server = refusing(&TYPOS_TEXTS);
+        let (media, [ep1, ep2, ep3]) = episodes([
+            ("ep01.mkv", "typos.mkv"),
+            ("ep02.mkv", "srt.mkv"),
+            ("ep03.mkv", "multi.mkv"),
+        ]);
+        let (ended, _db, store) = scanned_singly(media.path(), &server);
+        // Four chunks of one file refused in a row, with nothing answered between them, are
+        // that file's: the scan goes on to the two after it.
+        let ExecuteEnd::Done(summary) = ended.unwrap() else {
+            panic!("the scan did not run to its end");
+        };
+        assert_eq!((summary.failed, summary.checked), (1, 2));
+        assert_eq!(
+            recorded_error(&store, &ep1).as_deref(),
+            Some("LLM: HTTP 400: refused")
+        );
+        assert_eq!(recorded_error(&store, &ep2), None);
+        assert_eq!(recorded_error(&store, &ep3), None);
+        // A refusal is not sent again: one call for each of ep01's four lines, then ep02's two
+        // and ep03's six.
+        assert_eq!(server.completions().len(), 4 + 2 + 6);
+    }
+
+    #[test]
+    fn two_files_refused_at_once_with_their_chunks_mixed_do_not_stop_the_scan() {
+        use std::sync::Condvar;
+
+        // Two calls at a time, held so that the two files' refusals come in turns: ep01's first
+        // three, ep02's first, ep01's last, ep02's last. ep01's last call is answered once ep02's
+        // last is made, so once its first has failed; and ep02's last once a call for ep03 is
+        // made, so once ep01's last has.
+        let made = Arc::new((Mutex::new([false; 2]), Condvar::new()));
+        let server = FakeServer::start(move |r| {
+            let (calls, changed) = &*made;
+            let mark = |i: usize| {
+                calls.lock().unwrap()[i] = true;
+                changed.notify_all();
+            };
+            let after = |i: usize| {
+                let calls = calls.lock().unwrap();
+                let (_calls, timeout) = changed
+                    .wait_timeout_while(calls, Duration::from_secs(30), |calls| !calls[i])
+                    .unwrap();
+                assert!(!timeout.timed_out(), "the call waited for was never made");
+            };
+            if r.path == "/v1/models" {
+                return models_reply(&["m"]);
+            }
+            if sends(r, &TYPOS_TEXTS[3..]) {
+                after(0);
+            } else if sends(r, &SRT_TEXTS[1..]) {
+                mark(0);
+                after(1);
+            } else if !sends(r, &TYPOS_TEXTS) && !sends(r, &SRT_TEXTS) {
+                mark(1);
+                return completion("NONE", "stop", 600);
+            }
+            Reply::status(400, r#"{"error":{"message":"refused"}}"#)
+        });
+        let (media, [ep1, ep2, ep3, ep4]) = episodes([
+            ("ep01.mkv", "typos.mkv"),
+            ("ep02.mkv", "srt.mkv"),
+            ("ep03.mkv", "multi.mkv"),
+            ("ep04.mkv", "timed.mkv"),
+        ]);
+        let (ended, _db, store) = scanned_by(2, media.path(), &server, &|_| {});
+        // Two files in turns are still two files, not three in a row.
+        let ExecuteEnd::Done(summary) = ended.unwrap() else {
+            panic!("the scan did not run to its end");
+        };
+        assert_eq!((summary.failed, summary.checked), (2, 2));
+        for refused in [&ep1, &ep2] {
+            assert_eq!(
+                recorded_error(&store, refused).as_deref(),
+                Some("LLM: HTTP 400: refused")
+            );
+        }
+        assert_eq!(recorded_error(&store, &ep3), None);
+        assert_eq!(recorded_error(&store, &ep4), None);
+    }
+
+    #[test]
+    fn a_file_that_is_answered_between_refused_ones_keeps_the_scan_going() {
+        // Every line refused but multi.mkv's: three files refused, with ep03 answered between the
+        // second and the third. ep05, whose lines ep03 has, is unread as ep04's first chunk fails.
+        const REFUSED: [&str; 8] = [
+            SRT_TEXTS[0],
+            SRT_TEXTS[1],
+            TIMED_TEXTS[0],
+            TIMED_TEXTS[1],
+            TYPOS_TEXTS[0],
+            TYPOS_TEXTS[1],
+            TYPOS_TEXTS[2],
+            TYPOS_TEXTS[3],
+        ];
+        let server = refusing(&REFUSED);
+        let (media, [.., ep5]) = episodes([
+            ("ep01.mkv", "srt.mkv"),
+            ("ep02.mkv", "timed.mkv"),
+            ("ep03.mkv", "multi.mkv"),
+            ("ep04.mkv", "typos.mkv"),
+            ("ep05.mkv", "multi.mkv"),
+        ]);
+        let (ended, _db, store) = scanned_singly(media.path(), &server);
+        let ExecuteEnd::Done(summary) = ended.unwrap() else {
+            panic!("the scan did not run to its end");
+        };
+        assert_eq!((summary.failed, summary.checked), (3, 2));
+        assert_eq!(recorded_error(&store, &ep5), None);
+    }
+
+    #[test]
+    fn a_server_that_is_away_stops_the_scan_after_three_chunks_though_one_file_has_them() {
+        // It asks for a longer wait than a chunk may take, so each fails at once: the test does
+        // not sleep out the waits a scan really makes.
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            _ => Reply::status(503, r#"{"error":"overloaded"}"#).with_header("Retry-After", "3600"),
+        });
+        let (media, [ep1, ep2, ep3]) = three_episodes();
+        let (ended, _db, store) = scanned_singly(media.path(), &server);
+        let down = "the LLM looks to be down: 3 chunks in a row failed with: HTTP 503: \
+                    overloaded; it said to wait 3600s";
+        let (_, why) = stopped(ended);
+        assert_eq!(
+            why,
+            format!(
+                "{down}; the scan stopped with 1 of its 3 files unread, which the next scan \
+                 checks"
+            )
+        );
+        // ep01's first three chunks, and not one call after them.
+        assert_eq!(server.completions().len(), 3);
+        assert_eq!(
+            recorded_error(&store, &ep1).as_deref(),
+            Some("LLM: HTTP 503: overloaded; it said to wait 3600s")
+        );
+        // Read before the stop, and never sent.
+        assert_eq!(recorded_error(&store, &ep2), Some(format!("LLM: {down}")));
+        assert_eq!(
+            store.file_view(&ep3.to_string_lossy()).unwrap().files,
+            [] as [FileRecord; 0]
+        );
+    }
+
+    #[test]
+    fn a_busy_server_that_refuses_every_call_stops_a_scan_that_makes_two_at_a_time() {
+        use std::sync::Condvar;
+
+        for status in [429, 503, 504] {
+            // Each refusal takes a while, so that the other worker's call is under way as it comes.
+            let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/v1/models") => models_reply(&["m"]),
+                ("GET", _) => Reply::status(404, "{}"),
+                _ => {
+                    thread::sleep(Duration::from_millis(100));
+                    Reply::status(status, "{}").with_header("Retry-After", "3600")
+                }
+            });
+            let (media, files) = episodes([
+                ("ep01.mkv", "typos.mkv"),
+                ("ep02.mkv", "srt.mkv"),
+                ("ep03.mkv", "timed.mkv"),
+                ("ep04.mkv", "multi.mkv"),
+            ]);
+            // The reader is kept from the third file until the second's chunks have failed, the
+            // sixth of all, so that a stop leaves the last unread.
+            let ended = (Mutex::new(false), Condvar::new());
+            let report = |event: Event| {
+                let (over, changed) = &ended;
+                match event {
+                    Event::Finished { path, .. } if path.ends_with("ep02.mkv") => {
+                        *over.lock().unwrap() = true;
+                        changed.notify_all();
+                    }
+                    Event::Reading(path) if path.ends_with("ep03.mkv") => {
+                        let over = over.lock().unwrap();
+                        let _ = changed
+                            .wait_timeout_while(over, Duration::from_secs(30), |over| !*over)
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            };
+            let (ended, _db, store) = scanned_by(2, media.path(), &server, &report);
+            let (_, why) = stopped(ended);
+            let down =
+                format!("the LLM looks to be down: 3 chunks in a row failed with: HTTP {status}");
+            assert!(why.starts_with(&down), "{why}");
+            assert_eq!(
+                store.file_view(&files[3].to_string_lossy()).unwrap().files,
+                [] as [FileRecord; 0],
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scan_goes_on_while_a_server_that_takes_one_call_at_a_time_answers_it() {
+        use std::sync::Condvar;
+
+        // The first call is answered only once four others have been turned away, or not at all
+        // before the scan would have stopped: every call after it is answered at once.
+        let turned = Arc::new((Mutex::new(0), Condvar::new()));
+        let first = AtomicBool::new(true);
+        let server = FakeServer::start(move |r| {
+            match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/v1/models") => return models_reply(&["m"]),
+                ("GET", _) => return Reply::status(404, "{}"),
+                _ => {}
+            }
+            let (count, changed) = &*turned;
+            if first.swap(false, Ordering::SeqCst) {
+                let count = count.lock().unwrap();
+                let _ = changed
+                    .wait_timeout_while(count, Duration::from_secs(10), |count| *count < 4)
+                    .unwrap();
+                return completion("NONE", "stop", 600);
+            }
+            let mut count = count.lock().unwrap();
+            if *count < 4 {
+                *count += 1;
+                changed.notify_all();
+                return Reply::status(429, "{}").with_header("Retry-After", "3600");
+            }
+            completion("NONE", "stop", 600)
+        });
+        let (media, files) = episodes([
+            ("ep01.mkv", "typos.mkv"),
+            ("ep02.mkv", "srt.mkv"),
+            ("ep03.mkv", "timed.mkv"),
+            ("ep04.mkv", "multi.mkv"),
+        ]);
+        // The first file's four chunks and the second's first are failed or answered, and the
+        // reader kept from the last file until then, so that a stop would leave it unread.
+        let report = |event: Event| {
+            if matches!(&event, Event::Reading(path) if path.ends_with("ep04.mkv")) {
+                thread::sleep(Duration::from_millis(300));
+            }
+        };
+        let (ended, _db, store) = scanned_by(2, media.path(), &server, &report);
+        assert!(matches!(ended, Ok(ExecuteEnd::Done(_))), "{ended:?}");
+        assert_eq!(recorded_error(&store, &files[3]), None);
+    }
+
+    #[test]
+    fn refused_lines_sent_again_for_the_files_that_share_them_do_not_stop_the_scan() {
+        use std::sync::Condvar;
+
+        // Every call refused, the first only once the reader is on the last file: by then the
+        // three files after the first have been read, and wait on its chunks for their lines.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = Arc::clone(&gate);
+        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            ("GET", _) => Reply::status(404, "{}"),
+            _ => {
+                let (open, opened) = &*held;
+                let closed = open.lock().unwrap();
+                let _ = opened.wait_timeout_while(closed, Duration::from_secs(30), |open| !*open);
+                Reply::status(400, r#"{"error":{"message":"refused"}}"#)
+            }
+        });
+        // Four files of the same two lines, then one of four others. The first's chunks are
+        // refused, and the lines go again as the second's own, then the third's, then the
+        // fourth's, refused each time: one refusal met four times over. With the last file's
+        // own, that is two files whose lines were refused, not the three that stop a scan.
+        let (media, files) = episodes([
+            ("ep01.mkv", "srt.mkv"),
+            ("ep02.mkv", "srt.mkv"),
+            ("ep03.mkv", "srt.mkv"),
+            ("ep04.mkv", "srt.mkv"),
+            ("ep05.mkv", "typos.mkv"),
+        ]);
+        let report = |event: Event| {
+            if matches!(&event, Event::Reading(path) if path.ends_with("ep05.mkv")) {
+                let (open, opened) = &*gate;
+                *open.lock().unwrap() = true;
+                opened.notify_all();
+            }
+        };
+        let (ended, _db, store) = scanned_by(1, media.path(), &server, &report);
+        let ExecuteEnd::Done(summary) = ended.unwrap() else {
+            panic!("the scan did not run to its end");
+        };
+        assert_eq!((summary.failed, summary.checked), (5, 0));
+        for file in &files {
+            assert_eq!(
+                recorded_error(&store, file).as_deref(),
+                Some("LLM: HTTP 400: refused"),
+                "{}",
+                file.display()
+            );
+        }
+        // The two lines once for each file that has them, and the last file's four.
+        assert_eq!(server.completions().len(), 4 * 2 + 4);
+    }
+
+    #[test]
+    fn a_reader_that_panics_ends_the_scan_with_its_panic_and_does_not_leave_it_waiting() {
+        let (ended_tx, ended_rx) = mpsc::channel();
+        // On a thread of its own, so that a scan left waiting fails the test, not hangs it.
+        thread::spawn(move || {
+            let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/v1/models") => models_reply(&["m"]),
+                _ => completion("NONE", "stop", 600),
+            });
+            let (media, _) = three_episodes();
+            let db = tempfile::tempdir().unwrap();
+            let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
+            let opts = through(&server, "", 1, Some(1));
+            let Planned::Scan(ready) = plan(
+                &[media.path().to_path_buf()],
+                &opts,
+                &mut store,
+                &mut io::sink(),
+            )
+            .unwrap() else {
+                panic!("nothing to check");
+            };
+            let no_cancel = AtomicBool::new(false);
+            // Only the reader says what it reads.
+            let report = |event: Event| {
+                if matches!(&event, Event::Reading(path) if path.ends_with("ep02.mkv")) {
+                    panic!("the reader panics at its second file");
+                }
+            };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_until(
+                    ready,
+                    &opts,
+                    &mut store,
+                    &mut io::sink(),
+                    &report,
+                    &no_cancel,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }));
+            let _ = ended_tx.send(ended.is_err());
+        });
+        let panicked = ended_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the scan is left waiting for files its reader never sends");
+        assert!(panicked, "the reader's panic is the scan's");
+    }
+
+    #[test]
+    fn replies_that_cannot_be_read_fail_their_files_and_never_stop_the_scan() {
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            _ => completion("I could not find the lines.", "stop", 600),
+        });
+        let (media, _) = three_episodes();
+        let (ended, _db, _store) = scanned_singly(media.path(), &server);
+        let ExecuteEnd::Done(summary) = ended.unwrap() else {
+            panic!("the scan did not run to its end");
+        };
+        // Every file read, and failed for its own chunks: two calls for each of ep01's four and
+        // ep02's two, and for the four ep03 shares with ep01, which go again in chunks of its own
+        // once ep01's have failed.
+        assert_eq!((summary.failed, summary.checked), (3, 0));
+        assert_eq!(server.completions().len(), 20);
+    }
+
+    #[test]
+    fn a_scan_whose_last_files_fail_alike_ends_as_any_other_with_its_summary() {
+        // Nothing is left to read when the third file's first chunk fails, so there is nothing
+        // to stop: the scan ends with its summary, the last file failed for that chunk.
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/models") => models_reply(&["m"]),
+            _ => Reply::status(404, r#"{"error":{"message":"no such model"}}"#),
+        });
+        let (media, files) = episodes([
+            ("ep01.mkv", "srt.mkv"),
+            ("ep02.mkv", "timed.mkv"),
+            ("ep03.mkv", "typos.mkv"),
+        ]);
+        let (ended, _db, store) = scanned_singly(media.path(), &server);
+        let ExecuteEnd::Done(summary) = ended.unwrap() else {
+            panic!("the scan did not run to its end");
+        };
+        assert_eq!((summary.failed, summary.checked), (3, 0));
+        for file in &files {
+            assert_eq!(
+                recorded_error(&store, file).as_deref(),
+                Some("LLM: HTTP 404: no such model"),
+                "{}",
+                file.display()
+            );
+        }
+        // And one file alone never shows the LLM to be down, however many chunks it has.
+        let (_media, file) = copied("typos.mkv");
+        let (ended, _db, store) = scanned_singly(&file, &server);
+        let ExecuteEnd::Done(summary) = ended.unwrap() else {
+            panic!("the scan did not run to its end");
+        };
+        assert_eq!((summary.failed, summary.checked), (1, 0));
+        assert_eq!(
+            recorded_error(&store, &file).as_deref(),
+            Some("LLM: HTTP 404: no such model")
+        );
+        assert_eq!(server.completions().len(), 5 + 4);
+    }
+
+    #[test]
+    fn a_command_that_fails_keeps_its_one_more_try_and_waits_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tries = dir.path().join("tries");
+        let backend = Backend::shell(&format!("echo x >> '{}'; exit 3", tries.display()));
+        let (result, _, waits) = ask_quickly(&backend, &ten_lines());
+        assert_eq!(result, Err("sh exited with exit status: 3".to_string()));
+        assert_eq!(std::fs::read_to_string(&tries).unwrap().lines().count(), 2);
+        assert_eq!(waits, []);
+    }
+
     /// Each event an `execute` of typos.mkv with `opts` reports, in order, and its summary.
     fn executed(opts: &Options) -> (Vec<Event>, Summary) {
         let dir = tempfile::tempdir().unwrap();
@@ -4388,7 +5594,8 @@ mod tests {
             "{:?}",
             summary.spent
         );
-        assert_eq!(server.completions().len(), summary.spent.calls);
+        // A call cancelled on its way counts as one that may have cost, whether the server had it.
+        assert!(server.completions().len() <= summary.spent.calls);
         assert_eq!(
             store.file_view(&file.to_string_lossy()).unwrap().files,
             [] as [FileRecord; 0],
@@ -4397,30 +5604,14 @@ mod tests {
     }
 
     #[test]
-    fn execute_until_saves_file_and_returns_done_when_final_in_flight_chunk_answers_after_cancel() {
-        use std::sync::Condvar;
-
+    fn execute_until_saves_file_and_returns_done_when_cancelled_as_its_last_answer_comes() {
         let db = tempfile::tempdir().unwrap();
         let mut store = Store::open_at(&db.path().join("subcheck.db")).unwrap();
         let (_media, file) = copied("typos.mkv");
 
-        let entered = Arc::new((Mutex::new(false), Condvar::new()));
-        let allow_reply = Arc::new((Mutex::new(false), Condvar::new()));
-        let entered_server = Arc::clone(&entered);
-        let allow_server = Arc::clone(&allow_reply);
-        let server = FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+        let server = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/v1/models") => models_reply(&["m"]),
-            ("POST", "/v1/chat/completions") => {
-                {
-                    let (lock, cvar) = &*entered_server;
-                    *lock.lock().unwrap() = true;
-                    cvar.notify_all();
-                }
-                let (lock, cvar) = &*allow_server;
-                let guard = lock.lock().unwrap();
-                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go);
-                completion("NONE", "stop", 600)
-            }
+            ("POST", "/v1/chat/completions") => completion("NONE", "stop", 600),
             _ => Reply::status(404, "{}"),
         });
         let opts = through(&server, "", 1, None);
@@ -4434,20 +5625,17 @@ mod tests {
             panic!("nothing to check");
         };
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        let ended = thread::scope(|scope| {
-            let cancel_setter = Arc::clone(&cancel);
-            scope.spawn(move || {
-                let (lock, cvar) = &*entered;
-                let guard = lock.lock().unwrap();
-                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |hit| !*hit);
-                cancel_setter.store(true, Ordering::Release);
-                let (lock, cvar) = &*allow_reply;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-            });
-            execute_until(ready, &opts, &mut store, &mut io::sink(), &|_| {}, &cancel).unwrap()
-        });
+        // Set once the answer is in, before the file is saved: a cancel any earlier may end the
+        // call instead.
+        let cancel = AtomicBool::new(false);
+        let report = |event: Event| {
+            if matches!(event, Event::Asking { answered, chunks, .. } if answered == chunks) {
+                cancel.store(true, Ordering::Release);
+            }
+        };
+        let ended =
+            execute_until(ready, &opts, &mut store, &mut io::sink(), &report, &cancel).unwrap();
+        assert!(cancel.load(Ordering::Acquire));
 
         let ExecuteEnd::Done(summary) = ended else {
             panic!("expected ExecuteEnd::Done, got {ended:?}");
@@ -4519,7 +5707,8 @@ mod tests {
         assert_eq!(summary.checked, 0);
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.spent.calls, 1);
-        assert_eq!(server.completions().len(), 1);
+        // None when the cancel ended the call before the server had answered it.
+        assert!(server.completions().len() <= 1);
         assert_eq!(
             store.file_view(&file.to_string_lossy()).unwrap().files,
             [] as [FileRecord; 0],
@@ -5316,9 +6505,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mkv, ffmpeg, _) = make_asr_fixture_mkv(dir.path());
         let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        // A refusal, which fails the chunk at its first call: a 5xx would be waited out first.
         let fake = FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/v1/models") => models_reply(&["m"]),
-            _ => Reply::status(500, "{}"),
+            _ => Reply::status(400, "{}"),
         });
         let mut opts = through(&fake, "", 1, None);
         opts.asr = Some(asr_with_llm(

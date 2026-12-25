@@ -773,7 +773,8 @@ An entry has a `url` (a server that speaks the OpenAI chat API) or a `command`.
   that prints it; see [Keys](#keys).
 - `thinking` is `"off"` (the default), which sends `reasoning_effort: "none"` and
   `chat_template_kwargs.enable_thinking: false`, or `"server"`, which sends neither, for an API that
-  refuses them.
+  refuses them. A 400 or 422 that names one of them ends with that advice: `…; if this API does not
+  take the switches that turn thinking off, set thinking = "server" in [llm.<name>]`.
 - `request` is a table merged over every request body, last, each key replacing subcheck's. It
   cannot set `model`, `messages` or `stream`. A `max_tokens` or `max_completion_tokens` there is
   the reply's room in place of subcheck's cap ([Fitting the context](#fitting-the-context)).
@@ -816,6 +817,14 @@ subcheck asks `<url>/models` before a scan or a dry run, so a server that is dow
 any file is checked. llama-server lists the path given to `-m` unless it was started with
 `--alias <name>`.
 
+A scan through a command looks for its program first too: `claude`, `codex` for `gpt`, or the
+first word of an entry's `command` or of `--llm-cmd` when that is a plain name or path. A command
+with `||`, `;`, `(` or a second line in it may work without its first word, so it is not judged. One
+that is not installed stops the scan before any file is read, saying what is missing and what else
+`--llm` takes: `claude: cannot find claude on PATH; install it, or use another LLM: gpt,
+ollama:<model>, an entry in the settings file, or --llm-cmd`. A dry run calls no LLM, so it prints
+its prompts without the program.
+
 A scan names what it waits on before its LLM can answer: `<entry>: waiting for its key command`
 while `api_key_cmd` runs, `<entry>: asking <url> what it serves` while the server is asked for its
 models, and `loading <model> into Ollama at <address>` while Ollama loads a model
@@ -823,7 +832,42 @@ models, and `loading <model> into Ollama at <address>` while Ollama loads a mode
 lasted a second, and the load's as it starts, so a key command and a server that answer at once add
 nothing. A recheck names each wait on the status line in place of its count. The scan the screen shows
 has its start-up waits as lines on stderr above the screen; only a key command that a 401 runs again
-mid-scan ([Keys](#keys)), which holds every call until it ends, is named on its status line.
+mid-scan ([Keys](#keys)), which holds every call until it ends, and a wait for a busy server
+(below) are named on its status line.
+
+A call that fails is made once more, and a chunk whose second call fails too fails its file. A
+server that is busy or away is given longer: after a 429, a 408, any 5xx but a 504 or a 524, a lost
+connection or nothing answering, the call waits and is made again, up to four times, or six after a
+429, which outlasts a limit counted by the minute. The wait is up to 2 seconds and doubles each
+time, or the server's `Retry-After` when it gives a longer one in seconds; one of more than two
+minutes fails the chunk at once. `<llm>: HTTP 503, asking again in 4s` names the wait, and
+cancelling the scan ends it. Any other 4xx but a 401 ([Keys](#keys)) fails its chunk at the first
+call, since the same request would be refused the same way. An address that takes no connection
+within 30 seconds counts as nothing answering, whatever `timeout_minutes` is, and so does a host
+name that cannot be looked up.
+
+An LLM that keeps failing the same way stops the scan. The summary of what was checked comes as at
+any scan's end, then one error, and the exit status is 1: `the LLM looks to be down: 3 chunks in a
+row failed with: <the last one's error>; the scan stopped with 16 of its 21 files unread, which the
+next scan checks`. The files it had read are recorded as they ended, those that need only the timing
+or the ASR check are still checked, and the rest are left as a cancelled scan leaves them. What is
+counted depends on the failure. One that is waited for (a busy server, a lost connection, nothing
+answering), or a 504 or 524, is counted by the chunk: three in a row, each failed after its tries,
+or at once for a `Retry-After` over two minutes, stop the scan. One that fails a chunk at once (any
+other status, a refused key, a command that cannot be started) can be the answer to one file's
+lines, as when a server refuses an episode's text, so it is counted by the file: it takes three
+files in a row, each failing that way for lines of its own, and the error then says `3 files in a
+row`. However many of one file's chunks are refused, the scan goes on to the next file. An answer
+between two failures starts either count again. A server that is only busy (a 429, 503, 504, 524 or
+529) is not down while it works: a chunk it turned away does not count once another call was
+answered after the chunk was first turned away, and the scan does not stop while a call is under way
+that was made before the first of the failures in a row. A reply that cannot be read, a command that
+exits with an error and a call out of time are their chunk's own failure, and never stop a scan.
+
+Cancelling a scan or a check ends the calls it has under way, without waiting for their answers: a
+command is killed with everything it started, and the connection to a server is closed. A server that
+looks for that stops generating; one that does not finishes the answer, and a paid one may bill for
+it either way.
 
 A run records `<entry>@<model>` for a server, so moving a server to another port checks nothing
 again, and serving another model checks every file again. `scan --run` and a recheck refuse a

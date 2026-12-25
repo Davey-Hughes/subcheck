@@ -1430,6 +1430,83 @@ fn nothing_answering_stops_a_scan_before_any_file_is_read() {
 }
 
 #[test]
+fn a_scan_the_llm_stops_ends_with_its_summary_then_the_error() {
+    const TYPOS: [&str; 4] = [
+        "befor it rains",
+        "Nothing wrong",
+        "go trough it",
+        "The last line",
+    ];
+    let env = Env::new();
+    // The first file's lines are answered, and no other's.
+    let fake = common::FakeServer::start(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/v1/models") => common::models_reply(&["m"]),
+        ("POST", _) if TYPOS.iter().any(|line| r.body.contains(line)) => common::answered(r),
+        _ => common::Reply::status(404, r#"{"error":{"message":"no such model"}}"#),
+    });
+    server_entry(&env, &fake.url, "");
+    env.typos();
+    let show = env.state.path().join("show");
+    for (name, from) in [
+        ("E2.mkv", "srt.mkv"),
+        ("E3.mkv", "timed.mkv"),
+        ("E4.mkv", "multi.mkv"),
+        ("E5.mkv", "srt.mkv"),
+    ] {
+        std::fs::copy(fixture(from), show.join(name)).unwrap();
+    }
+    // A line to a chunk, so that the reader is still on E4 when its first chunk is refused.
+    let args = ["-j", "1", "--chunk-lines", "1", &show.to_string_lossy()];
+    let out = env.scan_preset("srv", &args, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = stderr(&out);
+    let run = newest(&env).name;
+    let summary = format!(
+        "run {run}: 5 files, 1 checked, 3 failed, 0 unchanged since an earlier scan; 2 findings"
+    );
+    let at = |text: &str| {
+        said.find(text)
+            .unwrap_or_else(|| panic!("no {text:?} in {said}"))
+    };
+    let order = [
+        at(&summary),
+        at("LLM: 9 calls (5 reported no usage), "),
+        at(&format!("Review them with: subcheck review {run}")),
+        at(
+            "subcheck: the LLM looks to be down: 3 files in a row failed with: HTTP 404: no such \
+            model; the scan stopped with 1 of its 5 files unread, which the next scan checks",
+        ),
+    ];
+    assert!(order.is_sorted(), "{said}");
+}
+
+#[test]
+fn a_command_that_is_not_installed_stops_a_scan_before_any_file_is_read() {
+    let env = Env::new();
+    let file = env.typos();
+    let absent = "subcheck-test-no-llm --fast";
+    let out = env.run(&["scan", &file, "--llm-cmd", absent], &[]);
+    assert!(!out.status.success());
+    let said = stderr(&out);
+    assert!(
+        said.contains(
+            "cmd:subcheck-test-no-llm --fast: cannot find subcheck-test-no-llm on PATH; install \
+             it, or use another LLM: claude, gpt, ollama:<model>, an entry in the settings file, \
+             or --llm-cmd"
+        ),
+        "{said}"
+    );
+    // Said once, of no file: none was read, and no run records a failure.
+    assert!(!said.contains("FAILED"), "{said}");
+    assert_eq!(env.runs(), 0);
+    // A dry run calls no LLM, so it needs none installed.
+    let out = env.run(&["scan", &file, "--dry-run", "--llm-cmd", absent], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("(chunk 0, 4 lines)"), "{stdout}");
+}
+
+#[test]
 fn a_dry_run_asks_the_server_for_its_models_and_nothing_else() {
     let env = Env::new();
     let fake = common::FakeServer::llm(&["fake-model"]);

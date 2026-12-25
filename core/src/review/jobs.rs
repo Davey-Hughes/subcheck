@@ -142,6 +142,7 @@ fn check<T: From<Input> + Send + 'static>(
                 ) {
                     Ok(ExecuteEnd::Done(s)) => JobEnd::Done(s),
                     Ok(ExecuteEnd::Cancelled(s)) => JobEnd::Cancelled(s),
+                    Ok(ExecuteEnd::Stopped(s, why)) => JobEnd::Failed(why_stopped(&s, why)),
                     Err(e) => JobEnd::Failed(format!("{e:#}")),
                 }
             }));
@@ -154,6 +155,15 @@ fn check<T: From<Input> + Send + 'static>(
             let _ = tx.send(last.into());
         })?;
     Ok(())
+}
+
+/// What the screens say of a scan the LLM stopped: `why`, and of the calls whose cost the store
+/// lacks, since a job that failed ends with no summary to say it.
+fn why_stopped(summary: &scan::Summary, why: String) -> String {
+    match scan::unrecorded_warning(summary) {
+        Some(warning) => format!("{why}; {warning}"),
+        None => why,
+    }
 }
 
 /// Resolve LLM settings, ready the backend, plan a fresh scan (`plan_found_until`), size it if needed,
@@ -547,6 +557,10 @@ fn run_start_scan<T: From<Input> + Send + 'static>(
             let _ = store.delete_empty_scan(scan_id);
             JobEnd::Cancelled(s)
         }
+        Ok(ExecuteEnd::Stopped(s, why)) => {
+            let _ = store.delete_empty_scan(scan_id);
+            JobEnd::Failed(why_stopped(&s, why))
+        }
         Err(e) => {
             let _ = store.delete_empty_scan(scan_id);
             JobEnd::Failed(format!("{e:#}"))
@@ -764,6 +778,17 @@ mod tests {
             into: None,
             asr: None,
         }
+    }
+
+    #[test]
+    fn a_scan_the_llm_stopped_says_what_calls_the_store_lacks() {
+        let mut summary = scan::Summary::default();
+        assert_eq!(why_stopped(&summary, "down".into()), "down");
+        summary.unrecorded = 2;
+        assert_eq!(
+            why_stopped(&summary, "down".into()),
+            "down; warning: the database stayed busy: what 2 LLM calls used is not recorded"
+        );
     }
 
     #[test]

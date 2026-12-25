@@ -40,6 +40,8 @@ pub struct Reply {
     pub status: u16,
     pub body: String,
     pub delay: Duration,
+    /// Headers sent beside the server's own, each a name and a value.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
@@ -52,6 +54,7 @@ impl Reply {
             status,
             body: body.into(),
             delay: Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 
@@ -59,6 +62,13 @@ impl Reply {
     #[must_use]
     pub fn after(self, delay: Duration) -> Reply {
         Reply { delay, ..self }
+    }
+
+    /// The same reply, with the header `name: value` too.
+    #[must_use]
+    pub fn with_header(mut self, name: &str, value: &str) -> Reply {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 }
 
@@ -318,8 +328,12 @@ fn serve(stream: TcpStream, route: &dyn Fn(&Request) -> Reply, log: &Mutex<Vec<R
     // Recorded before the delay, so a test sees a request whose reply never came.
     log.lock().unwrap().push(request);
     std::thread::sleep(reply.delay);
+    let mut extra = String::new();
+    for (name, value) in &reply.headers {
+        extra.extend([name.as_str(), ": ", value.as_str(), "\r\n"]);
+    }
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
         reply.status,
         reason(reply.status),
         reply.body.len()
@@ -370,6 +384,7 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Status",
@@ -429,6 +444,19 @@ mod tests {
         assert_eq!(r.header("content-LENGTH"), Some("7"));
         assert_eq!(r.body, "{\"k\":2}");
         assert_eq!(r.json()["k"], 2);
+    }
+
+    #[test]
+    fn a_reply_sends_the_headers_it_is_given_beside_its_own() {
+        let server =
+            FakeServer::start(|_| Reply::status(429, "{}").with_header("Retry-After", "7"));
+        let out = get(&server.url, "/v1/thing");
+        assert!(
+            out.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "{out}"
+        );
+        assert!(out.contains("\r\nRetry-After: 7\r\n"), "{out}");
+        assert!(out.contains("\r\nContent-Length: 2\r\n"), "{out}");
     }
 
     #[test]

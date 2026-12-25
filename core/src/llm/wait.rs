@@ -15,7 +15,9 @@ pub const HOLD: Duration = Duration::from_secs(1);
 pub enum Wait {
     /// An entry's key command running: `<entry>: waiting for its key command`.
     KeyCommand(String),
-    /// A server asked what it serves: `<entry>: asking <entry url> what it serves`.
+    /// A server asked what it serves: `<entry>: asking <entry url> what it serves`. Or one about
+    /// to be asked again, after a wait, for a chunk it was too busy to take or was away for:
+    /// `<llm>: HTTP 503, asking again in 4s`.
     Asking(String),
     /// Ollama loading a model: `loading <model> into Ollama at <root>`.
     Loading(String),

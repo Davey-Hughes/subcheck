@@ -498,8 +498,8 @@ mod tests {
         let knows = serving(move |r| knowing(r, &key, &plain));
         let blank = serving(|_| chat_reply("NONE"));
         // Words that name no context, so the scan does not take the chunk for one too big and
-        // split it.
-        let refuses = serving(|_| Reply::status(500, r#"{"error":{"message":"boom"}}"#));
+        // split it, and a status no wait can change, so it does not wait and ask again.
+        let refuses = serving(|_| Reply::status(400, r#"{"error":{"message":"boom"}}"#));
         let text = format!(
             "[llm.knows]\nurl = \"{knows}\"\n\n[llm.blank]\nurl = \"{blank}\"\n\n\
              [llm.down]\nurl = \"{}\"\n\n[llm.refuses]\nurl = \"{refuses}\"\n",
@@ -619,7 +619,7 @@ mod tests {
         assert!(down.contains("nothing answering"), "{down}");
         assert_eq!(rows[0].llm, "down");
         let refused = rows[1].outcome.as_ref().unwrap_err();
-        assert!(refused.contains("HTTP 500"), "{refused}");
+        assert!(refused.contains("HTTP 400"), "{refused}");
         assert!(rows[2].outcome.is_ok(), "{:?}", rows[2].outcome);
     }
 

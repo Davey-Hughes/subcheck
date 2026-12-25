@@ -5,9 +5,13 @@
 //! chat completion give their reply as JSON, with what the call used.
 
 use std::fmt::Write as _;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -404,9 +408,12 @@ impl Backend {
     /// `<name>@<model>` (`ollama:<model>` keeps its own), as the run records it, and
     /// its [`context`](Backend::context) read, from the list, else, for `ollama:<model>` and for an
     /// entry whose url is plain `http://` and ends `/v1`, from Ollama's
-    /// `GET <url without /v1>/api/ps`; with the warnings to show. A command, or an LLM
-    /// that cannot be built again, comes back as it is, asking nothing. Every error starts with the
-    /// label as it was.
+    /// `GET <url without /v1>/api/ps`; with the warnings to show. A command comes back as it is
+    /// once its program is found, and one whose program is not installed is refused, saying what
+    /// is missing and what else a scan can use ([`missing`]): started all the same, it would fail
+    /// every chunk of every file with the OS's error, and the run would record a folder of
+    /// failures. An LLM that cannot be built again comes back as it is, asking nothing. Every
+    /// error starts with the label as it was.
     ///
     /// A new scan runs it before it reads any file, since the label it records waits on the
     /// model; a resumed run only once a file needs the LLM, so a resume with nothing for the LLM
@@ -429,7 +436,14 @@ impl Backend {
                 };
                 Ok((ready, warnings))
             }
-            via => Ok((Backend { via, ..self }, Vec::new())),
+            Via::Command { argv, output } => {
+                if let Some(program) = missing(&argv) {
+                    return Err(not_installed(&self.label, program));
+                }
+                let via = Via::Command { argv, output };
+                Ok((Backend { via, ..self }, Vec::new()))
+            }
+            via @ Via::Unknown(_) => Ok((Backend { via, ..self }, Vec::new())),
         }
     }
 
@@ -570,21 +584,117 @@ impl Backend {
         budget: Option<Budget>,
         waits: Waits<'_>,
     ) -> Answer {
+        self.call_until(prompt, timeout, budget, waits, &NEVER)
+    }
+
+    /// [`Backend::call`], given up once `cancel` is set: within a moment the call fails, whatever
+    /// its `timeout` has left. A command is killed with everything it started. A server's connection
+    /// is closed, but a request it has taken cannot be taken back: the call may still cost what it
+    /// would have.
+    pub fn call_until(
+        &self,
+        prompt: &str,
+        timeout: Duration,
+        budget: Option<Budget>,
+        waits: Waits<'_>,
+        cancel: &AtomicBool,
+    ) -> Answer {
         match &self.via {
-            Via::Command { argv, output } => call_command(argv, *output, prompt, timeout),
-            Via::Server(server) => server.call(prompt, timeout, budget, waits),
+            Via::Command { argv, output } => call_command(argv, *output, prompt, timeout, cancel),
+            Via::Server(server) => server.call(prompt, timeout, budget, waits, cancel),
             Via::Unknown(why) => Answer {
                 reply: Err(why.clone()),
                 used: Used::Untracked,
                 too_big: None,
+                fault: None,
             },
         }
     }
 }
 
-/// One call of `argv`, its reply read as `output` says.
-fn call_command(argv: &[String], output: Output, prompt: &str, timeout: Duration) -> Answer {
-    let failed = match run(argv, prompt, timeout, without_terminal) {
+/// The cancel of a call or a command that nothing cancels.
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+/// How often a call under way looks at its cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// The program a command backend's `argv` runs, when it is not installed, as far as that can be
+/// told before the command runs. A preset's is the program itself, looked for as the OS will
+/// ([`installed`]). A command run through `sh -c` (an entry's, `--llm-cmd`'s) is shell text, so
+/// only its first word is looked at, and only when it is a plain name or path: the shell is asked
+/// what it makes of it ([`shell_finds`]), since it may be a builtin or a keyword. Text that
+/// starts with anything else (a variable set for the command, a quote, a `$`) is not judged, nor
+/// is text that may work without its first word (one with `||`, a `;` or a second line, or a `(`,
+/// as where the word is a function the text defines), and nor is anything after the first word:
+/// the scan's first call says what is wrong with those.
+fn missing(argv: &[String]) -> Option<&str> {
+    match argv {
+        [sh, flag, text] if sh == "sh" && flag == "-c" => {
+            let word = text.split_whitespace().next()?;
+            let optional = text.contains("||") || text.trim().contains([';', '\n', '(']);
+            let plain = |c: char| c.is_ascii_alphanumeric() || "_./+-".contains(c);
+            // A word that starts with `-` would be read as one of `command`'s own options.
+            (!optional && word.chars().all(plain) && !word.starts_with('-') && !shell_finds(word))
+                .then_some(word)
+        }
+        [program, ..] => (!installed(program)).then_some(program),
+        [] => None,
+    }
+}
+
+/// Whether the OS would find `program` to run: a path as it is, a name in a directory `PATH`
+/// lists. With no `PATH` the OS searches a default of its own, so nothing is said to be missing.
+fn installed(program: &str) -> bool {
+    let runs = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        return runs(Path::new(program));
+    }
+    match std::env::var_os("PATH") {
+        Some(path) => std::env::split_paths(&path).any(|dir| runs(&dir.join(program))),
+        None => true,
+    }
+}
+
+/// Whether `sh` finds `word` as a command: a program on `PATH`, a path it can run, a builtin, a
+/// keyword. Asked of the shell that will run the command, with the `PATH` it will have. A shell
+/// that cannot be asked finds it: the scan's first call says why `sh` did not run.
+fn shell_finds(word: &str) -> bool {
+    let mut sh = Command::new("sh");
+    sh.args(["-c", "command -v \"$1\"", "sh", word]);
+    group::output(&mut sh).map_or(true, |out| out.status.success())
+}
+
+/// What [`Backend::ready`] says of a command whose `program` is not installed, for the terminal
+/// and the window alike: what is missing, then the ways out, the LLM itself left out of them.
+fn not_installed(label: &str, program: &str) -> String {
+    let on_path = if program.contains('/') {
+        ""
+    } else {
+        " on PATH"
+    };
+    let others: Vec<&str> = ["claude", "gpt", "ollama:<model>"]
+        .into_iter()
+        .filter(|other| *other != label)
+        .collect();
+    format!(
+        "{label}: cannot find {program}{on_path}; install it, or use another LLM: {}, an entry in \
+         the settings file, or --llm-cmd",
+        others.join(", ")
+    )
+}
+
+/// One call of `argv`, its reply read as `output` says; killed once `cancel` is set.
+fn call_command(
+    argv: &[String],
+    output: Output,
+    prompt: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Answer {
+    let failed = match run_until(argv, prompt, timeout, without_terminal, cancel) {
         Ok(stdout) => return output.read(&stdout),
         Err(failed) => failed,
     };
@@ -606,6 +716,7 @@ fn call_command(argv: &[String], output: Output, prompt: &str, timeout: Duration
         reply: Err(reply),
         used,
         too_big: None,
+        fault: (!failed.started).then_some(Fault::NotStarted),
     }
 }
 
@@ -651,6 +762,361 @@ pub enum TooBig {
     Reply,
 }
 
+/// What a failed call says of the LLM rather than of the chunk it sent, where that can be told:
+/// whether the chunk is worth sending again, and how soon ([`Fault::again`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The command could not be started.
+    NotStarted,
+    /// Nothing answered at the server's address.
+    NoAnswer,
+    /// The connection was lost before the server's answer was whole.
+    Dropped,
+    /// Nothing was sent: the server has refused the key, and there is no other to send.
+    Refused,
+    /// The server answered with a status that is no 2xx, and with how long to wait before it is
+    /// asked again when it said: its `Retry-After`, in whole seconds.
+    Status {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+}
+
+/// What a chunk's failed call leaves to do about the chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// Send it once more, at once: the one more try any failed call has had.
+    Once,
+    /// Wait, then send it again, a few times over ([`Pace`]): after the wait the server asked
+    /// for, when it asked for one.
+    Later(Option<Duration>),
+    /// Fail it now: the same request would get the same answer.
+    Never,
+}
+
+impl Fault {
+    /// What to do about the chunk. A server that is busy or away (429, 408, a 5xx, 529 among
+    /// them, a lost connection, nothing answering) is waited for. A 504 or a 524 is a proxy that
+    /// gave up on an answer the server was still at work on: like a call out of time, it is sent
+    /// once more and no oftener, since each try is a whole answer that may be paid for. Any other
+    /// status fails the chunk now, but a 401: the key's rule has dealt with that one ([`Server::call`]), and the
+    /// try after it sends the key fetched since, or nothing. A command that did not start has no
+    /// status to go by, so it keeps the one more try a command that failed has.
+    pub fn again(self) -> Again {
+        match self {
+            Fault::NotStarted
+            | Fault::Status {
+                status: 401 | 504 | 524,
+                ..
+            } => Again::Once,
+            Fault::NoAnswer | Fault::Dropped => Again::Later(None),
+            Fault::Status {
+                status: 408 | 429 | 500..=599,
+                retry_after,
+            } => Again::Later(retry_after),
+            Fault::Status { .. } | Fault::Refused => Again::Never,
+        }
+    }
+
+    /// Whether the server is there, and says only that it could not take or finish the call: what
+    /// one that is at work on others says too, so on its own it does not show the LLM to be down
+    /// ([`Outage`]).
+    pub fn busy(self) -> bool {
+        matches!(
+            self,
+            Fault::Status {
+                status: 429 | 503 | 504 | 524 | 529,
+                ..
+            }
+        )
+    }
+
+    /// Whether `other` is the same fault, whatever wait either server asked for.
+    fn same(self, other: Fault) -> bool {
+        match (self, other) {
+            (Fault::Status { status: a, .. }, Fault::Status { status: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+
+    /// The fault in a few words, for the line that names the wait before the next try.
+    pub fn said(self) -> String {
+        match self {
+            Fault::NotStarted => "the command did not start".into(),
+            Fault::NoAnswer => "nothing answering".into(),
+            Fault::Dropped => "the connection was lost".into(),
+            Fault::Refused => "the key is refused".into(),
+            Fault::Status { status, .. } => format!("HTTP {status}"),
+        }
+    }
+}
+
+/// How a chunk's calls are spaced while its LLM is busy or away ([`Again::Later`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    /// The longest the first wait can be; each wait after it can be twice the one before.
+    pub first: Duration,
+    /// How many times a chunk waits and is sent again before it fails.
+    pub waits: u32,
+    /// The same for a 429: more, so that the waits outlast a limit that is counted by the minute.
+    pub limited: u32,
+    /// The longest wait a server may ask for. Asked for more, the chunk fails now: a server that
+    /// says to come back in an hour has said the scan's other calls will fare no better.
+    pub longest: Duration,
+}
+
+impl Pace {
+    /// A scan's: waits of up to 2, 4, 8 and 16 seconds, half a minute in all at most, and for a
+    /// 429 of up to 32 and 64 more, a minute in all at least; or what the server asks for, up to
+    /// two minutes each.
+    pub const SCAN: Pace = Pace {
+        first: Duration::from_secs(2),
+        waits: 4,
+        limited: 6,
+        longest: Duration::from_mins(2),
+    };
+
+    /// How many times a chunk that failed with `fault` waits and is sent again.
+    pub fn tries(self, fault: Fault) -> u32 {
+        match fault {
+            Fault::Status { status: 429, .. } => self.limited,
+            _ => self.waits,
+        }
+    }
+
+    /// The wait before a chunk is sent again, having `waited` times already: between half of
+    /// `first` doubled `waited` times and all of it, picked at random, so that calls turned away
+    /// together do not all come back together. What the server `asked` for takes its place when
+    /// that is longer, or `None` when it is over [`Pace::longest`]: a server that asks for no
+    /// wait would otherwise have every try within a moment, and its chunk failed.
+    pub fn wait(self, waited: u32, asked: Option<Duration>) -> Option<Duration> {
+        if asked.is_some_and(|asked| asked > self.longest) {
+            return None;
+        }
+        let most = self.first.saturating_mul(1 << waited.min(16));
+        let half = most / 2;
+        let spread = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
+        let own = half.saturating_add(Duration::from_millis(random(spread)));
+        Some(asked.map_or(own, |asked| asked.max(own)))
+    }
+}
+
+/// How many in a row must fail with the same [`Fault`] for a scan to take its LLM to be down
+/// ([`Outage`]): chunks, or files, as the fault is counted. One or two can be their own (a server
+/// that moderates what it is sent can refuse one); three alike, with no answer between, is the
+/// LLM.
+pub const OUTAGE_RUN: usize = 3;
+
+/// Watches a scan's chunks for an LLM that is plainly down: [`OUTAGE_RUN`] in a row, as the
+/// workers finish them, failed with the same fault. From then on it says so, and the scan stops
+/// asking: without it, each file left would be read and failed in turn, every chunk waiting out
+/// its own tries first. A chunk that fails with no fault (a reply that cannot be read, a command
+/// that exited with an error, a call out of time) is the chunk's own failure, and like an answer
+/// it starts the count again.
+///
+/// A server that is busy ([`Fault::busy`]) is not down while it is at work. A chunk it turned
+/// away is not counted when a call was answered since the chunk was first turned away
+/// ([`Watch::answered_since`]). Nor is the LLM taken to be down while a call is under way that
+/// had started before the first of the run failed, since that may be the one keeping it busy. A
+/// later one is no sign of work: where every call is refused, another worker's is nearly always
+/// under way, to be refused as well.
+///
+/// What is counted goes by the fault. One that is waited for ([`Again::Later`]: a busy server,
+/// nothing answering, a lost connection), or a proxy's timeout, is counted by the chunk: each has
+/// waited out its tries by then, or been asked for a longer wait than a chunk may take, so going
+/// on to three files could be minutes of waiting, for what is seldom the chunk's doing. Any other
+/// fails its chunk at once, and can be the answer to what one file holds: a server that refuses an
+/// episode's lines refuses every chunk of them alike. So those are counted by the file: a chunk of a file the
+/// run has counted adds nothing, and nor does one whose lines failed before as another file's
+/// ([`Watch`]), which is the same refusal met again. It takes three files of their own lines to
+/// stop the scan, and reading two more to find out costs nothing, since their chunks fail at
+/// once too. Counted by the chunk, one such file would stop every scan it is in, at the same
+/// place each time, with the files after it never reached.
+#[derive(Debug, Default)]
+pub struct Outage(Mutex<Seen>);
+
+#[derive(Debug, Default)]
+struct Seen {
+    /// The failures alike that the last chunks ended in.
+    run: Option<Run>,
+    /// Once down: what the last of them said, and whether they were counted by the file.
+    down: Option<(String, bool)>,
+    /// How many calls have started, which numbers each.
+    started: usize,
+    /// The numbers of the calls under way, over all the workers.
+    under_way: Vec<usize>,
+    /// How many calls have been answered.
+    answers: usize,
+}
+
+/// A chunk's call while it is under way ([`Watch::calling`]): over once dropped.
+#[derive(Debug)]
+pub struct Calling<'a> {
+    outage: &'a Outage,
+    number: usize,
+}
+
+impl Drop for Calling<'_> {
+    fn drop(&mut self) {
+        let number = self.number;
+        self.outage.seen().under_way.retain(|&call| call != number);
+    }
+}
+
+/// Chunks or files that failed alike, with no answer between.
+#[derive(Debug)]
+struct Run {
+    fault: Fault,
+    /// How many calls had started when the first of them failed.
+    began: usize,
+    /// How many: chunks, or the `files` when the fault is counted by the file.
+    alike: usize,
+    files: Vec<String>,
+}
+
+/// One chunk as an [`Outage`] hears of it ([`Outage::watch`]): the file it was made for, and
+/// whether its lines are sent `again`, having failed already as a chunk of another file's.
+#[derive(Debug)]
+pub struct Watch<'a> {
+    outage: &'a Outage,
+    file: &'a str,
+    again: bool,
+}
+
+impl Outage {
+    pub fn new() -> Outage {
+        Outage::default()
+    }
+
+    /// A chunk of `file` to hear the outcome of; `again` for lines sent before in a chunk that
+    /// failed.
+    pub fn watch<'a>(&'a self, file: &'a str, again: bool) -> Watch<'a> {
+        Watch {
+            outage: self,
+            file,
+            again,
+        }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the LLM is taken to be down.
+    pub fn is_down(&self) -> bool {
+        self.said().is_some()
+    }
+
+    /// What the chunk that showed the LLM to be down failed with, and whether files were
+    /// counted, once one has.
+    fn said(&self) -> Option<(String, bool)> {
+        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.down.clone()
+    }
+
+    /// Why a chunk makes no further call, once the LLM is down.
+    pub fn down(&self) -> Option<String> {
+        self.said().map(|(why, by_file)| {
+            let counted = if by_file { "files" } else { "chunks" };
+            format!("the LLM looks to be down: {OUTAGE_RUN} {counted} in a row failed with: {why}")
+        })
+    }
+
+    /// Why a scan stopped with `unread` of its `total` files not read, once the LLM is down.
+    pub fn stopped(&self, unread: usize, total: usize) -> Option<String> {
+        self.down().map(|down| {
+            format!(
+                "{down}; the scan stopped with {unread} of its {total} files unread, which the \
+                 next scan checks"
+            )
+        })
+    }
+}
+
+impl Watch<'_> {
+    /// The chunk has its outcome: an answer (`None`), or its failure, with the fault of its last
+    /// call when that had one.
+    pub fn chunk(&self, failed: Option<(Option<Fault>, &str)>) {
+        let mut seen = self.outage.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nothing counts once the LLM is down: the chunks after are not sent at all.
+        if seen.down.is_some() {
+            return;
+        }
+        let Some((Some(fault), why)) = failed else {
+            seen.run = None;
+            return;
+        };
+        let by_file = !fault.busy() && !matches!(fault.again(), Again::Later(_));
+        // Another fault than the run's starts a run of its own.
+        let began = seen.started;
+        let run = seen.run.take().filter(|run| run.fault.same(fault));
+        let mut run = run.unwrap_or(Run {
+            fault,
+            began,
+            alike: 0,
+            files: Vec::new(),
+        });
+        if !by_file {
+            run.alike += 1;
+        } else if !self.again && !run.files.iter().any(|file| file == self.file) {
+            run.files.push(self.file.to_string());
+            run.alike += 1;
+        }
+        let at_work = fault.busy() && seen.under_way.iter().any(|&call| call < run.began);
+        if run.alike >= OUTAGE_RUN && !at_work {
+            seen.down = Some((why.to_string(), by_file));
+        }
+        // Lines sent again that were all there was of another fault leave no run behind.
+        seen.run = (run.alike > 0).then_some(run);
+    }
+
+    /// The LLM has answered a call of the chunk's, which starts the count again whatever becomes
+    /// of the chunk: one sent in halves can have an answer and still fail.
+    pub fn answered(&self) {
+        let mut seen = self.outage.seen();
+        seen.run = None;
+        seen.answers += 1;
+    }
+
+    /// Marks a call of the chunk's as under way, until what this returns is dropped.
+    pub fn calling(&self) -> Calling<'_> {
+        let mut seen = self.outage.seen();
+        let number = seen.started;
+        seen.started += 1;
+        seen.under_way.push(number);
+        Calling {
+            outage: self.outage,
+            number,
+        }
+    }
+
+    /// How many calls the LLM has answered so far, whichever chunk made them.
+    pub fn answers(&self) -> usize {
+        self.outage.seen().answers
+    }
+
+    /// Whether the LLM has answered a call since it had answered `answers` of them.
+    pub fn answered_since(&self, answers: usize) -> bool {
+        self.answers() != answers
+    }
+
+    /// Whether the LLM is taken to be down ([`Outage::is_down`]).
+    pub fn is_down(&self) -> bool {
+        self.outage.is_down()
+    }
+
+    /// Why the chunk makes no further call, once the LLM is down ([`Outage::down`]).
+    pub fn down(&self) -> Option<String> {
+        self.outage.down()
+    }
+}
+
+/// A number from 0 to `most`, not the same each time. From the seed the standard library gives
+/// each hasher: a wait's spread needs no better, and no dependency.
+fn random(most: u64) -> u64 {
+    RandomState::new().build_hasher().finish() % most.saturating_add(1).max(1)
+}
+
 /// A call's reply, read from what the backend printed.
 #[derive(Debug, PartialEq)]
 pub struct Answer {
@@ -659,6 +1125,10 @@ pub struct Answer {
     pub used: Used,
     /// `Some` only with a `reply` that is an error saying why.
     pub too_big: Option<TooBig>,
+    /// `Some` only with a `reply` that is an error, and only where the failure says something of
+    /// the LLM itself. `None` for one that does not: a command that exited with an error, a call
+    /// that ran out of time, a reply that cannot be read.
+    pub fault: Option<Fault>,
 }
 
 /// What a backend's JSON says of a call.
@@ -761,6 +1231,7 @@ impl Output {
                     reply: Ok(stdout.to_string()),
                     used: Used::Untracked,
                     too_big: None,
+                    fault: None,
                 };
             }
             Output::Claude => "claude's JSON",
@@ -774,12 +1245,14 @@ impl Output {
                     reply: Err(format!("reply is not {what}: {first:.80}")),
                     used: Used::Unreported,
                     too_big: None,
+                    fault: None,
                 }
             },
             |said| Answer {
                 reply: said.reply,
                 used: said.usage.map_or(Used::Unreported, Used::Reported),
                 too_big: said.too_big,
+                fault: None,
             },
         )
     }
@@ -1214,9 +1687,15 @@ pub struct Reply {
 }
 
 /// Read a reply leniently: `L<ID>` first, then the corrected line and the reason separated by a
-/// TAB. A model that echoes the line's `[time] (style)` prefix gets it stripped (gemma4 does).
+/// TAB. A model that echoes the line's `[time] (style)` prefix gets it stripped (gemma4 does), as
+/// does one that writes its findings as a list or in bold (`- L3`, `* L3`, `**L3**`), and one
+/// that writes the prompt's `<TAB>` out is read as if it had sent the tab.
+///
 /// A reply with neither a finding line nor `NONE` is an error: that is what a backend that only
-/// "thought", or printed something else entirely, looks like.
+/// "thought", or printed something else entirely, looks like. So is one whose finding lines all
+/// name lines the chunk does not have, with no `NONE`: the model lost count of the lines, and
+/// taking that for a clean chunk would lose whatever it found. A finding for a line of the chunk's
+/// is kept whatever its text: a reviewer judges each one, and one left out here is seen by nobody.
 pub fn parse(reply: &str, lines: &[&Line]) -> Result<Reply, String> {
     let mut out = Reply::default();
     let mut saw_none = false;
@@ -1227,11 +1706,7 @@ pub fn parse(reply: &str, lines: &[&Line]) -> Result<Reply, String> {
             saw_none = true;
             continue;
         }
-        let Some(rest) = raw.strip_prefix('L') else {
-            continue;
-        };
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let Ok(id) = rest[..digits].parse::<usize>() else {
+        let Some((id, rest, bold)) = finding(raw) else {
             continue;
         };
         saw_finding = true;
@@ -1239,13 +1714,23 @@ pub fn parse(reply: &str, lines: &[&Line]) -> Result<Reply, String> {
             out.unknown_ids += 1;
             continue;
         };
+        let rest = rest.replace("<TAB>", "\t");
         // A colon after the tab belongs to the subtitle, not the line ID.
-        let rest = rest[digits..]
+        let rest = rest
             .trim_start_matches([':', ' '])
             .trim_start_matches([' ', '\t']);
-        let mut fields = rest.splitn(2, '\t');
-        let corrected = strip_echo(fields.next().unwrap_or_default().trim(), line);
-        let reason = fields.next().unwrap_or_default().trim().replace('\t', " ");
+        let (text, reason) = rest.split_once('\t').unwrap_or((rest, ""));
+        let (mut text, mut reason) = (text.trim(), reason.trim());
+        if bold {
+            // One pair closes, at the line's end before the text's: any other is the subtitle's.
+            if let Some(inside) = reason.strip_suffix("**") {
+                reason = inside;
+            } else {
+                text = text.strip_suffix("**").unwrap_or(text);
+            }
+        }
+        let corrected = strip_echo(text.trim_end(), line);
+        let reason = reason.trim_end().replace('\t', " ");
         if corrected.is_empty() || corrected == line.text {
             out.no_ops += 1;
             continue;
@@ -1260,7 +1745,46 @@ pub fn parse(reply: &str, lines: &[&Line]) -> Result<Reply, String> {
         let first = reply.trim().lines().next().unwrap_or("(empty)");
         return Err(format!("reply has no findings and no NONE: {first:.80}"));
     }
+    let known = out.suggestions.len() + out.no_ops;
+    if out.unknown_ids > 0 && known == 0 && !saw_none {
+        let first = reply.trim().lines().next().unwrap_or("(empty)");
+        return Err(format!(
+            "reply names only lines the chunk does not have: {first:.80}"
+        ));
+    }
     Ok(out)
+}
+
+/// The line ID a reply line opens with and what follows it, when the line is a finding: `L<ID>`,
+/// after a list marker (`- `, `* `) or inside bold (`**L3**`, `**L3:**`) when the model wrote
+/// markdown, then the end, a colon, a space or a tab. Anything else after the digits (`L1-L50
+/// checked`, `L3rd`) is a sentence that happens to begin so, not a finding. Last, whether the
+/// line opened bold that the ID did not close, so that its close is still in what follows.
+fn finding(raw: &str) -> Option<(usize, &str, bool)> {
+    let item = ["- ", "* "]
+        .iter()
+        .find_map(|marker| raw.strip_prefix(marker))
+        .map_or(raw, str::trim_start);
+    let (mut bold, item) = match item.strip_prefix("**") {
+        Some(item) => (true, item),
+        None => (false, item),
+    };
+    let rest = item.strip_prefix('L')?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let id = rest[..digits].parse::<usize>().ok()?;
+    let mut rest = &rest[digits..];
+    if bold {
+        // The bold closes after the ID, or after its colon.
+        if let Some(after) = ["**", ":**"]
+            .iter()
+            .find_map(|close| rest.strip_prefix(close))
+        {
+            (bold, rest) = (false, after);
+        }
+    }
+    let follows =
+        rest.is_empty() || rest.starts_with([':', ' ', '\t']) || rest.starts_with("<TAB>");
+    follows.then_some((id, rest, bold))
 }
 
 fn arrow_correction<'a>(field: &'a str, original: &str) -> Option<&'a str> {
@@ -1352,6 +1876,19 @@ fn run(
     timeout: Duration,
     spawn: fn(&mut Command) -> io::Result<(Child, group::Registered)>,
 ) -> Result<String, Failed> {
+    run_until(argv, input, timeout, spawn, &NEVER)
+}
+
+/// [`run`], which kills the command's group once `cancel` is set, as it does at the timeout: a
+/// scan that is cancelled would otherwise wait for each call under way to end by itself, for as
+/// long as its limit allows.
+fn run_until(
+    argv: &[String],
+    input: &str,
+    timeout: Duration,
+    spawn: fn(&mut Command) -> io::Result<(Child, group::Registered)>,
+    cancel: &AtomicBool,
+) -> Result<String, Failed> {
     let Some((program, rest)) = argv.split_first() else {
         return Err(Failed::with_nothing("empty command".into(), false));
     };
@@ -1421,20 +1958,25 @@ fn run(
         {
             break status;
         }
-        if Instant::now() >= deadline {
+        let cancelled = cancel.load(Ordering::Acquire);
+        if cancelled || Instant::now() >= deadline {
             group::kill(&child);
             let _ = child.wait();
             wait(Instant::now() + DRAIN);
             // The pipe threads finish on their own once the group is gone; not joined, in case
             // something left the group and still holds a pipe.
-            let message = format!(
-                "{program} timed out after {}s{}",
-                timeout.as_secs(),
-                said(&err)
-            );
+            let message = if cancelled {
+                format!("{program} was cancelled")
+            } else {
+                format!(
+                    "{program} timed out after {}s{}",
+                    timeout.as_secs(),
+                    said(&err)
+                )
+            };
             return Err(Failed::with_nothing(message, true));
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(CANCEL_POLL);
     };
     wait(Instant::now() + GRACE);
     if !ended() {
@@ -1495,6 +2037,36 @@ mod tests {
             "\nL1 [0:12:59.08] (K1Norma) befor it came\nL2 [0:02:45.06] (OP en) gets trough\n"
         ));
         assert!(p.ends_with("(End of lines. Reply only in the format above, or NONE.)\n"));
+    }
+
+    /// FNV-1a over `text`, written out here so that the sum does not move with the toolchain, as
+    /// std's own hashers may.
+    fn checksum(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
+            (sum ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn the_prompt_changes_only_with_its_version() {
+        // Everything a model is sent: the system prompt, then the instructions, two lines as
+        // each is written, and the closing.
+        let a = line("K1Norma", "befor it came", 779_080);
+        let b = line("OP en", "gets trough", 165_060);
+        let sent = format!("{SYSTEM}\n{}", prompt(&[&a, &b]));
+        assert_eq!(
+            (PROMPT_VERSION, checksum(&sent)),
+            (1, 0x46ee_4e3e_e09e_7848),
+            "the prompt's text changed (its sum is {:#018x}): findings are stored with \
+             PROMPT_VERSION so that each can be traced to the prompt that produced it, so raise \
+             PROMPT_VERSION in core/src/llm.rs and put the new version and sum in this test; if \
+             only PROMPT_VERSION changed, put it here",
+            checksum(&sent)
+        );
+        // The sum is of the bytes: one changed anywhere changes it.
+        assert_ne!(checksum(&sent), checksum(&sent.replace("NONE", "None")));
+        assert_eq!(checksum(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(checksum("a"), 0xaf63_dc4c_8601_ec8c);
     }
 
     #[test]
@@ -1601,6 +2173,176 @@ mod tests {
         let r = parse(reply, &[&a]).unwrap();
         assert_eq!(r.suggestions, [] as [Suggestion; 0]);
         assert_eq!((r.unknown_ids, r.no_ops), (1, 1));
+    }
+
+    #[test]
+    fn a_finding_written_as_a_list_item_or_in_bold_or_with_the_tab_spelled_out_is_read() {
+        let a = line("D", "We shoud leave befor dark.", 0);
+        let fixed = "We should leave before dark.";
+        for reply in [
+            format!("- L1\t{fixed}\ttwo typos"),
+            format!("* L1\t{fixed}\ttwo typos"),
+            format!("-   L1: {fixed}\ttwo typos"),
+            format!("**L1**\t{fixed}\ttwo typos"),
+            format!("**L1:** {fixed}\ttwo typos"),
+            format!("- **L1**: {fixed}\ttwo typos"),
+            format!("L1<TAB>{fixed}<TAB>two typos"),
+            format!("L1 <TAB> {fixed} <TAB> two typos"),
+            format!("* **L1**<TAB>{fixed}<TAB>two typos"),
+        ] {
+            assert_eq!(
+                parse(&reply, &[&a]),
+                Ok(Reply {
+                    suggestions: vec![Suggestion {
+                        index: 0,
+                        corrected: fixed.into(),
+                        reason: "two typos".into(),
+                    }],
+                    ..Reply::default()
+                }),
+                "{reply:?}"
+            );
+        }
+        // A line's own asterisks and dashes are left on it.
+        let b = line("D", "*sihgs* - Not agian.", 0);
+        let r = parse("L1\t*sighs* - Not again.\ttypos", &[&b]).unwrap();
+        assert_eq!(r.suggestions[0].corrected, "*sighs* - Not again.");
+    }
+
+    #[test]
+    fn a_finding_wholly_in_bold_is_read_without_the_markdown() {
+        let a = line("D", "We shoud leave befor dark.", 0);
+        let fixed = "We should leave before dark.";
+        for (reply, reason) in [
+            (format!("**L1: {fixed}**"), ""),
+            (format!("- **L1\t{fixed}**"), ""),
+            (format!("**L1\t{fixed}\ttwo typos**"), "two typos"),
+            (format!("**L1<TAB>{fixed}**<TAB>two typos"), "two typos"),
+        ] {
+            assert_eq!(
+                parse(&reply, &[&a]),
+                Ok(Reply {
+                    suggestions: vec![Suggestion {
+                        index: 0,
+                        corrected: fixed.into(),
+                        reason: reason.into(),
+                    }],
+                    ..Reply::default()
+                }),
+                "{reply:?}"
+            );
+        }
+        // The line as it is, in bold, corrects nothing.
+        let r = parse("**L1: We shoud leave befor dark.**", &[&a]).unwrap();
+        assert_eq!((r.suggestions.len(), r.no_ops), (0, 1));
+        // Asterisks of the line's own are left on it, the bold closed or not.
+        let b = line("D", "Oh, sh**", 0);
+        for reply in [
+            "**L1**: Ah, sh**\ttypo",
+            "**L1: Ah, sh****\ttypo",
+            "**L1\tAh, sh**\ttypo**",
+        ] {
+            let r = parse(reply, &[&b]).unwrap();
+            assert_eq!(r.suggestions[0].corrected, "Ah, sh**", "{reply:?}");
+            assert_eq!(r.suggestions[0].reason, "typo", "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_that_only_begins_like_a_line_id_is_no_finding() {
+        let a = line("D", "Nothing here is wrong at all.", 0);
+        let lines = [&a, &a, &a];
+        for chatter in [
+            "L1-L3 checked, nothing to report.",
+            "L1, L2 and L3 read as they should.",
+            "L3rd line is the odd one.",
+            "Lines 1 to 3 are fine.",
+            "**Lines** are fine.",
+            "- nothing",
+        ] {
+            // Alone it is a reply with no finding; beside NONE it changes nothing.
+            assert!(parse(chatter, &lines).is_err(), "{chatter:?}");
+            assert_eq!(
+                parse(&format!("{chatter}\nNONE"), &lines),
+                Ok(Reply::default()),
+                "{chatter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_that_names_only_lines_the_chunk_does_not_have_is_an_error() {
+        let a = line("D", "We shoud go.", 0);
+        let lost = "L0\tWe should go.\ttypo\nL7\tNo such line.\ttypo";
+        assert_eq!(
+            parse(lost, &[&a]),
+            Err("reply names only lines the chunk does not have: L0\tWe should go.\ttypo".into())
+        );
+        // With a line of the chunk's read beside them, or NONE said, the reply stands.
+        for (reply, read) in [
+            (
+                format!("{lost}\nL1\tWe should go.\ttypo"),
+                Reply {
+                    suggestions: vec![Suggestion {
+                        index: 0,
+                        corrected: "We should go.".into(),
+                        reason: "typo".into(),
+                    }],
+                    unknown_ids: 2,
+                    ..Reply::default()
+                },
+            ),
+            (
+                format!("{lost}\nL1\tWe shoud go.\tnothing"),
+                Reply {
+                    unknown_ids: 2,
+                    no_ops: 1,
+                    ..Reply::default()
+                },
+            ),
+            (
+                format!("{lost}\nNONE"),
+                Reply {
+                    unknown_ids: 2,
+                    ..Reply::default()
+                },
+            ),
+        ] {
+            assert_eq!(parse(&reply, &[&a]), Ok(read), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn a_finding_is_kept_however_little_of_its_line_it_keeps() {
+        for (original, corrected) in [
+            // An I read for an l, and a word for the one it sounds like.
+            ("HeIIo.", "Hello."),
+            ("WeII...", "Well..."),
+            ("Write!", "Right!"),
+            ("Wear?", "Where?"),
+            // A line spaced out letter by letter.
+            ("T h a n k  y o u  s o  m u c h", "Thank you so much"),
+            // No correction at all: the reviewer rejects it.
+            (
+                "We need to leave befor it rains.",
+                "This line has one mistake.",
+            ),
+            ("Yes, sir.", "is fine."),
+        ] {
+            let a = line("D", original, 0);
+            assert_eq!(
+                parse(&format!("L1\t{corrected}\ttypo"), &[&a]),
+                Ok(Reply {
+                    suggestions: vec![Suggestion {
+                        index: 0,
+                        corrected: corrected.into(),
+                        reason: "typo".into(),
+                    }],
+                    ..Reply::default()
+                }),
+                "{original:?}"
+            );
+        }
     }
 
     #[test]
@@ -2036,6 +2778,324 @@ mod tests {
     }
 
     #[test]
+    fn a_fault_says_whether_its_chunk_is_sent_again_and_how_soon() {
+        let status = |status, retry_after| Fault::Status {
+            status,
+            retry_after,
+        };
+        let asked = Some(Duration::from_secs(7));
+        for (fault, again) in [
+            // Busy or away: waited for, as long as the server says when it says.
+            (status(429, asked), Again::Later(asked)),
+            (status(429, None), Again::Later(None)),
+            (status(408, None), Again::Later(None)),
+            (status(500, None), Again::Later(None)),
+            (status(502, None), Again::Later(None)),
+            (status(503, asked), Again::Later(asked)),
+            (status(529, None), Again::Later(None)),
+            (status(599, None), Again::Later(None)),
+            (Fault::NoAnswer, Again::Later(None)),
+            (Fault::Dropped, Again::Later(None)),
+            // The request itself refused: the same again would be refused the same.
+            (status(400, None), Again::Never),
+            (status(403, None), Again::Never),
+            (status(404, asked), Again::Never),
+            (status(422, None), Again::Never),
+            (status(499, None), Again::Never),
+            (status(302, None), Again::Never),
+            // A proxy that gave up on the server's answer: as a call out of time.
+            (status(504, None), Again::Once),
+            (status(504, asked), Again::Once),
+            (status(524, None), Again::Once),
+            // Left to the key's rule, and a command that has no status.
+            (status(401, None), Again::Once),
+            (Fault::NotStarted, Again::Once),
+            // Nothing would be sent.
+            (Fault::Refused, Again::Never),
+        ] {
+            assert_eq!(fault.again(), again, "{fault:?}");
+        }
+        assert_eq!(status(503, asked).said(), "HTTP 503");
+        assert_eq!(Fault::NoAnswer.said(), "nothing answering");
+        assert_eq!(Fault::Dropped.said(), "the connection was lost");
+        assert_eq!(Fault::NotStarted.said(), "the command did not start");
+        assert_eq!(Fault::Refused.said(), "the key is refused");
+    }
+
+    /// `faults` told to a new [`Outage`] as chunks that failed with them, each saying `why`, and
+    /// each the first chunk of a file of its own.
+    fn outage_after(faults: &[Option<Fault>], why: &str) -> Outage {
+        let outage = Outage::new();
+        for (i, fault) in faults.iter().enumerate() {
+            let file = format!("ep{i}.mkv");
+            outage.watch(&file, false).chunk(Some((*fault, why)));
+        }
+        outage
+    }
+
+    /// A fault that is a status, with no wait asked for.
+    fn status_fault(status: u16) -> Fault {
+        Fault::Status {
+            status,
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn three_in_a_row_that_fail_alike_show_the_llm_to_be_down() {
+        let status = |status, secs| {
+            Some(Fault::Status {
+                status,
+                retry_after: secs,
+            })
+        };
+        let secs = |s| Some(Duration::from_secs(s));
+        for alike in [
+            [Some(Fault::NoAnswer); 3],
+            [Some(Fault::NotStarted); 3],
+            [Some(Fault::Dropped); 3],
+            [Some(Fault::Refused); 3],
+            [status(404, None); 3],
+            // The same status, whatever wait came with it.
+            [
+                status(429, None),
+                status(429, secs(5)),
+                status(429, secs(9)),
+            ],
+        ] {
+            let two = outage_after(&alike[..2], "why");
+            assert!(!two.is_down(), "{alike:?}");
+            assert_eq!((two.down(), two.stopped(1, 2)), (None, None));
+            let outage = outage_after(&alike, "why");
+            assert!(outage.is_down(), "{alike:?}");
+        }
+        // A fault that was waited for is counted by the chunk, whichever file each is of.
+        let outage = Outage::new();
+        let chunk = outage.watch("ep01.mkv", false);
+        chunk.chunk(Some((status(503, None), "HTTP 503: first")));
+        chunk.chunk(Some((status(503, None), "HTTP 503: second")));
+        assert!(!chunk.is_down());
+        chunk.chunk(Some((status(503, None), "HTTP 503: third")));
+        let down = "the LLM looks to be down: 3 chunks in a row failed with: HTTP 503: third";
+        assert_eq!(outage.down().as_deref(), Some(down));
+        assert_eq!(chunk.down().as_deref(), Some(down));
+        assert_eq!(
+            outage.stopped(16, 21),
+            Some(format!(
+                "{down}; the scan stopped with 16 of its 21 files unread, which the next scan \
+                 checks"
+            ))
+        );
+        // Down for good: neither an answer nor another failure changes what it says.
+        chunk.chunk(None);
+        chunk.chunk(Some((Some(Fault::NoAnswer), "later")));
+        assert_eq!(outage.down().as_deref(), Some(down));
+        assert_eq!(OUTAGE_RUN, 3);
+    }
+
+    #[test]
+    fn a_fault_that_fails_a_chunk_at_once_is_counted_by_the_file() {
+        // Every fault that is not waited for, which one file's lines can draw chunk after chunk.
+        for fault in [
+            Some(status_fault(400)),
+            Some(status_fault(403)),
+            Some(status_fault(404)),
+            Some(status_fault(413)),
+            Some(status_fault(422)),
+            Some(status_fault(401)),
+            Some(Fault::Refused),
+            Some(Fault::NotStarted),
+        ] {
+            let outage = Outage::new();
+            // However many of one file's chunks fail, and of a second's, in whatever order.
+            for file in ["ep01.mkv", "ep01.mkv", "ep01.mkv", "ep02.mkv", "ep01.mkv"] {
+                outage.watch(file, false).chunk(Some((fault, "refused")));
+            }
+            for _ in 0..20 {
+                outage
+                    .watch("ep02.mkv", false)
+                    .chunk(Some((fault, "refused")));
+            }
+            assert!(!outage.is_down(), "{fault:?}");
+            // Lines that failed as another file's, sent again as a third file's own, are the
+            // same refusal met again.
+            outage
+                .watch("ep03.mkv", true)
+                .chunk(Some((fault, "refused")));
+            outage
+                .watch("ep04.mkv", true)
+                .chunk(Some((fault, "refused")));
+            assert!(!outage.is_down(), "{fault:?}");
+            // A third file's own lines are what shows it.
+            outage.watch("ep03.mkv", false).chunk(Some((fault, "last")));
+            assert_eq!(
+                outage.down().as_deref(),
+                Some("the LLM looks to be down: 3 files in a row failed with: last"),
+                "{fault:?}"
+            );
+        }
+        // An answer between them starts the count again, as for chunks.
+        let outage = Outage::new();
+        let refused = Some((Some(status_fault(400)), "refused"));
+        outage.watch("ep01.mkv", false).chunk(refused);
+        outage.watch("ep02.mkv", false).chunk(refused);
+        outage.watch("ep02.mkv", false).chunk(None);
+        outage.watch("ep03.mkv", false).chunk(refused);
+        outage.watch("ep01.mkv", false).chunk(refused);
+        assert!(!outage.is_down());
+        outage.watch("ep02.mkv", false).chunk(refused);
+        assert!(outage.is_down());
+    }
+
+    #[test]
+    fn a_fault_that_is_waited_for_is_counted_by_the_chunk_though_one_file_has_them_all() {
+        for fault in [
+            Some(Fault::NoAnswer),
+            Some(Fault::Dropped),
+            Some(status_fault(429)),
+            Some(status_fault(408)),
+            Some(status_fault(500)),
+            Some(status_fault(503)),
+        ] {
+            let outage = Outage::new();
+            let chunk = outage.watch("ep01.mkv", false);
+            chunk.chunk(Some((fault, "away")));
+            // Sent again or not, it has waited out its tries like any other.
+            outage.watch("ep02.mkv", true).chunk(Some((fault, "away")));
+            assert!(!outage.is_down(), "{fault:?}");
+            chunk.chunk(Some((fault, "away")));
+            assert_eq!(
+                outage.down().as_deref(),
+                Some("the LLM looks to be down: 3 chunks in a row failed with: away"),
+                "{fault:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lines_sent_again_that_fail_with_another_fault_end_the_run_and_start_none() {
+        let outage = Outage::new();
+        let away = Some((Some(Fault::NoAnswer), "away"));
+        outage.watch("ep01.mkv", false).chunk(away);
+        outage.watch("ep01.mkv", false).chunk(away);
+        // The server answered, with a refusal: it is not away, and the refusal counts no file.
+        outage
+            .watch("ep02.mkv", true)
+            .chunk(Some((Some(status_fault(400)), "refused")));
+        outage.watch("ep01.mkv", false).chunk(away);
+        outage.watch("ep01.mkv", false).chunk(away);
+        assert!(!outage.is_down());
+        outage.watch("ep01.mkv", false).chunk(away);
+        assert!(outage.is_down());
+    }
+
+    #[test]
+    fn an_answer_or_a_failure_of_the_chunks_own_or_another_fault_starts_the_count_again() {
+        let away = Some(Fault::NoAnswer);
+        let status = |status| Some(status_fault(status));
+        // A reply that cannot be read has no fault: it is the chunk's own.
+        let outage = outage_after(&[away, away, None, away, away], "why");
+        assert!(!outage.is_down());
+        let chunk = outage.watch("ep9.mkv", false);
+        chunk.chunk(None);
+        chunk.chunk(Some((away, "why")));
+        chunk.chunk(Some((away, "why")));
+        assert!(!outage.is_down());
+        chunk.chunk(Some((away, "why")));
+        assert!(outage.is_down());
+        for mixed in [
+            [status(500), status(503), status(500), status(503)],
+            [away, Some(Fault::Dropped), away, Some(Fault::Dropped)],
+            [status(404), status(404), away, away],
+            [None; 4],
+        ] {
+            assert!(!outage_after(&mixed, "why").is_down(), "{mixed:?}");
+        }
+    }
+
+    #[test]
+    fn a_paces_waits_double_from_half_its_first_and_take_what_a_server_asks_up_to_its_longest() {
+        let pace = Pace {
+            first: Duration::from_secs(2),
+            waits: 4,
+            limited: 6,
+            longest: Duration::from_mins(2),
+        };
+        assert_eq!(pace, Pace::SCAN);
+        let secs = Duration::from_secs;
+        for (waited, most) in [(0, 2), (1, 4), (2, 8), (3, 16), (4, 32), (5, 64)] {
+            // Picked at random each time, so asked often enough to see the range hold.
+            let waits: Vec<Duration> = (0..200).map(|_| pace.wait(waited, None).unwrap()).collect();
+            let (least, longest) = (waits.iter().min().unwrap(), waits.iter().max().unwrap());
+            assert!(*least >= secs(most) / 2, "{waited}: {least:?}");
+            assert!(*longest <= secs(most), "{waited}: {longest:?}");
+            assert!(least < longest, "{waited}: every wait was {least:?}");
+        }
+        // However often it has waited, the wait neither overflows nor shrinks.
+        assert!(pace.wait(u32::MAX, None).unwrap() >= secs(1 << 16));
+        // A server that asks for less than the pace's own wait gets that one.
+        for asked in [0, 1] {
+            let wait = pace.wait(3, Some(secs(asked))).unwrap();
+            assert!(wait >= secs(8), "{asked}: {wait:?}");
+        }
+        assert_eq!(pace.wait(0, Some(secs(7))), Some(secs(7)));
+        assert_eq!(pace.wait(3, Some(secs(120))), Some(secs(120)));
+        assert_eq!(pace.wait(0, Some(secs(121))), None);
+        for most in [0, 1, 7, u64::MAX] {
+            assert!((0..50).all(|_| random(most) <= most), "{most}");
+        }
+    }
+
+    #[test]
+    fn a_rate_limits_waits_outlast_a_limit_of_a_minute() {
+        let pace = Pace::SCAN;
+        assert_eq!(pace.tries(status_fault(503)), 4);
+        // Half of the longest is the least each can be.
+        let least: Duration = (0..pace.tries(status_fault(429)))
+            .map(|waited| pace.first * (1 << waited) / 2)
+            .sum();
+        assert!(least > Duration::from_mins(1), "{least:?}");
+    }
+
+    #[test]
+    fn a_proxy_that_gives_up_on_the_server_is_counted_by_the_chunk() {
+        for status in [504, 524] {
+            let outage = Outage::new();
+            let chunk = outage.watch("ep01.mkv", false);
+            for _ in 0..OUTAGE_RUN {
+                chunk.chunk(Some((Some(status_fault(status)), "gave up")));
+            }
+            assert!(outage.is_down(), "{status}");
+        }
+    }
+
+    #[test]
+    fn only_a_command_that_did_not_start_has_a_fault() {
+        let gone = Backend {
+            via: Via::Command {
+                argv: vec!["/nonexistent/claude".into()],
+                output: Output::Claude,
+            },
+            ..Backend::shell("")
+        };
+        assert_eq!(
+            gone.call("", TIMEOUT, None, &|_| {}).fault,
+            Some(Fault::NotStarted)
+        );
+        // One that ran and failed, timed out or printed something else says nothing of the kind.
+        for (cmd, timeout) in [
+            ("exit 1", TIMEOUT),
+            ("sleep 5", Duration::from_millis(200)),
+            ("echo hello", TIMEOUT),
+        ] {
+            let a = shell_as(Output::Claude, cmd).call("", timeout, None, &|_| {});
+            assert!(a.reply.is_err(), "{cmd}");
+            assert_eq!(a.fault, None, "{cmd}");
+        }
+        assert_eq!(Output::Claude.read(CLAUDE).fault, None);
+    }
+
+    #[test]
     fn plain_text_is_the_reply_and_says_nothing_of_usage() {
         let a = Output::Text.read("L1\tfixed\twhy\n");
         assert_eq!(
@@ -2043,7 +3103,8 @@ mod tests {
             Answer {
                 reply: Ok("L1\tfixed\twhy\n".into()),
                 used: Used::Untracked,
-                too_big: None
+                too_big: None,
+                fault: None
             }
         );
     }
@@ -2504,6 +3565,138 @@ mod tests {
         }
     }
 
+    /// A command backend that runs `argv` itself, as a preset does, recorded as `label`.
+    fn running(label: &str, argv: &[&str]) -> Backend {
+        Backend {
+            label: label.into(),
+            via: Via::Command {
+                argv: argv.iter().map(ToString::to_string).collect(),
+                output: Output::Claude,
+            },
+            ..Backend::shell("")
+        }
+    }
+
+    /// Why `backend` is not ready.
+    fn unready(backend: Backend) -> String {
+        backend.ready(&|_| {}).unwrap_err()
+    }
+
+    #[test]
+    fn a_preset_whose_program_is_not_installed_is_refused_naming_the_ways_out() {
+        // No machine has these on PATH, whatever it has of claude and codex.
+        assert_eq!(
+            unready(running("claude", &["subcheck-test-no-claude", "-p"])),
+            "claude: cannot find subcheck-test-no-claude on PATH; install it, or use another LLM: \
+             gpt, ollama:<model>, an entry in the settings file, or --llm-cmd"
+        );
+        assert_eq!(
+            unready(running("gpt", &["subcheck-test-no-codex", "exec"])),
+            "gpt: cannot find subcheck-test-no-codex on PATH; install it, or use another LLM: \
+             claude, ollama:<model>, an entry in the settings file, or --llm-cmd"
+        );
+    }
+
+    #[test]
+    fn a_program_named_by_its_path_is_installed_when_it_is_a_file_that_can_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("my-llm");
+        let path = program.to_str().unwrap();
+        assert_eq!(
+            unready(running("mine", &[path])),
+            format!(
+                "mine: cannot find {path}; install it, or use another LLM: claude, gpt, \
+                 ollama:<model>, an entry in the settings file, or --llm-cmd"
+            )
+        );
+        // A file that cannot be run is no program, and nor is a directory.
+        std::fs::write(&program, "#!/bin/sh\ncat\n").unwrap();
+        assert!(unready(running("mine", &[path])).contains("cannot find"));
+        assert!(unready(running("mine", &[dir.path().to_str().unwrap()])).contains("cannot find"));
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ready = running("mine", &[path]).ready(&|_| {}).unwrap();
+        assert_eq!(ready, (running("mine", &[path]), Vec::new()));
+        // A name is looked for in PATH's directories, as the OS looks.
+        assert!(installed("sh") && !installed("subcheck-test-no-such-program"));
+    }
+
+    #[test]
+    fn a_shell_commands_first_word_is_looked_for_as_the_shell_finds_it() {
+        let absent = "subcheck-test-no-llm";
+        assert_eq!(
+            unready(Backend::shell(&format!("{absent} --fast | cat"))),
+            format!(
+                "cmd:{absent} --fast | cat: cannot find {absent} on PATH; install it, or use \
+                 another LLM: claude, gpt, ollama:<model>, an entry in the settings file, or \
+                 --llm-cmd"
+            )
+        );
+        // An entry's error starts with its name.
+        let s = settings(&format!("[llm.mine]\ncommand = \"{absent}\"\n"));
+        let why = unready(Backend::named("mine", &s).unwrap());
+        assert!(
+            why.starts_with(&format!("mine: cannot find {absent} on PATH; ")),
+            "{why}"
+        );
+        // A path that is no program is missing too, said without the PATH.
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let why = unready(Backend::shell(&format!("{} -x", gone.display())));
+        assert!(
+            why.contains(&format!(": cannot find {}; install", gone.display())),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_shell_command_that_cannot_be_judged_by_its_first_word_is_left_to_its_first_call() {
+        let absent = "subcheck-test-no-llm";
+        for command in [
+            // A program, a builtin and a keyword, as the shell finds each.
+            "cat".to_string(),
+            "cd / && cat".to_string(),
+            "if true; then cat; fi".to_string(),
+            // Not a plain word: a variable set for the command, a quote, a group, an option.
+            format!("LLM_MODE=fast {absent}"),
+            format!("'{absent}' --fast"),
+            format!("{{ {absent}; }}"),
+            format!("$HOME/{absent}"),
+            format!("-{absent}"),
+            // Only the first word is looked at.
+            format!("cat | {absent}"),
+            String::new(),
+        ] {
+            let b = Backend::shell(&command);
+            assert_eq!(b.clone().ready(&|_| {}), Ok((b, Vec::new())), "{command}");
+        }
+        assert_eq!(missing(&[]), None);
+    }
+
+    #[test]
+    fn a_shell_command_that_can_do_without_its_first_word_is_left_to_its_first_call() {
+        // No hyphens: not every `sh` takes one in a function's name.
+        let absent = "subcheck_test_no_llm";
+        for command in [
+            format!("{absent} --fast 2>/dev/null || cat"),
+            format!("{absent} --warm-up; cat"),
+            format!("{absent} --warm-up\ncat"),
+            format!("{absent} () {{ cat; }}; {absent}"),
+        ] {
+            let b = Backend::shell(&command);
+            assert_eq!(
+                b.clone().ready(&|_| {}),
+                Ok((b.clone(), Vec::new())),
+                "{command}"
+            );
+            assert_eq!(
+                b.call("hi", TIMEOUT, None, &|_| {}).reply,
+                Ok("hi".into()),
+                "{command}"
+            );
+        }
+    }
+
     #[test]
     fn a_command_reports_no_wait() {
         let heard = Mutex::new(Vec::new());
@@ -2548,7 +3741,8 @@ mod tests {
             Answer {
                 reply: Err("gone, which …".into()),
                 used: Used::Untracked,
-                too_big: None
+                too_big: None,
+                fault: None
             }
         );
     }
@@ -2644,6 +3838,65 @@ mod tests {
             matches!(state, None | Some("Z" | "X")),
             "sleep still running: {stat}"
         );
+    }
+
+    /// `run` (the flag never set) or `run_until` with `cancel` set 300 ms in, of `argv`.
+    fn run_cancelled(argv: &[String], timeout: Duration) -> (Result<String, Failed>, Duration) {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let ended = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Release);
+            });
+            run_until(argv, "", timeout, group::spawn, &cancel)
+        });
+        (ended, started.elapsed())
+    }
+
+    #[test]
+    fn a_cancel_kills_a_command_under_way_with_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        // The shell forks `sleep` and waits on it, so the group holds both.
+        let cmd = format!(
+            "sleep 60 & echo $! > '{}'; wait; echo late",
+            pidfile.display()
+        );
+        let argv = Backend::shell(&cmd).command_line();
+        let (ended, took) = run_cancelled(&argv, TIMEOUT);
+        let failed = ended.unwrap_err();
+        assert_eq!(failed.message, "sh was cancelled");
+        // It started, so it may have cost; what it printed is not a reply.
+        assert!(failed.started);
+        assert_eq!((failed.stdout.as_str(), failed.code), ("", None));
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        // The `sleep` it forked went with it: nothing is left to signal, or only a zombie that
+        // nobody has reaped yet, which `kill -0` still finds and `ps` shows as one.
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim().starts_with('Z'),
+            "sleep still running: {state:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_that_ends_before_the_cancel_gives_its_reply() {
+        // Cancelled after it answered: the reply stands, and nothing is killed.
+        let argv = Backend::shell("echo done").command_line();
+        let (ended, _) = run_cancelled(&argv, TIMEOUT);
+        assert_eq!(ended.unwrap(), "done\n");
+        // A call cancelled before it starts is killed at its first look.
+        let cancel = AtomicBool::new(true);
+        let a = Backend::shell("sleep 60").call_until("", TIMEOUT, None, &|_| {}, &cancel);
+        assert_eq!(a.reply, Err("sh was cancelled".into()));
+        assert_eq!((a.used, a.fault), (Used::Untracked, None));
     }
 
     #[test]

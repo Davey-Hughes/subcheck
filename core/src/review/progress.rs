@@ -1484,7 +1484,8 @@ impl Progress {
     /// What the screen's scans ended with, for the outro and for the next scan to keep: of this
     /// one, each file it checked that failed (a run's earlier failures elsewhere are not this
     /// scan's, nor in its count), then what `scan` would have ended with. A scan stopped says
-    /// instead how far it got, and one that failed, why, each with the command that finishes it.
+    /// instead how far it got, and one that failed, that and why, each with the command that
+    /// finishes it.
     /// What earlier scans ended with comes first; with no scan, nothing else.
     fn ended(&self) -> Vec<String> {
         let mut lines = self.earlier.clone();
@@ -1516,22 +1517,32 @@ impl Progress {
                 lines.push(format!("Finish it with: {}", self.resume));
             }
             Scan::Ended(JobEnd::Failed(e)) => {
+                // One that got as far as a file has findings and a cost to tell of.
+                if self.done > 0 {
+                    lines.extend(self.so_far());
+                }
                 lines.push(format!("the scan failed: {e}"));
                 lines.push(format!("Finish it with: {}", self.resume));
             }
             Scan::Running | Scan::None | Scan::Preparing { .. } => {
-                lines.push(format!(
-                    "run {}: stopped at {}/{} files, {} failed; {}",
-                    self.run,
-                    self.done,
-                    self.queued,
-                    self.failed,
-                    findings_text(self.findings)
-                ));
-                lines.extend(self.spent.line(", "));
+                lines.extend(self.so_far());
                 lines.push(format!("Finish it with: {}", self.resume));
             }
         }
+        lines
+    }
+
+    /// How far the scan got, by its events: its files, findings and what its calls used.
+    fn so_far(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "run {}: stopped at {}/{} files, {} failed; {}",
+            self.run,
+            self.done,
+            self.queued,
+            self.failed,
+            findings_text(self.findings)
+        )];
+        lines.extend(self.spent.line(", "));
         lines
     }
 
@@ -2049,6 +2060,7 @@ mod tests {
             p.outro(),
             [
                 "/m/E01.mkv: FAILED: LLM: boom",
+                "run first: stopped at 1/1 files, 1 failed; 0 findings",
                 "the scan failed: disk full",
                 "Finish it with: subcheck scan --run first /m",
                 "run second: stopped at 0/0 files, 0 failed; 0 findings",
@@ -3120,6 +3132,7 @@ mod tests {
         assert!(p.checked().is_empty());
         let expected_earlier = vec![
             "/m/E01.mkv: FAILED: LLM: boom".to_string(),
+            "run first: stopped at 1/2 files, 1 failed; 0 findings".to_string(),
             "the scan failed: disk full".to_string(),
             "Finish it with: subcheck scan --run first /m".to_string(),
         ];
