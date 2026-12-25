@@ -6,7 +6,7 @@ use subcheck_core::test_support as common;
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -1031,6 +1031,24 @@ fn dry_run_prints_prompts_and_records_nothing() {
 }
 
 #[test]
+fn scan_help_says_chunk_lines_is_the_most_a_call_carries() {
+    let env = Env::new();
+    let out = env.run(&["scan", "--help"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let help = String::from_utf8_lossy(&out.stdout);
+    // The paragraph is wrapped to the terminal's width: its words, whatever the lines.
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains(
+            "The most lines one LLM call carries; a file's lines go in as few calls as that \
+             allows, of even size."
+        ),
+        "{help}"
+    );
+    assert!(!words.contains("exactly these"), "{help}");
+}
+
+#[test]
 fn list_shows_the_newest_run_with_mpv_commands() {
     let env = Env::new();
     assert!(
@@ -1062,6 +1080,73 @@ fn list_without_any_run_says_so() {
     assert!(stderr(&out).contains("no runs yet"), "{}", stderr(&out));
     let out = env.subcheck(&["list", "2026-10-17T14-03-22"], &[]);
     assert_eq!(stderr(&out), "subcheck: no run named 2026-10-17T14-03-22\n");
+}
+
+#[test]
+fn without_any_run_list_review_and_apply_say_what_makes_one() {
+    let env = Env::new();
+    for command in ["list", "review", "apply"] {
+        let out = env.subcheck(&[command], &[]);
+        assert_eq!(out.status.code(), Some(1), "{command}");
+        assert_eq!(
+            stderr(&out),
+            "subcheck: no runs yet: `subcheck scan <files or directories>` makes one\n",
+            "{command}"
+        );
+    }
+}
+
+/// A stdout whose reader has gone, as `subcheck list | head` leaves it once head has read its
+/// lines.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn list_ends_quietly_when_its_reader_has_gone() {
+    let env = Env::new();
+    let out = env.subcheck(&["scan", &path("typos.mkv")], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = Command::new(env!("CARGO_BIN_EXE_subcheck"))
+        .arg("list")
+        .env("XDG_STATE_HOME", env.state.path())
+        .env("SUBCHECK_DB", env.db())
+        .env("SUBCHECK_CONFIG", env.config())
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    // Not `print!`'s panic (status 101, and its message): whoever closed the pipe has read all
+    // they wanted.
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn review_of_a_run_without_findings_says_so_and_ends_quietly_when_its_reader_has_gone() {
+    let env = Env::new();
+    // Nothing in ass-plain.mkv is a typo the fake LLM knows.
+    let out = env.subcheck(&["scan", &path("ass-plain.mkv")], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let review = |stdout: Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_subcheck"))
+            .arg("review")
+            .env("XDG_STATE_HOME", env.state.path())
+            .env("SUBCHECK_DB", env.db())
+            .env("SUBCHECK_CONFIG", env.config())
+            .stdout(stdout)
+            .output()
+            .unwrap()
+    };
+    // No screen opens on nothing, so no terminal is asked for.
+    let out = review(Stdio::piped());
+    assert!(out.status.success(), "{}", stderr(&out));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.starts_with("No findings in "), "{said}");
+    let gone = review(closed_pipe());
+    assert_eq!(gone.status.code(), Some(0), "{}", stderr(&gone));
+    assert_eq!(stderr(&gone), "");
 }
 
 #[test]

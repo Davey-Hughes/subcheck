@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use subcheck_cli::{asr_models, tui};
+use subcheck_cli::{asr_models, out, tui};
 use subcheck_core::apply::{self, Mode};
 use subcheck_core::asr;
 use subcheck_core::audio::{self, decode};
@@ -27,8 +27,10 @@ use subcheck_core::tools;
 #[derive(Parser)]
 #[command(
     name = "subcheck",
-    version,
-    about = "Proofread the text subtitles embedded in MKV files"
+    // The package's version, with the commit the build is of where build.rs could tell.
+    version = env!("SUBCHECK_VERSION"),
+    about = "Proofread the text subtitles embedded in MKV files",
+    after_help = files_help()
 )]
 struct Cli {
     #[command(subcommand)]
@@ -120,11 +122,12 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Preview ASR per-line subtitle retiming on SRT tracks without writing to the store or files.
+    /// Preview ASR per-line subtitle retiming on SRT and ASS/SSA tracks without writing to the store
+    /// or files.
     ///
     /// Reads [asr] from the settings file, decodes the matching-language audio track to 16 kHz mono
-    /// with ffmpeg, aligns each SRT track against ASR word timestamps and VAD speech onsets, and
-    /// prints per-track placement stats. Directories are walked recursively.
+    /// with ffmpeg, aligns each SRT or ASS/SSA track's dialogue against ASR word timestamps and VAD
+    /// speech onsets, and prints per-track placement stats. Directories are walked recursively.
     Retime {
         /// MKV files, or directories to search for them.
         #[arg(required = true)]
@@ -216,9 +219,10 @@ struct ScanArgs {
     /// LLM calls to run at once. Default: the entry's `jobs`, else 2.
     #[arg(short, long)]
     jobs: Option<usize>,
-    /// Lines per LLM call: for a server, at most as many as fit the context it reports, with no
-    /// limit of 400, and exactly these when it reports none. Default: the entry's
-    /// `chunk_lines`, cut the same way; for a server, as many as fit, at most 400; else 400.
+    /// The most lines one LLM call carries; a file's lines go in as few calls as that allows, of
+    /// even size. For a server, at most as many as fit the context it reports, with no limit of
+    /// 400, and this many when it reports none. Default: the entry's `chunk_lines`, cut the same
+    /// way; for a server, as many as fit, at most 400; else 400.
     #[arg(long)]
     chunk_lines: Option<usize>,
     /// Minutes each LLM call, and a model's load, may take, 1 to 1440. Default: the entry's
@@ -293,6 +297,37 @@ struct ApplyArgs {
     mkvmerge: PathBuf,
 }
 
+/// The end of `subcheck --help`: where this process's database and settings file are, as core
+/// works them out ([`store::location`], [`config_path`]), and the variable that names another.
+/// The paths themselves, not the rule: the rule has a case for each platform and each `XDG_*`
+/// variable (README, Where findings are kept and LLM settings).
+fn files_help() -> String {
+    let database = match store::location() {
+        Ok(at) if at.from_env => format!("{}, as SUBCHECK_DB says", at.path.display()),
+        Ok(at) => format!("{}; SUBCHECK_DB names another", at.path.display()),
+        Err(e) => format!("nowhere: {e}"),
+    };
+    let from_env = std::env::var_os("SUBCHECK_CONFIG").is_some_and(|v| !v.is_empty());
+    let settings = match config_path() {
+        Ok(path) if from_env => format!("{}, as SUBCHECK_CONFIG says", path.display()),
+        Ok(path) => format!("{}; SUBCHECK_CONFIG names another", path.display()),
+        Err(e) => format!("nowhere: {e}"),
+    };
+    format!("Files:\n  The database is {database}.\n  The settings file is {settings}.")
+}
+
+/// The view `run` selects, as `review`, `list` and `apply` take it. With nothing to default to,
+/// the store's `no runs yet` goes on to say what makes a run: on a fresh install it is the first
+/// thing each of them says.
+fn view(db: &Store, run: &[String]) -> Result<store::Run> {
+    let selector = Selector::parse(run)?;
+    if matches!(selector, Selector::Newest | Selector::NewestFolders) && db.newest_scan()?.is_none()
+    {
+        anyhow::bail!("no runs yet: `subcheck scan <files or directories>` makes one");
+    }
+    db.view(&selector)
+}
+
 fn main() -> ExitCode {
     let ran = run(Cli::parse());
     group::finish();
@@ -320,19 +355,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Review { run, karaoke } => {
             let state = store::state_dir()?;
             let db = Store::open()?;
-            let shown = db.view(&Selector::parse(&run)?)?;
+            let shown = view(&db, &run)?;
             tui::run(tui::Open::View(shown), db, &state, karaoke)
         }
         Command::Timing {
             paths,
             langs,
             verbose,
-        } => Ok(timing(&paths, &langs, verbose)),
+        } => timing(&paths, &langs, verbose),
         Command::Audio {
             paths,
             ffmpeg,
             verbose,
-        } => Ok(audio(&paths, ffmpeg.as_os_str(), verbose)),
+        } => audio(&paths, ffmpeg.as_os_str(), verbose),
         Command::Retime {
             paths,
             langs,
@@ -354,14 +389,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             pending,
             mpv,
         } => {
-            let run = Store::open()?.view(&Selector::parse(&run)?)?;
+            let run = view(&Store::open()?, &run)?;
             let filter = match (accepted, rejected, pending) {
                 (true, _, _) => Filter::Only(State::Accepted),
                 (_, true, _) => Filter::Only(State::Rejected),
                 (_, _, true) => Filter::Only(State::Pending),
                 _ => Filter::All,
             };
-            print!("{}", list::render(&run, filter, mpv));
+            // A reader that has gone (`subcheck list | head`) has what it wanted.
+            out::print(list::render(&run, filter, mpv).as_bytes()).context(STDOUT)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -390,7 +426,7 @@ fn apply_run(a: ApplyArgs) -> Result<ExitCode> {
     };
     let state = store::state_dir()?;
     let mut db = Store::open()?;
-    let run = db.view(&Selector::parse(&a.run)?)?;
+    let run = view(&db, &a.run)?;
     // mkvmerge's warnings go to stderr as they come; the rest is on stdout.
     let warn = |event: apply::Event| {
         if let apply::Event::Warned { path, text } = event {
@@ -508,6 +544,14 @@ fn resolve_scan_options(args: &ScanArgs, settings: &Settings, db: &Store) -> Res
 }
 
 fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
+    let screen = !args.no_tui
+        && !args.dry_run
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+    if screen {
+        // Readying the LLM may run a command.
+        tui::stop_in_background();
+    }
     let settings = Settings::load().map_err(anyhow::Error::msg)?;
     let state = store::state_dir()?;
     let mut db = Store::open()?;
@@ -518,7 +562,6 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
     let ScanArgs {
         paths,
         dry_run,
-        no_tui,
         karaoke,
         ..
     } = args;
@@ -557,7 +600,6 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
             .map_err(anyhow::Error::msg)?;
     }
 
-    let screen = !no_tui && std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
     let planned = scan::plan_found(&found, &opts, &mut db, &mut log)?;
     if let Planned::Scan(plan) = &planned {
         let cleanup_new_scan = |db: &mut Store| {
@@ -662,7 +704,8 @@ fn extract(
         PathBuf::from(tools::extract::default_filename(file, track.id, done.kind))
     });
     if output == Path::new("-") {
-        std::io::stdout().write_all(&buf)?;
+        // A reader that has gone (`extract -o - | head`) has what it wanted.
+        out::print(&buf).context(STDOUT)?;
     } else {
         let mut f = OpenOptions::new()
             .write(true)
@@ -696,10 +739,16 @@ fn extract(
     Ok(())
 }
 
+/// What a write to stdout that failed was doing, for its error.
+const STDOUT: &str = "writing to stdout";
+
 /// A block per file on stdout. A path or file that cannot be read is reported on stderr, a track
 /// that cannot be read in its row, and the rest are still checked; any of them makes the exit status
 /// 1. A shifted or unsupported track is a result, not a failure.
-fn timing(paths: &[PathBuf], langs: &[String], verbose: bool) -> ExitCode {
+///
+/// Once stdout's reader has gone (`subcheck timing dir | head`) no more files are checked, and the
+/// status is that of the files checked so far.
+fn timing(paths: &[PathBuf], langs: &[String], verbose: bool) -> Result<ExitCode> {
     let (files, mut failed) = labelled_files(paths);
     for (file, name) in &files {
         match tools::timing::analyze_file(file, langs) {
@@ -707,11 +756,12 @@ fn timing(paths: &[PathBuf], langs: &[String], verbose: bool) -> ExitCode {
                 if let Some(t) = analyzed.truncated {
                     eprintln!("{}", t.warning(file));
                 }
-                print!(
-                    "{}",
-                    timing::render(name, analyzed.video.as_ref(), &analyzed.tracks, verbose)
-                );
                 failed |= analyzed.unread;
+                let block =
+                    timing::render(name, analyzed.video.as_ref(), &analyzed.tracks, verbose);
+                if !out::print(block.as_bytes()).context(STDOUT)? {
+                    break;
+                }
             }
             Err(e) => {
                 eprintln!("subcheck: {}: {e:#}", file.display());
@@ -719,20 +769,20 @@ fn timing(paths: &[PathBuf], langs: &[String], verbose: bool) -> ExitCode {
             }
         }
     }
-    if failed {
+    Ok(if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    }
+    })
 }
 
 /// As `timing`: a block per file on stdout, and exit status 1 when a path, a file or a window
 /// cannot be read. A track out of line is a result, not a failure. A missing ffmpeg stops it
-/// before the first file.
-fn audio(paths: &[PathBuf], ffmpeg: &std::ffi::OsStr, verbose: bool) -> ExitCode {
+/// before the first file, and a reader that has gone stops it before the next.
+fn audio(paths: &[PathBuf], ffmpeg: &std::ffi::OsStr, verbose: bool) -> Result<ExitCode> {
     if let Err(e) = decode::check(ffmpeg) {
         eprintln!("subcheck: {e}");
-        return ExitCode::FAILURE;
+        return Ok(ExitCode::FAILURE);
     }
     let (files, mut failed) = labelled_files(paths);
     for (file, name) in &files {
@@ -741,16 +791,16 @@ fn audio(paths: &[PathBuf], ffmpeg: &std::ffi::OsStr, verbose: bool) -> ExitCode
                 if let Some(t) = analyzed.truncated {
                     eprintln!("{}", t.warning(file));
                 }
-                print!(
-                    "{}",
-                    audio::render(
-                        name,
-                        &analyzed.tracks,
-                        &analyzed.windows,
-                        &analyzed.pairs,
-                        verbose
-                    )
+                let block = audio::render(
+                    name,
+                    &analyzed.tracks,
+                    &analyzed.windows,
+                    &analyzed.pairs,
+                    verbose,
                 );
+                if !out::print(block.as_bytes()).context(STDOUT)? {
+                    break;
+                }
             }
             Err(e) => {
                 eprintln!("subcheck: {}: {e:#}", file.display());
@@ -758,13 +808,14 @@ fn audio(paths: &[PathBuf], ffmpeg: &std::ffi::OsStr, verbose: bool) -> ExitCode
             }
         }
     }
-    if failed {
+    Ok(if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    }
+    })
 }
 
+/// As `audio`: a reader that has gone stops it before the next file.
 fn retime(
     paths: &[PathBuf],
     langs: &[String],
@@ -793,7 +844,10 @@ fn retime(
                 {
                     failed = true;
                 }
-                print!("{}", asr::run::render(name, &report, verbose));
+                let block = asr::run::render(name, &report, verbose);
+                if !out::print(block.as_bytes()).context(STDOUT)? {
+                    break;
+                }
             }
             Err(e) => {
                 eprintln!("subcheck: {}: {e}", file.display());

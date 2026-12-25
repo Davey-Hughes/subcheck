@@ -5,7 +5,7 @@ use subcheck_core::test_support as common;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use common::{fixture, have_ffmpeg, have_mkvmerge, script};
 
@@ -15,6 +15,19 @@ fn subcheck(config_path: &Path, args: &[&str]) -> Output {
         .env("SUBCHECK_CONFIG", config_path)
         .output()
         .unwrap()
+}
+
+#[test]
+fn retime_help_names_every_kind_of_track_it_retimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = subcheck(&dir.path().join("config.toml"), &["retime", "--help"]);
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("on SRT and ASS/SSA tracks"), "{help}");
+    assert!(
+        help.contains("each SRT or ASS/SSA track's dialogue"),
+        "{help}"
+    );
 }
 
 #[test]
@@ -221,6 +234,52 @@ printf '%s\n' '{json_payload}'
         "{}",
         String::from_utf8_lossy(&mixed.stdout)
     );
+}
+
+#[test]
+fn retime_ends_quietly_when_its_reader_has_gone() {
+    if !have_mkvmerge() || !have_ffmpeg() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cues = [
+        (1_000_i64, 2_500_i64, "alpha bravo charlie delta"),
+        (4_000, 5_500, "echo foxtrot golf hotel"),
+    ];
+    let (mkv_path, json_payload) = build_retime_fixture(dir.path(), &cues);
+    let asr_script = script(
+        dir.path(),
+        "fake-asr.sh",
+        &format!("printf '%s\\n' '{json_payload}'\n"),
+    );
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[asr]\ncommand = \"'{}' \\\"$@\\\"\"\n",
+            asr_script.display()
+        ),
+    )
+    .unwrap();
+
+    // As `subcheck retime … | head` leaves stdout once head has read its lines.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let gone = Command::new(env!("CARGO_BIN_EXE_subcheck"))
+        .args(["retime", mkv_path.to_str().unwrap()])
+        .env("SUBCHECK_CONFIG", &cfg)
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    // Not `print!`'s panic (status 101, and its message).
+    assert_eq!(
+        String::from_utf8_lossy(&gone.stderr),
+        "",
+        "{:?}",
+        gone.status
+    );
+    assert_eq!(gone.status.code(), Some(0));
 }
 
 #[test]

@@ -7,6 +7,11 @@
 //! waits for the groups being started to be registered, and stops new ones: a signal ends subcheck
 //! before a group starts or after it is registered, never between. Files and directories have a
 //! lock of their own, so that one stuck on a stalled mount does not keep a signal from the groups.
+//!
+//! A change subcheck made outside itself (review's screen: the terminal made raw and put on its
+//! alternate screen) is registered too, with what puts it back ([`restoring`]), which a signal
+//! runs beside that cleanup: the default action alone would leave the user's shell in a terminal
+//! it cannot use.
 
 use std::io;
 use std::os::unix::process::CommandExt;
@@ -22,7 +27,8 @@ use signal_hook::low_level::emulate_default_handler;
 
 /// The signals that end subcheck.
 const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-/// How long a signal's cleanup has before a second SIGINT or SIGTERM ends subcheck without it.
+/// How long a signal's cleanup has before a second SIGINT or SIGTERM ends subcheck without it; and
+/// how long what puts a change back ([`restoring`]) has once the cleanup is done.
 const PATIENCE: Duration = Duration::from_secs(1);
 /// How many times a directory's removal is tried while it fails as not empty. Bounded, so that a
 /// thread adding files as fast as they are removed, to a directory that could not be renamed
@@ -111,6 +117,10 @@ static FILES: Mutex<List<Remove>> = Mutex::new(List::new());
 /// the child is registered, side by side; written by the signal thread, which so waits for the
 /// spawns under way and stops new ones.
 static STARTING: RwLock<()> = RwLock::new(());
+/// What a signal runs to put back the changes made outside subcheck ([`restoring`]). A lock of its
+/// own, as the files have: a terminal that takes nothing more keeps a signal from neither the
+/// groups nor the files.
+static RESTORES: Mutex<List<fn()>> = Mutex::new(List::new());
 static INSTALL: Once = Once::new();
 /// Set by the signal thread before it kills anything: from then on, a thread that comes back
 /// through this module (its child killed under it, say) waits for the end instead of acting on
@@ -238,6 +248,50 @@ pub fn create_removing_dir<D: AsRef<Path>>(
     let dir = create()?;
     let id = files.add(Remove::Dir(dir.as_ref().to_path_buf()));
     Ok((dir, Removing(id)))
+}
+
+/// A registered change; dropping it forgets what puts it back (and puts nothing back).
+pub struct Restoring(u64);
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        wait_if_ending();
+        lock(&RESTORES).forget(self.0);
+    }
+}
+
+impl Restoring {
+    /// Run `f`, which puts the change back, then forget it, with no signal between: one that ends
+    /// subcheck puts the change back before `f` (which then never runs: the registry is held) or
+    /// finds it forgotten. `f` runs with the restores locked: it must not call into this module
+    /// or drop a guard of it.
+    pub fn forget_after<T>(self, f: impl FnOnce() -> T) -> T {
+        wait_if_ending();
+        let mut restores = lock(&RESTORES);
+        let out = f();
+        restores.forget(self.0);
+        drop(restores);
+        std::mem::forget(self);
+        out
+    }
+}
+
+/// Make a change outside subcheck with `change` (review's screen: the terminal made raw and put on
+/// its alternate screen), put back by `restore` if a signal ends subcheck before the returned
+/// guard is dropped, with no signal between the two, as [`create_removing`] makes a file: a
+/// `change` that fails registers nothing, and it runs with the restores locked, so it must not
+/// call into this module or drop a guard of it. The signals are taken from here on, as from a
+/// group's start: a process that starts no group still has its terminal put back.
+///
+/// `restore` runs on a thread of the signal's, while the thread that made the change may still be
+/// at work (drawing, say), and subcheck dies of the signal once it returns or has had
+/// [`PATIENCE`] past the cleanup: it must not call into this module either.
+pub fn restoring(change: impl FnOnce() -> io::Result<()>, restore: fn()) -> io::Result<Restoring> {
+    INSTALL.call_once(install);
+    wait_if_ending();
+    let mut restores = lock(&RESTORES);
+    change()?;
+    Ok(Restoring(restores.add(restore)))
 }
 
 /// To call as subcheck's main returns. While a signal is ending subcheck, a run returning on the
@@ -445,6 +499,11 @@ fn install() {
                 && let Some(sig) = signals.forever().next()
             {
                 let first = Instant::now();
+                // Putting a terminal back from outside its foreground group (a job a shell
+                // stopped, then killed) would stop all of subcheck by SIGTTOU, cleanup and all:
+                // ignored, the terminal takes the change.
+                // SAFETY: SIG_IGN is a valid disposition, and nothing here takes SIGTTOU.
+                unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
                 // The cleanup on a thread of its own, or on this one should none start.
                 let ending = std::thread::Builder::new().name("ending".into());
                 if ending.spawn(move || end_by_signal(sig)).is_err() {
@@ -481,10 +540,37 @@ fn ignored(sig: libc::c_int) -> bool {
 /// to end, where a cleanup of its own would wait for a registry no one lets go of. Should `end`'s
 /// cleanup ever panic, which `end_all` cannot (each lock it takes recovers from poison), a later
 /// `end` marks the `Once` done with none run, and a signal after that dies with none.
+///
+/// The registered changes are put back meanwhile ([`restore_all`]), on a thread of their own, or
+/// on this one first should none start: a terminal that takes nothing more then keeps the signal
+/// from neither the groups nor the files, and a file stuck on a stalled mount does not keep the
+/// terminal raw, for the second signal to end subcheck in. Once the cleanup is done the restores
+/// have [`PATIENCE`] to end.
 fn end_by_signal(sig: libc::c_int) {
+    let (done, restored) = mpsc::channel();
+    let restoring = std::thread::Builder::new().name("restoring".into());
+    let on_thread = done.clone();
+    if restoring.spawn(move || restore_all(&on_thread)).is_err() {
+        restore_all(&done);
+    }
+    // Only the restores' own end is waited for: one that panicked says nothing, and is not.
+    drop(done);
     let mut held = None;
     END.call_once_force(|_| held = Some(end_all()));
+    let _ = restored.recv_timeout(PATIENCE);
     let _ = emulate_default_handler(sig);
+}
+
+/// Put back every registered change, and say so on `done`. The registry is held for good, as
+/// [`end_all`] holds its own: a change being made is waited for and then put back, and none is
+/// made after.
+fn restore_all(done: &mpsc::Sender<()>) {
+    let restores = lock(&RESTORES);
+    for (_, restore) in &restores.entries {
+        restore();
+    }
+    std::mem::forget(restores);
+    let _ = done.send(());
 }
 
 /// The registry as [`end_all`] leaves it: held, so no group starts and no file or directory is
@@ -780,6 +866,62 @@ mod tests {
                 assert!(!ended());
                 return;
             }
+            // A change made outside subcheck, as review's screen makes the terminal raw, and no
+            // group: registering it is what takes the signals. In `restore-dropped` its guard is
+            // dropped before the signal.
+            "restore" | "restore-dropped" => {
+                let restoring = restoring(|| change(&path), mark_restored).unwrap();
+                if how == "restore-dropped" {
+                    drop(restoring);
+                }
+                ready();
+                std::thread::sleep(Duration::from_secs(10));
+                return;
+            }
+            // The signal comes while the change is being made.
+            "restore-changing" => {
+                let _restoring = restoring(
+                    || {
+                        ready();
+                        std::thread::sleep(HELD);
+                        change(&path)
+                    },
+                    mark_restored,
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_secs(10));
+                return;
+            }
+            // The signal comes while the change is being put back, as the screen does on its way
+            // out.
+            "restore-forgetting" => {
+                let restoring = restoring(|| change(&path), mark_restored).unwrap();
+                restoring.forget_after(|| {
+                    ready();
+                    std::thread::sleep(HELD);
+                });
+                std::thread::sleep(Duration::from_secs(10));
+                return;
+            }
+            // What puts the change back does not return (a terminal that takes nothing more). A
+            // group running, which holds the test's pipe (stderr) until it ends, and a file.
+            "restore-stuck" => {
+                let _running = spawn(Command::new("sleep").arg("20")).unwrap();
+                let _restoring = restoring(|| Ok(()), || std::thread::sleep(HELD_LONG)).unwrap();
+                let _removing = remove_on_signal(&path);
+                ready();
+                std::thread::sleep(Duration::from_secs(10));
+                return;
+            }
+            // The cleanup held on the files, as in `hold`, with a change to put back.
+            "restore-held" => {
+                let _restoring = restoring(|| change(&path), mark_restored).unwrap();
+                remove_on_signal(&path).forget_after(|| {
+                    ready();
+                    std::thread::sleep(HELD_LONG);
+                });
+                return;
+            }
             // Held far longer: only a second signal ends it before the hold does. And a group
             // running, which holds the test's pipe (stderr) until it ends.
             "hold" => {
@@ -814,6 +956,24 @@ mod tests {
         };
         ready();
         std::thread::sleep(Duration::from_secs(10));
+    }
+
+    /// The change the `restore` children make: `<path>.changed`, beside `path`.
+    fn change(path: &Path) -> io::Result<()> {
+        std::fs::write(path.with_extension("changed"), "")
+    }
+
+    /// What puts the `restore` children's change back: writes `<path>.restored`, saying whether
+    /// the change had been made by then. The path comes from the environment, a restore being a
+    /// plain function.
+    fn mark_restored() {
+        let path = PathBuf::from(std::env::var_os("SUBCHECK_TEST_REMOVE").unwrap());
+        let when = if path.with_extension("changed").exists() {
+            "after the change"
+        } else {
+            "before the change"
+        };
+        std::fs::write(path.with_extension("restored"), when).unwrap();
     }
 
     /// The child on `path`, started the `how` way and sent `sig` once it is ready.
@@ -1370,6 +1530,98 @@ mod tests {
         std::fs::write(&path, "the original").unwrap();
         assert_ends(&mut signalled(&path, "forget", Signal::TERM), DIES);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_signal_puts_a_registered_change_back_though_no_group_was_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half.mkv");
+        let mut child = signalled(&path, "restore", Signal::TERM);
+        let status = assert_ends(&mut child, DIES);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("restored")).ok(),
+            Some("after the change".into())
+        );
+    }
+
+    #[test]
+    fn a_change_whose_guard_was_dropped_is_not_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half.mkv");
+        let mut child = signalled(&path, "restore-dropped", Signal::TERM);
+        let status = assert_ends(&mut child, DIES);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        assert!(!path.with_extension("restored").exists());
+    }
+
+    #[test]
+    fn a_signal_waits_for_a_change_being_made_and_puts_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half.mkv");
+        let mut child = signalled(&path, "restore-changing", Signal::TERM);
+        let status = assert_ends(&mut child, DIES);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("restored")).ok(),
+            Some("after the change".into())
+        );
+    }
+
+    #[test]
+    fn a_signal_waits_for_a_change_being_put_back_and_does_not_do_so_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half.mkv");
+        let mut child = signalled(&path, "restore-forgetting", Signal::TERM);
+        let status = assert_ends(&mut child, DIES);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        assert!(!path.with_extension("restored").exists());
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_put_back_keeps_the_signal_from_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half.mkv");
+        std::fs::write(&path, "half a remux").unwrap();
+        let mut child = start(&path, "restore-stuck");
+        let group_ended = pipe_ends(&mut child);
+        kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+        assert!(ends_within(&group_ended, DIES), "the group was killed");
+        // Well before the restore's 10 s are up: it has PATIENCE once the cleanup is done.
+        let status = assert_ends(&mut child, DIES);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        assert!(!path.exists(), "the file was removed");
+    }
+
+    #[test]
+    fn a_change_is_put_back_while_the_cleanup_waits_for_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.mkv");
+        std::fs::write(&path, "the original").unwrap();
+        let mut child = signalled(&path, "restore-held", Signal::TERM);
+        let restored = path.with_extension("restored");
+        let deadline = Instant::now() + DIES;
+        while !restored.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let waiting = !died_within(&mut child, Duration::ZERO);
+        let put_back = restored.exists();
+        ended_within(child, Duration::ZERO);
+        assert!(waiting, "the signal waits for the files");
+        assert!(put_back, "the change was put back meanwhile");
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_made_registers_nothing() {
+        let made = restoring(
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || unreachable!("nothing to put back"),
+        );
+        assert_eq!(
+            made.err().map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(lock(&RESTORES).entries.len(), 0);
     }
 
     #[test]

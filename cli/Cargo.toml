@@ -25,6 +25,7 @@ clap.workspace = true
 crossterm.workspace = true
 jiff.workspace = true
 ratatui.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 serde_json.workspace = true
 tempfile.workspace = true
 
@@ -32,7 +33,6 @@ tempfile.workspace = true
 subcheck-core = { path = "../core", features = ["test-support"] }
 libc.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
 sha2.workspace = true
 
 [lints]

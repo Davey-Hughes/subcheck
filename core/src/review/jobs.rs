@@ -3,7 +3,8 @@
 //! an `Input` or a message of that loop's own that one becomes. The runner starts them for
 //! `update`'s tasks, and a UI that opens on a scan starts that one itself. Each runs to its end or
 //! the process's: quitting with a job running ends its LLM calls or mkvmerge through `group::end`,
-//! and its threads with the process.
+//! and its threads with the process. A session that ends also sets the cancel flag of the job its
+//! runner started, so that one with no process to end stops between files or chunks.
 
 use std::any::Any;
 use std::ffi::OsStr;
@@ -541,6 +542,7 @@ fn run_start_scan<T: From<Input> + Send + 'static>(
     send(Input::ScanPrepared(ScanPrepared::Scan {
         run: opening_run,
         job,
+        fresh: request.clone(),
         warnings,
     }));
     let report = |event: scan::Event| {
@@ -553,8 +555,12 @@ fn run_start_scan<T: From<Input> + Send + 'static>(
             }
             JobEnd::Done(s)
         }
+        // A scan that did not finish and recorded nothing leaves no run: review is told, so that
+        // what it says of the scan names none.
         Ok(ExecuteEnd::Cancelled(s)) => {
-            let _ = store.delete_empty_scan(scan_id);
+            if store.delete_empty_scan(scan_id).unwrap_or(false) {
+                send(Input::ScanRunDeleted);
+            }
             JobEnd::Cancelled(s)
         }
         Ok(ExecuteEnd::Stopped(s, why)) => {
@@ -562,7 +568,9 @@ fn run_start_scan<T: From<Input> + Send + 'static>(
             JobEnd::Failed(why_stopped(&s, why))
         }
         Err(e) => {
-            let _ = store.delete_empty_scan(scan_id);
+            if store.delete_empty_scan(scan_id).unwrap_or(false) {
+                send(Input::ScanRunDeleted);
+            }
             JobEnd::Failed(format!("{e:#}"))
         }
     };
@@ -1175,7 +1183,7 @@ mod tests {
         let mut saw_scan = false;
         let ended = loop {
             match rx.recv().unwrap() {
-                Input::ScanPreparing(_) | Input::Scan(_) => {}
+                Input::ScanPreparing(_) | Input::Scan(_) | Input::ScanRunDeleted => {}
                 Input::ScanPrepared(ScanPrepared::Scan { .. }) => saw_scan = true,
                 Input::ScanPrepared(other) => panic!("expected ScanPrepared::Scan, got {other:?}"),
                 Input::ScanEnded(end) => break end,

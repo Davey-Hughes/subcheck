@@ -2,10 +2,11 @@
 //! counts. Pure: `update` feeds it the jobs' events. Opened on a run with no scan (`review`), it
 //! holds the run's files as recorded.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::jobs::JobEnd;
+use super::update::ScanRequest;
 use crate::apply::{self, ApplyKind, patch::Outcome};
 use crate::list::shell_quote;
 use crate::llm::{Spent, Wait};
@@ -585,6 +586,15 @@ pub struct Progress {
     /// outro. Empty before the first scan.
     pub run: String,
     pub resume: String,
+    /// What a window asked for, for a scan a window started (`Action::StartScan`): the command that
+    /// starts it over ([`fresh_command`]) is made of it. Such a scan's run is deleted when the scan
+    /// ends cancelled or failed with nothing recorded, and `resume`, which names the run, then
+    /// finishes nothing. `None` for every other scan, whose run is kept however it ends.
+    pub fresh: Option<ScanRequest>,
+    /// The scan has recorded something under its run, a file or an LLM call, so the run is kept.
+    pub recorded: bool,
+    /// The scan's run was deleted as the scan ended ([`Progress::run_deleted`]).
+    pub run_gone: bool,
     /// What the screen's earlier scans ended with, for the outro, oldest first: `Recheck` starts
     /// another once one has ended.
     pub earlier: Vec<String>,
@@ -615,11 +625,16 @@ pub struct Progress {
 impl Progress {
     /// The run's files as recorded, and no scan.
     pub fn of_run(run: &Run) -> Progress {
+        // Counted in one pass, not the findings gone through once for each file.
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for f in &run.findings {
+            *counts.entry(f.file.as_str()).or_default() += 1;
+        }
         let files = run
             .files
             .iter()
             .map(|r| {
-                let findings = run.findings.iter().filter(|f| f.file == r.path).count();
+                let findings = counts.get(r.path.as_str()).copied().unwrap_or(0);
                 FileProgress {
                     path: r.path.clone(),
                     stage: match &r.error {
@@ -655,6 +670,9 @@ impl Progress {
             spent: Spent::default(),
             run: String::new(),
             resume: String::new(),
+            fresh: None,
+            recorded: false,
+            run_gone: false,
             earlier: Vec::new(),
             earlier_failed: false,
             again: Vec::new(),
@@ -710,6 +728,7 @@ impl Progress {
                 },
             ),
             Event::Appended(records) => {
+                self.recorded |= !records.is_empty();
                 for r in records {
                     match r {
                         Record::Usage(call) => self.spent.add(call.usage.as_ref()),
@@ -771,6 +790,9 @@ impl Progress {
         self.waiting = None;
         self.run.clear();
         self.resume.clear();
+        self.fresh = None;
+        self.recorded = false;
+        self.run_gone = false;
         self.adding = false;
         self.queued = 0;
         self.done = 0;
@@ -818,6 +840,9 @@ impl Progress {
         self.waiting = None;
         self.run = run.to_string();
         self.resume = resume;
+        self.fresh = None;
+        self.recorded = false;
+        self.run_gone = false;
         self.adding = adding;
         self.queued = 0;
         self.done = 0;
@@ -827,6 +852,18 @@ impl Progress {
         for f in &mut self.files {
             f.queued = false;
         }
+    }
+
+    /// The scan just started is one a window started, which asked for `fresh`: see
+    /// [`Progress::fresh`].
+    pub fn started_fresh(&mut self, fresh: ScanRequest) {
+        self.fresh = Some(fresh);
+    }
+
+    /// The scan about to end recorded nothing, and its run was deleted: the outro names no run,
+    /// and gives the command that starts the scan over.
+    pub fn run_deleted(&mut self) {
+        self.run_gone = true;
     }
 
     /// The files of another view (`SwitchView`'s, `OpenView`'s or `OpenFolder`'s), and no job: what
@@ -1024,6 +1061,18 @@ impl Progress {
                 ) {
                     f.restore_prior();
                     f.queued = false;
+                }
+            }
+        } else {
+            // A file `Recheck` queued that is off the queue was this scan's to check, and the scan
+            // never took it up: it failed before it said its files (`Event::Queued`), as when its
+            // LLM could not be readied, or left the file out. Nothing will check it now, and left
+            // `queued again` it would refuse every later `Recheck` as queued already. A file still
+            // on the queue waits for the scan this one's end starts.
+            let waiting: HashSet<&str> = self.again.iter().map(|(p, _)| p.as_str()).collect();
+            for f in &mut self.files {
+                if f.stage == Stage::QueuedAgain && !waiting.contains(f.path.as_str()) {
+                    f.restore_prior();
                 }
             }
         }
@@ -1485,7 +1534,8 @@ impl Progress {
     /// one, each file it checked that failed (a run's earlier failures elsewhere are not this
     /// scan's, nor in its count), then what `scan` would have ended with. A scan stopped says
     /// instead how far it got, and one that failed, that and why, each with the command that
-    /// finishes it.
+    /// finishes it, or, when its run is not there to finish (`start_over`), the one that starts it
+    /// again.
     /// What earlier scans ended with comes first; with no scan, nothing else.
     fn ended(&self) -> Vec<String> {
         let mut lines = self.earlier.clone();
@@ -1501,12 +1551,22 @@ impl Progress {
                     _ => None,
                 }),
         );
+        // A run that is not there to finish is not named either.
+        let (scan, go_on) = match self.start_over() {
+            Some(fresh) => (
+                "the scan:".to_string(),
+                format!("Start it again with: {}", fresh_command(fresh)),
+            ),
+            None => (
+                format!("run {}:", self.run),
+                format!("Finish it with: {}", self.resume),
+            ),
+        };
         match &self.scan {
             Scan::Ended(JobEnd::Done(s)) => lines.extend(scan::summary_lines(s, self.adding)),
             Scan::Ended(JobEnd::Cancelled(s)) => {
                 lines.push(format!(
-                    "run {}: cancelled at {}/{} files, {} failed; {}",
-                    self.run,
+                    "{scan} cancelled at {}/{} files, {} failed; {}",
                     s.checked + s.failed,
                     s.files,
                     s.failed,
@@ -1514,29 +1574,29 @@ impl Progress {
                 ));
                 lines.extend(s.spent.line(", "));
                 lines.extend(scan::unrecorded_warning(s));
-                lines.push(format!("Finish it with: {}", self.resume));
+                lines.push(go_on);
             }
             Scan::Ended(JobEnd::Failed(e)) => {
                 // One that got as far as a file has findings and a cost to tell of.
                 if self.done > 0 {
-                    lines.extend(self.so_far());
+                    lines.extend(self.so_far(&scan));
                 }
                 lines.push(format!("the scan failed: {e}"));
-                lines.push(format!("Finish it with: {}", self.resume));
+                lines.push(go_on);
             }
             Scan::Running | Scan::None | Scan::Preparing { .. } => {
-                lines.extend(self.so_far());
-                lines.push(format!("Finish it with: {}", self.resume));
+                lines.extend(self.so_far(&scan));
+                lines.push(go_on);
             }
         }
         lines
     }
 
-    /// How far the scan got, by its events: its files, findings and what its calls used.
-    fn so_far(&self) -> Vec<String> {
+    /// How far the scan got, by its events: its files, findings and what its calls used. `scan` is
+    /// what it goes by (`run <name>:`).
+    fn so_far(&self, scan: &str) -> Vec<String> {
         let mut lines = vec![format!(
-            "run {}: stopped at {}/{} files, {} failed; {}",
-            self.run,
+            "{scan} stopped at {}/{} files, {} failed; {}",
             self.done,
             self.queued,
             self.failed,
@@ -1546,10 +1606,24 @@ impl Progress {
         lines
     }
 
+    /// What to start the scan over with, when that is what the outro of a scan that did not finish
+    /// gives: its run was deleted as it ended, or, of a window's scan stopped while it
+    /// runs, nothing is recorded under the run yet. The job is told to stop as the session ends,
+    /// and deletes such a run if it ends before anything is recorded, after the outro is written:
+    /// `--run` may then name no run, where the scan started over checks the same files either way.
+    fn start_over(&self) -> Option<&ScanRequest> {
+        let gone = match self.scan {
+            Scan::Running => !self.recorded,
+            _ => self.run_gone,
+        };
+        self.fresh.as_ref().filter(|_| gone)
+    }
+
     /// For each run with files `Recheck` queued, in the order first queued, the command that checks
     /// them. `Finish it with` does not cover them: without `--force`, `--run` checks only files
     /// the run has no good record of, and a file `Recheck` queued has one, unless its last check
-    /// failed.
+    /// failed. For the files queued into a run that is not there to add to (`start_over`), a scan of
+    /// their own as the window asked for that one: starting it over would skip them as unchanged.
     fn not_checked_again(&self) -> Vec<String> {
         let mut runs: Vec<&str> = Vec::new();
         for (_, run) in &self.again {
@@ -1565,7 +1639,15 @@ impl Progress {
                     .filter(|(_, r)| r == run)
                     .map(|(p, _)| PathBuf::from(p))
                     .collect();
-                format!("Not checked again: {}", again_command(run, &paths))
+                let command = match self.start_over() {
+                    Some(fresh) if run == self.run => fresh_command(&ScanRequest {
+                        paths,
+                        force: true,
+                        ..fresh.clone()
+                    }),
+                    _ => again_command(run, &paths),
+                };
+                format!("Not checked again: {command}")
             })
             .collect()
     }
@@ -1586,6 +1668,41 @@ impl Progress {
 /// record of. `paths` as the scan was given them.
 pub fn resume_command(run: &str, paths: &[PathBuf]) -> String {
     format!("subcheck scan --run {run} {}", quoted(paths))
+}
+
+/// The command that starts over a scan a window asked for, with nothing of its run kept: what the
+/// window chose, as `subcheck scan`'s options, since the settings' defaults may be another LLM.
+/// Its two ASR switches between them say what `--asr`, `--no-asr` and `--asr-only` do.
+pub fn fresh_command(asked: &ScanRequest) -> String {
+    let mut words = vec!["subcheck scan".to_string()];
+    // `--asr-only` takes no LLM.
+    let llm = asked.llm.as_deref().map(str::trim);
+    if let Some(llm) = llm.filter(|l| !l.is_empty() && !asked.asr_only) {
+        words.push(format!("--llm {}", shell_quote(llm)));
+    }
+    for lang in asked
+        .langs
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+    {
+        words.push(format!("--lang {}", shell_quote(lang)));
+    }
+    if asked.force {
+        words.push("--force".to_string());
+    }
+    words.push(
+        if asked.asr_only {
+            "--asr-only"
+        } else if asked.asr_enabled {
+            "--asr"
+        } else {
+            "--no-asr"
+        }
+        .to_string(),
+    );
+    words.push(quoted(&asked.paths));
+    words.join(" ")
 }
 
 /// The command that checks `paths` again into run `run`: for a `Recheck` stopped partway, or for
@@ -1867,6 +1984,231 @@ mod tests {
         assert_eq!(
             Progress::of_run(&Run::default()).outro(),
             Vec::<String>::new()
+        );
+    }
+
+    /// What a window asked for, with neither `--force` nor ASR.
+    fn asked(paths: &[&str], llm: Option<&str>, langs: &[&str]) -> ScanRequest {
+        ScanRequest {
+            paths: paths.iter().map(PathBuf::from).collect(),
+            llm: llm.map(Into::into),
+            langs: langs.iter().map(ToString::to_string).collect(),
+            force: false,
+            asr_enabled: false,
+            asr_only: false,
+        }
+    }
+
+    #[test]
+    fn a_file_queued_again_into_a_run_that_is_not_kept_gets_a_scan_of_its_own() {
+        let mut p = queued();
+        p.run = "r".into();
+        p.resume = resume_command("r", &["/m".into()]);
+        p.started_fresh(asked(&["/m"], Some("mine"), &["eng"]));
+        p.queue_again("/m/E01.mkv", "r");
+        p.queue_again("/m/E02.mkv", "s");
+        assert_eq!(
+            p.outro(),
+            [
+                "the scan: stopped at 0/2 files, 0 failed; 0 findings",
+                "Start it again with: subcheck scan --llm 'mine' --lang 'eng' --no-asr '/m'",
+                "Not checked again: subcheck scan --llm 'mine' --lang 'eng' --force --no-asr \
+                 '/m/E01.mkv'",
+                "Not checked again: subcheck scan --run s --force '/m/E02.mkv'",
+            ]
+        );
+        // Once the run has a file recorded it is kept, and takes them.
+        p.scan_event(&Event::Appended(vec![Record::File(record(
+            "/m/E02.mkv",
+            412,
+            None,
+        ))]));
+        assert_eq!(
+            p.outro()[2],
+            "Not checked again: subcheck scan --run r --force '/m/E01.mkv'"
+        );
+    }
+
+    // A window's scan that ends cancelled or failed with nothing recorded has its run deleted
+    // (`jobs::run_start_scan`), so `--run` on it would name no run.
+    #[test]
+    fn a_windows_scan_whose_run_was_deleted_says_how_to_start_it_again_and_names_no_run() {
+        let fresh = asked(&["/m/K-On! S1"], Some("mine"), &[]);
+        let started = || {
+            let mut p = queued();
+            p.run = "r".into();
+            p.resume = resume_command("r", &["/m/K-On! S1".into()]);
+            p.started_fresh(fresh.clone());
+            p
+        };
+        let summary = scan::Summary {
+            run: "r".into(),
+            files: 2,
+            ..scan::Summary::default()
+        };
+        let again = "Start it again with: subcheck scan --llm 'mine' --no-asr '/m/K-On! S1'";
+        let finish = "Finish it with: subcheck scan --run r '/m/K-On! S1'";
+
+        // Cancelled, the run deleted, and the same with the run kept: it had recorded a call.
+        let mut p = started();
+        p.run_deleted();
+        p.scan_ended(JobEnd::Cancelled(summary.clone()));
+        assert_eq!(
+            p.outro(),
+            [
+                "the scan: cancelled at 0/2 files, 0 failed; 0 findings",
+                again
+            ]
+        );
+        let mut p = started();
+        p.scan_ended(JobEnd::Cancelled(summary.clone()));
+        assert_eq!(
+            p.outro(),
+            [
+                "run r: cancelled at 0/2 files, 0 failed; 0 findings",
+                finish
+            ]
+        );
+
+        // Failed, the run deleted, and kept.
+        let mut p = started();
+        p.run_deleted();
+        p.scan_ended(JobEnd::Failed("no LLM".into()));
+        assert_eq!(p.outro(), ["the scan failed: no LLM", again]);
+        let mut p = started();
+        p.scan_ended(JobEnd::Failed("no LLM".into()));
+        assert_eq!(p.outro(), ["the scan failed: no LLM", finish]);
+
+        // Stopped while it runs, as a session's end stops it: with nothing recorded the run is
+        // about to be deleted, and once a file or a call is recorded it is kept.
+        let mut p = started();
+        assert_eq!(
+            p.outro(),
+            [
+                "the scan: stopped at 0/2 files, 0 failed; 0 findings",
+                again
+            ]
+        );
+        p.scan_event(&Event::Appended(vec![Record::File(record(
+            "/m/E01.mkv",
+            412,
+            None,
+        ))]));
+        assert_eq!(
+            p.outro(),
+            ["run r: stopped at 0/2 files, 0 failed; 0 findings", finish]
+        );
+
+        // What it ended with is kept as the next scan starts, whose run is another matter.
+        let mut p = started();
+        p.run_deleted();
+        p.scan_ended(JobEnd::Cancelled(summary));
+        p.start(
+            "r2",
+            "subcheck scan --run r2 --force /m/E01.mkv".into(),
+            true,
+        );
+        assert_eq!(
+            p.outro(),
+            [
+                "the scan: cancelled at 0/2 files, 0 failed; 0 findings",
+                again,
+                "run r2: stopped at 0/0 files, 0 failed; 0 findings",
+                "Finish it with: subcheck scan --run r2 --force /m/E01.mkv",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deleted_run_is_not_named_beside_how_far_its_scan_got_or_what_went_unrecorded() {
+        let started = || {
+            let mut p = queued();
+            p.run = "r".into();
+            p.resume = resume_command("r", &["/m".into()]);
+            p.started_fresh(asked(&["/m"], Some("mine"), &[]));
+            p
+        };
+        let again = "Start it again with: subcheck scan --llm 'mine' --no-asr '/m'";
+        let mut p = started();
+        p.scan_event(&Event::Finished {
+            path: "/m/E01.mkv".into(),
+            error: Some("the database is busy".into()),
+            findings: 0,
+            lines: vec![],
+        });
+        p.run_deleted();
+        p.scan_ended(JobEnd::Failed("no LLM".into()));
+        assert_eq!(
+            p.outro(),
+            [
+                "/m/E01.mkv: FAILED: the database is busy",
+                "the scan: stopped at 1/2 files, 1 failed; 0 findings",
+                "the scan failed: no LLM",
+                again
+            ]
+        );
+        let mut p = started();
+        p.run_deleted();
+        p.scan_ended(JobEnd::Cancelled(scan::Summary {
+            run: "r".into(),
+            files: 2,
+            unrecorded: 1,
+            ..scan::Summary::default()
+        }));
+        assert_eq!(
+            p.outro(),
+            [
+                "the scan: cancelled at 0/2 files, 0 failed; 0 findings",
+                "warning: the database stayed busy: what 1 LLM call used is not recorded",
+                again
+            ]
+        );
+    }
+
+    // A scan the terminal started, or a recheck, keeps its run however it ends: nothing says
+    // otherwise, and the outro finishes it as before.
+    #[test]
+    fn a_scan_no_window_started_is_finished_under_its_run_though_it_recorded_nothing() {
+        let mut p = queued();
+        p.run = "r".into();
+        p.resume = "subcheck scan --run r /m".into();
+        assert_eq!(
+            p.outro(),
+            [
+                "run r: stopped at 0/2 files, 0 failed; 0 findings",
+                "Finish it with: subcheck scan --run r /m",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_command_that_starts_a_windows_scan_over_carries_what_the_window_chose() {
+        let e01 = ["/m/E01.mkv"];
+        // No LLM named and no language leave both to the defaults, as the window's request does.
+        assert_eq!(
+            fresh_command(&asked(&["/m/It's", "/m/E01.mkv"], None, &[])),
+            r"subcheck scan --no-asr '/m/It'\''s' '/m/E01.mkv'"
+        );
+        assert_eq!(
+            fresh_command(&ScanRequest {
+                force: true,
+                asr_enabled: true,
+                ..asked(&e01, Some(" "), &[" eng ", "", "und"])
+            }),
+            "subcheck scan --lang 'eng' --lang 'und' --force --asr '/m/E01.mkv'"
+        );
+        // `--asr-only` takes no `--llm`.
+        assert_eq!(
+            fresh_command(&ScanRequest {
+                asr_enabled: true,
+                asr_only: true,
+                ..asked(&e01, Some("ollama:m"), &[])
+            }),
+            "subcheck scan --asr-only '/m/E01.mkv'"
+        );
+        assert_eq!(
+            fresh_command(&asked(&e01, Some("ollama:m"), &[])),
+            "subcheck scan --llm 'ollama:m' --no-asr '/m/E01.mkv'"
         );
     }
 
@@ -3046,6 +3388,45 @@ mod tests {
             ..scan::Summary::default()
         }));
         assert_restored(&p.files[1], &e02);
+    }
+
+    #[test]
+    fn a_queued_again_batch_whose_scan_fails_before_it_queues_files_is_restored() {
+        for end in [
+            JobEnd::Failed("no LLM is called gpt".into()),
+            JobEnd::Done(scan::Summary::default()),
+        ] {
+            let mut p = applied_three_files();
+            let e02 = p.files[1].snapshot();
+
+            p.start("r", "subcheck scan --run r --force /m/E01.mkv".into(), true);
+            p.scan_event(&Event::Queued(vec!["/m/E01.mkv".into()]));
+            p.queue_again("/m/E02.mkv", "r");
+            p.queue_again("/m/E03.mkv", "s");
+            p.scan_event(&Event::Finished {
+                path: "/m/E01.mkv".into(),
+                error: None,
+                findings: 0,
+                lines: vec!["[1/1] E01.mkv: 405 lines, 0 findings".into()],
+            });
+            // The scan they wait behind ends: both still wait, for the scans its end starts.
+            p.scan_ended(JobEnd::Done(scan::Summary::default()));
+            assert_eq!(p.files[1].stage, Stage::QueuedAgain);
+            assert_eq!(p.files[2].stage, Stage::QueuedAgain);
+
+            // Run r's batch starts and ends before it says its files: E02 is as it was before
+            // `Recheck` queued it, and E03 still waits for run s's scan.
+            let (run, batch) = p.next_batch().unwrap();
+            assert_eq!(
+                (run.as_str(), batch.as_slice()),
+                ("r", &["/m/E02.mkv".to_string()][..])
+            );
+            p.start("r", "subcheck scan --run r --force /m/E02.mkv".into(), true);
+            p.scan_ended(end);
+            assert_restored(&p.files[1], &e02);
+            assert_eq!(p.files[2].stage, Stage::QueuedAgain);
+            assert_eq!(p.again, [("/m/E03.mkv".to_string(), "s".to_string())]);
+        }
     }
 
     #[test]

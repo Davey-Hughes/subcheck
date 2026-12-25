@@ -3,7 +3,7 @@
 use subcheck_core::test_support as common;
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use common::{fixture, patched};
 
@@ -164,4 +164,42 @@ fn a_track_that_cannot_be_read_fails_the_run_and_the_others_are_still_checked() 
         "{stdout}"
     );
     assert!(stdout.contains("1 frame late"), "{stdout}");
+}
+
+/// A stdout whose reader has gone, as `subcheck timing | head` leaves it once head has read its
+/// lines.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn a_reader_that_has_gone_ends_it_quietly_before_the_next_file() {
+    // The second file cannot be read, which fails a run that gets to it.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(fixture("timing.mkv"), dir.path().join("a.mkv")).unwrap();
+    std::fs::write(dir.path().join("b.mkv"), "not a Matroska file").unwrap();
+    let run = |stdout: Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_subcheck"))
+            .args(["timing", "a.mkv", "b.mkv"])
+            .current_dir(dir.path())
+            .stdout(stdout)
+            .output()
+            .unwrap()
+    };
+    let read = run(Stdio::piped());
+    assert_eq!(read.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&read.stderr).contains("b.mkv: parse error"));
+
+    // Not `print!`'s panic (status 101, and its message): whoever closed the pipe has read all
+    // they wanted, so the second file is not read, and the status is the first one's.
+    let gone = run(closed_pipe());
+    assert_eq!(
+        String::from_utf8_lossy(&gone.stderr),
+        "",
+        "{:?}",
+        gone.status
+    );
+    assert_eq!(gone.status.code(), Some(0));
 }

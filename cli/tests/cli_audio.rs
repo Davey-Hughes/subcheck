@@ -3,7 +3,7 @@
 
 use subcheck_core::test_support as common;
 
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use common::{fixture, have_ffmpeg, script};
 
@@ -115,4 +115,28 @@ fn an_ffmpeg_that_fails_fails_its_file_and_the_others_are_still_checked() {
         String::from_utf8_lossy(&out.stdout),
         "srt.mkv\n  no audio tracks\n"
     );
+}
+
+/// A stdout whose reader has gone, as `subcheck audio | head` leaves it once head has read its
+/// lines.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn a_reader_that_has_gone_ends_it_quietly() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_subcheck"))
+        .args(["audio", "audio.mkv", "audio-ac3.mkv"])
+        .current_dir(fixture(""))
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    // Not `print!`'s panic (status 101, and its message).
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{:?}", out.status);
+    assert_eq!(out.status.code(), Some(0));
 }

@@ -117,6 +117,9 @@ pub enum Input {
     ScanPrepared(ScanPrepared),
     /// What the scan under way just did.
     Scan(scan::Event),
+    /// The scan about to end, one `StartScan` started, recorded nothing, and its run was deleted:
+    /// sent before its `ScanEnded`.
+    ScanRunDeleted,
     /// The scan ended: finished, cancelled, or why it failed.
     ScanEnded(JobEnd<scan::Summary>),
     /// Something the screen cannot go on without failed (a job's thread panicked, the terminal
@@ -367,6 +370,9 @@ pub enum ScanPrepared {
     Scan {
         run: Run,
         job: Job,
+        /// What was asked for, to start the scan over with should it end with its run deleted
+        /// ([`Input::ScanRunDeleted`]): `job.resume` names the run.
+        fresh: ScanRequest,
         warnings: Vec<String>,
     },
     /// Planning found nothing to check (`files == 0`, or all files already checked).
@@ -656,6 +662,10 @@ pub fn update(m: &mut Review, input: Input, now: Timestamp) -> Vec<Effect> {
         }
         Input::ScanPrepared(prepared) => scan_prepared(m, prepared),
         Input::Scan(event) => scanned(m, event),
+        Input::ScanRunDeleted => {
+            m.progress.run_deleted();
+            Vec::new()
+        }
         Input::ScanEnded(end) => {
             let cancelled = matches!(end, JobEnd::Cancelled(_));
             // On the line in place of the summary, which has no room for it: nothing else on the
@@ -1051,6 +1061,16 @@ fn open_editor(m: &mut Review) {
         m.status = Some(Status::Refused(Refusal::TimingFix));
         return;
     }
+    // The job being prepared brings its own view, which takes this one's place and would end the
+    // edit, its words lost: the edit waits for that view, as the job's start waits for an edit.
+    if m.progress.preparing() {
+        m.status = Some(Status::Refused(if m.progress.apply_preparing.is_some() {
+            Refusal::ApplyRunning
+        } else {
+            Refusal::ScanRunning
+        }));
+        return;
+    }
     let targets = m.to_decide(entry);
     m.edit_gen += 1;
     m.editing = Some(Edit {
@@ -1423,7 +1443,15 @@ fn written(
         Ok(outcomes)
             if matches!(purpose, WriteFor::Undo { .. }) && outcomes.contains(&Decided::Changed) =>
         {
-            line_break_status(m, "A current line-break approval prevented Undo");
+            // The approval is another review's, and stands until that review or a decision here
+            // takes it away, which undoing would bring back: the step can never be written, and
+            // left on top it would be tried again by every later Undo, in the way of the steps
+            // under it.
+            m.undo.pop();
+            line_break_status(
+                m,
+                "A current line-break approval prevented Undo; that step was dropped",
+            );
             return refresh_layout_conflicts(decision_paths(m, decisions));
         }
         Ok(outcomes)
@@ -2724,6 +2752,7 @@ fn prepare_apply_target(
 ) -> Vec<Effect> {
     m.invalidate_line_break();
     drop_switch(m);
+    m.await_job_view();
     m.progress.start_preparing_apply(mode.kind());
     vec![Effect::Task(Task::StartApplyTarget {
         target,
@@ -2774,7 +2803,8 @@ fn apply_prepared(m: &mut Review, prepared: ApplyPrepared) -> Vec<Effect> {
     }
 }
 
-/// Start a fresh scan in the background if no job or edit is active and paths were chosen.
+/// Start a fresh scan in the background if no job or edit is active and paths were chosen. Its
+/// view comes when it is prepared: no edit opens until then (`open_editor`).
 fn start_scan(m: &mut Review, req: ScanRequest) -> Vec<Effect> {
     if refused_while_a_job_runs(m) {
         return Vec::new();
@@ -2791,6 +2821,7 @@ fn start_scan(m: &mut Review, req: ScanRequest) -> Vec<Effect> {
     }
     m.invalidate_line_break();
     drop_switch(m);
+    m.await_job_view();
     m.progress.start_preparing();
     vec![Effect::Task(Task::StartScan(req))]
 }
@@ -2798,11 +2829,17 @@ fn start_scan(m: &mut Review, req: ScanRequest) -> Vec<Effect> {
 /// Apply the worker thread's preparation outcome in FIFO order with any user cancel request.
 fn scan_prepared(m: &mut Review, prepared: ScanPrepared) -> Vec<Effect> {
     match prepared {
-        ScanPrepared::Scan { run, job, warnings } => {
+        ScanPrepared::Scan {
+            run,
+            job,
+            fresh,
+            warnings,
+        } => {
             let was_cancelling = m.progress.scan_cancelling;
             m.progress.finish_preparing_without_scan();
             m.switch(run);
             m.progress.start(&job.run, job.resume, false);
+            m.progress.started_fresh(fresh);
             if was_cancelling {
                 m.progress.scan_cancelling = true;
             }
@@ -3712,6 +3749,58 @@ mod tests {
                 (4, State::Pending, None)
             ]
         );
+    }
+
+    #[test]
+    fn ass_line_break_approval_that_refuses_an_undo_releases_earlier_history() {
+        let mut m = sample();
+        let first = act(&mut m, Action::Accept);
+        written(&mut m, first);
+        m.selected = 1;
+        let second = act(&mut m, Action::Reject);
+        written(&mut m, second);
+        let undo = act(&mut m, Action::Undo);
+        assert_eq!(decided(&undo), [(3, State::Pending, None)]);
+        // Another review approved a line break on the finding since: the store writes nothing.
+        let Input::Written {
+            purpose, decisions, ..
+        } = taken(undo)
+        else {
+            unreachable!()
+        };
+        assert!(matches!(purpose, WriteFor::Undo { .. }));
+        let refused = Input::Written {
+            purpose,
+            decisions,
+            result: Ok(vec![Decided::Changed]),
+        };
+        let before = m.run.decisions.clone();
+        let reads = update(&mut m, refused, now());
+        assert_eq!(m.run.decisions, before);
+        assert_eq!(
+            reads,
+            [Effect::Task(Task::ReadBackAfterLayoutConflict(path(2)))]
+        );
+        assert_eq!(
+            m.status,
+            Some(Status::LineBreak {
+                message: "A current line-break approval prevented Undo; that step was dropped"
+                    .into()
+            })
+        );
+        // The step is not tried again: the next Undo takes back the decision before it.
+        let undo = act(&mut m, Action::Undo);
+        assert_eq!(
+            decided(&undo),
+            [
+                (1, State::Pending, None),
+                (2, State::Pending, None),
+                (4, State::Pending, None)
+            ]
+        );
+        written(&mut m, undo);
+        assert_eq!(act(&mut m, Action::Undo), []);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::NothingToUndo)));
     }
 
     #[test]
@@ -8824,6 +8913,61 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_check_that_fails_before_it_queues_files_can_be_asked_for_again() {
+        let mut m = scanning();
+        m.confirm = Some(Confirm::Recheck {
+            path: path(1),
+            run: "r".into(),
+            backend: "claude".into(),
+        });
+        let before = m.progress.files[0].label('⠙');
+        assert_eq!(act(&mut m, Action::Answer(true)), []);
+        assert_eq!(m.progress.files[0].label('⠙'), "queued again");
+        let ended = update(
+            &mut m,
+            Input::ScanEnded(JobEnd::Done(scan::Summary::default())),
+            now(),
+        );
+        assert_eq!(
+            ended,
+            [Effect::Task(Task::Recheck {
+                run: "r".into(),
+                paths: vec![path(1)],
+            })]
+        );
+        update(
+            &mut m,
+            Input::Started {
+                job: Ok(Job {
+                    run: "r".into(),
+                    resume: "subcheck scan --run r --force /m/E01.mkv".into(),
+                }),
+                missing: vec![],
+                paths: vec![path(1)],
+            },
+            now(),
+        );
+        assert_eq!(m.progress.files[0].label('⠙'), "queued again");
+        // The recheck's LLM cannot be readied: it ends with no file queued.
+        let why = "no LLM is called gpt";
+        let ended = update(&mut m, Input::ScanEnded(JobEnd::Failed(why.into())), now());
+        assert_eq!(ended, []);
+        assert_eq!(
+            m.progress.line().as_deref(),
+            Some("the scan failed: no LLM is called gpt")
+        );
+        // The file is as it was before `c` queued it, and `c` works on it again.
+        assert_eq!(m.progress.files[0].label('⠙'), before);
+        act(&mut m, Action::ShowPane(Pane::Files));
+        m.file_selected = 0;
+        assert_eq!(m.progress.files[0].path, path(1));
+        assert!(matches!(
+            act(&mut m, Action::Recheck).as_slice(),
+            [Effect::Task(Task::FindRun { .. })]
+        ));
+    }
+
+    #[test]
     fn ctrl_c_over_cs_question_asks_to_quit_first() {
         let mut m = scanning();
         m.confirm = Some(Confirm::Recheck {
@@ -9211,6 +9355,151 @@ mod tests {
             assert_eq!(m.run.decisions[&id].state, State::Accepted, "{id}");
         }
         assert_eq!(m.run.state_of(3), State::Pending);
+    }
+
+    // A job being prepared reads its view on its own thread, before or after a decision taken
+    // meanwhile is written: either way the view it brings shows the decision.
+    #[test]
+    fn a_decision_taken_while_a_job_is_prepared_shows_in_the_view_the_job_brings() {
+        let prepared_scan = |run| {
+            Input::ScanPrepared(ScanPrepared::Scan {
+                run,
+                job: Job {
+                    run: "r-new".into(),
+                    resume: "subcheck scan --run r-new /m/K-On!".into(),
+                },
+                fresh: scan_request(vec![PathBuf::from("/m/K-On!")]),
+                warnings: vec![],
+            })
+        };
+        let nothing = |run| {
+            Input::ScanPrepared(ScanPrepared::Nothing {
+                files: 3,
+                cached: 3,
+                view: Some(run),
+                warnings: vec![],
+            })
+        };
+        let apply = |run| {
+            Input::ApplyPrepared(ApplyPrepared::Run {
+                run,
+                mode: apply::Mode::DryRun,
+                karaoke: false,
+            })
+        };
+        let none_accepted = |run| Input::ApplyPrepared(ApplyPrepared::NoAcceptedFixes(run));
+        let scan = Action::StartScan(scan_request(vec![PathBuf::from("/m/K-On!")]));
+        let target = Action::RunApply(ApplyRequest {
+            target: ApplyTarget::Folder("/m/K-On!".into()),
+            mode: apply::Mode::DryRun,
+            karaoke: false,
+        });
+        let cases: [(&Action, &dyn Fn(Run) -> Input); 4] = [
+            (&scan, &prepared_scan),
+            (&scan, &nothing),
+            (&target, &apply),
+            (&target, &none_accepted),
+        ];
+        for (i, (start, brings)) in cases.into_iter().enumerate() {
+            let mut m = sample();
+            // The view as the job's thread read it, with nothing decided.
+            let view = other_view(&m);
+            assert_ne!(act(&mut m, start.clone()), [], "{i}");
+            assert!(m.progress.preparing(), "{i}");
+            let effects = act(&mut m, Action::Accept);
+            assert_eq!(decided(&effects)[0], (1, State::Accepted, None), "{i}");
+            written(&mut m, effects);
+            update(&mut m, brings(view), now());
+            assert!(m.run.of_paths, "{i}");
+            for id in [1, 2, 4] {
+                assert_eq!(m.run.state_of(id), State::Accepted, "{i}: {id}");
+            }
+            assert_eq!(m.run.state_of(3), State::Pending, "{i}");
+        }
+    }
+
+    // A decision kept for a switch that was dropped is not the next job's view's: that view is
+    // read after the job is asked for, and the store may hold another decision by then.
+    #[test]
+    fn a_decision_kept_for_a_dropped_switch_is_not_given_to_a_jobs_view() {
+        let mut m = sample();
+        act(&mut m, Action::SwitchView);
+        let effects = act(&mut m, Action::Accept);
+        written(&mut m, effects);
+        // The scan's start drops the switch; its view, read later, has the finding rejected by
+        // another subcheck.
+        let mut view = other_view(&m);
+        for id in [1, 2, 4] {
+            view.decisions.get_mut(&id).unwrap().state = State::Rejected;
+        }
+        act(
+            &mut m,
+            Action::StartScan(scan_request(vec![PathBuf::from("/m/K-On!")])),
+        );
+        update(
+            &mut m,
+            Input::ScanPrepared(ScanPrepared::Nothing {
+                files: 3,
+                cached: 3,
+                view: Some(view),
+                warnings: vec![],
+            }),
+            now(),
+        );
+        for id in [1, 2, 4] {
+            assert_eq!(m.run.state_of(id), State::Rejected, "{id}");
+        }
+    }
+
+    // The view a prepared job brings would end an edit opened while it was prepared, and lose the
+    // words typed: none opens until the view has come.
+    #[test]
+    fn an_edit_waits_while_a_job_that_brings_its_view_is_prepared() {
+        let mut m = sample();
+        let view = other_view(&m);
+        act(
+            &mut m,
+            Action::StartScan(scan_request(vec![PathBuf::from("/m/K-On!")])),
+        );
+        act(&mut m, Action::Edit);
+        assert_eq!(m.editing, None);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ScanRunning)));
+        // The scan prepared, its view is the one shown, and the edit opens as during any scan.
+        update(
+            &mut m,
+            Input::ScanPrepared(ScanPrepared::Scan {
+                run: view.clone(),
+                job: Job {
+                    run: "r-new".into(),
+                    resume: "subcheck scan --run r-new /m/K-On!".into(),
+                },
+                fresh: scan_request(vec![PathBuf::from("/m/K-On!")]),
+                warnings: vec![],
+            }),
+            now(),
+        );
+        act(&mut m, Action::Edit);
+        assert!(m.editing.is_some());
+
+        let mut m = sample();
+        act(
+            &mut m,
+            Action::RunApply(ApplyRequest {
+                target: ApplyTarget::Folder("/m/K-On!".into()),
+                mode: apply::Mode::DryRun,
+                karaoke: false,
+            }),
+        );
+        act(&mut m, Action::Edit);
+        assert_eq!(m.editing, None);
+        assert_eq!(m.status, Some(Status::Refused(Refusal::ApplyRunning)));
+        update(
+            &mut m,
+            Input::ApplyPrepared(ApplyPrepared::NoAcceptedFixes(view)),
+            now(),
+        );
+        act(&mut m, Action::Edit);
+        assert!(m.editing.is_some());
     }
 
     #[test]
@@ -10180,6 +10469,7 @@ mod tests {
                     run: "r-new".into(),
                     resume: "subcheck scan --run r-new /m/Show".into(),
                 },
+                fresh: scan_request(vec![PathBuf::from("/m/Show")]),
                 warnings: vec![],
             }),
             now(),
@@ -10204,6 +10494,58 @@ mod tests {
         );
         assert_eq!(ended, []);
         assert!(!m.progress.busy());
+    }
+
+    // `StartScan`'s job deletes a run that ends cancelled or failed with nothing recorded, and says
+    // so before it says the scan ended: the outro then finishes no run that is not there.
+    #[test]
+    fn a_started_scan_whose_run_was_deleted_is_started_again_not_finished() {
+        let prepared = || {
+            let mut m = Review::empty();
+            let req = scan_request(vec![PathBuf::from("/m/Show")]);
+            act(&mut m, Action::StartScan(req));
+            let mut run = tests_support::run();
+            run.of_paths = true;
+            run.paths = vec![PathBuf::from("/m/Show")];
+            update(
+                &mut m,
+                Input::ScanPrepared(ScanPrepared::Scan {
+                    run,
+                    job: Job {
+                        run: "r-new".into(),
+                        resume: "subcheck scan --run r-new /m/Show".into(),
+                    },
+                    fresh: scan_request(vec![PathBuf::from("/m/Show")]),
+                    warnings: vec![],
+                }),
+                now(),
+            );
+            m
+        };
+        let cancelled = || Input::ScanEnded(JobEnd::Cancelled(scan::Summary::default()));
+
+        let mut m = prepared();
+        assert_eq!(update(&mut m, Input::ScanRunDeleted, now()), []);
+        assert!(m.progress.busy());
+        update(&mut m, cancelled(), now());
+        assert_eq!(
+            m.outro(),
+            [
+                "the scan: cancelled at 0/0 files, 0 failed; 0 findings",
+                "Start it again with: subcheck scan --llm 'claude' --lang 'eng' --no-asr '/m/Show'",
+            ]
+        );
+
+        // Its run kept, the scan is finished under it.
+        let mut m = prepared();
+        update(&mut m, cancelled(), now());
+        assert_eq!(
+            m.outro(),
+            [
+                "run r-new: cancelled at 0/0 files, 0 failed; 0 findings",
+                "Finish it with: subcheck scan --run r-new /m/Show",
+            ]
+        );
     }
 
     #[test]

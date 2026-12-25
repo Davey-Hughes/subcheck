@@ -142,6 +142,13 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
         self.store.show_folders()
     }
 
+    /// The cancel flag of the job this runner last started, as `Task::CancelJob` sets it: for a
+    /// session, which stops the job as it ends, from whichever thread ends it. None before the
+    /// first job, and after a job that did not start.
+    pub fn job_cancel(&self) -> Option<Arc<AtomicBool>> {
+        self.active_cancel.clone()
+    }
+
     /// Run `task` and say how it went, or hand a disk check to its lane and say nothing yet: its
     /// answer comes on the channel, as a job's do ([`Checks::take`]). A job it starts (`Recheck`,
     /// `StartApply`) runs on a thread of its own, which sends the rest to the channel.
@@ -1053,6 +1060,36 @@ mod tests {
         assert_eq!(
             rx.recv_timeout(Duration::from_mins(1)).unwrap(),
             Input::ApplyEnded(JobEnd::Done(apply::Summary::default()))
+        );
+    }
+
+    #[test]
+    fn the_runners_job_flag_is_the_one_its_job_stops_by() {
+        let server = FakeServer::llm(&["m"]);
+        let settings = format!(
+            "[llm.srv]\nurl = \"{}\"\njobs = 1\nchunk_lines = 1\n",
+            server.url
+        );
+        let (_dir, mut runner, rx, recheck_task) = rechecking("srv@m", &settings);
+        // No job yet, so no flag.
+        assert!(runner.job_cancel().is_none());
+        // Set before the job's first step, as a session's end can: the job checks nothing.
+        let Some(Input::Started { job, .. }) = runner.run(recheck_task) else {
+            panic!()
+        };
+        assert!(job.is_ok(), "{job:?}");
+        runner
+            .job_cancel()
+            .expect("the recheck's flag")
+            .store(true, Ordering::Release);
+        let ended = loop {
+            if let Input::ScanEnded(ended) = rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                break ended;
+            }
+        };
+        assert!(
+            matches!(ended, JobEnd::Cancelled(ref s) if s.checked + s.failed < s.files),
+            "{ended:?}"
         );
     }
 

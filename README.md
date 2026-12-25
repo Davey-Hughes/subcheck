@@ -82,6 +82,10 @@ same copy from the repository, and `cargo uninstall subcheck` removes either:
 cargo install --locked --git https://github.com/Davey-Hughes/subcheck subcheck
 ```
 
+`subcheck --version` names the build: the version, and for a build from a git checkout the commit
+it was built from (`subcheck 0.1.0 (e63cd6f)`), which is what to give with a bug report. A build
+from a source tree with no repository says the version alone; `cli/build.rs` says when.
+
 Building needs Rust 1.91 or later; in a checkout, rustup takes the version `rust-toolchain.toml`
 names. It needs a C compiler (SQLite is compiled in). Default builds also compile vendored
 `whisper.cpp`, which needs a C++ compiler, `cmake`, and `libclang` / `clang`. To build pure Rust
@@ -337,7 +341,9 @@ Down, PgUp, PgDn, Home, End, Esc and Ctrl+Z, which undoes the typing, never a de
 the video or its control bar, in the window or popped out, leaves the keys with the field, and so
 does View ▸ Pop Out Video. Moving to another finding ends the edit, deciding nothing and dropping
 the wording typed. While an edit is open Accept, Reject, Back to Undecided, Edit Wording… and Undo
-wait; the edit's Accept and Cancel end it. Edit ▸ Copy Subtitle Line (Ctrl+C, ⌘C on macOS) copies
+wait; the edit's Accept and Cancel end it. Edit Wording… waits too while a check, or an apply of
+another folder, is being prepared: the view it brings takes this one's place, and would end the edit
+and drop its wording. Edit ▸ Copy Subtitle Line (Ctrl+C, ⌘C on macOS) copies
 the selected finding's line as the subtitles have it now, and waits for a timing row, which has no
 line of its own. The Find box at the toolbar's right finds a row: Return in it selects the next row,
 among the rows the list shows, whose line, wording, episode, as the row names it, or reason holds
@@ -589,10 +595,16 @@ terminal's environment and runs no shell.
 </picture>
 
 `subcheck scan` opens this screen on the scan it starts, when stdout and stderr are a terminal
-(`--no-tui` keeps the log). Each file's findings join the list when the file is done, the
-selection staying on its row as rows come in above it. A typo that joins a row whose findings are
-all decided alike takes that decision, your wording too, and the status line says so; `u` takes it
-back. A timing finding that joins a row stays pending: each episode's fix can differ.
+(`--no-tui` keeps the log). Started in the background (`subcheck scan … &`), it waits to be brought
+to the foreground before it does anything; with `--no-tui` it scans there. Each file's findings join
+the list when the file is done, the selection staying on its row as rows come in above it. A typo
+that joins a row whose findings are all decided alike takes that decision, your wording too, and the
+status line says so; `u` takes it back. A timing finding that joins a row stays pending: each
+episode's fix can differ.
+
+`subcheck review` draws the screen on stdout, which has to be a terminal: sent to a file or a pipe
+(`subcheck review > out.txt`), it stops before the screen and says that `subcheck list` prints the
+findings. A run with no findings opens no screen, and says so either way.
 
 `Tab` shows the files instead: each with where the scan is with it (`queued`, `reading`, `LLM 2/3`,
 `✓ 412 lines · 3 findings`, `✓ timing only · 1 finding`, `✗ FAILED: …`), and in the detail pane
@@ -621,6 +633,8 @@ terminal gets the command that finishes it (`subcheck scan --run <run> <paths>`;
 `subcheck scan --run <run> --force <files>`).
 Files `c` queued for after the scan are left unchecked: the question counts them, and the terminal
 gets the command that checks them (`Not checked again: subcheck scan --run <run> --force <files>`).
+A check a window started leaves no run when it stops with nothing recorded: the command then starts
+it again (`Start it again with: subcheck scan … <paths>`), and the one for those files names no run.
 
 A bare `subcheck review` opens on the folders that hold the newest run's files: every file
 recorded there, whichever run checked it. The list's top border names what is shown
@@ -642,6 +656,16 @@ wrote for it; `v` and `c` are refused until apply ends. Each row then says what 
 `--karaoke` on `review` or `scan` re-spaces per-letter karaoke as `apply
 --karaoke` does. `q` while apply runs asks first; the file it was on is left as it was, and the
 terminal gets the command that makes the rest (`subcheck apply <view>`).
+
+Review names a file by its episode (`E05`), read from its file name however that writes it
+(`S01E05`, `s01e05`, `EP05`, `1x05`, or a number after a dash with no words right behind it but
+`END` or `FINAL`, `Show - 05 (1080p)`, `Show - 05 - Title`, `Show - 12 END [1080p]`); a file of
+two episodes by the second when it is written `S01E05E06` (`E06`), by the first when `S01E05-E06`.
+When two shows or seasons would share one, every file goes by its file name up to the episode
+(`K-On!! - E05`), or that after its folder (`S2/Show - E05`). A file whose name writes no episode
+goes by the start of its name. Files still alike, and they alone, go by what differs between them:
+two copies of an episode by it and that (`E05 BD`, `E05 WEB`), names with no episode by that alone
+(`05`), after their folder where it is needed (`S2/05`). So no two files with findings share a name.
 
 A fix repeated across episodes (an OP lyric, say) is one row; `⏎` expands it into its episodes. A
 season's timing findings on one track are one row too, whatever each episode's fix (`−1 frame ×23 ·
@@ -1226,7 +1250,8 @@ warning: the database stayed busy: what 2 LLM calls used is not recorded
 
 Everything subcheck records is in one SQLite database: `~/.local/state/subcheck/subcheck.db`
 (under `$XDG_STATE_HOME` when that is set, `~/Library/Application Support/subcheck/` on macOS), or
-the absolute path in `SUBCHECK_DB`. Findings and decisions belong to files: each file has at most
+the absolute path in `SUBCHECK_DB`; `subcheck --help` ends with the path it uses, and the settings
+file's. Findings and decisions belong to files: each file has at most
 one current LLM check and one current timing check, and a check made again (the file changed, or
 `--force`) replaces the one before, whichever scan made it. A decision carries over to each finding
 that comes back as the same fix. For a typo, that is the same line and the same correction: a typo

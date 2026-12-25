@@ -380,6 +380,10 @@ pub struct Review {
     /// Each finding's track as the list tells it apart, by index ([`ListTrack`]); worked out once,
     /// as the list asks on every redraw and the session on every step.
     tracks: Vec<Option<ListTrack>>,
+    /// Where each file's record is in `run.files`, by its path ([`FileIndex`]): made with the
+    /// rows, each time the records change, as the list asks where every row's line starts on every
+    /// redraw and the session on every step.
+    file_at: FileIndex,
     pub expanded: HashSet<usize>,
     pub filter: Filter,
     /// Index into `entries()`.
@@ -633,6 +637,7 @@ impl Review {
     /// half-reviewed run opens where the work is.
     pub fn new(run: Run, notes: HashMap<String, FileNote>) -> Review {
         let (rows, tracks) = group(&run);
+        let file_at = FileIndex::of(&run.files);
         let labels = labels(&run);
         let progress = Progress::of_run(&run);
         let mut m = Review {
@@ -640,6 +645,7 @@ impl Review {
             run,
             rows,
             tracks,
+            file_at,
             labels,
             expanded: HashSet::new(),
             filter: Filter::All,
@@ -810,6 +816,7 @@ impl Review {
         let (rows, tracks) = group(&self.run);
         self.rows = rows;
         self.tracks = tracks;
+        self.file_at = FileIndex::of(&self.run.files);
         self.labels = labels(&self.run);
 
         let index: HashMap<u64, usize> = self
@@ -935,6 +942,7 @@ impl Review {
         let (rows, tracks) = group(&view);
         self.rows = rows;
         self.tracks = tracks;
+        self.file_at = FileIndex::of(&view.files);
         self.labels = labels(&view);
         self.progress.show(&view);
         self.has_review = true;
@@ -1014,8 +1022,16 @@ impl Review {
         self.switches
     }
 
+    /// A scan or an apply of another target is being prepared, whose job brings the view it runs
+    /// in: a switch nobody numbered. The decisions written from here on are kept for that view, as
+    /// for a switch's (`take_decision`), and none kept for a switch dropped before it.
+    pub fn await_job_view(&mut self) {
+        self.decided_meanwhile.clear();
+    }
+
     /// Decision `d`, written to the store: the view shows it, and while a view switch is under way
-    /// so will the view the switch brings, whenever its read was ([`Review::switch`]).
+    /// so will the view the switch brings, whenever its read was ([`Review::switch`]). A job being
+    /// prepared brings a view the same way (`await_job_view`), read before or after this write.
     pub fn take_decision(&mut self, d: &Decision) {
         if let Some(request) = &self.line_break
             && self.run.decisions.get(&d.finding) != Some(d)
@@ -1028,7 +1044,7 @@ impl Review {
             self.invalidate_line_break();
         }
         self.run.decisions.insert(d.finding, d.clone());
-        if self.switching.is_some() {
+        if self.switching.is_some() || self.progress.preparing() {
             self.decided_meanwhile.insert(d.finding, d.clone());
         }
     }
@@ -1483,11 +1499,22 @@ impl Review {
             .map(|&i| self.finding(i).file.as_str())
     }
 
-    /// Where a finding's line starts, in ms: the occurrence `list --mpv` would open.
+    /// Where a finding's line starts, in ms: the occurrence `list --mpv` would open
+    /// ([`list::shown_at`]).
     pub fn start_ms(&self, i: usize) -> i64 {
-        list::shown_at(&self.run, self.finding(i))
+        let f = self.finding(i);
+        list::shown_among(self.file_tracks(&f.file), f)
             .0
             .map_or(0, |o| o.start_ms)
+    }
+
+    /// The tracks the newest record of file `path` lists, as [`list::shown_at`] finds them, by
+    /// `file_at` and not a search of the records.
+    fn file_tracks(&self, path: &str) -> &[TrackRecord] {
+        self.file_at
+            .record(&self.run.files, path)
+            .map(|r| r.tracks.as_slice())
+            .unwrap_or_default()
     }
 
     /// A timing finding's track, as the list tells it apart; none for other findings.
@@ -1585,14 +1612,56 @@ impl ListTrack {
     }
 }
 
-/// Each finding's track, by index ([`ListTrack`]), through one look-up of the files by path; none
-/// for a finding that is not a timing finding.
-fn list_tracks(run: &Run) -> Vec<Option<ListTrack>> {
-    let by_path: HashMap<&str, &[TrackRecord]> = run
-        .files
+/// Where each path's record is among a run's `files`: the last, for a file the run recorded twice,
+/// which is the one [`list::shown_at`] finds. So that a look-up for every row of the list is not a
+/// search of every record for each.
+#[derive(Debug, Default)]
+struct FileIndex {
+    at: HashMap<String, usize>,
+    /// How many records it was made of.
+    records: usize,
+}
+
+impl FileIndex {
+    fn of(files: &[FileRecord]) -> FileIndex {
+        FileIndex {
+            // In order: a path's last record takes the place of its earlier ones.
+            at: files
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.path.clone(), i))
+                .collect(),
+            records: files.len(),
+        }
+    }
+
+    /// The newest record of `path` among `files`, which it was made of. It is trusted only as far
+    /// as it shows itself to be of the records as they are, there being as many as it was made of
+    /// and the one it names being the path's: review makes it again wherever it changes them, but
+    /// they are a field anything can change. Otherwise, and for a path it does not have, the
+    /// search it stands in for.
+    fn record<'a>(&self, files: &'a [FileRecord], path: &str) -> Option<&'a FileRecord> {
+        let indexed = (files.len() == self.records)
+            .then(|| self.at.get(path))
+            .flatten()
+            .map(|&i| &files[i])
+            .filter(|r| r.path == path);
+        indexed.or_else(|| files.iter().rev().find(|r| r.path == path))
+    }
+}
+
+/// Each file's tracks by its path, as its newest record lists them: the last, for a file the run
+/// recorded twice, as [`list::shown_at`] finds it.
+fn tracks_by_path(run: &Run) -> HashMap<&str, &[TrackRecord]> {
+    run.files
         .iter()
         .map(|r| (r.path.as_str(), r.tracks.as_slice()))
-        .collect();
+        .collect()
+}
+
+/// Each finding's track, by index ([`ListTrack`]), through one look-up of the files by path; none
+/// for a finding that is not a timing finding.
+fn list_tracks(run: &Run, by_path: &HashMap<&str, &[TrackRecord]>) -> Vec<Option<ListTrack>> {
     run.findings
         .iter()
         .map(|f| {
@@ -1653,16 +1722,20 @@ enum Key<'a> {
 /// The run's findings as rows (see [`Row`]), each where its first member is; and each finding's
 /// track ([`ListTrack`]), by index, whose name in the list timing findings are grouped by.
 pub fn group(run: &Run) -> (Vec<Row>, Vec<Option<ListTrack>>) {
-    let tracks = list_tracks(run);
+    let by_path = tracks_by_path(run);
+    let tracks = list_tracks(run, &by_path);
     let names: Vec<String> = tracks
         .iter()
         .map(|t| t.as_ref().map_or_else(String::new, ListTrack::label))
         .collect();
     let mut order: Vec<usize> = (0..run.findings.len()).collect();
+    // Where each is shown ([`list::shown_at`]), its file's tracks looked up by path: the search
+    // that makes for each finding would go through every record of a season once per finding.
     order.sort_by_cached_key(|&i| {
         let f = &run.findings[i];
-        let start = list::shown_at(run, f).0.map_or(0, |o| o.start_ms);
-        (f.file.clone(), start, f.id)
+        let tracks = by_path.get(f.file.as_str()).copied().unwrap_or_default();
+        let start = list::shown_among(tracks, f).0.map_or(0, |o| o.start_ms);
+        (f.file.as_str(), start, f.id)
     });
     let mut rows: Vec<Row> = Vec::new();
     let mut by_key: HashMap<Key, usize> = HashMap::new();
@@ -1685,27 +1758,181 @@ pub fn group(run: &Run) -> (Vec<Row>, Vec<Option<ListTrack>>) {
     (rows, tracks)
 }
 
-/// The `E02` in a file's stem: `E` and digits, as in `- E02 -` or `S01E02`.
-fn episode_token(stem: &str) -> Option<Range<usize>> {
+/// A file's episode in its stem: where it is written (`at`: the `E02` of `S01E02`, the `1x02` of
+/// `Show.1x02`, the `01` of `Show - 01`), and in that the number's digits.
+struct EpisodeToken {
+    at: Range<usize>,
+    digits: Range<usize>,
+}
+
+/// The episode in a file's stem, by the first of the ways release names write one that the stem
+/// has: `E02` (`- E02 -`, `S01E02`, `s01e02`, `EP02`), `1x02`, or a number after a dash
+/// (`Show - 02 (1080p)`).
+fn episode_token(stem: &str) -> Option<EpisodeToken> {
     let bytes = stem.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b != b'E' {
+    lettered_episode(bytes)
+        .or_else(|| crossed_episode(bytes))
+        .or_else(|| dashed_episode(bytes))
+}
+
+fn alphanumeric(c: Option<&u8>) -> bool {
+    c.is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// How many of `bytes` are digits, from the start.
+fn digits_from(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|c| c.is_ascii_digit()).count()
+}
+
+/// How many of `bytes` are digits, back from the end.
+fn digits_before(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .count()
+}
+
+/// Whether byte `i` is in a checksum tag, `[1A2B3C4D]`: eight hex digits in brackets or
+/// parentheses, whose `E` and digits are no episode.
+fn in_checksum(bytes: &[u8], i: usize) -> bool {
+    let start = i - bytes[..i]
+        .iter()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .count();
+    let end = i + bytes[i..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .count();
+    let open = start.checked_sub(1).map(|j| bytes[j]);
+    let close = bytes.get(end).copied();
+    end - start == 8
+        && bytes[start..end].iter().all(u8::is_ascii_hexdigit)
+        && matches!(
+            (open, close),
+            (Some(b'['), Some(b']')) | (Some(b'('), Some(b')'))
+        )
+}
+
+/// Whether the `E` at `i` can write an episode: it starts a word, or follows a season's number
+/// (`S01E02`) or another episode's (`S01E01E02`, a file of two).
+fn starts_episode(bytes: &[u8], mut i: usize) -> bool {
+    loop {
+        if !alphanumeric(i.checked_sub(1).map(|j| &bytes[j])) {
+            return true;
+        }
+        let number = digits_before(&bytes[..i]);
+        if number == 0 {
+            return false;
+        }
+        match (i - number).checked_sub(1).map(|j| (j, bytes[j])) {
+            Some((_, b's' | b'S')) => return true,
+            Some((j, b'e' | b'E')) => i = j,
+            _ => return false,
+        }
+    }
+}
+
+/// `E02`, `e02`, `EP02`: the letters start a word, or follow a season's number (`S01E02`,
+/// `s01e02`) or another episode (`S01E01E02`), and the digits end one.
+fn lettered_episode(bytes: &[u8]) -> Option<EpisodeToken> {
+    for (i, b) in bytes.iter().enumerate() {
+        if !b.eq_ignore_ascii_case(&b'e') {
             continue;
         }
-        let digits = bytes[i + 1..]
-            .iter()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
-        let before = i.checked_sub(1).map(|j| bytes[j]);
-        let after = bytes.get(i + 1 + digits);
-        // `E` starts the token, or follows a season number (`S01E02`).
-        let starts = before.is_none_or(|c| !c.is_ascii_alphanumeric())
-            || (before.is_some_and(|c| c.is_ascii_digit()) && stem[..i].contains('S'));
-        if digits > 0 && starts && after.is_none_or(|c| !c.is_ascii_alphanumeric()) {
-            return Some(i..i + 1 + digits);
+        let p = usize::from(
+            bytes
+                .get(i + 1)
+                .is_some_and(|c| c.eq_ignore_ascii_case(&b'p')),
+        );
+        let from = i + 1 + p;
+        let digits = digits_from(&bytes[from..]);
+        if digits > 0
+            && starts_episode(bytes, i)
+            && !alphanumeric(bytes.get(from + digits))
+            && !in_checksum(bytes, i)
+        {
+            return Some(EpisodeToken {
+                at: i..from + digits,
+                digits: from..from + digits,
+            });
         }
     }
     None
+}
+
+/// `1x02`: a season of one or two digits and an episode of two or three, a word of their own, so
+/// that a resolution (`1920x1080`) or a codec (`x264`) is not one.
+fn crossed_episode(bytes: &[u8]) -> Option<EpisodeToken> {
+    for (i, b) in bytes.iter().enumerate() {
+        if !b.eq_ignore_ascii_case(&b'x') {
+            continue;
+        }
+        let season = digits_before(&bytes[..i]);
+        let digits = digits_from(&bytes[i + 1..]);
+        let start = i - season;
+        if (1..=2).contains(&season)
+            && (2..=3).contains(&digits)
+            && !alphanumeric(start.checked_sub(1).map(|j| &bytes[j]))
+            && !alphanumeric(bytes.get(i + 1 + digits))
+        {
+            return Some(EpisodeToken {
+                at: start..i + 1 + digits,
+                digits: i + 1..i + 1 + digits,
+            });
+        }
+    }
+    None
+}
+
+/// The number after a dash, `Show - 02`, `Show_-_02_[720p]`, `Show - 02v2 (1080p)`, `Show - 02 -
+/// Title`, `Show - 12 END [720p]`: up to four digits before another dash, or before a bracket or the
+/// stem's end, where `END` or `FINAL` may come between. Not before other words, as a title can start
+/// with a number (`Show 05 - 10 Things`); not a year or a resolution (`Film - 2010`,
+/// `Show - 1080p`); and none when two numbers are written so (`Show - 2 - 05`), as either could be
+/// the episode: no episode is better than the wrong one.
+fn dashed_episode(bytes: &[u8]) -> Option<EpisodeToken> {
+    let mut numbers = (0..bytes.len()).filter_map(|i| dashed_number(bytes, i));
+    let only = numbers.next()?;
+    numbers.next().is_none().then_some(EpisodeToken {
+        at: only.clone(),
+        digits: only,
+    })
+}
+
+/// The digits of the number [`dashed_episode`] looks for, when the dash before it, with a space on
+/// each side, starts at `i`.
+fn dashed_number(bytes: &[u8], i: usize) -> Option<Range<usize>> {
+    let space = |c: &u8| matches!(c, b' ' | b'_');
+    let dash = |bytes: &[u8]| matches!(bytes, [a, b'-', b, ..] if space(a) && space(b));
+    if !dash(&bytes[i..]) {
+        return None;
+    }
+    let from = i + 3;
+    let number = from..from + digits_from(&bytes[from..]);
+    let mut after = &bytes[number.end..];
+    // A second version of the release, `02v2`.
+    if let [b'v', version @ ..] = after
+        && digits_from(version) > 0
+    {
+        after = &version[digits_from(version)..];
+    }
+    let spaces = |bytes: &[u8]| bytes.iter().take_while(|c| space(c)).count();
+    let mut next = &after[spaces(after)..];
+    // What a season's last episode may say, `12 END [1080p]`.
+    let word = &next[..next.iter().take_while(|c| c.is_ascii_alphabetic()).count()];
+    if next.len() < after.len()
+        && (word.eq_ignore_ascii_case(b"END") || word.eq_ignore_ascii_case(b"FINAL"))
+    {
+        next = &next[word.len()..];
+        next = &next[spaces(next)..];
+    }
+    let ends = dash(after) || next.first().is_none_or(|c| matches!(c, b'[' | b'('));
+    let digits = &bytes[number.clone()];
+    let year = matches!(digits, [b'1', b'9', _, _] | [b'2', b'0', _, _]);
+    let resolution = matches!(digits, b"480" | b"576" | b"720" | b"1080" | b"2160");
+    ((1..=4).contains(&digits.len()) && ends && !year && !resolution).then_some(number)
 }
 
 fn stem(path: &str) -> &str {
@@ -1713,11 +1940,12 @@ fn stem(path: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
-/// A file's name in the list: its episode, `E02`, else the start of its file name.
+/// A file's name in the list: its episode, `E02`, however its file name writes it
+/// ([`episode_token`]), else the start of its file name.
 pub fn episode(path: &str) -> String {
     let stem = stem(path);
     match episode_token(stem) {
-        Some(token) => stem[token].to_string(),
+        Some(token) => format!("E{}", &stem[token.digits]),
         None => stem.chars().take(12).collect(),
     }
 }
@@ -1727,7 +1955,7 @@ pub fn episode(path: &str) -> String {
 pub fn long_episode(path: &str) -> String {
     let stem = stem(path);
     match episode_token(stem) {
-        Some(token) => stem[..token.end].to_string(),
+        Some(token) => stem[..token.at.end].to_string(),
         None => stem.chars().take(24).collect(),
     }
 }
@@ -1735,31 +1963,256 @@ pub fn long_episode(path: &str) -> String {
 /// A file's longer name with its folder before it, `S2/Show - E01`, for seasons kept in folders
 /// of their own under the same file names.
 fn folder_episode(path: &str) -> String {
-    let folder = path.rsplit('/').nth(1).unwrap_or("");
-    format!("{folder}/{}", long_episode(path))
+    format!("{}/{}", folder(path), long_episode(path))
 }
 
-/// A name per file with findings in the run: the episode; when two files would share one (a run
-/// over two seasons has two E01s), the file name up to the episode, for every file; when even
-/// those collide, that with its folder.
+/// The name of the folder a file is in.
+fn folder(path: &str) -> &str {
+    path.rsplit('/').nth(1).unwrap_or("")
+}
+
+/// A name per file with findings in the run ([`file_names`]).
 pub fn labels(run: &Run) -> HashMap<String, String> {
-    let mut files: Vec<&str> = run.findings.iter().map(|f| f.file.as_str()).collect();
+    // Each file once before they are put in order: a run has far more findings than files.
+    let files: HashSet<&str> = run.findings.iter().map(|f| f.file.as_str()).collect();
+    let mut files: Vec<&str> = files.into_iter().collect();
     files.sort_unstable();
-    files.dedup();
-    let distinct = |name: fn(&str) -> String| {
-        files.iter().map(|f| name(f)).collect::<HashSet<_>>().len() == files.len()
+    let names = file_names(&files);
+    files.into_iter().map(str::to_string).zip(names).collect()
+}
+
+/// A name for each of `files`: the episode; when two files would share one (a run over two seasons
+/// has two E01s), the file name up to the episode, for every file; when even those collide, that
+/// with its folder. Files that share all three (two copies of an episode in one folder, names that
+/// write no episode review knows and start alike) call for no longer name of the others: each of
+/// them alone goes by what differs between them ([`alike_names`]). No two files share a name.
+fn file_names(files: &[&str]) -> Vec<String> {
+    let in_folder: Vec<String> = files.iter().map(|f| folder_episode(f)).collect();
+    let mut alike: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, name) in in_folder.iter().enumerate() {
+        alike.entry(name).or_default().push(i);
+    }
+    alike.retain(|_, files| files.len() > 1);
+    // Whether `name` tells apart every two files that their longest name does.
+    let tells_apart = |name: fn(&str) -> String| {
+        let mut longest: HashMap<String, &str> = HashMap::new();
+        files
+            .iter()
+            .zip(&in_folder)
+            .all(|(f, long)| *longest.entry(name(f)).or_insert(long) == long.as_str())
     };
-    let name: fn(&str) -> String = if distinct(episode) {
+    let by_episode = tells_apart(episode);
+    let name: fn(&str) -> String = if by_episode {
         episode
-    } else if distinct(long_episode) {
+    } else if tells_apart(long_episode) {
         long_episode
     } else {
         folder_episode
     };
-    files
+    let plain: Vec<String> = files.iter().map(|f| name(f)).collect();
+    // With their folder where it can be needed: two folders can each have an `01`.
+    for with_folder in [!by_episode, true] {
+        let mut names = plain.clone();
+        for alike in alike.values() {
+            let paths: Vec<&str> = alike.iter().map(|&i| files[i]).collect();
+            let apart = alike_names(&plain[alike[0]], &paths, with_folder);
+            for (&i, name) in alike.iter().zip(apart) {
+                names[i] = name;
+            }
+        }
+        if names.iter().collect::<HashSet<_>>().len() == names.len() {
+            return names;
+        }
+    }
+    apart(files)
+}
+
+/// Names for `paths`, files that would all go by `name`: with an episode, that and the least that
+/// tells them apart, `E05 BD` and `E05 WEB`, or `E05` and `E05 orig` where one path has nothing
+/// the others lack; with none, `name` being only how they all start, what differs alone
+/// ([`apart`]), after their folder `with_folder`.
+fn alike_names(name: &str, paths: &[&str], with_folder: bool) -> Vec<String> {
+    if episode_token(stem(paths[0])).is_none() {
+        let names = apart(paths).into_iter();
+        return if with_folder {
+            names.map(|n| format!("{}/{n}", folder(paths[0]))).collect()
+        } else {
+            names.collect()
+        };
+    }
+    let middles = middles_from(paths, shared_start(paths));
+    fewest_words(&middles)
+        .map_or_else(
+            || apart(paths),
+            |words| words.into_iter().map(str::to_string).collect(),
+        )
         .into_iter()
-        .map(|f| (f.to_string(), name(f)))
+        .map(|differs| {
+            if differs.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name} {differs}")
+            }
+        })
         .collect()
+}
+
+/// As few of the first words of each of `texts` as tell them all apart; `None` when their words
+/// do not.
+fn fewest_words<'a>(texts: &[&'a str]) -> Option<Vec<&'a str>> {
+    let most = texts.iter().map(|t| words_in(t)).max().unwrap_or(0);
+    (1..=most)
+        .map(|n| texts.iter().map(|t| first_words(t, n)).collect::<Vec<_>>())
+        .find(|words| words.iter().collect::<HashSet<_>>().len() == words.len())
+}
+
+/// A name for each of `paths`, which are all different, by what differs between them: what they
+/// all start with and all end with is set aside, a word or a number they differ in kept whole
+/// (`01` and `02`, not `1` and `2`), and of what is left of each, as few of its first words as tell
+/// every path apart: `01` and `02` for `Show 01 [720p].mkv` and `Show 02 [720p].mkv`. No two get
+/// the same name, and none an empty one: should the words not tell them apart, what is left does,
+/// whole, and at the last the paths do.
+fn apart(paths: &[&str]) -> Vec<String> {
+    let wordy = |names: &[&str]| names.iter().all(|n| n.chars().any(char::is_alphanumeric));
+    let different = |names: &[&str]| names.iter().collect::<HashSet<_>>().len() == names.len();
+    let mut start = shared_start(paths);
+    let mut middles = middles_from(paths, start);
+    if !wordy(&middles) {
+        // One path ends where the others go on (`Show.mkv`, `Show 2.mkv`): the word before names
+        // it.
+        start = word_start(paths[0], start);
+        middles = middles_from(paths, start);
+    }
+    let most = middles.iter().map(|m| words_in(m)).max().unwrap_or(0);
+    for n in 1..=most {
+        let names: Vec<&str> = middles.iter().map(|m| first_words(m, n)).collect();
+        if wordy(&names) && different(&names) {
+            return names.into_iter().map(str::to_string).collect();
+        }
+    }
+    let rest: Vec<&str> = paths.iter().map(|p| &p[start..]).collect();
+    let names = if wordy(&middles) {
+        middles
+    } else if wordy(&rest) {
+        rest
+    } else {
+        paths.to_vec()
+    };
+    names.into_iter().map(str::to_string).collect()
+}
+
+/// How many bytes `paths` all start with, short of splitting a word or a number: one that any of
+/// them goes on with past there is left whole.
+fn shared_start(paths: &[&str]) -> usize {
+    let Some((first, others)) = paths.split_first() else {
+        return 0;
+    };
+    let shared = |other: &&str| {
+        first
+            .char_indices()
+            .zip(other.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(first.len().min(other.len()), |((i, _), _)| i)
+    };
+    let start = others.iter().map(shared).min().unwrap_or(first.len());
+    let goes_on = |at: usize| {
+        paths
+            .iter()
+            .any(|p| p[at..].chars().next().is_some_and(char::is_alphanumeric))
+    };
+    if goes_on(start) {
+        word_end_back(first, start)
+    } else {
+        start
+    }
+}
+
+/// `at`, moved back over the word or number that ends there in `text`, if one does.
+fn word_end_back(text: &str, at: usize) -> usize {
+    text[..at]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric())
+        .last()
+        .map_or(at, |(i, _)| i)
+}
+
+/// Where the last word or number before `at` in `text` starts; `at` with none before it.
+fn word_start(text: &str, at: usize) -> usize {
+    let end = text[..at]
+        .trim_end_matches(|c: char| !c.is_alphanumeric())
+        .len();
+    if end == 0 {
+        at
+    } else {
+        word_end_back(text, end)
+    }
+}
+
+/// Each of `paths` from byte `start`, without what those all end with, a word or a number that any
+/// of them has more of before there left whole.
+fn middles_from<'a>(paths: &[&'a str], start: usize) -> Vec<&'a str> {
+    let rest: Vec<&str> = paths.iter().map(|p| &p[start..]).collect();
+    let Some((first, others)) = rest.split_first() else {
+        return rest;
+    };
+    let shared = |other: &&str| {
+        first
+            .chars()
+            .rev()
+            .zip(other.chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum::<usize>()
+    };
+    let mut end = others.iter().map(shared).min().unwrap_or(0);
+    let goes_on = |end: usize| {
+        rest.iter().any(|r| {
+            r[..r.len() - end]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        })
+    };
+    if goes_on(end) {
+        let tail = &first[first.len() - end..];
+        end -= tail
+            .chars()
+            .take_while(|c| c.is_alphanumeric())
+            .map(char::len_utf8)
+            .sum::<usize>();
+    }
+    rest.iter().map(|r| &r[..r.len() - end]).collect()
+}
+
+/// How many words or numbers `text` has: runs of letters and digits.
+fn words_in(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .count()
+}
+
+/// `text` from its first word or number to the end of its `n`th, or of its last with fewer.
+fn first_words(text: &str, n: usize) -> &str {
+    let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let mut words = 0;
+    let mut end = 0;
+    let mut in_word = false;
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() {
+            if !in_word && words == n {
+                break;
+            }
+            if !in_word {
+                words += 1;
+            }
+            in_word = true;
+            end = i + c.len_utf8();
+        } else {
+            in_word = false;
+        }
+    }
+    &text[..end]
 }
 
 /// What differs between two wordings, as byte ranges of each: what remains once the words they
@@ -2400,6 +2853,95 @@ mod tests {
         assert_eq!(names["/m/Show/S2/Show - E01.mkv"], "S2/Show - E01");
     }
 
+    /// A run that recorded E01 twice, its English Signs track the default one in the newer record,
+    /// with a finding that is on both of its tracks and one that is on English Full alone.
+    fn recorded_twice() -> Run {
+        let mut run = tests_support::run();
+        let mut newer = tests_support::file(1);
+        newer.tracks[0].default = false;
+        newer.tracks[1].default = true;
+        run.files.push(newer);
+        run.findings[0].occurrences.push(crate::text::Occurrence {
+            track: 6,
+            start_ms: 900_000,
+            end_ms: 902_000,
+        });
+        run.findings
+            .push(tests_support::finding(9, 1, "A tyypo.", "A typo.", 500_000));
+        run
+    }
+
+    /// Where finding `i` starts by [`list::shown_at`]'s search of the records, which
+    /// [`Review::start_ms`] must agree with.
+    fn searched(m: &Review, i: usize) -> i64 {
+        list::shown_at(&m.run, m.finding(i))
+            .0
+            .map_or(0, |o| o.start_ms)
+    }
+
+    fn starts(m: &Review) -> Vec<i64> {
+        (0..m.run.findings.len()).map(|i| m.start_ms(i)).collect()
+    }
+
+    fn assert_starts_as_searched(m: &Review) {
+        let searched: Vec<i64> = (0..m.run.findings.len()).map(|i| searched(m, i)).collect();
+        assert_eq!(starts(m), searched);
+    }
+
+    #[test]
+    fn a_line_starts_where_the_newest_record_of_its_file_shows_it() {
+        let run = recorded_twice();
+        // By the newer record, finding 1 is shown on English Signs, after finding 9: the rows are
+        // in that order. By the older it would be shown on English Full, before it.
+        let (rows, _) = group(&run);
+        let e01: Vec<u64> = rows
+            .iter()
+            .flat_map(|r| &r.members)
+            .map(|&i| run.findings[i].id)
+            .filter(|id| [1, 9].contains(id))
+            .collect();
+        assert_eq!(e01, [9, 1]);
+        let mut m = Review::new(run, HashMap::new());
+        assert_eq!(m.start_ms(0), 900_000);
+        assert_eq!(m.start_ms(4), 500_000);
+        assert_starts_as_searched(&m);
+
+        // A file read back takes the place of a record of its own, or joins the records.
+        let view = tests_support::read_back(&m, 1, vec![]);
+        m.refresh(&tests_support::path(1), view);
+        assert_starts_as_searched(&m);
+        let late = tests_support::finding(10, 5, "A tyypo.", "A typo.", 7_000);
+        let view = tests_support::read_back(&m, 5, vec![late]);
+        m.refresh(&tests_support::path(5), view);
+        assert_starts_as_searched(&m);
+        assert_eq!(m.start_ms(m.run.findings.len() - 1), 7_000);
+
+        // Another view's records are another view's.
+        m.switch(recorded_twice());
+        assert_eq!(m.start_ms(0), 900_000);
+        assert_starts_as_searched(&m);
+    }
+
+    #[test]
+    fn records_changed_behind_the_models_back_are_searched() {
+        // One more record, of a path that had one: the newest is the one added.
+        let mut m = Review::new(recorded_twice(), HashMap::new());
+        m.run.files.push(tests_support::file(1));
+        assert_eq!(m.start_ms(0), 165_060);
+        assert_starts_as_searched(&m);
+        // As many records, but the one the path had is now another file's.
+        let mut m = Review::new(recorded_twice(), HashMap::new());
+        let newest = m.run.files.len() - 1;
+        m.run.files[newest].path = tests_support::path(7);
+        assert_eq!(m.start_ms(0), 165_060);
+        assert_starts_as_searched(&m);
+        // A finding in a file the run has no record of starts at its first occurrence.
+        let mut m = Review::new(recorded_twice(), HashMap::new());
+        m.run.findings[0].file = tests_support::path(8);
+        assert_eq!(m.start_ms(0), 165_060);
+        assert_starts_as_searched(&m);
+    }
+
     #[test]
     fn episodes_come_from_the_file_name() {
         assert_eq!(
@@ -2414,6 +2956,378 @@ mod tests {
             "K-On!! - E01"
         );
         assert_eq!(long_episode("/m/Show.S01E02.1080p.mkv"), "Show.S01E02");
+    }
+
+    #[test]
+    fn an_episode_is_read_however_a_release_name_writes_it() {
+        for (name, episode_is, long_is) in [
+            (
+                "[Subbers] Invented Show - 01 (1080p) [1A2B3C4D].mkv",
+                "E01",
+                "[Subbers] Invented Show - 01",
+            ),
+            (
+                "[Subbers]_Invented_Show_-_03_[720p].mkv",
+                "E03",
+                "[Subbers]_Invented_Show_-_03",
+            ),
+            (
+                "Invented Show - 04v2 [720p].mkv",
+                "E04",
+                "Invented Show - 04",
+            ),
+            ("Invented Show - 1071.mkv", "E1071", "Invented Show - 1071"),
+            (
+                "invented.show.s01e02.720p.mkv",
+                "E02",
+                "invented.show.s01e02",
+            ),
+            (
+                "Invented Show - e05 - Title.mkv",
+                "E05",
+                "Invented Show - e05",
+            ),
+            // The number after a dash that another dash follows, not one a title starts with.
+            (
+                "Invented Show - 05 - 24 Hours.mkv",
+                "E05",
+                "Invented Show - 05",
+            ),
+            (
+                "Invented Show - 100 Ways - 07.mkv",
+                "E07",
+                "Invented Show - 100 Ways - 07",
+            ),
+            ("Invented.Show.1x02.720p.mkv", "E02", "Invented.Show.1x02"),
+            ("Invented Show 12X103.mkv", "E103", "Invented Show 12X103"),
+            ("Invented Show EP02 [720p].mkv", "E02", "Invented Show EP02"),
+            ("Invented Show S02Ep07.mkv", "E07", "Invented Show S02Ep07"),
+            ("ep09.mkv", "E09", "ep09"),
+            // What the last of a season may say between its number and the bracket or the end.
+            (
+                "[Subbers] Invented Show - 12 END [1080p][Multiple Subtitle].mkv",
+                "E12",
+                "[Subbers] Invented Show - 12",
+            ),
+            (
+                "Invented_Show_-_13v2_Final_(720p).mkv",
+                "E13",
+                "Invented_Show_-_13",
+            ),
+            ("Invented Show - 24 end.mkv", "E24", "Invented Show - 24"),
+            // Two episodes in one file go by the last, but by the first when something stands
+            // between them.
+            (
+                "Invented Show S01E05-E06.mkv",
+                "E05",
+                "Invented Show S01E05",
+            ),
+            ("Invented Show S01E05-06.mkv", "E05", "Invented Show S01E05"),
+            (
+                "Invented.Show.S01E05.E06.mkv",
+                "E05",
+                "Invented.Show.S01E05",
+            ),
+            (
+                "Invented.Show.S01E01E02.1080p.mkv",
+                "E02",
+                "Invented.Show.S01E01E02",
+            ),
+            ("Invented Show E03E04.mkv", "E04", "Invented Show E03E04"),
+            // The letters win over a number after a dash, wherever each is.
+            (
+                "Invented Show - 02 - S01E05.mkv",
+                "E05",
+                "Invented Show - 02 - S01E05",
+            ),
+        ] {
+            let path = format!("/m/Invented Show/{name}");
+            assert_eq!(episode(&path), episode_is, "{name}");
+            assert_eq!(long_episode(&path), long_is, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_checksum_a_resolution_a_codec_or_a_year_is_no_episode() {
+        for name in [
+            // Eight hex digits in brackets, though `E` and digits end them.
+            "[Subbers] Invented Show [E1234567].mkv",
+            "[Subbers] Invented Show [A1B2C3E4].mkv",
+            "[Subbers] Invented Show (e1234567).mkv",
+            "Invented Show 1920x1080.mkv",
+            "Invented Show 720x480 x264.mkv",
+            "Invented Show - 1080p.mkv",
+            "Invented Film - 2010.mkv",
+            "Invented Film - 1999 [720p].mkv",
+            "Invented Show - 12345.mkv",
+            "Invented Show - 01.5.mkv",
+            // Words after the number make it part of a title.
+            "Invented Show 05 - 10 Things.mkv",
+            "Invented Show 05 - 10 Endings [1080p].mkv",
+            "Invented Show 05 - 10 Final Things [1080p].mkv",
+            // Either could be the episode.
+            "[Subbers] Invented Show - 2 - 05 (1080p).mkv",
+            "Invented Show - 480 [x264].mkv",
+            "Invented Show Sleep5 Deep 5.mkv",
+        ] {
+            let path = format!("/m/{name}");
+            let start: String = stem(&path).chars().take(12).collect();
+            assert_eq!(episode(&path), start, "{name}");
+        }
+        // A tag that is not a checksum's eight hex digits does not hide an episode.
+        assert_eq!(episode("/m/Invented Show [E12].mkv"), "E12");
+    }
+
+    /// A run with one finding in each of `paths`.
+    fn run_of(paths: &[&str]) -> Run {
+        let mut run = tests_support::run();
+        run.findings = paths
+            .iter()
+            .zip(1..)
+            .map(|(p, id)| {
+                let mut f = tests_support::finding(id, 1, "a", "b", 0);
+                f.file = (*p).to_string();
+                f
+            })
+            .collect();
+        run
+    }
+
+    #[test]
+    fn a_season_in_a_fansub_naming_has_a_label_per_episode() {
+        let paths: Vec<String> = (1..=12)
+            .map(|n| {
+                format!("/m/Invented Show/[Subbers] Invented Show - {n:02} (1080p) [{n:08X}].mkv")
+            })
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let names = labels(&run_of(&paths));
+        assert_eq!(names[paths[0]], "E01");
+        assert_eq!(names[paths[11]], "E12");
+        assert_eq!(names.values().collect::<HashSet<_>>().len(), 12);
+    }
+
+    #[test]
+    fn files_whose_names_write_no_episode_go_by_what_differs_between_them() {
+        // Every name starts with the same 24 characters, and its folder's name is the same.
+        let season = [
+            "/m/Invented/A Long Invented Show Name 01 [720p][1A2B3C4D].mkv",
+            "/m/Invented/A Long Invented Show Name 02 [720p][5E6F7A8B].mkv",
+            "/m/Invented/A Long Invented Show Name 10 [720p][9C0D1E2F].mkv",
+        ];
+        let names = labels(&run_of(&season));
+        assert_eq!(names[season[0]], "01");
+        assert_eq!(names[season[1]], "02");
+        assert_eq!(names[season[2]], "10");
+        // Two seasons of them, in folders of their own: the folder and the number where two of a
+        // season start alike, the name as it was where none does.
+        let seasons = [
+            "/m/Invented/S1/A Long Invented Show Name 01 [720p].mkv",
+            "/m/Invented/S1/A Long Invented Show Name 02 [720p].mkv",
+            "/m/Invented/S2/A Long Invented Show Name 01 [720p].mkv",
+        ];
+        let names = labels(&run_of(&seasons));
+        assert_eq!(names[seasons[0]], "S1/01");
+        assert_eq!(names[seasons[1]], "S1/02");
+        assert_eq!(names[seasons[2]], "S2/A Long Invented Show Nam");
+        // Names that differ only after the episode: that and what tells them apart.
+        let parts = [
+            "/m/Show/Show - E01 - Part A.mkv",
+            "/m/Show/Show - E01 - Part B.mkv",
+            "/m/Show/Show - E02 - Whole.mkv",
+        ];
+        let names = labels(&run_of(&parts));
+        assert_eq!(names[parts[0]], "E01 A");
+        assert_eq!(names[parts[1]], "E01 B");
+        assert_eq!(names[parts[2]], "E02");
+        // The same folder and name under two roots.
+        let roots = ["/a/Show/Show - E01.mkv", "/b/Show/Show - E01.mkv"];
+        let names = labels(&run_of(&roots));
+        assert_eq!(names[roots[0]], "E01 a");
+        assert_eq!(names[roots[1]], "E01 b");
+        // One name goes on where the other ends.
+        let copies = ["/m/Show/Show - E01.mkv", "/m/Show/Show - E01.orig.mkv"];
+        let names = labels(&run_of(&copies));
+        assert_eq!(names[copies[0]], "E01");
+        assert_eq!(names[copies[1]], "E01 orig");
+    }
+
+    #[test]
+    fn two_files_nothing_but_their_differences_tells_apart_leave_the_other_names_as_they_were() {
+        let copy = |tag: &str| {
+            format!(
+                "/m/Invented Show/Invented Show - S01E02 - A Long Episode Title [{tag} 1080p].mkv"
+            )
+        };
+        let mut paths = vec![copy("BD"), copy("WEB")];
+        for n in [1, 3] {
+            paths.push(format!(
+                "/m/Invented Show/Invented Show - S01E{n:02} - Another Long Title [BD 1080p].mkv"
+            ));
+        }
+        let season: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let names = labels(&run_of(&season));
+        let shown: Vec<&str> = season.iter().map(|p| names[*p].as_str()).collect();
+        assert_eq!(shown, ["E02 BD", "E02 WEB", "E01", "E03"]);
+
+        // Another show with an E01 of its own: every file goes by its show too, no further.
+        paths.push("/m/Second Show/Second Show - S01E01 - A Title [BD 1080p].mkv".into());
+        // And a film in two parts, whose names write no episode and start alike.
+        for part in ["1", "2"] {
+            paths.push(format!(
+                "/m/Films/A Long Invented Film Name Part {part}.mkv"
+            ));
+        }
+        let view: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let names = labels(&run_of(&view));
+        let shown: Vec<&str> = view.iter().map(|p| names[*p].as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "Invented Show - S01E02 BD",
+                "Invented Show - S01E02 WEB",
+                "Invented Show - S01E01",
+                "Invented Show - S01E03",
+                "Second Show - S01E01",
+                "Films/1",
+                "Films/2",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_two_files_share_a_label_whatever_their_names() {
+        // Every pair and three of names made of these parts, in two folders of one name.
+        let parts = ["Show", "E01", "1", "!", "a", " - E01", "E01 1"];
+        let mut paths = Vec::new();
+        for root in ["/m/S", "/n/S"] {
+            for a in parts {
+                paths.push(format!("{root}/{a}.mkv"));
+                paths.push(format!("{root}/Show - E01{a}.mkv"));
+                paths.push(format!("{root}/Show - E01 {a}.mkv"));
+            }
+        }
+        let check = |paths: &[&str]| {
+            let names = file_names(paths);
+            assert_eq!(
+                names.iter().collect::<HashSet<_>>().len(),
+                paths.len(),
+                "{paths:?}: {names:?}"
+            );
+            assert!(names.iter().all(|n| !n.is_empty()), "{paths:?}: {names:?}");
+        };
+        let paths: HashSet<String> = paths.into_iter().collect();
+        let mut paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        check(&paths);
+        for i in 0..paths.len() {
+            for j in i + 1..paths.len() {
+                check(&[paths[i], paths[j]]);
+                for k in j + 1..paths.len() {
+                    check(&[paths[i], paths[j], paths[k]]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_differs_between_paths_names_each_and_no_two_alike() {
+        let named = |paths: &[&str]| {
+            let names = apart(paths);
+            assert_eq!(
+                names.iter().collect::<HashSet<_>>().len(),
+                paths.len(),
+                "{names:?}"
+            );
+            assert!(
+                names.iter().all(|n| n.chars().any(char::is_alphanumeric)),
+                "{names:?}"
+            );
+            names
+        };
+        // A number they differ in is kept whole, whichever of its digits differ.
+        assert_eq!(named(&["/m/Show 09.mkv", "/m/Show 10.mkv"]), ["09", "10"]);
+        assert_eq!(named(&["/m/Show 10.mkv", "/m/Show 11.mkv"]), ["10", "11"]);
+        assert_eq!(
+            named(&["/m/Show 1.mkv", "/m/Show 10.mkv", "/m/Show 11.mkv"]),
+            ["1", "10", "11"]
+        );
+        assert_eq!(named(&["/m/Show 21.mkv", "/m/Show 31.mkv"]), ["21", "31"]);
+        // So is a word.
+        assert_eq!(
+            named(&["/m/ShowA 1.mkv", "/m/ShowB 1.mkv"]),
+            ["ShowA", "ShowB"]
+        );
+        // One path ends where the other goes on: the word before names it.
+        assert_eq!(named(&["/m/Show.mkv", "/m/Show 2.mkv"]), ["Show", "Show 2"]);
+        assert_eq!(
+            named(&["/m/Show - E01.mkv", "/m/Show - E01.orig.mkv"]),
+            ["E01", "E01.orig"]
+        );
+        // Names that tell them apart by more than their first word take as many as it needs.
+        assert_eq!(
+            named(&["/m/a/x 1.mkv", "/m/a/x 2.mkv", "/m/b/x 1.mkv"]),
+            ["a/x 1", "a/x 2", "b/x 1"]
+        );
+        // Letters and digits that are not ASCII are cut between, not through.
+        assert_eq!(
+            named(&["/m/Série été 1.mkv", "/m/Série étage 1.mkv"]),
+            ["été", "étage"]
+        );
+        // What differs holds no word: all of what is left, then the paths, tell them apart.
+        assert_eq!(named(&["/m/Show!.mkv", "/m/Show!!.mkv"]), ["Show", "Show!"]);
+        assert_eq!(named(&["/a/x.mkv", "/a/x/x.mkv"]), ["x.mkv", "x/x.mkv"]);
+        assert_eq!(named(&["/m/!", "/m/!!", "/m/a"]), ["m/!", "m/!!", "m/a"]);
+        assert_eq!(apart(&["/!", "/!!"]), ["/!", "/!!"]);
+    }
+
+    #[test]
+    fn what_differs_names_any_paths_apart() {
+        // Every string of up to three of these, each pair of them; then threes of longer ones,
+        // picked by a fixed sequence.
+        let letters = ['a', 'b', '1', 'é', '/', ' ', '!'];
+        let mut strings = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let until = strings.len();
+            for i in from..until {
+                for c in letters {
+                    strings.push(format!("{}{c}", strings[i]));
+                }
+            }
+            from = until;
+        }
+        let check = |paths: &[&str]| {
+            let names = apart(paths);
+            assert_eq!(names.len(), paths.len());
+            assert_eq!(
+                names.iter().collect::<HashSet<_>>().len(),
+                paths.len(),
+                "{paths:?}: {names:?}"
+            );
+            assert!(names.iter().all(|n| !n.is_empty()), "{paths:?}: {names:?}");
+        };
+        let short = 1 + 7 + 49 + 343;
+        for a in 1..short {
+            for b in a + 1..short {
+                check(&[&strings[a], &strings[b]]);
+            }
+        }
+        let mut seed = 0x2545_f491_u64;
+        let mut pick = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % (strings.len() - 1) + 1
+        };
+        for _ in 0..20_000 {
+            let mut three = [pick(), pick(), pick()];
+            three.sort_unstable();
+            if three[0] == three[1] || three[1] == three[2] {
+                continue;
+            }
+            check(&[&strings[three[0]], &strings[three[1]], &strings[three[2]]]);
+        }
     }
 
     const LYRIC: &str = "The beat gets trough to our mind";

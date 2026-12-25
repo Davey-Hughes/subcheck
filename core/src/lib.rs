@@ -5,6 +5,14 @@
 //! where each one is; `blocks` reads just those, and walks the Clusters only when the index does
 //! not cover a track.
 
+// Said once, ahead of the unresolved imports a Windows build goes on to list: `group`'s process
+// groups and signals, review's socket to mpv and the rest are written to Unix alone.
+#[cfg(not(unix))]
+compile_error!(
+    "subcheck builds on Linux and macOS only: it is written to Unix's process groups, signals \
+     and sockets"
+);
+
 pub mod apply;
 pub mod asr;
 pub mod audio;

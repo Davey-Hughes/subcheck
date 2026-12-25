@@ -12,7 +12,7 @@ pub mod status;
 pub mod view;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +20,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use anyhow::Context;
+use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseButton, MouseEventKind,
@@ -32,6 +33,7 @@ use jiff::Timestamp;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
+use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
 
 use crate::mpv::{self, Player};
 use jobs::JobEnd;
@@ -167,23 +169,48 @@ fn played(result: Result<mpv::Played, PlayerError>) -> Input {
     }
 }
 
-/// Restores the terminal on every exit path: normal return, `?`, or panic.
-struct TerminalGuard;
+/// Restores the terminal on every exit path: normal return, `?`, or panic; and, registered with
+/// `group`, when a signal ends subcheck (`kill`, `timeout`, the session's end), whose default
+/// action would leave the user's shell in a raw terminal on the alternate screen.
+struct TerminalGuard(Option<group::Restoring>);
 
 impl TerminalGuard {
     fn enter() -> io::Result<TerminalGuard> {
-        enable_raw_mode()?;
-        if let Err(e) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
-            leave();
-            return Err(e);
-        }
-        Ok(TerminalGuard)
+        stop_in_background();
+        let entered = group::restoring(
+            || {
+                enable_raw_mode()?;
+                if let Err(e) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+                    leave();
+                    return Err(e);
+                }
+                Ok(())
+            },
+            leave_by_signal,
+        )?;
+        Ok(TerminalGuard(Some(entered)))
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        leave();
+        // Left and forgotten with no signal between: one that came first has left already, and
+        // ends subcheck before this does so again.
+        if let Some(entered) = self.0.take() {
+            entered.forget_after(leave);
+        }
+    }
+}
+
+/// Stop here, by the terminal's SIGTTOU, when subcheck is not in its foreground group (`subcheck
+/// review &`, or `timeout` in a script), until it is brought there: the terminal's modes are set to
+/// what they are. The screen's first change would stop it as well, but with the signals taken: a
+/// SIGTERM could then not end it, each SIGCONT only letting it try that change, and stop, again.
+/// So a command that runs another before its screen opens, which takes them too, calls this first.
+pub fn stop_in_background() {
+    let out = io::stdout();
+    if let Ok(modes) = tcgetattr(&out) {
+        let _ = tcsetattr(&out, OptionalActions::Now, &modes);
     }
 }
 
@@ -191,6 +218,18 @@ impl Drop for TerminalGuard {
 fn leave() {
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+}
+
+/// [`leave`], for a signal that ends subcheck while the screen is up: run on a thread of the
+/// signal's, while the screen's own may be drawing. The cursor, which a draw hides and the
+/// screen's `Terminal` shows again only when it is dropped, is shown here. And stdout is held from
+/// here on: what the screen's thread goes on to draw, in the moment before subcheck dies, would
+/// land on the main screen, in the user's shell.
+fn leave_by_signal() {
+    let mut out = io::stdout().lock();
+    let _ = disable_raw_mode();
+    let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen, Show);
+    std::mem::forget(out);
 }
 
 /// What review's screen opens on.
@@ -282,10 +321,15 @@ fn opening_review(run: Run, karaoke: bool, warnings: &[String]) -> (Review, Vec<
     (model, first)
 }
 
+/// What [`run`] fails with when stdout is not a terminal.
+const NO_TERMINAL: &str = "review's screen needs a terminal, and stdout is not one: \
+                           `subcheck list` prints the findings";
+
 /// Open the screen on `open`, writing decisions through `store`. `state` is the state directory,
 /// where mpv's socket goes when there is no runtime directory, and apply writes the fixed tracks.
 /// `karaoke`: the screen's apply re-spaces per-letter karaoke. Exit status 1 when a scan or an
-/// apply failed, or a file in one did.
+/// apply failed, or a file in one did. A run with no findings is said on stdout, and no screen
+/// opens; one with findings needs stdout to be a terminal, and fails before the screen without.
 pub fn run(open: Open, store: Store, state: &Path, karaoke: bool) -> anyhow::Result<ExitCode> {
     let (run, scanning, warnings) = match open {
         Open::View(run) => (run, None, Vec::new()),
@@ -301,8 +345,16 @@ pub fn run(open: Open, store: Store, state: &Path, karaoke: bool) -> anyhow::Res
         ),
     };
     if run.findings.is_empty() && scanning.is_none() {
-        println!("No findings in {}.", run.called());
+        // A reader that has gone has what it wanted, as `list`'s has.
+        crate::out::print(format!("No findings in {}.\n", run.called()).as_bytes())
+            .context("writing to stdout")?;
         return Ok(ExitCode::SUCCESS);
+    }
+    // The screen is drawn on stdout. Sent to a file or a pipe (`subcheck review > out.txt`), its
+    // escape sequences would be written there, and the terminal left raw behind a screen no one
+    // sees. The keys need no such check: with stdin not a terminal they are read from /dev/tty.
+    if !io::stdout().is_terminal() {
+        anyhow::bail!(NO_TERMINAL);
     }
     let mut player = Player::new("mpv", mpv::socket_path(state));
     let (mut model, first) = opening_review(run, karaoke, &warnings);

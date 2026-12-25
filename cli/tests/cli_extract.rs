@@ -3,7 +3,7 @@
 use subcheck_core::test_support as common;
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use common::fixture;
 
@@ -176,6 +176,21 @@ fn a_truncated_file_is_warned_about_and_still_extracted() {
     );
     assert!(err.contains(&warning), "{err}");
     assert_eq!(out.stdout, whole.stdout);
+}
+
+#[test]
+fn dash_ends_quietly_when_its_reader_has_gone() {
+    // As `subcheck extract … -o - | head` leaves stdout once head has read its lines.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_subcheck"))
+        .args(["extract", fixture("ass-plain.mkv").to_str().unwrap()])
+        .args(["-o", "-"])
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{:?}", out.status);
+    assert_eq!(out.status.code(), Some(0));
 }
 
 #[test]

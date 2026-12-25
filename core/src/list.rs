@@ -151,6 +151,15 @@ pub fn shown_at<'a>(
         .find(|r| r.path == f.file)
         .map(|r| r.tracks.as_slice())
         .unwrap_or_default();
+    shown_among(tracks, f)
+}
+
+/// [`shown_at`], given the tracks the newest record of the finding's file lists: for a caller that
+/// asks of every finding, and finds each file's record without going through them all each time.
+pub fn shown_among<'a>(
+    tracks: &'a [TrackRecord],
+    f: &'a Finding,
+) -> (Option<&'a Occurrence>, Option<&'a TrackRecord>) {
     let on_default = f
         .occurrences
         .iter()

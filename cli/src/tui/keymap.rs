@@ -103,14 +103,17 @@ fn findings_key(m: &Review, s: &Screen, key: KeyCode) -> Press {
             _ => {}
         }
     }
-    let entries = m.entries();
-    let last = entries.len().saturating_sub(1);
-    // The entry a key lands on, by its key. An empty list has none to land on: the key only lets
-    // the message go.
-    let to = |i: usize| {
-        entries
-            .get(i)
-            .map_or(Action::Dismiss, |&e| Action::Select(m.entry_key(e)))
+    // The entry a key lands on, the first or the last, by its key. An empty list has none to land
+    // on: the key only lets the message go. The list is put together for these keys alone: at
+    // some thousands of findings that is work no other key should pay for.
+    let to = |last: bool| {
+        let entries = m.entries();
+        let landed = if last {
+            entries.last()
+        } else {
+            entries.first()
+        };
+        landed.map_or(Action::Dismiss, |&e| Action::Select(m.entry_key(e)))
     };
     let action = match key {
         KeyCode::Char('q') => Action::Quit,
@@ -122,8 +125,8 @@ fn findings_key(m: &Review, s: &Screen, key: KeyCode) -> Press {
         KeyCode::Up | KeyCode::Char('k') => Action::Move(-1),
         KeyCode::PageDown => Action::Move(i32::from(PAGE)),
         KeyCode::PageUp => Action::Move(-i32::from(PAGE)),
-        KeyCode::Home | KeyCode::Char('g') => to(0),
-        KeyCode::End | KeyCode::Char('G') => to(last),
+        KeyCode::Home | KeyCode::Char('g') => to(false),
+        KeyCode::End | KeyCode::Char('G') => to(true),
         KeyCode::Char('f') => Action::SetFilter(next_filter(m.filter)),
         KeyCode::Enter => Action::Toggle,
         KeyCode::Char('n') => Action::NextFile,

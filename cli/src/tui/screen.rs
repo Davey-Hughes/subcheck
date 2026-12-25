@@ -150,8 +150,13 @@ impl Screen {
     /// The list's scroll offset on a screen of `area`: `scroll`, moved just enough to show `m`'s
     /// selection. The view draws with it and `screen::update` keeps it.
     pub fn list_scroll(&self, m: &Review, area: Rect) -> usize {
+        self.list_scroll_among(m, area, m.entries().len())
+    }
+
+    /// [`Screen::list_scroll`], for a caller that has put `m`'s list together already and knows
+    /// it is `len` entries long: the view, which would else do so twice a draw.
+    pub(super) fn list_scroll_among(&self, m: &Review, area: Rect, len: usize) -> usize {
         let rows = layout::list_rows(&layout::panes(area)).height;
-        let len = m.entries().len();
         layout::keep_in_view(self.scroll, m.selected, usize::from(rows), len)
     }
 

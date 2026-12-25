@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -462,6 +463,21 @@ struct Sent {
     /// Whether a write is among the effects still to run, which the next summary says
     /// ([`Summary::saving`]); each publish sets it.
     saving: bool,
+    /// Whether another action of the UI's was already waiting as the step under way began
+    /// (`serve`): its decision's write then leaves the folders to the queue's next quiet moment
+    /// (`moved`).
+    behind: bool,
+    /// Whether a decision was written since the folders were read, which are still to be read.
+    shelf_is: Shelf,
+}
+
+/// The show folders as [`Sent`] has them: as the store gave them after the last input that moved
+/// them, or left unread by a decision's write since ([`Sent::moved`]).
+#[derive(Default, PartialEq, Eq)]
+enum Shelf {
+    #[default]
+    Read,
+    Unread,
 }
 
 impl Sent {
@@ -532,6 +548,21 @@ impl Sent {
     fn read(&mut self, folders: rusqlite::Result<Vec<ShowFolder>>) {
         if let Ok(folders) = folders {
             self.shelf = folders;
+        }
+    }
+
+    /// Read the folders again after an input that moves them ([`moves_folders`]), `decision`
+    /// when it is a decision's write. The read takes every run's files and a count for each
+    /// folder, on the thread the next action waits for: with one waiting already, a decision's
+    /// write leaves it to `serve`, which reads once the queue is empty, so a run of decisions
+    /// (a held key, a UI catching up) reads the folders once, not once each. Any other input
+    /// reads at once, as a decision's does with no action waiting, and its change says the count.
+    fn moved(&mut self, decision: bool, runner: &Runner<Msg>) {
+        if decision && self.behind {
+            self.shelf_is = Shelf::Unread;
+        } else {
+            self.read(runner.show_folders());
+            self.shelf_is = Shelf::Read;
         }
     }
 
@@ -621,15 +652,38 @@ struct Shared {
     /// finished: what the jobs said since, queued behind a task the thread is stuck in, or a job
     /// the step under way is starting, is not in it.
     outro: Vec<String>,
+    /// The cancel flag of the job the runner last started ([`Runner::job_cancel`]), which `close`
+    /// sets: ending the groups stops a job's processes, and a job with none (a scan through an
+    /// LLM server, or whisper in this process) would go on calling the server and writing to the
+    /// store for as long as the process lives. Setting the flag of a job that has ended does
+    /// nothing.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Shared {
     /// `close`'s part under the lock: whether this is the first `close`, whether a job runs or is
     /// starting (for a later `close`, whether one did for the first), and the outro to end with.
+    /// The job it knows of is told to stop.
     fn close(&mut self) -> (bool, bool, Vec<String>) {
         let first = !std::mem::replace(&mut self.closed, true);
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
         (first, self.job, std::mem::take(&mut self.outro))
     }
+}
+
+/// Give `close` the cancel flag of the job the runner last started (`cancel`), once the task that
+/// starts one has run. A `close` that ran while the task did found no flag to set: the job is told
+/// to stop here.
+fn share_cancel(cancel: Option<Arc<AtomicBool>>, shared: &Mutex<Shared>) {
+    let mut shared = lock(shared);
+    if shared.closed
+        && let Some(cancel) = &cancel
+    {
+        cancel.store(true, Ordering::Release);
+    }
+    shared.cancel = cancel;
 }
 
 /// `shared`, locked. A panic while it was held left it whole: each change is one assignment.
@@ -806,7 +860,9 @@ impl Session {
     /// End the stream and stop the core thread when it can next be stopped; nothing the core
     /// thread was to do runs after this, a job's start among it. This never waits for the core
     /// thread, which can be stuck in a task on a stalled mount: with no job running or starting,
-    /// and review not failed, it returns at once. Otherwise it first ends the process groups
+    /// and review not failed, it returns at once. Otherwise it first tells the job to stop (its
+    /// cancel flag, which a job with no process of its own, a scan through an LLM server, stops
+    /// by, between chunks), then ends the process groups
     /// ([`group::end`]), so that a process that exits at once leaves none running, and that can
     /// wait, for a start stuck in exec or a file to remove on a stalled mount. Its own
     /// [`Event::Ended`] ends the stream, with the outro, which says how to finish a job it stopped,
@@ -888,6 +944,12 @@ fn core(
         serve(&mut review, &mut runner, queue, events, shared);
     }));
     let crash = served.err().map(|panic| panicked(panic.as_ref()));
+    // However review stopped being served, nothing hears its job from here on: the job is told to
+    // stop, before the groups end, which takes its processes but not its thread. A job with no
+    // process, a scan through an LLM server, would otherwise call it for every chunk left.
+    if let Some(cancel) = runner.job_cancel() {
+        cancel.store(true, Ordering::Release);
+    }
     // `close` has ended the groups if a job ran, and no job started after it.
     if lock(shared).closed {
         return None;
@@ -917,7 +979,8 @@ fn core(
 
 /// Publish the opening state, then ask for what review asks as a view opens, its files' notes
 /// ([`update::first_effects`]), then take each input until `update` quits or the UI stops it. The
-/// view shows before its files are checked: on a dead share their check never answers.
+/// view shows before its files are checked: on a dead share their check never answers. The show
+/// folders a decision's write left unread ([`Sent::moved`]) are read when no input waits.
 fn serve(
     review: &mut Review,
     runner: &mut Runner<Msg>,
@@ -934,15 +997,31 @@ fn serve(
     sent.publish(review, &[], &mut emit);
     let first = update::first_effects(review);
     run_effects(review, runner, &mut sent, first, &mut emit, shared);
+    // The message after the one a step takes, when it was waiting already: looked for so that the
+    // step knows whether it is behind ([`Sent::moved`]), and taken next.
+    let mut waiting: Option<Msg> = None;
     while !review.should_quit {
         // The runner holds a sender, so `recv` cannot fail while this runs.
-        let Ok(Msg::Input(input)) = queue.recv() else {
+        let Some(Msg::Input(input)) = waiting.take().or_else(|| queue.recv().ok()) else {
             break;
         };
+        waiting = queue.try_recv().ok();
+        // A check's answer or a job's word that waits holds no key of the user's up, and comes at
+        // a time of its own: only an action counts, so that one action alone is always answered
+        // by the same changes.
+        sent.behind = matches!(waiting, Some(Msg::Input(Input::Action(_))));
         step(review, runner, &mut sent, input, &mut emit, shared);
         // What `close` left queued is dropped.
         if note(review, shared) {
             break;
+        }
+        // The folders a decision left unread, now that nothing waits: a change of their own.
+        if sent.shelf_is == Shelf::Unread {
+            waiting = waiting.or_else(|| queue.try_recv().ok());
+            if waiting.is_none() {
+                sent.moved(false, runner);
+                sent.publish(review, &[], &mut emit);
+            }
         }
     }
 }
@@ -976,24 +1055,28 @@ fn may_run(effect: &Effect, shared: &Mutex<Shared>) -> bool {
     if shared.closed {
         return false;
     }
-    if matches!(
-        effect,
-        Effect::Task(
-            Task::StartApply { .. }
-                | Task::StartApplyTarget { .. }
-                | Task::Recheck { .. }
-                | Task::StartScan(_)
-        )
-    ) {
+    if matches!(effect, Effect::Task(task) if starts_job(task)) {
         shared.job = true;
     }
     true
 }
 
+/// Whether `task` starts a job when it runs.
+fn starts_job(task: &Task) -> bool {
+    matches!(
+        task,
+        Task::StartApply { .. }
+            | Task::StartApplyTarget { .. }
+            | Task::Recheck { .. }
+            | Task::StartScan(_)
+    )
+}
+
 /// Whether the show folders are read again after `input`: a decision written, whose finding a
 /// folder's count holds; a prepared scan opening or cleaning up; a prepared apply target switching
 /// views; a check or an apply ended, or another view taken, after which what another process
-/// recorded since shows too.
+/// recorded since shows too. After a decision's write the read may wait for the queue to empty
+/// ([`Sent::moved`]).
 fn moves_folders(input: &Input) -> bool {
     matches!(
         input,
@@ -1006,6 +1089,13 @@ fn moves_folders(input: &Input) -> bool {
             | Input::ApplyEnded(_)
             | Input::Switched { result: Ok(_), .. }
     )
+}
+
+/// Whether `input` is the write of a decision the user took: of the inputs that move the folders,
+/// the one that comes as often as a key repeats, and changes a count alone. Not the write of a
+/// decision a scan's new finding inherits, which is said in the one change that shows the finding.
+fn is_decision(input: &Input) -> bool {
+    matches!(input, Input::Written { purpose, .. } if !matches!(purpose, WriteFor::Inherit { .. }))
 }
 
 /// One input: through `update`, the change published before any effect runs, so that a UI shows
@@ -1024,10 +1114,10 @@ fn step(
     if matches!(input, Input::Action(_)) {
         sent.answered += 1;
     }
-    let moved = moves_folders(&input);
+    let (moved, decision) = (moves_folders(&input), is_decision(&input));
     let effects = update::update(review, input, Timestamp::now());
     if moved {
-        sent.read(runner.show_folders());
+        sent.moved(decision, runner);
     }
     sent.publish(review, &effects, emit);
     run_effects(review, runner, sent, effects, emit, shared);
@@ -1066,13 +1156,18 @@ fn run_effects(
         }
         match effect {
             Effect::Task(task) => {
-                let Some(result) = runner.run(task) else {
+                let started = starts_job(&task);
+                let result = runner.run(task);
+                if started {
+                    share_cancel(runner.job_cancel(), shared);
+                }
+                let Some(result) = result else {
                     continue;
                 };
-                let moved = moves_folders(&result);
+                let (moved, decision) = (moves_folders(&result), is_decision(&result));
                 effects.extend(update::update(review, result, Timestamp::now()));
                 if moved {
-                    sent.read(runner.show_folders());
+                    sent.moved(decision, runner);
                 }
                 // Hold publish while a read-back's inherited write is queued so the UI never
                 // flashes refreshed rows as Pending with `saving: true` before inheritance lands.
@@ -3185,6 +3280,98 @@ mod tests {
         assert_eq!(folders, Some(vec![k_on(0, true)]));
     }
 
+    /// The changes `serve` tells of `seeded`'s run, up to the one `last` says is the last, when
+    /// `actions` all wait as it starts: as a UI's inputs wait that came faster than review took
+    /// them.
+    fn served_behind(actions: Vec<Action>, last: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, name) = seeded(dir.path());
+        let state = dir.path().join("state");
+        let (tx, queue) = mpsc::channel();
+        let (events, told) = mpsc::channel();
+        for action in actions {
+            tx.send(Msg::Input(Input::Action(action))).unwrap();
+        }
+        let stop = tx.clone();
+        let core = std::thread::spawn(move || {
+            let opened = opened(store, state, &[name], false).unwrap();
+            let mut review = opened.review;
+            let mut runner = answering(Runner::new(opened.store, opened.state, tx));
+            let shared = Mutex::new(Shared::default());
+            serve(&mut review, &mut runner, &queue, &events, &shared);
+        });
+        let mut changes = Vec::new();
+        loop {
+            match told.recv_timeout(LIMIT).expect("a change") {
+                Item::Event(event @ Event::Changed { .. }) => {
+                    let done = last(&event);
+                    changes.push(event);
+                    if done {
+                        break;
+                    }
+                }
+                Item::Event(Event::Answered { .. }) => {}
+                _ => panic!("the session ended"),
+            }
+        }
+        stop.send(Msg::Stop).unwrap();
+        core.join().unwrap();
+        changes
+    }
+
+    /// The count a change says is left to review in the sample's one folder, if it says the
+    /// folders.
+    fn left_to_review(change: &Event) -> Option<usize> {
+        let Event::Changed { folders, .. } = change else {
+            panic!("not a change: {change:?}");
+        };
+        folders.as_ref().map(|f| f[0].to_review)
+    }
+
+    // Decisions that come faster than review takes them read the store's folders once, when the
+    // last is written, and not once each: the read is every run's files and a count per folder.
+    #[test]
+    fn decisions_that_wait_on_each_other_read_the_folders_once_and_say_the_count_they_end_at() {
+        // The row of three, then E02's finding: the first write alone would leave one to review.
+        let actions = vec![Action::Accept, Action::Move(1), Action::Accept];
+        let changes = served_behind(actions, |change| {
+            let Event::Changed { summary, .. } = change else {
+                unreachable!()
+            };
+            summary.accepted == 4 && !summary.saving && left_to_review(change).is_some()
+        });
+        let told: Vec<usize> = changes.iter().filter_map(left_to_review).collect();
+        // As review opens, and once.
+        assert_eq!(told, [4, 0]);
+    }
+
+    // A decision written with another input behind it leaves the folders unread, and when that
+    // input is no decision, nothing after it reads them: they are read once the queue is empty,
+    // and said in a change of their own.
+    #[test]
+    fn folders_a_decision_left_unread_are_read_when_no_input_waits() {
+        let actions = vec![Action::Accept, Action::ShowPane(Pane::Files)];
+        let changes = served_behind(actions, |change| left_to_review(change) == Some(1));
+        let (last, before) = changes.split_last().unwrap();
+        // The write's change came before, without them.
+        assert!(before.iter().any(|change| matches!(
+            change,
+            Event::Changed { summary, folders: None, .. } if summary.accepted == 3 && !summary.saving
+        )));
+        let Event::Changed {
+            rows,
+            files,
+            detail,
+            summary,
+            ..
+        } = last
+        else {
+            unreachable!()
+        };
+        assert_eq!((rows, files, detail), (&None, &None, &None));
+        assert_eq!(summary.pane, Pane::Files);
+    }
+
     // `close`'s locked part first, with the core thread between `Play`'s change and its check:
     // neither the check nor the player's command it would lead to runs. No job runs, so no group
     // ends in this process.
@@ -4558,6 +4745,75 @@ mod tests {
                 assert_eq!(next(&s), None);
                 drop(held);
             }
+            "close-server" => {
+                use std::sync::atomic::AtomicUsize;
+
+                use crate::test_support::{FakeServer, Reply, chat_reply, models_reply};
+
+                // A scan of four chunks, one call at a time, through a server: no process of the
+                // job's for `group::end` to reach. The first call waits until it is let go.
+                let (show, _) = copy_fixture_to(dir, "Show", "E01.mkv");
+                let calls = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&calls);
+                let (in_call_tx, in_call_rx) = mpsc::channel::<()>();
+                let (let_go_tx, let_go_rx) = mpsc::channel::<()>();
+                let in_call_tx = Mutex::new(in_call_tx);
+                let let_go_rx = Mutex::new(let_go_rx);
+                let server =
+                    FakeServer::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+                        ("GET", "/v1/models") => models_reply(&["m"]),
+                        ("POST", "/v1/chat/completions") => {
+                            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                                let _ = in_call_tx.lock().unwrap().send(());
+                                let _ = let_go_rx.lock().unwrap().recv_timeout(LIMIT);
+                            }
+                            chat_reply("NONE")
+                        }
+                        _ => Reply::status(404, "{}"),
+                    });
+                let config = dir.join("config.toml");
+                std::fs::write(
+                    &config,
+                    format!(
+                        "[llm.srv]\nurl = \"{}\"\njobs = 1\nchunk_lines = 1\n",
+                        server.url
+                    ),
+                )
+                .unwrap();
+                let (s, _observe) = open_empty_session(dir, config);
+                s.send(start_scan_req(show.clone(), "srv"));
+                in_call_rx.recv_timeout(LIMIT).unwrap();
+                let marked = Arc::clone(&s);
+                within(move || {
+                    while lock(&marked.shared).cancel.is_none() {
+                        std::thread::yield_now();
+                    }
+                });
+                let closing = Arc::clone(&s);
+                within(move || closing.close());
+                // The call under way is answered, and the scan asks for no other chunk: with the
+                // job left running, the three calls left would follow at once.
+                let_go_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(1));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                // The scan had recorded nothing, and stopped that way its run is deleted unless
+                // the call under way still records its use: the outro, written before either, gives
+                // the command that starts the scan over, which needs no run.
+                let events = to_the_end(&s);
+                let (fatal, outro) = end_of(&events);
+                assert_eq!(fatal, None);
+                assert_eq!(
+                    outro,
+                    [
+                        "the scan: stopped at 0/1 files, 0 failed; 0 findings".to_string(),
+                        format!(
+                            "Start it again with: subcheck scan --llm 'srv' --lang 'eng' \
+                             --no-asr '{}'",
+                            show.display()
+                        ),
+                    ]
+                );
+            }
             "gate" => {
                 let (store, name) = stalled(dir);
                 let state = dir.join("state");
@@ -4854,6 +5110,34 @@ mod tests {
     #[test]
     fn close_during_a_job_ends_its_groups_before_it_returns_and_says_how_to_finish_it() {
         ended("close");
+    }
+
+    #[test]
+    fn close_stops_a_scan_that_calls_an_llm_server() {
+        ended("close-server");
+    }
+
+    #[test]
+    fn close_tells_the_job_it_knows_of_to_stop_and_one_started_meanwhile_is_told_as_it_starts() {
+        let set = |flag: &Arc<AtomicBool>| flag.load(Ordering::Acquire);
+        // The job the core thread shared is told by `close`, from its own thread.
+        let shared = Mutex::new(Shared::default());
+        let first = Arc::new(AtomicBool::new(false));
+        share_cancel(Some(Arc::clone(&first)), &shared);
+        assert!(!set(&first));
+        // The next job's flag takes its place: `close` tells that one, the first having ended.
+        let second = Arc::new(AtomicBool::new(false));
+        share_cancel(Some(Arc::clone(&second)), &shared);
+        assert_eq!(lock(&shared).close(), (true, false, vec![]));
+        assert!(set(&second) && !set(&first));
+        // A job whose start `close` ran during is told once the core thread shares it.
+        let late = Arc::new(AtomicBool::new(false));
+        share_cancel(Some(Arc::clone(&late)), &shared);
+        assert!(set(&late));
+        // With no job, there is none to tell.
+        let shared = Mutex::new(Shared::default());
+        share_cancel(None, &shared);
+        assert_eq!(lock(&shared).close(), (true, false, vec![]));
     }
 
     #[test]
@@ -5429,7 +5713,7 @@ mod tests {
         )
         .unwrap();
         let (s, observe) = open_empty_session(dir.path(), config);
-        s.send(start_scan_req(show, "slow"));
+        s.send(start_scan_req(show.clone(), "slow"));
         let deadline = Instant::now() + LIMIT;
         while !started_flag.exists() {
             assert!(
@@ -5479,8 +5763,20 @@ mod tests {
         }
         assert!(observe.newest_scan().unwrap().is_none());
         assert_eq!(last_folders.unwrap(), []);
+        // The run is gone, so what the terminal gets names none, and starts the scan over as the
+        // window asked for it.
         s.send(Action::Quit);
-        to_the_end(&s);
+        let events = to_the_end(&s);
+        assert_eq!(
+            end_of(&events).1,
+            [
+                "the scan: cancelled at 0/1 files, 0 failed; 0 findings".to_string(),
+                format!(
+                    "Start it again with: subcheck scan --llm 'slow' --lang 'eng' --no-asr '{}'",
+                    show.display()
+                ),
+            ]
+        );
     }
 
     fn assert_cancel_during_sizing_cleans_up(generate_status: u16, generate_body: &'static str) {

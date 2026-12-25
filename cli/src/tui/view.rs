@@ -427,18 +427,31 @@ fn list_pane(m: &Review, s: &Screen, f: &mut Frame, area: Rect) {
     // Once a draw, not once an entry: `Progress::checked` walks every file, and while a scan runs
     // hashes each one it is checking.
     let checked = m.progress.checked();
-    let items: Vec<ListItem> = entries
+    // Only the rows the list shows are made into lines: the list is handed its window, from the
+    // scroll offset on, where handed every entry it would format and measure them all on every
+    // draw, which at some thousands of findings is most of what a key costs.
+    let scroll = s.list_scroll_among(m, f.area(), entries.len());
+    let shown = shown_window(entries.len(), scroll, block.inner(area).height);
+    let first = shown.start;
+    let items: Vec<ListItem> = entries[shown]
         .iter()
         .map(|&e| ListItem::new(entry_line(m, e, spinner, &checked)))
         .collect();
+    // The selection, counted from the window's first row. `Screen::list_scroll` keeps it inside;
+    // were it ever outside, no row is highlighted, rather than the wrong one.
+    let selected = m.selected.checked_sub(first).filter(|&i| i < items.len());
     let list = List::new(items)
         .block(block)
         .highlight_symbol("▶ ")
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    let mut state = ListState::default()
-        .with_selected(Some(m.selected))
-        .with_offset(s.list_scroll(m, f.area()));
+    let mut state = ListState::default().with_selected(selected);
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// The entries a list of `len` shows in `rows` rows from `scroll`: the window `list_pane` draws.
+fn shown_window(len: usize, scroll: usize, rows: u16) -> std::ops::Range<usize> {
+    let first = scroll.min(len);
+    first..len.min(first + usize::from(rows))
 }
 
 /// A list line's colour by its state: accepted green, rejected red, mixed yellow, pending the
@@ -2506,6 +2519,107 @@ mod tests {
         let lines: Vec<&str> = screen.lines().collect();
         assert!(lines[1].contains("E01 "), "{screen}");
         assert!(lines[12].contains("▶ · E12 "), "{screen}");
+    }
+
+    /// The findings pane as it was drawn before only its window was: a line made of every entry,
+    /// and ratatui's list left to show them from the scroll offset.
+    fn whole_list_pane(m: &Review, s: &Screen, f: &mut Frame) {
+        let area = layout::panes(f.area()).list;
+        let block = pane_block(m, s.spinner(), Pane::Findings, area);
+        let block = block
+            .clone()
+            .title_bottom(counts_line(m, block.inner(area).width));
+        let checked = m.progress.checked();
+        let items: Vec<ListItem> = m
+            .entries()
+            .iter()
+            .map(|&e| ListItem::new(entry_line(m, e, s.spinner(), &checked)))
+            .collect();
+        let list = List::new(items)
+            .block(block)
+            .highlight_symbol("▶ ")
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        let mut state = ListState::default()
+            .with_selected(Some(m.selected))
+            .with_offset(s.list_scroll(m, f.area()));
+        f.render_stateful_widget(list, area, &mut state);
+    }
+
+    /// The findings pane of a screen of `width` by `height`, cell by cell with its colours, drawn
+    /// by `draw`.
+    fn list_cells(
+        width: u16,
+        height: u16,
+        draw: impl FnOnce(&mut Frame),
+    ) -> Vec<ratatui::buffer::Cell> {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(draw).unwrap();
+        let buf = term.backend().buffer();
+        let list = layout::panes(buf.area).list;
+        list.positions().map(|at| buf[at].clone()).collect()
+    }
+
+    #[test]
+    fn the_list_draws_its_window_as_it_drew_every_entry() {
+        #[track_caller]
+        fn same(m: &Review, s: &Screen, width: u16, height: u16) {
+            let window = list_cells(width, height, |f| view(m, s, f));
+            let whole = list_cells(width, height, |f| whole_list_pane(m, s, f));
+            assert!(
+                window == whole,
+                "selected {} from {} on {width}x{height}:\n{}",
+                m.selected,
+                s.scroll,
+                render_on(m, s, width, height)
+            );
+        }
+        let mut m = subcheck_core::review::model::tests_support::many(60);
+        let mut s = Screen::default();
+        // 10 lines: 1 for the footer and 2 for the border leave 7 rows of the 60.
+        send(&mut m, &mut s, Msg::Resize(110, 10), now());
+        same(&m, &s, 110, 10);
+        // Some rows coloured by a decision, in and out of the window, so that each filter leaves
+        // a list of its own length.
+        let accepted: Vec<u64> = (1..=60).filter(|id| id % 3 == 0).collect();
+        let rejected: Vec<u64> = (1..=60).filter(|id| id % 7 == 1).collect();
+        decide_as(&mut m, &accepted, State::Accepted, None);
+        decide_as(&mut m, &rejected, State::Rejected, None);
+        same(&m, &s, 110, 10);
+        // Down past the window's end, a page at a time and to the list's end, and back up; then
+        // through the filters, which shorten the list under the window.
+        let keys = [
+            [KeyCode::Char('j'); 9].as_slice(),
+            &[KeyCode::PageDown, KeyCode::PageDown, KeyCode::Char('k')],
+            &[KeyCode::End, KeyCode::Char('j'), KeyCode::Char('k')],
+            &[KeyCode::PageUp, KeyCode::Char('f'), KeyCode::End],
+            &[KeyCode::Char('f'), KeyCode::End, KeyCode::Char('f')],
+            &[KeyCode::Home, KeyCode::Char('k'), KeyCode::Char('f')],
+        ]
+        .concat();
+        for key in keys {
+            send(&mut m, &mut s, Msg::Key(key), now());
+            same(&m, &s, 110, 10);
+        }
+        // A screen the list was not scrolled for: taller, with rows left over under the last
+        // entry, then with no row at all, and one whose rows end in the middle of the list.
+        send(&mut m, &mut s, Msg::Key(KeyCode::End), now());
+        for height in [80, 3, 2, 30] {
+            same(&m, &s, 110, height);
+        }
+        // An offset past the list's end, as a filter that emptied most of it would leave one.
+        s.scroll = 500;
+        same(&m, &s, 110, 10);
+    }
+
+    #[test]
+    fn the_window_is_the_rows_from_the_scroll_offset_and_ends_with_the_list() {
+        assert_eq!(shown_window(5000, 0, 7), 0..7);
+        assert_eq!(shown_window(5000, 4990, 7), 4990..4997);
+        assert_eq!(shown_window(5000, 4996, 7), 4996..5000, "the list ends");
+        assert_eq!(shown_window(3, 0, 7), 0..3, "fewer entries than rows");
+        assert_eq!(shown_window(3, 9, 7), 3..3, "an offset past the end");
+        assert_eq!(shown_window(5000, 12, 0), 12..12, "no rows");
+        assert_eq!(shown_window(0, 0, 7), 0..0, "an empty list");
     }
 
     #[test]

@@ -148,9 +148,10 @@ pub enum Refusal {
     FileMissing { path: String },
     /// `Play` on a timing finding no line of whose track moves.
     NothingToOpen,
-    /// A new view, apply or a dry run while the scan runs.
+    /// A new view, apply or a dry run while the scan runs; `Edit` while one is being prepared.
     ScanRunning,
-    /// A new view, or a check again, while apply runs.
+    /// A new view, or a check again, while apply runs; `Edit` while an apply of another target
+    /// is being prepared.
     ApplyRunning,
     /// `Apply` while apply runs.
     AlreadyApplying,
