@@ -1604,13 +1604,13 @@ private slots:
         QCOMPARE(bridge.errorCount(), 2);
         QCOMPARE(bridge.retimedCount(), 1);
         QCOMPARE(bridge.alignedCount(), 1);
-        QCOMPARE(bridge.skippedCount(), 1);
+        QCOMPARE(bridge.skippedCount(), 2);
         QVERIFY(bridge.flaggedCueCount() >= 1);
         QCOMPARE(bridge.syncCommandCount(), 0);
         QVERIFY(bridge.summaryText().contains("9 files"));
         QVERIFY(bridge.summaryText().contains("1 retimed"));
         QVERIFY(bridge.summaryText().contains("1 aligned"));
-        QVERIFY(bridge.summaryText().contains("1 skipped"));
+        QVERIFY(bridge.summaryText().contains("2 skipped"));
         QVERIFY(bridge.summaryText().contains("2 errors"));
 
         ToolReportFilterModel *rows = bridge.rows();
@@ -1737,7 +1737,8 @@ private slots:
         QVERIFY(findRetimeRow("srt.mkv", 0) < 0);
         QVERIFY(findRetimeRow("empty.mkv", 1) < 0);
         QVERIFY(findRetimeRow("apply-lavf-pgs-dts.mkv", 1) < 0);
-        QVERIFY(findRetimeRow("apply-lavf-pgs-dts.mkv", 2) < 0);
+        // Its SRT was tried against the file's one audio track, which is untagged.
+        QVERIFY(findRetimeRow("apply-lavf-pgs-dts.mkv", 2) >= 0);
         QVERIFY(findRetimeRow("audio.mkv", -1, true) < 0);
 
         bridge.copyFullReport();

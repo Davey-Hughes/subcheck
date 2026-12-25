@@ -6,7 +6,7 @@ use crate::asr::AsrWord;
 #[cfg(feature = "asr")]
 use crate::asr::audio::DecodedAudio;
 #[cfg(feature = "asr")]
-use crate::asr::{AsrOutput, SpeechSegment};
+use crate::asr::{AsrOutput, SpeechSegment, while_polling};
 #[cfg(feature = "asr")]
 use crate::group;
 use crate::settings::KNOWN_DTW_PRESETS;
@@ -214,9 +214,23 @@ fn ensure_logging_hooks() {
     INSTALL.call_once(whisper_rs::install_logging_hooks);
 }
 
+/// Check that the model file `path` is there. One that is not is nearly always one that was never
+/// downloaded, so the message says what fetches the models, by the names the command and the apps
+/// give it, where the system's own words would be a bare "No such file or directory".
 #[cfg(feature = "asr")]
 pub(crate) fn ensure_regular_file(path: &Path, kind: &str) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{kind} {}: {e}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "{kind} {} was not found: `subcheck asr fetch-models` (Tools ▸ Download ASR \
+                 Models… in the app) downloads the default models and shows the [asr] settings \
+                 that point at them",
+                path.display()
+            )
+        } else {
+            format!("{kind} {}: {e}", path.display())
+        }
+    })?;
     if !meta.is_file() {
         return Err(format!("{kind} {} is not a file", path.display()));
     }
@@ -320,6 +334,28 @@ pub struct WhisperProvider {
     ctx: std::sync::Mutex<Option<whisper_rs::WhisperContext>>,
 }
 
+/// Run `work` with a flag that turns true once `scope` is cancelled, for a callback that must own
+/// what it reads: whisper-rs takes only a `'static` closure, and the scope is borrowed. A thread
+/// that lives as long as `work` copies the scope's state across.
+#[cfg(feature = "asr")]
+fn with_abort_flag<T>(
+    scope: &group::CancelScope,
+    work: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> T,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let abort = std::sync::Arc::new(AtomicBool::new(scope.is_cancelled()));
+    let follow = || {
+        let cancelled = scope.is_cancelled();
+        if cancelled {
+            abort.store(true, Ordering::SeqCst);
+        }
+        cancelled
+    };
+    while_polling(follow, || work(std::sync::Arc::clone(&abort)))
+}
+
+/// Transcribe `audio`, or return `Ok(None)` when `scope` is cancelled before or during the run.
 #[cfg(feature = "asr")]
 fn transcribe_with_context(
     ctx: &whisper_rs::WhisperContext,
@@ -327,7 +363,8 @@ fn transcribe_with_context(
     threads: usize,
     audio: &DecodedAudio,
     language: Option<&str>,
-) -> Result<Vec<AsrWord>, String> {
+    scope: Option<&group::CancelScope>,
+) -> Result<Option<Vec<AsrWord>>, String> {
     if std::ffi::c_int::try_from(audio.samples.len()).is_err() {
         return Err(format!(
             "audio sample buffer exceeds whisper sample limit ({label})"
@@ -355,9 +392,24 @@ fn transcribe_with_context(
     fparams.set_print_realtime(false);
     fparams.set_print_timestamps(false);
 
-    state
-        .full(fparams, &audio.samples)
-        .map_err(|e| format!("running whisper transcription ({label}): {e}"))?;
+    // One `full` call covers the whole track, so a cancel has to reach inside it: whisper.cpp asks
+    // the abort callback between the steps of each encoder and decoder pass on the CPU, and after
+    // each pass on a GPU, and fails the call when it says yes.
+    let ran = match scope {
+        Some(scope) => with_abort_flag(scope, |abort| {
+            // whisper-rs 0.16 hands whisper.cpp a pointer to a `Box<dyn FnMut() -> bool>` but
+            // calls it as the closure type it was given, so the two must be the same type.
+            let asked: Box<dyn FnMut() -> bool> =
+                Box::new(move || abort.load(std::sync::atomic::Ordering::SeqCst));
+            fparams.set_abort_callback_safe(asked);
+            state.full(fparams, &audio.samples)
+        }),
+        None => state.full(fparams, &audio.samples),
+    };
+    if scope.is_some_and(group::CancelScope::is_cancelled) {
+        return Ok(None);
+    }
+    ran.map_err(|e| format!("running whisper transcription ({label}): {e}"))?;
 
     let eot = ctx.token_eot();
     let mut words = Vec::new();
@@ -390,7 +442,7 @@ fn transcribe_with_context(
         }
         words.extend(reconstruct_dtw_words(seg_start_ms, &tokens));
     }
-    Ok(words)
+    Ok(Some(words))
 }
 
 #[cfg(feature = "asr")]
@@ -509,7 +561,12 @@ impl WhisperProvider {
             Vec::new()
         } else {
             let ctx = guard.as_ref().expect("context initialized above");
-            transcribe_with_context(ctx, &self.label, self.threads, audio, lang)?
+            let Some(words) =
+                transcribe_with_context(ctx, &self.label, self.threads, audio, lang, scope)?
+            else {
+                return Ok(None);
+            };
+            words
         };
         drop(guard);
 
@@ -663,6 +720,50 @@ mod tests {
 
     #[cfg(feature = "asr")]
     #[test]
+    fn a_missing_model_file_says_what_downloads_the_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_model = dir.path().join("missing-model.bin");
+        let p_missing_model = WhisperProvider::new(
+            WhisperAsrEntry {
+                model: missing_model.clone(),
+                vad_model: None,
+                threads: Some(2),
+                dtw_preset: None,
+                use_gpu: None,
+                gpu_device: None,
+            },
+            "whisper:test".to_owned(),
+        )
+        .unwrap();
+        let err = p_missing_model.ready().unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "whisper model {} was not found: `subcheck asr fetch-models` (Tools ▸ Download \
+                 ASR Models… in the app) downloads the default models and shows the [asr] \
+                 settings that point at them",
+                missing_model.display()
+            )
+        );
+        // A scan that got past the check says the same when it comes to load the model.
+        let silence = DecodedAudio {
+            samples: vec![0.0; 1600],
+            offset_ms: 0,
+        };
+        assert_eq!(p_missing_model.transcribe(&silence, Some("en")), Err(err));
+        // Anything else that is wrong with the path keeps the system's reason.
+        let under_a_file = dir.path().join("a-file").join("model.bin");
+        std::fs::write(dir.path().join("a-file"), b"").unwrap();
+        let err = ensure_regular_file(&under_a_file, "whisper model").unwrap_err();
+        assert!(
+            err.starts_with(&format!("whisper model {}: ", under_a_file.display()))
+                && !err.contains("fetch-models"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "asr")]
+    #[test]
     fn whisper_provider_ready_checks_model_and_vad_paths() {
         let dir = tempfile::tempdir().unwrap();
         let missing_model = dir.path().join("missing-model.bin");
@@ -700,7 +801,13 @@ mod tests {
         )
         .unwrap();
         let err = p_missing_vad.ready().unwrap_err();
-        assert!(err.contains("missing-vad.bin"), "{err}");
+        assert!(
+            err.starts_with(&format!(
+                "whisper VAD model {} was not found: `subcheck asr fetch-models`",
+                missing_vad.display()
+            )),
+            "{err}"
+        );
 
         let existing_vad = dir.path().join("silero-vad.bin");
         std::fs::write(&existing_vad, b"").unwrap();
@@ -929,5 +1036,41 @@ mod tests {
             silero_vad_in(None, &audio, 1, None).unwrap(),
             Some(Vec::new())
         );
+    }
+    #[cfg(feature = "asr")]
+    #[test]
+    fn with_abort_flag_follows_the_scope_while_the_work_runs() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let scope = group::CancelScope::new();
+        assert_eq!(
+            with_abort_flag(&scope, |abort| (abort.load(Ordering::SeqCst), 7)),
+            (false, 7)
+        );
+
+        // A cancel that arrives while the work runs reaches the flag the work holds.
+        let seen = with_abort_flag(&scope, |abort| {
+            scope.cancel();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !abort.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            abort.load(Ordering::SeqCst)
+        });
+        assert!(seen);
+
+        // A scope cancelled beforehand says so from the first look.
+        assert!(with_abort_flag(&scope, |abort| abort.load(Ordering::SeqCst)));
+
+        // Work that panics is over too. On a thread of its own, so that a wait without end fails.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ended = std::panic::catch_unwind(|| {
+                with_abort_flag(&group::CancelScope::new(), |_| panic!("the work's bug"))
+            });
+            let _ = tx.send(ended.is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(true));
     }
 }

@@ -8,6 +8,11 @@ use super::place::{TrackGrid, originally_overlapped};
 
 const TIME_TOLERANCE_MS: i64 = 1;
 const FALLBACK_WINDOW_MS: i64 = 5_000;
+/// Closest two starts may sit once a derived cue has been fitted between its neighbours. The same
+/// as `PlaceConfig::min_step_ms`, which placement keeps between the superset's own starts.
+const MIN_STEP_MS: i64 = 300;
+/// What review and apply say of a paired track whose cues do not fit.
+pub const UNFITTED: &str = "left at its original times because its cues would not fit";
 
 /// Summary of one subtitle track considered for superset/subset pairing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +395,109 @@ pub fn map_subset_twins(superset: &[CueInput], subset: &[CueInput]) -> Vec<TwinM
     mappings
 }
 
+/// Whether two cues carry the same line: the same text, or the same words once tags, bracketed
+/// sounds and speaker labels are stripped. Mirrors the text tiers of `bounded_fallback_match`.
+fn same_line(a: &CueInput, b: &CueInput) -> bool {
+    let trimmed = a.text.trim();
+    if !trimmed.is_empty() && trimmed == b.text.trim() {
+        return true;
+    }
+    let words = normalize_words(&a.text);
+    !words.is_empty() && words == normalize_words(&b.text)
+}
+
+/// Put `derived` in order by fitting each cue that is not an exact twin's copy (`copied`) between
+/// its neighbours, then trim each end to the next start. Returns `false`, leaving `derived`
+/// unusable, when the cues cannot be kept `MIN_STEP_MS` apart that way.
+fn fit_in_order(
+    derived: &mut [(i64, i64)],
+    copied: &[bool],
+    subset_orig: &[CueInput],
+    grid: TrackGrid,
+) -> bool {
+    let step = grid.step_ms.max(1);
+    let gap = grid.handover_gap_ms.max(0);
+    let min_step = ((MIN_STEP_MS + step - 1) / step) * step;
+    let overlapped = |i: usize| {
+        grid.preserve_overlaps
+            && originally_overlapped(
+                subset_orig[i].start_ms,
+                subset_orig[i].end_ms,
+                subset_orig[i + 1].start_ms,
+            )
+    };
+    let move_to = |cue: &mut (i64, i64), start: i64| {
+        let dur = cue.1.saturating_sub(cue.0).max(step);
+        *cue = (start, start.saturating_add(dur));
+    };
+
+    // Fit each cue that is not an exact twin's copy between its neighbours: forward so none
+    // starts too soon after the cue before it, then backward so none starts too close to the
+    // cue after it.
+    for i in 1..derived.len() {
+        if copied[i] {
+            continue;
+        }
+        let prev_start = derived[i - 1].0;
+        let earliest = if overlapped(i - 1) {
+            prev_start
+        } else {
+            prev_start.saturating_add(min_step)
+        };
+        if derived[i].0 < earliest {
+            move_to(&mut derived[i], earliest);
+        }
+    }
+    for i in (0..derived.len().saturating_sub(1)).rev() {
+        if copied[i] {
+            continue;
+        }
+        let next_start = derived[i + 1].0;
+        let latest = if overlapped(i) {
+            next_start
+        } else {
+            next_start.saturating_sub(min_step)
+        };
+        if derived[i].0 > latest {
+            move_to(&mut derived[i], latest);
+        }
+    }
+
+    // The backward pass can undo the forward one where two copies leave too little room between
+    // them, and copies can themselves sit out of order. Neither can be put right without crushing
+    // a cue, so the track is left alone.
+    let fits = derived.iter().all(|&(start, _)| grid.snap(start) == start)
+        && (0..derived.len().saturating_sub(1)).all(|i| {
+            let start = derived[i].0;
+            let earliest = if overlapped(i) {
+                start
+            } else if copied[i] && copied[i + 1] {
+                // Need at least `step + gap` between adjacent starts so `start[i] + step <= end[i] <= start[i + 1] - gap`.
+                start.saturating_add(step.saturating_add(gap))
+            } else {
+                start.saturating_add(min_step)
+            };
+            derived[i + 1].0 >= earliest
+        });
+    if !fits {
+        return false;
+    }
+
+    for i in 0..derived.len().saturating_sub(1) {
+        if overlapped(i) {
+            continue;
+        }
+        let (start, end) = derived[i];
+        let limit = derived[i + 1].0.saturating_sub(gap);
+        derived[i].1 = grid
+            .snap(end.min(limit))
+            .min(limit)
+            .max(start.saturating_add(step));
+    }
+
+    true
+}
+
 /// Derive placed `(start_ms, end_ms)` pairs for `subset_orig` from placed `superset_times`
 /// using `TrackGrid::SRT`.
 pub fn derive_subset_times(
@@ -397,7 +505,7 @@ pub fn derive_subset_times(
     superset_orig: &[CueInput],
     subset_orig: &[CueInput],
     twins: &[TwinMapping],
-) -> Vec<(i64, i64)> {
+) -> Option<Vec<(i64, i64)>> {
     derive_subset_times_on_grid(
         superset_times,
         superset_orig,
@@ -407,29 +515,117 @@ pub fn derive_subset_times(
     )
 }
 
+/// The times `subset_orig` starts from: its own, on `grid`, each at least a step long.
+fn times_on_grid(subset_orig: &[CueInput], grid: TrackGrid) -> Vec<(i64, i64)> {
+    let step = grid.step_ms.max(1);
+    subset_orig
+        .iter()
+        .map(|c| {
+            let dur = c.end_ms.saturating_sub(c.start_ms).max(step);
+            span_on_grid(c.start_ms, dur, grid)
+        })
+        .collect()
+}
+
+/// `start_ms` on `grid`, and the end `dur` after it.
+fn span_on_grid(start_ms: i64, dur: i64, grid: TrackGrid) -> (i64, i64) {
+    let start = grid.snap(start_ms);
+    let end = grid.snap(start.saturating_add(dur));
+    (start, end.max(start.saturating_add(grid.step_ms.max(1))))
+}
+
+/// The times pairing's first rule gave `subset_orig`. Only for knowing a file it retimed, which
+/// holds these times and not [`derive_subset_times_on_grid`]'s: nothing is retimed to them, as a
+/// cue without an exact twin was put on its fallback twin's start, however far, and pushed on from
+/// there a step at a time.
+pub fn first_rule_times_on_grid(
+    superset_times: &[(i64, i64)],
+    subset_orig: &[CueInput],
+    twins: &[TwinMapping],
+    grid: TrackGrid,
+) -> Vec<(i64, i64)> {
+    let step = grid.step_ms.max(1);
+    let gap = grid.handover_gap_ms.max(0);
+    let mut times = times_on_grid(subset_orig, grid);
+    for twin in twins {
+        let (Some(time), Some(&(start, end))) = (
+            times.get_mut(twin.subset_index),
+            superset_times.get(twin.superset_index),
+        ) else {
+            continue;
+        };
+        let sub = &subset_orig[twin.subset_index];
+        *time = if twin.exact_time {
+            let start = grid.snap(start);
+            (start, grid.snap(end).max(start.saturating_add(step)))
+        } else {
+            let dur = sub.end_ms.saturating_sub(sub.start_ms).max(step);
+            span_on_grid(start, dur, grid)
+        };
+    }
+
+    for i in 1..times.len() {
+        let (start, end) = times[i - 1];
+        let (next_start, next_end) = times[i];
+        let next_dur = next_end.saturating_sub(next_start).max(step);
+        let (prev, next) = (&subset_orig[i - 1], &subset_orig[i]);
+        if grid.preserve_overlaps
+            && originally_overlapped(prev.start_ms, prev.end_ms, next.start_ms)
+        {
+            if next_start < start {
+                times[i] = span_on_grid(start, next_dur, grid);
+            }
+            continue;
+        }
+        let earliest = start.saturating_add(step.saturating_add(gap));
+        if next_start < earliest {
+            times[i] = span_on_grid(earliest, next_dur, grid);
+        }
+        let limit = times[i].0.saturating_sub(gap);
+        times[i - 1].1 = grid
+            .snap(end.min(limit))
+            .min(limit)
+            .max(start.saturating_add(step));
+    }
+    times
+}
+
 /// Derive placed `(start_ms, end_ms)` pairs for `subset_orig` from placed `superset_times` on
 /// `grid`, preserving originally overlapping cues when `grid.preserve_overlaps` is enabled.
+///
+/// A cue with an exact-time twin copies the twin's placed times, unless an earlier cue copied them
+/// on a grid that keeps no overlaps, where two cues cannot share a start. Any other cue keeps its own
+/// duration and takes its start from its fallback twin, which is a different cue of the superset
+/// and so is trusted only when it originally started within `FALLBACK_WINDOW_MS` of the cue: the
+/// cue then moves by as much as the twin moved, or onto the twin's new start when the two carry
+/// the same line. A cue whose twin is further away keeps its own time. Cues that then sit out of
+/// order are fitted between their neighbours `MIN_STEP_MS` apart without moving an exact twin's
+/// copy. `None` when the cues do not fit that way: the track is then to be left at its original
+/// times, as it is better so than with a cue crushed to a grid step.
 pub fn derive_subset_times_on_grid(
     superset_times: &[(i64, i64)],
     superset_orig: &[CueInput],
     subset_orig: &[CueInput],
     twins: &[TwinMapping],
     grid: TrackGrid,
-) -> Vec<(i64, i64)> {
-    let _ = superset_orig;
+) -> Option<Vec<(i64, i64)>> {
     let step = grid.step_ms.max(1);
-    let gap = grid.handover_gap_ms.max(0);
-    let mut derived: Vec<(i64, i64)> = subset_orig
-        .iter()
-        .map(|c| {
-            let start = grid.snap(c.start_ms);
-            let dur = c.end_ms.saturating_sub(c.start_ms).max(step);
-            let end = grid
-                .snap(start.saturating_add(dur))
-                .max(start.saturating_add(step));
-            (start, end)
-        })
-        .collect();
+    let mut derived = times_on_grid(subset_orig, grid);
+    // Cues whose times are an exact twin's: placement already ordered those, so the fit below
+    // leaves them where they are.
+    let mut copied = vec![false; subset_orig.len()];
+    // Superset cues whose start a subset cue has taken. An exact twin's is spoken for, and a
+    // second cue landing on the same start would have to be pushed off it again.
+    let mut taken = vec![false; superset_times.len()];
+    let mut copied_from = vec![false; superset_times.len()];
+    for twin in twins {
+        if twin.exact_time
+            && subset_orig.get(twin.subset_index).is_some()
+            && let Some(slot) = taken.get_mut(twin.superset_index)
+        {
+            *slot = true;
+        }
+    }
 
     for twin in twins {
         let Some(sub) = subset_orig.get(twin.subset_index) else {
@@ -438,58 +634,34 @@ pub fn derive_subset_times_on_grid(
         let Some(&(sup_start, sup_end)) = superset_times.get(twin.superset_index) else {
             continue;
         };
-        derived[twin.subset_index] = if twin.exact_time {
+        if twin.exact_time && (grid.preserve_overlaps || !copied_from[twin.superset_index]) {
+            copied_from[twin.superset_index] = true;
             let start = grid.snap(sup_start);
             let end = grid.snap(sup_end).max(start.saturating_add(step));
-            (start, end)
-        } else {
-            let start = grid.snap(sup_start);
-            let dur = sub.end_ms.saturating_sub(sub.start_ms).max(step);
-            let end = grid
-                .snap(start.saturating_add(dur))
-                .max(start.saturating_add(step));
-            (start, end)
-        };
-    }
-
-    for i in 0..derived.len().saturating_sub(1) {
-        let (start, end) = derived[i];
-        let overlapped = grid.preserve_overlaps
-            && originally_overlapped(
-                subset_orig[i].start_ms,
-                subset_orig[i].end_ms,
-                subset_orig[i + 1].start_ms,
-            );
-        if overlapped {
-            if derived[i + 1].0 < start {
-                let next_dur = derived[i + 1].1.saturating_sub(derived[i + 1].0).max(step);
-                let next_end = grid
-                    .snap(start.saturating_add(next_dur))
-                    .max(start.saturating_add(step));
-                derived[i + 1] = (start, next_end);
-            }
+            derived[twin.subset_index] = (start, end);
+            copied[twin.subset_index] = true;
             continue;
         }
-
-        // Need at least `step + gap` between adjacent starts so `start[i] + step <= end[i] <= start[i + 1] - gap`.
-        let min_next_start = start.saturating_add(step.saturating_add(gap));
-        if derived[i + 1].0 < min_next_start {
-            let next_dur = derived[i + 1].1.saturating_sub(derived[i + 1].0).max(step);
-            let next_start = grid.snap(min_next_start).max(min_next_start);
-            let next_end = grid
-                .snap(next_start.saturating_add(next_dur))
-                .max(next_start.saturating_add(step));
-            derived[i + 1] = (next_start, next_end);
+        let Some(sup) = superset_orig.get(twin.superset_index) else {
+            continue;
+        };
+        if sup.start_ms.abs_diff(sub.start_ms) > FALLBACK_WINDOW_MS.unsigned_abs() {
+            continue;
         }
-        let next_start = derived[i + 1].0;
-        let limit = next_start.saturating_sub(gap);
-        derived[i].1 = grid
-            .snap(end.min(limit))
-            .min(limit)
-            .max(start.saturating_add(step));
+        let shift = sup_start.saturating_sub(sup.start_ms);
+        // A twin that did not move (a skipped cue, say) says nothing about where the line is
+        // spoken, so the cue is not pulled onto the twin's original start either.
+        let start = if shift != 0 && !taken[twin.superset_index] && same_line(sup, sub) {
+            taken[twin.superset_index] = true;
+            sup_start
+        } else {
+            sub.start_ms.saturating_add(shift)
+        };
+        let dur = sub.end_ms.saturating_sub(sub.start_ms).max(step);
+        derived[twin.subset_index] = span_on_grid(start, dur, grid);
     }
 
-    derived
+    fit_in_order(&mut derived, &copied, subset_orig, grid).then_some(derived)
 }
 
 #[cfg(test)]
@@ -696,7 +868,8 @@ mod tests {
             ]
         );
 
-        let derived = derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins);
+        let derived =
+            derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins).unwrap();
         assert_eq!(
             derived,
             vec![(1_200, 3_200), (4_500, 15_099), (15_100, 17_100),]
@@ -864,15 +1037,21 @@ mod tests {
         assert_eq!(twins[1].superset_index, 1);
         assert_eq!(twins[2].superset_index, 2);
 
-        let derived = derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins);
-        for &(s, e) in &derived {
-            assert!(s < e, "expected start < end, got ({s}, {e})");
-        }
-        for w in derived.windows(2) {
-            assert!(w[0].1 < w[1].0, "expected end < next start, got {w:?}");
-        }
+        // Each fallback cue moves by its twin's 200 ms; "Beta" is then held 300 ms behind "Alpha",
+        // whose end is trimmed to it.
+        let derived =
+            derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins).unwrap();
+        assert_eq!(
+            derived,
+            vec![
+                (1_200, 2_200),
+                (4_300, 4_599),
+                (4_600, 6_400),
+                (10_200, 11_200),
+            ]
+        );
 
-        // Force two non-exact cues onto a single superset cue to exercise overlap/inversion repair.
+        // Two non-exact cues on a single superset cue both move by its 500 ms and keep their order.
         let single_sup = vec![cue(0, 4_000, 6_000, "Combined")];
         let two_sub = vec![
             cue(0, 4_000, 4_900, "Part 1"),
@@ -883,13 +1062,274 @@ mod tests {
         assert_eq!(collapsed_twins[1].superset_index, 0);
 
         let collapsed_derived =
-            derive_subset_times(&[(4_500, 6_500)], &single_sup, &two_sub, &collapsed_twins);
-        for &(s, e) in &collapsed_derived {
-            assert!(s < e, "expected start < end, got ({s}, {e})");
-        }
-        for w in collapsed_derived.windows(2) {
-            assert!(w[0].1 < w[1].0, "expected end < next start, got {w:?}");
-        }
+            derive_subset_times(&[(4_500, 6_500)], &single_sup, &two_sub, &collapsed_twins)
+                .unwrap();
+        assert_eq!(collapsed_derived, vec![(4_500, 4_799), (4_800, 5_800)]);
+    }
+
+    #[test]
+    fn derive_subset_times_moves_a_cue_without_a_twin_by_its_neighbours_shift() {
+        // The plain track has a line the SDH track lacks, between two shared ones.
+        let superset_orig = vec![
+            cue(0, 10_000, 12_000, "Mind the step"),
+            cue(1, 15_000, 17_000, "Thanks for that"),
+        ];
+        let superset_times = vec![(10_200, 12_200), (15_200, 17_200)];
+        let subset_orig = vec![
+            cue(0, 10_000, 12_000, "Mind the step"),
+            cue(1, 12_500, 14_000, "Which one"),
+            cue(2, 15_000, 17_000, "Thanks for that"),
+        ];
+
+        let twins = map_subset_twins(&superset_orig, &subset_orig);
+        assert_eq!(
+            twins[1],
+            TwinMapping {
+                subset_index: 1,
+                superset_index: 0,
+                exact_time: false,
+            }
+        );
+
+        let derived =
+            derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins).unwrap();
+        assert_eq!(
+            derived,
+            vec![(10_200, 12_200), (12_700, 14_200), (15_200, 17_200)]
+        );
+    }
+
+    #[test]
+    fn derive_subset_times_keeps_a_cue_whose_fallback_twin_is_far_away() {
+        let superset_orig = vec![
+            cue(0, 1_000, 2_000, "Anchor"),
+            cue(1, 10_000, 11_000, "Mid A"),
+            cue(2, 32_000, 33_000, "Mid B"),
+            cue(3, 50_000, 51_000, "Target"),
+        ];
+        let superset_times = vec![
+            (1_400, 2_400),
+            (10_400, 11_400),
+            (32_400, 33_400),
+            (50_400, 51_400),
+        ];
+        let subset_orig = vec![
+            cue(0, 1_000, 2_000, "Anchor"),
+            cue(1, 20_000, 21_000, "Target"),
+        ];
+
+        // The only twin on offer started 10 s before the cue: nothing it did applies here.
+        let twins = map_subset_twins(&superset_orig, &subset_orig);
+        assert_eq!(twins[1].superset_index, 1);
+        let derived =
+            derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins).unwrap();
+        assert_eq!(derived, vec![(1_400, 2_400), (20_000, 21_000)]);
+
+        // A twin index the superset does not have leaves the cue alone too.
+        let stray = [TwinMapping {
+            subset_index: 1,
+            superset_index: 3,
+            exact_time: false,
+        }];
+        let derived =
+            derive_subset_times(&superset_times, &superset_orig[..3], &subset_orig, &stray)
+                .unwrap();
+        assert_eq!(derived[1], (20_000, 21_000));
+    }
+
+    #[test]
+    fn derive_subset_times_same_line_takes_the_twins_start_once_and_only_if_it_moved() {
+        let superset_orig = vec![
+            cue(0, 1_000, 2_000, "Opening"),
+            cue(1, 3_000, 5_000, "[door slams] Come in"),
+            cue(2, 9_000, 10_000, "Closing"),
+        ];
+        let subset_orig = vec![
+            cue(0, 1_000, 2_000, "Opening"),
+            cue(1, 3_800, 5_000, "Come in"),
+            cue(2, 6_000, 7_000, "Come in"),
+            cue(3, 9_000, 10_000, "Closing"),
+        ];
+        let twins = vec![
+            TwinMapping {
+                subset_index: 0,
+                superset_index: 0,
+                exact_time: true,
+            },
+            TwinMapping {
+                subset_index: 1,
+                superset_index: 1,
+                exact_time: false,
+            },
+            TwinMapping {
+                subset_index: 2,
+                superset_index: 1,
+                exact_time: false,
+            },
+            TwinMapping {
+                subset_index: 3,
+                superset_index: 2,
+                exact_time: true,
+            },
+        ];
+
+        // The first "Come in" is the superset's line and starts where that was placed; the second
+        // cannot start there as well, so it moves by the twin's 650 ms.
+        let moved = vec![(1_300, 2_300), (3_650, 5_300), (9_300, 10_300)];
+        let derived = derive_subset_times(&moved, &superset_orig, &subset_orig, &twins).unwrap();
+        assert_eq!(
+            derived,
+            vec![
+                (1_300, 2_300),
+                (3_650, 4_850),
+                (6_650, 7_650),
+                (9_300, 10_300),
+            ]
+        );
+
+        // A skipped twin stays at its old time, and its subset lines stay at theirs.
+        let skipped = vec![(1_300, 2_300), (3_000, 5_000), (9_300, 10_300)];
+        let derived = derive_subset_times(&skipped, &superset_orig, &subset_orig, &twins).unwrap();
+        assert_eq!(
+            derived,
+            vec![
+                (1_300, 2_300),
+                (3_800, 5_000),
+                (6_000, 7_000),
+                (9_300, 10_300),
+            ]
+        );
+
+        // A same-text twin that is another cue's exact twin is a different utterance.
+        let echo_superset = vec![cue(0, 1_000, 2_000, "No"), cue(1, 8_000, 9_000, "Fine")];
+        let echo_subset = vec![
+            cue(0, 1_000, 2_000, "No"),
+            cue(1, 4_000, 5_000, "No"),
+            cue(2, 8_000, 9_000, "Fine"),
+        ];
+        let echo_twins = map_subset_twins(&echo_superset, &echo_subset);
+        assert_eq!(echo_twins[1].superset_index, 0);
+        assert!(!echo_twins[1].exact_time);
+        let derived = derive_subset_times(
+            &[(1_250, 2_250), (8_250, 9_250)],
+            &echo_superset,
+            &echo_subset,
+            &echo_twins,
+        )
+        .unwrap();
+        assert_eq!(
+            derived,
+            vec![(1_250, 2_250), (4_250, 5_250), (8_250, 9_250)]
+        );
+    }
+
+    #[test]
+    fn derive_subset_times_fits_a_cue_between_its_neighbours_or_leaves_the_track_alone() {
+        let superset_orig = vec![
+            cue(0, 10_000, 11_000, "Before"),
+            cue(1, 12_000, 13_000, "After"),
+        ];
+        let subset_orig = vec![
+            cue(0, 10_000, 11_000, "Before"),
+            cue(1, 11_000, 11_900, "Between"),
+            cue(2, 12_000, 13_000, "After"),
+        ];
+        let twins = map_subset_twins(&superset_orig, &subset_orig);
+        assert!(twins[0].exact_time && !twins[1].exact_time && twins[2].exact_time);
+        assert_eq!(twins[1].superset_index, 0);
+
+        // "Before" moves 900 ms later and "After" 400 ms earlier: "Between" would start at
+        // 11.9 s, 300 ms after "After", and is held 300 ms ahead of it instead.
+        let derived = derive_subset_times(
+            &[(10_900, 11_599), (11_600, 12_600)],
+            &superset_orig,
+            &subset_orig,
+            &twins,
+        )
+        .unwrap();
+        assert_eq!(
+            derived,
+            vec![(10_900, 11_299), (11_300, 11_599), (11_600, 12_600)]
+        );
+        assert_eq!(MIN_STEP_MS, crate::asr::PlaceConfig::default().min_step_ms);
+
+        // With the two only 500 ms apart there is no room 300 ms from each.
+        let derived = derive_subset_times(
+            &[(11_000, 11_499), (11_500, 12_500)],
+            &superset_orig,
+            &subset_orig,
+            &twins,
+        );
+        assert_eq!(derived, None);
+
+        // A cue that would have to start before zero to keep its distance cannot be fitted.
+        let early_superset = vec![cue(0, 2_000, 3_000, "Late start")];
+        let early_subset = vec![
+            cue(0, 1_500, 1_900, "Aside"),
+            cue(1, 2_000, 3_000, "Late start"),
+        ];
+        let early_twins = map_subset_twins(&early_superset, &early_subset);
+        let derived = derive_subset_times(
+            &[(100, 1_100)],
+            &early_superset,
+            &early_subset,
+            &early_twins,
+        );
+        assert_eq!(derived, None);
+    }
+
+    #[test]
+    fn a_second_cue_on_one_exact_twin_is_fitted_after_the_first_where_starts_cannot_be_shared() {
+        // Two speakers' lines as two cues at one time, worded otherwise in the superset, so that
+        // nothing tells which twin is whose and both cues get the first.
+        let superset_orig = vec![
+            cue(0, 60_000, 61_000, "Yes, sir"),
+            cue(1, 60_000, 61_000, "No, sir"),
+            cue(2, 70_000, 71_000, "Goodbye"),
+        ];
+        let subset_orig = vec![
+            cue(0, 60_000, 61_000, "Yeah"),
+            cue(1, 60_000, 61_000, "Nope"),
+            cue(2, 70_000, 71_000, "Goodbye"),
+        ];
+        let twins = map_subset_twins(&superset_orig, &subset_orig);
+        assert!(twins.iter().all(|t| t.exact_time));
+        assert_eq!((twins[0].superset_index, twins[1].superset_index), (0, 0));
+
+        let derived = derive_subset_times(
+            &[(60_800, 61_099), (61_100, 61_800), (70_800, 71_800)],
+            &superset_orig,
+            &subset_orig,
+            &twins,
+        );
+        assert_eq!(
+            derived,
+            Some(vec![(60_800, 61_099), (61_100, 62_100), (70_800, 71_800)])
+        );
+
+        // An ASS track keeps its overlaps: both cues have the twin's times, however soon the next
+        // cue starts.
+        let superset_orig = vec![
+            cue(0, 60_000, 60_340, "Yes, sir"),
+            cue(1, 60_340, 61_140, "Goodbye"),
+        ];
+        let subset_orig = vec![
+            cue(0, 60_000, 60_340, "Yeah"),
+            cue(1, 60_000, 60_340, "Nope"),
+            cue(2, 60_340, 61_140, "Goodbye"),
+        ];
+        let twins = map_subset_twins(&superset_orig, &subset_orig);
+        let derived = derive_subset_times_on_grid(
+            &[(60_800, 61_000), (61_000, 61_800)],
+            &superset_orig,
+            &subset_orig,
+            &twins,
+            TrackGrid::ass(0),
+        );
+        assert_eq!(
+            derived,
+            Some(vec![(60_800, 61_000), (60_800, 61_000), (61_000, 61_800)])
+        );
     }
 
     #[test]
@@ -905,8 +1345,10 @@ mod tests {
         ];
 
         let twins = map_subset_twins(&superset_orig, &subset_orig);
-        let derived = derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins);
-        assert_eq!(derived, vec![(1_200, 3_200), (5_500, 5_501)]);
+        let derived =
+            derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins).unwrap();
+        // The malformed cue moves by its twin's 500 ms and is given one grid step.
+        assert_eq!(derived, vec![(1_200, 3_200), (5_700, 5_701)]);
         assert!(derived[1].1 - derived[1].0 >= 1);
     }
 
@@ -1007,7 +1449,8 @@ mod tests {
             &subset_orig,
             &twins,
             grid,
-        );
+        )
+        .unwrap();
 
         assert_eq!(derived[0], (1_403, 2_903));
         // Cue 1 snaps start/end onto % 10 == 3 and clamps end to cue 2's start with 0 ms gap.

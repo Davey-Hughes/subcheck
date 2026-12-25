@@ -7,11 +7,12 @@ use std::ops::Range;
 
 use super::model::{Entry, FileNote, Fix, Marked, Review, changed};
 use super::progress::Checking;
+use crate::asr::pair::UNFITTED;
 use crate::asr::place::{self, PlacementClass};
 use crate::asr::run::{format_cue_flags, placement_class_label};
 use crate::list::{self, TimingMoment};
 use crate::mkv::{self, Truncated};
-use crate::store::{Finding, RetimeFix, Run, State, TrackRecord};
+use crate::store::{Finding, ResolvedRetime, RetimeFix, Run, State, TrackRecord};
 
 /// The finding a UI shows beside the list: the one the list has selected, or the first its
 /// selected row shows.
@@ -114,6 +115,7 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetimeDetail {
     pub track_name: String,
+    /// Each paired track's name, with why its times stay as they are when they do.
     pub paired_tracks: Vec<String>,
     pub audio_track: usize,
     pub audio_name: String,
@@ -299,6 +301,33 @@ impl Review {
         })
     }
 
+    /// The names of a retime's paired tracks, each with why its times stay as they are when
+    /// `resolved` has none for it.
+    fn paired_names(
+        &self,
+        f: &Finding,
+        r: &RetimeFix,
+        resolved: Option<&ResolvedRetime>,
+    ) -> Vec<String> {
+        r.paired
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let name = if p.name.is_empty() {
+                    list::track_of(&self.run, f, p.track)
+                        .map_or_else(|| format!("track {}", p.track), TrackRecord::shown_name)
+                } else {
+                    p.name.clone()
+                };
+                if resolved.is_some_and(|t| t.paired[i].1.is_none()) {
+                    format!("{name} ({UNFITTED})")
+                } else {
+                    name
+                }
+            })
+            .collect()
+    }
+
     /// Build track-level inspection detail and flagged-cue skip conflicts for an ASR retime finding.
     fn retime_detail(
         &self,
@@ -308,18 +337,6 @@ impl Review {
     ) -> RetimeDetail {
         let track_name =
             track.map_or_else(|| format!("track {}", r.track), TrackRecord::shown_name);
-        let paired_tracks = r
-            .paired
-            .iter()
-            .map(|p| {
-                if p.name.is_empty() {
-                    list::track_of(&self.run, f, p.track)
-                        .map_or_else(|| format!("track {}", p.track), TrackRecord::shown_name)
-                } else {
-                    p.name.clone()
-                }
-            })
-            .collect();
         let skipped = self
             .run
             .decisions
@@ -332,7 +349,8 @@ impl Review {
             .collect();
         let locked = self.run.applied.contains(&f.id);
         let placed = r.placed_cues();
-        let resolved = place::resolve_with_skips_on_grid(&placed, skipped, r.grid()).ok();
+        let resolved = r.resolve(skipped).ok();
+        let paired_tracks = self.paired_names(f, r, resolved.as_ref());
         let flagged = r
             .flagged_order
             .iter()
@@ -340,16 +358,19 @@ impl Review {
             .filter_map(|ci| {
                 let cue = r.cues.get(ci)?;
                 let is_skipped = skip_set.contains(&ci);
-                let duration_ms = resolved.as_ref().and_then(|t| t.get(ci)).map_or_else(
-                    || {
-                        if is_skipped {
-                            (cue.old_end_ms - cue.old_start_ms).max(0)
-                        } else {
-                            (cue.new_end_ms - cue.new_start_ms).max(0)
-                        }
-                    },
-                    |&(start, end)| (end - start).max(0),
-                );
+                let duration_ms = resolved
+                    .as_ref()
+                    .and_then(|t| t.primary.get(ci))
+                    .map_or_else(
+                        || {
+                            if is_skipped {
+                                (cue.old_end_ms - cue.old_start_ms).max(0)
+                            } else {
+                                (cue.new_end_ms - cue.new_start_ms).max(0)
+                            }
+                        },
+                        |&(start, end)| (end - start).max(0),
+                    );
                 let reason = if cue.flags.is_empty() {
                     placement_class_label(cue.class).to_owned()
                 } else {
@@ -809,6 +830,40 @@ mod tests {
             ..Run::default()
         };
         Review::new(run, HashMap::new())
+    }
+
+    #[test]
+    fn a_retime_findings_detail_says_which_paired_track_stays_at_its_original_times() {
+        let mut m = sample_retime_review();
+        // The paired track's first line moves to 0.1 s, which leaves no room for a cue before it.
+        let fix = m.run.findings[0].retime.as_deref_mut().unwrap();
+        (fix.cues[0].new_start_ms, fix.cues[0].new_end_ms) = (100, 1_100);
+        let mut aside = fix.paired[0].cues[0].clone();
+        (aside.old_start_ms, aside.old_end_ms) = (500, 900);
+        aside.exact_time = false;
+        fix.paired[0].cues.insert(0, aside);
+        let paired = |m: &Review| match m.detail().unwrap().kind {
+            Kind::Retime(r) => r.paired_tracks,
+            other => panic!("expected Kind::Retime, got {other:?}"),
+        };
+        assert_eq!(
+            paired(&m),
+            ["English Plain (left at its original times because its cues would not fit)"]
+        );
+
+        // With that line skipped nothing pushes the cue before it, and the track fits.
+        m.run.decisions.insert(
+            1,
+            crate::store::Decision {
+                finding: 1,
+                state: State::Pending,
+                edited: None,
+                layout: None,
+                retime_skipped: vec![0],
+                at: jiff::Timestamp::UNIX_EPOCH,
+            },
+        );
+        assert_eq!(paired(&m), ["English Plain"]);
     }
 
     #[test]

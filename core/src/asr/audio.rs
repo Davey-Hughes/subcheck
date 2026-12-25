@@ -71,14 +71,41 @@ fn is_non_main_audio(track: &Track) -> bool {
             .is_some_and(|name| name.to_ascii_lowercase().contains("commentary"))
 }
 
+/// Whether a track's language tag says only that the language is not known (`und`).
+fn is_undetermined(track: &Track) -> bool {
+    let tag = track
+        .language_bcp47
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&track.language);
+    tag.trim()
+        .split('-')
+        .next()
+        .is_some_and(|primary| primary.trim().eq_ignore_ascii_case("und"))
+}
+
 /// Select the audio track matching `sub_track`'s language, skipping commentary and audio descriptions and preferring default.
+///
+/// When none matches and the file's one audio track is tagged `und`, that track is selected: a
+/// file with a single untagged track would otherwise never be retimed, and the word-match gate
+/// turns the pairing down when the audio is in another language. Its `iso639_1` stays `None`, so
+/// the backend is left to tell the language.
 pub fn select_audio_track(tracks: &[Track], sub_track: &Track) -> Option<SelectedAudio> {
-    tracks
-        .iter()
-        .filter(|t| t.kind == TRACK_TYPE_AUDIO)
-        .enumerate()
+    let audio = || {
+        tracks
+            .iter()
+            .filter(|t| t.kind == TRACK_TYPE_AUDIO)
+            .enumerate()
+    };
+    audio()
         .filter(|(_, t)| same_language(t, sub_track) && !is_non_main_audio(t))
         .min_by_key(|(audio_index, t)| (!t.default, *audio_index))
+        .or_else(|| {
+            let mut all = audio();
+            let only = all.next().filter(|_| all.next().is_none())?;
+            (is_undetermined(only.1) && !is_non_main_audio(only.1)).then_some(only)
+        })
         .map(|(audio_index, t)| SelectedAudio {
             track_id: t.id,
             track_number: t.number,
@@ -282,51 +309,77 @@ pub fn decode_16k_mono_in(
             last.unwrap_or("it said nothing")
         ));
     }
-    let samples = out
-        .stdout
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
     Ok(Some(DecodedAudio {
-        samples,
+        samples: samples_from_f32le(out.stdout, CONVERT_STEP_BYTES),
         offset_ms: origin_ms,
     }))
 }
 
-/// Encode 16 kHz mono float samples as a 44-byte RIFF/WAVE header + clamped 16-bit PCM.
-pub fn encode_wav_16k_mono(samples: &[f32]) -> Vec<u8> {
+/// How many bytes of ffmpeg's output are converted between two shrinks of their buffer.
+const CONVERT_STEP_BYTES: usize = 32 << 20;
+
+/// Turn ffmpeg's little-endian `f32` bytes into samples, giving the bytes back as they are used.
+/// A film's track is some 230 MB an hour in either form, and converting it in one pass would hold
+/// both for as long as the pass takes. The samples start as zeroes, which cost no memory until
+/// they are written, and are filled from the end so that the bytes already read can be cut off the
+/// end of their buffer, `step_bytes` at a time. Bytes past the last whole sample are dropped.
+fn samples_from_f32le(mut bytes: Vec<u8>, step_bytes: usize) -> Vec<f32> {
+    let mut left = bytes.len() / 4;
+    let mut samples = vec![0.0_f32; left];
+    while left > 0 {
+        let from = left.saturating_sub((step_bytes / 4).max(1));
+        let tail = bytes[from * 4..left * 4].as_chunks::<4>().0;
+        for (sample, b) in samples[from..left].iter_mut().zip(tail) {
+            *sample = f32::from_le_bytes(*b);
+        }
+        bytes.truncate(from * 4);
+        bytes.shrink_to_fit();
+        left = from;
+    }
+    samples
+}
+
+/// Write 16 kHz mono float samples to `out` as a 44-byte RIFF/WAVE header + clamped 16-bit PCM.
+pub fn write_wav_16k_mono_to(out: &mut impl io::Write, samples: &[f32]) -> io::Result<()> {
     let data_bytes = u32::try_from(samples.len().saturating_mul(2)).unwrap_or(u32::MAX - 36);
     let riff_size = 36u32.saturating_add(data_bytes);
     let byte_rate = SAMPLE_RATE * 2;
-    let mut out = Vec::with_capacity(44 + samples.len().saturating_mul(2));
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.write_all(b"RIFF")?;
+    out.write_all(&riff_size.to_le_bytes())?;
+    out.write_all(b"WAVE")?;
+    out.write_all(b"fmt ")?;
+    out.write_all(&16u32.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&SAMPLE_RATE.to_le_bytes())?;
+    out.write_all(&byte_rate.to_le_bytes())?;
+    out.write_all(&2u16.to_le_bytes())?;
+    out.write_all(&16u16.to_le_bytes())?;
+    out.write_all(b"data")?;
+    out.write_all(&data_bytes.to_le_bytes())?;
     for &s in samples {
         let clamped = if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) };
         // `clamped` is in [-1.0, 1.0], so scaling by i16::MAX fits in i16.
         #[allow(clippy::cast_possible_truncation)]
         let pcm = (clamped * f32::from(i16::MAX)).round() as i16;
-        out.extend_from_slice(&pcm.to_le_bytes());
+        out.write_all(&pcm.to_le_bytes())?;
     }
+    Ok(())
+}
+
+/// The bytes [`write_wav_16k_mono_to`] writes, in memory.
+pub fn encode_wav_16k_mono(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44 + samples.len().saturating_mul(2));
+    write_wav_16k_mono_to(&mut out, samples).expect("writing to a Vec does not fail");
     out
 }
 
-/// Write [`encode_wav_16k_mono`] bytes to `path`.
+/// Write [`encode_wav_16k_mono`]'s bytes to `path` as they are made: the WAV of a film's track is
+/// hundreds of megabytes, and the samples it is made from are in memory already.
 pub fn write_wav_16k_mono(path: &Path, samples: &[f32]) -> io::Result<()> {
-    std::fs::write(path, encode_wav_16k_mono(samples))
+    let mut file = io::BufWriter::new(std::fs::File::create(path)?);
+    write_wav_16k_mono_to(&mut file, samples)?;
+    io::Write::flush(&mut file)
 }
 
 #[cfg(test)]
@@ -482,6 +535,50 @@ mod tests {
     }
 
     #[test]
+    fn select_audio_track_falls_back_to_a_files_only_audio_track_when_it_is_und() {
+        let eng_sub = base_track(10, 11, TRACK_TYPE_SUBTITLE, "eng");
+        let video = base_track(0, 1, TRACK_TYPE_VIDEO, "und");
+        let und = audio_track(1, 2, "und", None, true);
+
+        let selected = select_audio_track(&[video.clone(), und.clone()], &eng_sub).unwrap();
+        assert_eq!(selected.audio_index, 0);
+        assert_eq!(selected.track_id, 1);
+        assert_eq!(selected.track_number, 2);
+        assert_eq!(selected.language, "und");
+        assert_eq!(selected.iso639_1, None);
+
+        // LanguageBCP47 decides, as it does for a match, whatever case it is written in.
+        let mut tagged_und = audio_track(1, 2, "eng", None, false);
+        tagged_und.language_bcp47 = Some("UND".to_owned());
+        let fre_sub = base_track(10, 11, TRACK_TYPE_SUBTITLE, "fre");
+        assert!(select_audio_track(&[tagged_und], &fre_sub).is_some());
+        let mut tagged_ja = und.clone();
+        tagged_ja.language_bcp47 = Some("ja".to_owned());
+        assert_eq!(select_audio_track(&[tagged_ja], &eng_sub), None);
+
+        // A language match still wins, and a second audio track leaves nothing to assume.
+        let eng = audio_track(2, 3, "eng", Some("Main"), false);
+        let matched = select_audio_track(&[und.clone(), eng], &eng_sub).unwrap();
+        assert_eq!(matched.name, "Main");
+        let jpn = audio_track(2, 3, "jpn", None, false);
+        assert_eq!(
+            select_audio_track(&[und.clone(), jpn.clone()], &eng_sub),
+            None
+        );
+        let second_und = audio_track(2, 3, "und", None, false);
+        assert_eq!(
+            select_audio_track(&[und.clone(), second_und], &eng_sub),
+            None
+        );
+
+        // A lone track in a known other language, or a commentary, is not the film's dialogue.
+        assert_eq!(select_audio_track(&[video.clone(), jpn], &eng_sub), None);
+        let mut commentary = und;
+        commentary.flags.commentary = Some(true);
+        assert_eq!(select_audio_track(&[video, commentary], &eng_sub), None);
+    }
+
+    #[test]
     fn encode_wav_16k_mono_writes_valid_riff_pcm16_header_and_samples() {
         let samples = [-1.5, -1.0, 0.0, 0.5, 1.0, 2.0, f32::NAN, f32::INFINITY];
         let wav = encode_wav_16k_mono(&samples);
@@ -525,6 +622,28 @@ mod tests {
         let path = dir.path().join("out.wav");
         write_wav_16k_mono(&path, &samples).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), wav);
+    }
+
+    #[test]
+    fn samples_from_f32le_converts_in_steps_and_drops_a_partial_sample() {
+        assert_eq!(samples_from_f32le(Vec::new(), 16), Vec::<f32>::new());
+        assert_eq!(samples_from_f32le(vec![1, 2, 3], 16), Vec::<f32>::new());
+
+        // Ten samples and half of an eleventh, converted whole, three at a time (the last step a
+        // short one), and one at a time when the step is smaller than a sample.
+        let values: Vec<f32> = (0..10u8).map(|i| f32::from(i) - 4.5).collect();
+        let mut bytes = Vec::new();
+        for v in &values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[7, 7]);
+        for step_bytes in [CONVERT_STEP_BYTES, 12, 3] {
+            assert_eq!(
+                samples_from_f32le(bytes.clone(), step_bytes),
+                values,
+                "{step_bytes}"
+            );
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ use std::time::SystemTime;
 
 use jiff::Timestamp;
 
+use crate::asr::pair::UNFITTED;
 use crate::blocks::{self, Block};
 use crate::group;
 use crate::list::shell_quote;
@@ -2002,12 +2003,22 @@ impl Job<'_> {
                 entry.fix.track,
                 status(outcome)
             )?;
+            if !matches!(outcome, Outcome::Retimed { .. }) {
+                continue;
+            }
+            let Ok(resolved) = entry.fix.resolve(entry.skipped) else {
+                continue;
+            };
+            for (paired, (_, times)) in entry.fix.paired.iter().zip(&resolved.paired) {
+                if times.is_none() {
+                    let of = format!("track {} {}", paired.track, paired.name);
+                    writeln!(out, "    {}: {UNFITTED}", of.trim_end())?;
+                }
+            }
             if *self.mode == Mode::DryRun
-                && matches!(outcome, Outcome::Retimed { .. })
                 && !views
                     .iter()
                     .any(|view| view.id == entry.fix.track && view.writable == Ok(Output::Mks))
-                && let Ok(resolved) = entry.fix.resolve(entry.skipped)
             {
                 let kind: Kind = entry.fix.kind.into();
                 let mut shown = 0usize;
@@ -3654,6 +3665,186 @@ mod tests {
                 assert!(plan.edits.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_retime_applied_by_the_first_pairing_rule_is_known_and_a_later_wording_fix_finds_its_line()
+    {
+        let source = test_source();
+        let mut finding = sample_retime_finding(20, 2, Some(1));
+        let paired = &mut finding.retime.as_deref_mut().unwrap().paired[0];
+        paired.block_count = 2;
+        paired.cues.push(store::PairedCue {
+            block: 1,
+            style: String::new(),
+            raw: "Teh end".into(),
+            old_start_ms: 8_000,
+            old_end_ms: 9_000,
+            before_ns: (8_000_000_000, 9_000_000_000),
+            superset_index: 0,
+            exact_time: false,
+        });
+        let retimes = [RetimeEntry {
+            finding: &finding,
+            fix: finding.retime.as_deref().unwrap(),
+            skipped: &[],
+        }];
+        let typo = Finding {
+            id: 10,
+            file: "a.mkv".into(),
+            style: String::new(),
+            original: "Teh end".into(),
+            suggestion: "The end".into(),
+            reason: "typo".into(),
+            source: "llm".into(),
+            occurrences: vec![crate::text::Occurrence {
+                track: 1,
+                start_ms: 8_000,
+                end_ms: 9_000,
+            }],
+            before: vec![],
+            after: vec![],
+            timing: None,
+            retime: None,
+        };
+        let fixes = [Fix {
+            finding: &typo,
+            text: "The end".into(),
+            layout: None,
+        }];
+        let outcomes =
+            |retimes: &[RetimeEntry], applied_retimes: &[RetimeEntry], plain: &[Block]| {
+                let primary = [srt_block(1_500, 3_000, "Hello there")];
+                let mut views = [srt_view(1, plain), srt_view(2, &primary)];
+                let job = Job {
+                    path: Path::new("a.mkv"),
+                    name: "a".into(),
+                    fixes: &fixes,
+                    timing: &[],
+                    retimes,
+                    applied_retimes,
+                    mode: &Mode::DryRun,
+                    karaoke: false,
+                    state: Path::new("."),
+                    mkvmerge: OsStr::new("mkvmerge"),
+                    report: &|_| {},
+                };
+                let (mut known, mut retime_maps) = (Vec::new(), BTreeMap::new());
+                let (plan, _) = job
+                    .plan(&mut views, &source, &mut known, &mut retime_maps)
+                    .unwrap();
+                assert!(plan.edits.values().all(|e| e.times.is_empty()));
+                plan.outcomes
+            };
+
+        // That rule put the line without a twin on the start of the twin it fell back to, and then
+        // pushed it off the line that has that start: 1.502 s, for a line this rule leaves at 8 s.
+        // It is too far from there for a wording fix to find it by its text alone.
+        let first_rule = [
+            srt_block(1_500, 1_501, "Hello there"),
+            srt_block(1_502, 2_502, "Teh end"),
+        ];
+        assert_eq!(
+            outcomes(&retimes, &[], &first_rule),
+            [(10, Outcome::Patched), (20, Outcome::AlreadyApplied)]
+        );
+        // As when the retime is applied and no longer accepted.
+        assert_eq!(
+            outcomes(&[], &retimes, &first_rule),
+            [(10, Outcome::Patched)]
+        );
+
+        // Times that neither rule gives are a file that changed.
+        let neither = [
+            srt_block(1_500, 1_501, "Hello there"),
+            srt_block(1_700, 2_700, "Teh end"),
+        ];
+        assert!(matches!(
+            &outcomes(&retimes, &[], &neither)[1],
+            (20, Outcome::ByHand(why)) if why == retime::RECHECK
+        ));
+    }
+
+    #[test]
+    fn a_paired_track_whose_cues_do_not_fit_is_left_exactly_as_it_is_and_named() {
+        let source = test_source();
+        // The one shared line moves to 0.1 s, which leaves no room for the cue before it.
+        let mut finding = sample_retime_finding(20, 2, Some(1));
+        let fix = finding.retime.as_deref_mut().unwrap();
+        (fix.cues[0].new_start_ms, fix.cues[0].new_end_ms) = (100, 1_600);
+        let paired = &mut fix.paired[0];
+        paired.block_count = 2;
+        paired.cues[0].block = 1;
+        paired.cues.insert(
+            0,
+            store::PairedCue {
+                block: 0,
+                style: String::new(),
+                raw: "Aside".into(),
+                old_start_ms: 500,
+                old_end_ms: 900,
+                before_ns: (500_400_000, 900_400_000),
+                superset_index: 0,
+                exact_time: false,
+            },
+        );
+        let primary = [srt_block(1_000, 2_500, "Hello there")];
+        // This track is timed in tenths of a millisecond, which its cues keep.
+        let tenths = [
+            srt_block(5_004, 9_004, "Aside"),
+            srt_block(10_000, 25_000, "Hello there"),
+        ];
+        let mut views = [
+            patch::Track {
+                scale: 100_000,
+                ..srt_view(1, &tenths)
+            },
+            srt_view(2, &primary),
+        ];
+        let job = Job {
+            path: Path::new("a.mkv"),
+            name: "a".into(),
+            fixes: &[],
+            timing: &[],
+            retimes: &[RetimeEntry {
+                finding: &finding,
+                fix: finding.retime.as_deref().unwrap(),
+                skipped: &[],
+            }],
+            applied_retimes: &[],
+            mode: &Mode::Apply {
+                backup: true,
+                full: false,
+            },
+            karaoke: false,
+            state: Path::new("."),
+            mkvmerge: OsStr::new("mkvmerge"),
+            report: &|_| {},
+        };
+        let (mut known, mut retime_maps) = (Vec::new(), BTreeMap::new());
+        let (plan, _) = job
+            .plan(&mut views, &source, &mut known, &mut retime_maps)
+            .unwrap();
+        assert_eq!(
+            plan.outcomes,
+            [(
+                20,
+                Outcome::Retimed {
+                    events: 1,
+                    skipped: 0,
+                    paired_events: 0
+                }
+            )]
+        );
+        assert_eq!(plan.edits.keys().collect::<Vec<_>>(), [&2]);
+
+        let mut out = Vec::new();
+        job.report(&plan, &views, None, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  track 2  old → new  ok (1 cue moved)\n    track 1 English: left at its original \
+             times because its cues would not fit\n"
+        );
     }
 
     #[test]

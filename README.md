@@ -1346,7 +1346,10 @@ subtitle words to ASR word timestamps, snaps dialogue starts to VAD speech onset
 per-track placement statistics. Unsupported subtitle formats (such as image tracks or WebVTT) and
 ASS/SSA tracks with no retimable dialogue are skipped with a note; `--lang` narrows which subtitle
 languages are inspected, `--ffmpeg` overrides `[asr].ffmpeg`, and `-v` lists each flagged cue with
-old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reason.
+old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reason. When one audio
+track cannot be decoded or transcribed, the subtitle tracks that needed it are skipped with a note
+naming it and the file's other tracks are still analysed; the file fails only when none of its
+audio went through.
 
 - **ASS/SSA dialogue isolation:** Drawings (`\p1`+), positioned or moving typesetting (`\pos`,
   `\move`, `\org`), karaoke (`\k`/`\K`/`\kf`/`\ko` and single-token fragment karaoke styles),
@@ -1358,23 +1361,37 @@ old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reas
 - **Centisecond grid, phase, and overlap preservation:** ASS/SSA cues snap onto the 10 ms
   centisecond grid plus any track-wide sub-centisecond `--sync 0:N` phase (`1–9 ms`) with 0 ms
   back-to-back handovers, and simultaneous overlapping speakers keep overlapping durations rather
-  than being clamped apart.
+  than being clamped apart. An SRT cue ends before the next one starts; one that loses more than
+  half of its time that way (a sound label that ran on over the dialogue, say) is among the flagged
+  cues, as `short`.
 - **Qualification:** Tracks need at least 80% word match (configurable via `min_match_percent`) and
   at least 20 matched words against same-language audio (skipping commentary and audio-description
   tracks, preferring default), so translations against foreign-language audio are skipped cleanly.
+  A file whose only audio track has no language (`und`) has that track tried for each subtitle
+  language, with no language given to the ASR backend, and the same threshold decides. Such a file
+  that is already checked, with no matching audio track found, needs a scan with `--force`.
 - **Track pairing:** Same-language tracks of the same format (and matching ASS/SSA phase) sharing at
   least 90% of filtered dialogue cues at matching times (an SDH superset and its plain subset, say)
   are grouped together; placement runs once on the superset and derives subset times from it, while
   each distinct audio stream is decoded and transcribed at most once per file even across formats.
+  A subset cue with no same-time twin in the superset keeps its duration and moves by as much as
+  the nearest superset cue did (onto that cue's new start when the two carry the same line), or
+  stays where it is when no superset cue started within 5 s of it. On SRT, of several subset cues
+  at one time that have the same twin, the first takes its times and the others follow it. If the
+  subset's cues cannot then be kept in order with at least 300 ms between starts, that paired track
+  is left at its original times, which the finding's details in review and `subcheck apply`'s report
+  both say.
 - **Scan and apply:** `subcheck scan` runs ASR retiming alongside LLM proofreading when `[asr]` has
   `enabled = true` (default when `[asr]` is configured). Use `--asr` to enable it when
   `enabled = false`, `--no-asr` to skip it, `--asr-only` to run ASR and timing without an LLM, and
   `--ffmpeg` to override `[asr].ffmpeg`. In the desktop window's Check a Folder… dialog, the same
   options appear as **Run ASR subtitle retiming** and **ASR + timing only (skip LLM)** whenever
   `[asr]` is configured. Accepted ASR findings are applied by `subcheck apply` atomically across
-  primary and paired subset tracks, compose with accepted wording and line-break fixes (including
-  text fixes on untouched sign lines) in any order, and refuse to apply alongside an accepted
-  frame-shift timing fix on the same track.
+  the primary and the paired subset tracks whose cues fit, compose with accepted wording and
+  line-break fixes (including text fixes on untouched sign lines) in any order, and refuse to apply
+  alongside an accepted frame-shift timing fix on the same track. A file of which one audio track
+  failed and another went through counts as checked: a note names each subtitle track that was
+  skipped for it, and only a scan with `--force` tries that track again.
 - **Review:** Retime findings show word-match rate, move statistics, confidence breakdown (plus any
   untouched non-dialogue count), and flagged cues for spot-checking. In the terminal TUI, `{` and
   `}` step through flagged cues, `o` opens the focused flagged cue in mpv, and `s` toggles skipping
@@ -1396,7 +1413,8 @@ subcheck asr fetch-models
 ```
 
 Models are downloaded to a temporary file and atomically renamed into place only after their
-SHA-256 digests match. By default they go into `$XDG_DATA_HOME/subcheck/models` (or
+SHA-256 digests match; a temporary file left behind by a download that was killed is removed the
+next time one starts. By default they go into `$XDG_DATA_HOME/subcheck/models` (or
 `~/.local/share/subcheck/models` on Linux, `~/Library/Application Support/subcheck/models` on
 macOS), and stdout prints a ready-to-paste `[asr]` snippet for `config.toml`:
 
@@ -1456,7 +1474,8 @@ Configure one of three backends under `[asr]` in `config.toml` ([LLM settings](#
    `sh -c <command> subcheck-asr <wav_path> <lang>` with `SUBCHECK_ASR_AUDIO` and `SUBCHECK_ASR_LANG`
    set in the environment. Shell snippets can use `$1` / `$2` or `$SUBCHECK_ASR_AUDIO` /
    `$SUBCHECK_ASR_LANG`, while a bare wrapper binary name reads `$SUBCHECK_ASR_AUDIO` /
-   `$SUBCHECK_ASR_LANG` (or forward `"$1" "$2"` in `command`). Print one JSON object to stdout:
+   `$SUBCHECK_ASR_LANG` (or forward `"$1" "$2"` in `command`). The language is empty when it is not
+   known: the file's one audio track is tagged `und`. Print one JSON object to stdout:
 
    ```json
    {"words": [[start_ms, end_ms, word, prob?], ...], "speech": [[start_ms, end_ms], ...]}

@@ -735,14 +735,14 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         XCTAssertEqual(bridge.errorCount, 2)
         XCTAssertEqual(bridge.retimedCount, 1)
         XCTAssertEqual(bridge.alignedCount, 1)
-        XCTAssertEqual(bridge.skippedCount, 1)
+        XCTAssertEqual(bridge.skippedCount, 2)
         XCTAssertGreaterThanOrEqual(bridge.flaggedCueCount, 1)
         XCTAssertEqual(bridge.syncCommandCount, 0)
         XCTAssertEqual(bridge.allSyncCommands(), "")
         XCTAssertTrue(bridge.model.summaryText.contains("9 files"))
         XCTAssertTrue(bridge.model.summaryText.contains("1 retimed"))
         XCTAssertTrue(bridge.model.summaryText.contains("1 aligned"))
-        XCTAssertTrue(bridge.model.summaryText.contains("1 skipped"))
+        XCTAssertTrue(bridge.model.summaryText.contains("2 skipped"))
         XCTAssertTrue(bridge.model.summaryText.contains("2 errors"))
 
         let model = bridge.model
@@ -810,6 +810,8 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         XCTAssertNil(findRetimeRow(label: "srt.mkv", trackId: 0))
         XCTAssertNil(findRetimeRow(label: "empty.mkv", trackId: 1))
         XCTAssertNil(findRetimeRow(label: "apply-lavf-pgs-dts.mkv", trackId: 1))
+        // Its SRT was tried against the file's one audio track, which is untagged.
+        XCTAssertNotNil(findRetimeRow(label: "apply-lavf-pgs-dts.mkv", trackId: 2))
         XCTAssertNil(findRetimeRow(label: "audio.mkv", emptyRow: true))
 
         let plain = bridge.plainTextReport()

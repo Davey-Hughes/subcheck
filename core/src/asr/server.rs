@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::asr::audio::{DecodedAudio, encode_wav_16k_mono};
+use crate::asr::audio::{DecodedAudio, write_wav_16k_mono_to};
 use crate::asr::provider::{AsrProvider, VadBackend};
 use crate::asr::{AsrOutput, AsrWord};
 use crate::group;
@@ -204,8 +204,7 @@ impl ServerProvider {
                 self.label
             ));
         }
-        let wav = encode_wav_16k_mono(&audio.samples);
-        let (boundary, body) = build_multipart(&self.entry.model, lang, &wav);
+        let (boundary, body) = build_multipart(&self.entry.model, lang, &audio.samples);
         let reply = self.post_with_auth(&boundary, &body);
         if scope.is_some_and(group::CancelScope::is_cancelled) {
             return Ok(None);
@@ -261,10 +260,12 @@ fn hide(key: Option<&Key>, text: String) -> String {
     }
 }
 
-fn build_multipart(model: &str, language: Option<&str>, wav_bytes: &[u8]) -> (String, Vec<u8>) {
+/// The request body: the form's fields and `samples` as a WAV file, encoded straight into the
+/// body so that the track's WAV is in memory once, not once on its own and again here.
+fn build_multipart(model: &str, language: Option<&str>, samples: &[f32]) -> (String, Vec<u8>) {
     let seq = BOUNDARY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let boundary = format!("----subcheck-asr-{}-{seq}", std::process::id());
-    let mut body = Vec::with_capacity(wav_bytes.len() + 512);
+    let mut body = Vec::with_capacity(44 + samples.len().saturating_mul(2) + 512);
 
     let push_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
         let _ = write!(
@@ -284,7 +285,7 @@ fn build_multipart(model: &str, language: Option<&str>, wav_bytes: &[u8]) -> (St
         StringBuf(&mut body),
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
     );
-    body.extend_from_slice(wav_bytes);
+    write_wav_16k_mono_to(&mut body, samples).expect("writing to a Vec does not fail");
     body.extend_from_slice(b"\r\n");
     let _ = write!(StringBuf(&mut body), "--{boundary}--\r\n");
 

@@ -11,7 +11,7 @@ use crate::apply::{exact, shift};
 use crate::asr::ass;
 use crate::asr::place::{CueFlag, PlaceOutcome, PlacePlan, PlacementClass, TrackGrid};
 use crate::asr::provider::AsrProvider;
-use crate::asr::{AsrOutput, CueInput, PlaceConfig, audio, pair, place};
+use crate::asr::{AsrOutput, CueInput, PlaceConfig, audio, pair, place, while_polling};
 use crate::blocks::{self, Block};
 use crate::group;
 use crate::mkv::{self, TRACK_TYPE_SUBTITLE, Track};
@@ -329,7 +329,7 @@ fn validate_paired_subsets(
             &twins,
             grid,
         );
-        debug_assert_eq!(derived.len(), sub.cues.len());
+        debug_assert!(derived.is_none_or(|times| times.len() == sub.cues.len()));
     }
 }
 
@@ -473,6 +473,39 @@ fn apply_stage3_and_unpair<'a>(
     Some(kept_paired)
 }
 
+/// Decode one audio stream and transcribe it. `None` when cancelled; an `Err` is that stream's
+/// own failure, which says nothing about the file's other streams.
+#[allow(clippy::too_many_arguments)]
+fn transcribe_audio(
+    path: &Path,
+    r: &crate::ebml::Reader,
+    layout: &mkv::Layout,
+    selected: &audio::SelectedAudio,
+    ffmpeg: &OsStr,
+    provider: &dyn AsrProvider,
+    cancel: &AtomicBool,
+    scope: Option<&group::CancelScope>,
+) -> Option<Result<AsrOutput, String>> {
+    let origin_ms = audio::first_audio_origin_ms(r, layout, selected.track_number);
+    let decoded =
+        match audio::decode_16k_mono_in(ffmpeg, path, selected.audio_index, origin_ms, scope) {
+            Ok(Some(decoded)) => decoded,
+            Ok(None) => return None,
+            Err(err) => return Some(Err(err)),
+        };
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    provider
+        .transcribe_in(&decoded, selected.iso639_1.as_deref(), scope)
+        .transpose()
+}
+
+/// Analyze every group of tracks against its audio. An audio stream that cannot be decoded or
+/// transcribed costs only the tracks that needed it, each of which gets a note, as long as some
+/// other stream of the file went through; when none did, the first failure is the file's error, so
+/// that a scan counts the file as failed and checks it again (a server that is down, a missing
+/// model or ffmpeg).
 #[allow(clippy::too_many_arguments)]
 fn run_groups<'a>(
     path: &Path,
@@ -488,7 +521,8 @@ fn run_groups<'a>(
 ) -> Result<Option<Vec<AnalyzedTrack<'a>>>, String> {
     let groups = build_pair_groups(&sub_data);
     let mut slots: Vec<Option<SubTrackData<'a>>> = sub_data.into_iter().map(Some).collect();
-    let mut audio_cache: HashMap<usize, AsrOutput> = HashMap::new();
+    let mut audio_cache: HashMap<usize, Result<AsrOutput, String>> = HashMap::new();
+    let mut first_failure: Option<String> = None;
     let mut analyzed = Vec::new();
 
     for group in groups {
@@ -519,32 +553,35 @@ fn run_groups<'a>(
             continue;
         };
 
-        let asr_output = match audio_cache.entry(selected.audio_index) {
+        let transcribed = match audio_cache.entry(selected.audio_index) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                let origin_ms = audio::first_audio_origin_ms(r, layout, selected.track_number);
-                let Some(decoded) = audio::decode_16k_mono_in(
-                    ffmpeg,
-                    path,
-                    selected.audio_index,
-                    origin_ms,
-                    scope,
-                )?
+                let Some(result) =
+                    transcribe_audio(path, r, layout, &selected, ffmpeg, provider, cancel, scope)
                 else {
                     return Ok(None);
                 };
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(None);
+                entry.insert(result)
+            }
+        };
+        let asr_output = match transcribed {
+            Ok(output) => &*output,
+            Err(err) => {
+                for item in std::iter::once(&primary).chain(&subs) {
+                    notes.push(TrackNote::ReadFailed {
+                        track_id: item.track.id,
+                        track_name: item.name.clone(),
+                        error: format!(
+                            "audio track {} {}: {err}",
+                            selected.track_id, selected.name
+                        ),
+                    });
                 }
-                let Some(output) =
-                    provider.transcribe_in(&decoded, selected.iso639_1.as_deref(), scope)?
-                else {
-                    return Ok(None);
-                };
-                entry.insert(output)
+                first_failure.get_or_insert_with(|| err.clone());
+                continue;
             }
         };
 
@@ -575,6 +612,11 @@ fn run_groups<'a>(
         });
     }
 
+    if let Some(err) = first_failure
+        && !audio_cache.values().any(Result::is_ok)
+    {
+        return Err(err);
+    }
     analyzed.sort_by_key(|t| t.primary.track.id);
     notes.sort_by_key(TrackNote::track_id);
     Ok(Some(analyzed))
@@ -750,11 +792,28 @@ fn build_finding(path: &Path, selected: &audio::SelectedAudio, fix: RetimeFix) -
     }
 }
 
+/// Run `work` with a [`group::CancelScope`] that is cancelled once `cancel` is set. A scan has
+/// only the flag, which nothing can wait on, and it takes a scope to kill ffmpeg or an ASR command
+/// mid-run and to stop a whisper transcription: a thread that lives as long as `work` watches the
+/// flag and cancels the scope.
+fn with_scope_following<T>(cancel: &AtomicBool, work: impl FnOnce(&group::CancelScope) -> T) -> T {
+    let scope = group::CancelScope::new();
+    let follow = || {
+        let cancelled = cancel.load(Ordering::Acquire);
+        if cancelled {
+            scope.cancel();
+        }
+        cancelled
+    };
+    while_polling(follow, || work(&scope))
+}
+
 /// Findings and skip notes returned by [`check_file`].
 pub type FileCheck = (Vec<Finding>, Vec<String>);
 
 /// Run the ASR retime check on an already-opened MKV for `scan`, producing store [`Finding`]s and
-/// skip notes. Returns `Ok(None)` if `cancel` fires before transcription finishes.
+/// skip notes. Returns `Ok(None)` if `cancel` fires before transcription finishes, ending a decode
+/// or a transcription that is under way.
 #[allow(clippy::too_many_arguments)]
 pub fn check_file(
     path: &Path,
@@ -768,18 +827,20 @@ pub fn check_file(
 ) -> Result<Option<FileCheck>, String> {
     let mut track_notes = Vec::new();
     let sub_data = collect_sub_data(reader, layout, langs, &mut track_notes);
-    let Some(analyzed) = run_groups(
-        path,
-        reader,
-        layout,
-        sub_data,
-        ffmpeg,
-        provider,
-        cfg,
-        cancel,
-        None,
-        &mut track_notes,
-    )?
+    let Some(analyzed) = with_scope_following(cancel, |scope| {
+        run_groups(
+            path,
+            reader,
+            layout,
+            sub_data,
+            ffmpeg,
+            provider,
+            cfg,
+            cancel,
+            Some(scope),
+            &mut track_notes,
+        )
+    })?
     else {
         return Ok(None);
     };
@@ -811,7 +872,10 @@ pub fn check_file(
                 track_id,
                 track_name,
                 error,
-            } => format!("skipped ASR retime on track {track_id} {track_name}: {error}"),
+            } => format!(
+                "skipped ASR retime on track {track_id} {track_name}: {error}; scan the file with \
+                 --force to try again"
+            ),
         })
         .collect();
     for AnalyzedTrack {
@@ -1727,6 +1791,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn analyze_file_uses_a_files_only_audio_track_when_it_is_und() {
+        let dir = tempfile::tempdir().unwrap();
+        let dialogue = [
+            (1_000, 2_500, "alpha bravo charlie delta"),
+            (4_000, 5_500, "echo foxtrot golf hotel"),
+            (7_000, 8_500, "india juliet kilo lima"),
+            (10_000, 11_500, "mike november oscar papa"),
+            (13_000, 14_500, "quebec romeo sierra tango"),
+            (16_000, 17_500, "uniform victor whiskey xray"),
+        ];
+        let tracks = [
+            track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "und", "Stereo"),
+            track_def(
+                2,
+                crate::mkv::TRACK_TYPE_SUBTITLE,
+                "S_TEXT/UTF8",
+                "eng",
+                "English SRT",
+            ),
+        ];
+        let cues: Vec<CueDef<'_>> = dialogue
+            .iter()
+            .map(|&(s, e, text)| cue_def(2, s, u64::try_from(e - s).unwrap(), text))
+            .collect();
+        let mkv_path = dir.path().join("und-audio.mkv");
+        std::fs::write(&mkv_path, build_synthetic_mkv(&tracks, &cues)).unwrap();
+
+        let provider = CountingProvider::new(make_asr_shift(&dialogue, 400));
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let report = analyze_file(
+            &mkv_path,
+            &[],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+        )
+        .unwrap();
+
+        // The backend is given no language: the tag does not say what is spoken.
+        assert_eq!(provider.recorded_languages(), vec![None]);
+        assert_eq!(report.notes, []);
+        assert_eq!(report.tracks.len(), 1);
+        assert_eq!(report.tracks[0].audio_name, "Stereo");
+        assert!(matches!(report.tracks[0].outcome, PlaceOutcome::Retimed(_)));
+    }
+
     fn sample_retimed_plan() -> PlacePlan {
         PlacePlan {
             summary: PlaceSummary {
@@ -2176,6 +2287,291 @@ mod tests {
         .unwrap();
         assert_eq!(res, None);
         assert_eq!(cancel_provider.call_count(), 0);
+    }
+
+    #[test]
+    fn check_file_cancelled_mid_decode_kills_ffmpeg_instead_of_waiting_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv_path, asr_out) = build_paired_check_mkv(dir.path());
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let provider = CountingProvider::new(asr_out);
+        // An ffmpeg that says it has started and then decodes for a minute.
+        let started = dir.path().join("started");
+        let ffmpeg = script(
+            dir.path(),
+            "ffmpeg",
+            &format!(": > '{}'\nsleep 60\n", started.display()),
+        );
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        let began = std::time::Instant::now();
+        let res = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !started.exists() && began.elapsed() < std::time::Duration::from_secs(30) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                cancel.store(true, Ordering::Release);
+            });
+            check_file(
+                &mkv_path,
+                &r,
+                &layout,
+                &["eng".into()],
+                ffmpeg.as_os_str(),
+                &provider,
+                &PlaceConfig::default(),
+                &cancel,
+            )
+        });
+
+        assert_eq!(res, Ok(None));
+        assert!(started.exists());
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "waited {:?} for the decode",
+            began.elapsed()
+        );
+        assert_eq!(provider.call_count(), 0);
+    }
+
+    /// A provider that transcribes every language but `refused`.
+    struct RefusingProvider {
+        refused: &'static str,
+        output: AsrOutput,
+    }
+
+    impl AsrProvider for RefusingProvider {
+        fn label(&self) -> String {
+            "mock:refusing".to_owned()
+        }
+
+        fn ready(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn transcribe(
+            &self,
+            _audio: &DecodedAudio,
+            language: Option<&str>,
+        ) -> Result<AsrOutput, String> {
+            if language == Some(self.refused) {
+                return Err(format!("no model for {}", self.refused));
+            }
+            Ok(self.output.clone())
+        }
+    }
+
+    /// English and French audio, each with a subtitle track of its own language; the ASR output
+    /// that retimes the English one.
+    fn build_two_language_mkv(dir: &Path) -> (std::path::PathBuf, AsrOutput) {
+        let dialogue = [
+            (1_000, 2_500, "alpha bravo charlie delta"),
+            (4_000, 5_500, "echo foxtrot golf hotel"),
+            (7_000, 8_500, "india juliet kilo lima"),
+            (10_000, 11_500, "mike november oscar papa"),
+            (13_000, 14_500, "quebec romeo sierra tango"),
+            (16_000, 17_500, "uniform victor whiskey xray"),
+        ];
+        let mut eng_audio = track_def(1, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "eng", "English");
+        eng_audio.default = true;
+        let tracks = [
+            eng_audio,
+            track_def(2, crate::mkv::TRACK_TYPE_AUDIO, "A_FLAC", "fre", "French"),
+            track_def(
+                3,
+                crate::mkv::TRACK_TYPE_SUBTITLE,
+                "S_TEXT/UTF8",
+                "eng",
+                "English SRT",
+            ),
+            track_def(
+                4,
+                crate::mkv::TRACK_TYPE_SUBTITLE,
+                "S_TEXT/UTF8",
+                "fre",
+                "French SRT",
+            ),
+        ];
+        let mut cues = Vec::new();
+        for &(s, e, text) in &dialogue {
+            cues.push(cue_def(3, s, u64::try_from(e - s).unwrap(), text));
+            cues.push(cue_def(
+                4,
+                s,
+                u64::try_from(e - s).unwrap(),
+                "un deux trois",
+            ));
+        }
+        let mkv_path = dir.join("two-languages.mkv");
+        std::fs::write(&mkv_path, build_synthetic_mkv(&tracks, &cues)).unwrap();
+        (mkv_path, make_asr_shift(&dialogue, 400))
+    }
+
+    #[test]
+    fn one_audio_tracks_failure_is_a_note_on_its_tracks_and_the_others_are_analysed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv_path, asr_out) = build_two_language_mkv(dir.path());
+        let french_failed = |error: &str| {
+            vec![TrackNote::ReadFailed {
+                track_id: 3,
+                track_name: "French SRT".to_owned(),
+                error: error.to_owned(),
+            }]
+        };
+
+        // ffmpeg cannot decode the second audio stream.
+        let ffmpeg = script(
+            dir.path(),
+            "ffmpeg",
+            "case \" $* \" in *\" 0:a:1 \"*) echo 'no such stream' >&2; exit 1;; esac\n\
+             printf '\\000\\000\\000\\000'\n",
+        );
+        let provider = CountingProvider::new(asr_out.clone());
+        let report = analyze_file(
+            &mkv_path,
+            &[],
+            ffmpeg.as_os_str(),
+            &provider,
+            &PlaceConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(provider.call_count(), 1);
+        assert_eq!(report.tracks.len(), 1);
+        assert_eq!(report.tracks[0].track_id, 2);
+        assert!(matches!(report.tracks[0].outcome, PlaceOutcome::Retimed(_)));
+        assert_eq!(
+            report.notes,
+            french_failed("audio track 1 French: ffmpeg failed (exit status: 1): no such stream")
+        );
+
+        // The provider cannot transcribe French: scan keeps the English finding and says why the
+        // French track has none.
+        let ffmpeg = stub_ffmpeg(dir.path());
+        let refusing = RefusingProvider {
+            refused: "fr",
+            output: asr_out.clone(),
+        };
+        let (r, layout) = mkv::open(&mkv_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (findings, notes) = check_file(
+            &mkv_path,
+            &r,
+            &layout,
+            &[],
+            ffmpeg.as_os_str(),
+            &refusing,
+            &PlaceConfig::default(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("uncancelled");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].retime.as_deref().unwrap().track, 2);
+        assert_eq!(
+            notes,
+            vec![
+                "skipped ASR retime on track 3 French SRT: audio track 1 French: no model for fr; \
+                 scan the file with --force to try again"
+                    .to_owned()
+            ]
+        );
+
+        // With no audio stream transcribed there is nothing to keep, and the failure is the
+        // file's: only French is asked for here, and then English is refused too.
+        let err = analyze_file(
+            &mkv_path,
+            &["fre".to_owned()],
+            ffmpeg.as_os_str(),
+            &refusing,
+            &PlaceConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "no model for fr");
+        let refusing_english = RefusingProvider {
+            refused: "en",
+            output: asr_out,
+        };
+        let failing_ffmpeg = script(
+            dir.path(),
+            "ffmpeg-fails",
+            "echo 'cannot open' >&2\nexit 1\n",
+        );
+        let err = analyze_file(
+            &mkv_path,
+            &[],
+            failing_ffmpeg.as_os_str(),
+            &refusing_english,
+            &PlaceConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "ffmpeg failed (exit status: 1): cannot open");
+    }
+
+    #[test]
+    fn a_panic_in_a_check_goes_on_instead_of_waiting_for_a_cancel() {
+        struct PanickingProvider;
+        impl AsrProvider for PanickingProvider {
+            fn label(&self) -> String {
+                "mock:panicking".to_owned()
+            }
+
+            fn ready(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn transcribe(
+                &self,
+                _audio: &DecodedAudio,
+                _language: Option<&str>,
+            ) -> Result<AsrOutput, String> {
+                panic!("a provider's bug")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mkv_path, _) = build_paired_check_mkv(dir.path());
+        let ffmpeg = stub_ffmpeg(dir.path());
+        // On a thread of its own, so that a check that never ends fails the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (r, layout) = mkv::open(&mkv_path).unwrap();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_file(
+                    &mkv_path,
+                    &r,
+                    &layout,
+                    &["eng".into()],
+                    ffmpeg.as_os_str(),
+                    &PanickingProvider,
+                    &PlaceConfig::default(),
+                    &AtomicBool::new(false),
+                )
+            }));
+            let _ = tx.send(ended.is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn with_scope_following_cancels_the_scope_when_the_flag_is_set() {
+        let cancel = AtomicBool::new(false);
+        assert!(!with_scope_following(
+            &cancel,
+            group::CancelScope::is_cancelled
+        ));
+
+        let seen = with_scope_following(&cancel, |scope| {
+            cancel.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !scope.is_cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            scope.is_cancelled()
+        });
+        assert!(seen);
     }
 
     fn build_mixed_ass_mkv(dir: &Path, dialogue: &[(i64, i64, &str)]) -> std::path::PathBuf {

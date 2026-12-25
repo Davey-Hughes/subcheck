@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::patch::{self, Fix, Outcome, Track};
 use super::shift;
 use crate::blocks::Block;
-use crate::store::{Finding, RetimeFix, Run, State};
+use crate::store::{Finding, PairedRetimeTrack, ResolvedRetime, RetimeFix, Run, State};
 use crate::subs::{self, Kind};
 use crate::text;
 
@@ -449,23 +449,58 @@ fn build_primary_expected<'a>(
     Some(out)
 }
 
+/// A paired track's cues with the times `resolved` gives them, or, where it has none, with those
+/// they have: exactly, as whole milliseconds would move a cue timed finer.
 fn build_paired_expected<'a>(
     cues: &'a [crate::store::PairedCue],
-    resolved: &[(i64, i64)],
+    resolved: Option<&[(i64, i64)]>,
 ) -> Option<Vec<ExpectedCue<'a>>> {
+    if resolved.is_some_and(|times| times.len() != cues.len()) {
+        return None;
+    }
     let mut out = Vec::with_capacity(cues.len());
-    for (cue, &(ns, ne)) in cues.iter().zip(resolved) {
+    for (i, cue) in cues.iter().enumerate() {
         out.push(ExpectedCue {
             block: cue.block,
             style: &cue.style,
             raw: &cue.raw,
             before_ns: cue.before_ns,
-            target_ns: target_ns(ns, ne)?,
+            target_ns: match resolved {
+                Some(times) => target_ns(times[i].0, times[i].1)?,
+                None => cue.before_ns,
+            },
             old_start_ms: cue.old_start_ms,
             old_end_ms: cue.old_end_ms,
         });
     }
     Some(out)
+}
+
+/// Each of `fix`'s paired tracks, by `check`, at the times `resolved` gives it. When the superset
+/// is found retimed (`applied`) a paired track may be where pairing's first rule put it instead, and
+/// is then applied already.
+fn check_paired<'a>(
+    fix: &'a RetimeFix,
+    resolved: &ResolvedRetime,
+    applied: bool,
+    check: impl Fn(&'a PairedRetimeTrack, &[ExpectedCue<'a>]) -> Result<TrackCheck, &'static str>,
+) -> Result<Vec<TrackCheck>, &'static str> {
+    let mut checks = Vec::with_capacity(fix.paired.len());
+    for (paired, (_, times)) in fix.paired.iter().zip(&resolved.paired) {
+        let expected = build_paired_expected(&paired.cues, times.as_deref()).ok_or(RECHECK)?;
+        let mut checked = check(paired, &expected);
+        if applied && !checked.as_ref().is_ok_and(|c| c.all_after) {
+            let first = paired.first_rule_times(&resolved.primary, fix.grid());
+            if let Some(expected) = build_paired_expected(&paired.cues, Some(&first))
+                && let Ok(known) = check(paired, &expected)
+                && known.all_after
+            {
+                checked = Ok(known);
+            }
+        }
+        checks.push(checked?);
+    }
+    Ok(checks)
 }
 
 /// Verify `entry` against `views` and plan its per-track `Edits.times` or `AlreadyApplied` maps.
@@ -509,27 +544,21 @@ pub fn plan(
         Err(why) => return Plan::by_hand(why),
     };
 
-    let mut paired_checks = Vec::with_capacity(entry.fix.paired.len());
-    for (paired_track, (_, resolved_times)) in entry.fix.paired.iter().zip(&resolved.paired) {
-        if resolved_times.len() != paired_track.cues.len() {
-            return Plan::by_hand(RECHECK);
-        }
-        let Some(expected) = build_paired_expected(&paired_track.cues, resolved_times) else {
-            return Plan::by_hand(RECHECK);
-        };
-        match check_track(
-            paired_track.track,
+    let check = |paired: &PairedRetimeTrack, expected: &[ExpectedCue<'_>]| {
+        check_track(
+            paired.track,
             expected_kind,
-            paired_track.block_count,
-            &expected,
+            paired.block_count,
+            expected,
             views,
             text_fixes,
             karaoke,
-        ) {
-            Ok(check) => paired_checks.push(check),
-            Err(why) => return Plan::by_hand(why),
-        }
-    }
+        )
+    };
+    let paired_checks = match check_paired(entry.fix, &resolved, primary_check.all_after, check) {
+        Ok(checks) => checks,
+        Err(why) => return Plan::by_hand(why),
+    };
 
     let all_after = primary_check.all_after && paired_checks.iter().all(|c| c.all_after);
     let all_before = primary_check.all_before && paired_checks.iter().all(|c| c.all_before);
@@ -588,7 +617,7 @@ mod tests {
     use crate::apply::exact::{Early, Output};
     use crate::apply::patch::Timing;
     use crate::asr::place::{PlaceSummary, PlacementClass};
-    use crate::store::{PairedCue, PairedRetimeTrack, RetimeCue, RetimeTrackKind};
+    use crate::store::{PairedCue, RetimeCue, RetimeTrackKind};
     use crate::text::Occurrence;
 
     fn srt_block(start_ms: i64, end_ms: i64, text: &str) -> Block {

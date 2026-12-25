@@ -691,12 +691,15 @@ fn source_track_chains(cues: &[CueInput], preserve_overlaps: bool) -> bool {
     chained.saturating_mul(10) >= total_gaps.saturating_mul(3)
 }
 
+/// Each cue's new start and end, and whether making room for the next cue took more than half of
+/// the time the cue was going to be shown: a sound label that ran on over the dialogue, say, on a
+/// track whose cues cannot overlap. Such a cue is flagged, so that review shows it.
 fn finalize_timings(
     cues: &[CueInput],
     states: &[CueState],
     cfg: &PlaceConfig,
     grid: TrackGrid,
-) -> Vec<(i64, i64)> {
+) -> Vec<(i64, i64, bool)> {
     let mut starts: Vec<i64> = states
         .iter()
         .enumerate()
@@ -736,6 +739,7 @@ fn finalize_timings(
         .collect();
 
     let chains = source_track_chains(cues, grid.preserve_overlaps);
+    let mut cut_short = vec![false; ends.len()];
     for i in 0..ends.len().saturating_sub(1) {
         if grid.preserve_overlaps
             && originally_overlapped(cues[i].start_ms, cues[i].end_ms, cues[i + 1].start_ms)
@@ -745,17 +749,23 @@ fn finalize_timings(
         let next_start = starts[i + 1];
         let limit = next_start - grid.handover_gap_ms;
         if ends[i] > limit || (chains && next_start - ends[i] < cfg.chain_gap_ms) {
+            let meant = ends[i] - starts[i];
             ends[i] = limit.max(starts[i] + step);
+            cut_short[i] = (ends[i] - starts[i]).saturating_mul(2) < meant;
         }
     }
 
-    starts.into_iter().zip(ends).collect()
+    starts
+        .into_iter()
+        .zip(ends)
+        .zip(cut_short)
+        .map(|((start, end), cut)| (start, end, cut))
+        .collect()
 }
 
 fn collect_flags(
     state: &CueState,
-    start_ms: i64,
-    end_ms: i64,
+    (start_ms, end_ms, cut_short): (i64, i64, bool),
     move_ms: i64,
     cfg: &PlaceConfig,
 ) -> Vec<CueFlag> {
@@ -788,7 +798,7 @@ fn collect_flags(
         flags.push(CueFlag::LargeMove);
     }
 
-    if end_ms - start_ms < cfg.short_ms {
+    if cut_short || end_ms - start_ms < cfg.short_ms {
         flags.push(CueFlag::ShortDuration);
     }
 
@@ -826,7 +836,7 @@ fn make_text_preview(text: &str, strip_ass: bool) -> String {
 fn build_placed_cues(
     cues: &[CueInput],
     states: &[CueState],
-    times: &[(i64, i64)],
+    times: &[(i64, i64, bool)],
     cfg: &PlaceConfig,
     strip_ass: bool,
 ) -> (Vec<PlacedCue>, Vec<usize>) {
@@ -834,9 +844,9 @@ fn build_placed_cues(
     let mut flagged_order = Vec::new();
 
     for (ci, cue) in cues.iter().enumerate() {
-        let (new_start_ms, new_end_ms) = times[ci];
+        let (new_start_ms, new_end_ms, _) = times[ci];
         let move_ms = new_start_ms - cue.start_ms;
-        let flags = collect_flags(&states[ci], new_start_ms, new_end_ms, move_ms, cfg);
+        let flags = collect_flags(&states[ci], times[ci], move_ms, cfg);
         if !flags.is_empty() {
             flagged_order.push(ci);
         }
@@ -1610,6 +1620,67 @@ mod tests {
     }
 
     #[test]
+    fn a_cue_that_loses_most_of_its_time_to_the_next_cues_start_is_flagged_short() {
+        let build = || {
+            let mut t = TestTrack::default();
+            for i in 0..6_i64 {
+                let at = 1_000 + i * 4_000;
+                t.push_vad(at, at + 650, &format!("lead{i} one{i} two{i} three{i}"));
+            }
+            // A label over the line spoken during it, and one that only brushes the next line.
+            let label = t.push_cue(30_000, 34_000, "[band strikes up]");
+            t.push_vad(31_000, 31_650, "over0 over1 over2 over3");
+            let brushing = t.push_cue(40_000, 42_000, "[glass breaks]");
+            t.push_vad(41_600, 42_250, "after0 after1 after2 after3");
+            (t, label, brushing)
+        };
+
+        // Everything moves 500 ms later. SRT cues cannot overlap, so the label ends where the
+        // line under it starts.
+        let (track, label, brushing) = build();
+        let PlaceOutcome::Retimed(plan) = track.run() else {
+            panic!("expected Retimed");
+        };
+        let cut = &plan.cues[label];
+        assert_eq!(
+            (cut.class, cut.new_start_ms, cut.new_end_ms),
+            (PlacementClass::Sound, 30_500, 31_499)
+        );
+        assert_eq!(plan.cues[label + 1].new_start_ms, 31_500);
+        // A second of its four is left: not "under 500 ms", but most of its time is gone.
+        assert_eq!(cut.flags, vec![CueFlag::ShortDuration]);
+        assert!(plan.flagged_order.contains(&label));
+        // Losing a little to the next start is what every handover does, and is not flagged.
+        let kept = &plan.cues[brushing];
+        assert_eq!((kept.new_start_ms, kept.new_end_ms), (40_500, 42_099));
+        assert_eq!(kept.flags, vec![]);
+        assert_eq!(plan.summary.flagged, 1);
+
+        // ASS/SSA keeps the overlap, so nothing was cut and nothing is flagged.
+        let (track, label, _) = build();
+        let asr = AsrOutput {
+            words: track.words,
+            speech: track.speech,
+        };
+        let grid = TrackGrid {
+            step_ms: 10,
+            phase_ms: 0,
+            handover_gap_ms: 0,
+            preserve_overlaps: true,
+        };
+        let PlaceOutcome::Retimed(plan) =
+            place_track_with_grid(&track.cues, &asr, &PlaceConfig::default(), grid)
+        else {
+            panic!("expected Retimed on the ASS grid");
+        };
+        assert_eq!(
+            (plan.cues[label].new_start_ms, plan.cues[label].new_end_ms),
+            (30_500, 34_500)
+        );
+        assert_eq!(plan.cues[label].flags, vec![]);
+    }
+
+    #[test]
     fn enforces_monotonic_order_ends_handover_and_flags_short_cues() {
         let (cues_chained, asr_chained) = build_handover_fixture(true);
         let PlaceOutcome::Retimed(chained_plan) =
@@ -1950,7 +2021,7 @@ mod tests {
 
         let twins = map_subset_twins(&superset_orig, &subset_orig);
         let subset_times =
-            derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins);
+            derive_subset_times(&superset_times, &superset_orig, &subset_orig, &twins).unwrap();
         assert_eq!(
             subset_times,
             vec![(2_500, 4_500), (7_000, 9_000), (12_500, 14_500)]

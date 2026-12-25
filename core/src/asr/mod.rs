@@ -1,5 +1,9 @@
 //! ASR-based per-line subtitle retiming: shared data types, configuration, and word alignment.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::Thread;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Settings;
@@ -49,6 +53,40 @@ pub fn resolve_mode(settings: &Settings, toggle: AsrToggle) -> Result<AsrMode, S
         (Some(_), AsrToggle::On) => Ok(AsrMode::WithLlm),
         (Some(_), AsrToggle::Only) => Ok(AsrMode::AsrOnly),
     }
+}
+
+/// How often a running check looks for a cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// Run `work` while a thread calls `seen`, every [`CANCEL_POLL`], until it returns `true` or the
+/// work is over. Work that panics is over too: the thread is joined before the panic goes on, so a
+/// thread still waiting for a cancel would hold it up for good.
+pub(crate) fn while_polling<T>(seen: impl Fn() -> bool + Sync, work: impl FnOnce() -> T) -> T {
+    struct Over<'a> {
+        finished: &'a AtomicBool,
+        watcher: &'a Thread,
+    }
+
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.finished.store(true, Ordering::Release);
+            self.watcher.unpark();
+        }
+    }
+
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        let watcher = threads.spawn(|| {
+            while !finished.load(Ordering::Acquire) && !seen() {
+                std::thread::park_timeout(CANCEL_POLL);
+            }
+        });
+        let _over = Over {
+            finished: &finished,
+            watcher: watcher.thread(),
+        };
+        work()
+    })
 }
 
 /// Version of the ASR placement rules; bumped whenever alignment or placement semantics change.

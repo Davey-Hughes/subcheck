@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::apply::shift;
 use crate::asr::CueInput;
 use crate::asr::pair::{self, TwinMapping};
 use crate::asr::place::{self, CueFlag, PlaceSummary, PlacedCue, PlacementClass, SkipConflict};
@@ -489,11 +490,16 @@ pub struct PairedCue {
     pub exact_time: bool,
 }
 
+/// A track's cue times, `(start_ms, end_ms)` each.
+pub type CueTimes = Vec<(i64, i64)>;
+
 /// Resolved `(start_ms, end_ms)` pairs for the primary track and each paired track after applying skips.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRetime {
-    pub primary: Vec<(i64, i64)>,
-    pub paired: Vec<(usize, Vec<(i64, i64)>)>,
+    pub primary: CueTimes,
+    /// Each paired track's ID and times, `None` where its cues do not fit and it is to be left as
+    /// it is ([`pair::UNFITTED`]).
+    pub paired: Vec<(usize, Option<CueTimes>)>,
 }
 
 impl RetimeFix {
@@ -529,6 +535,9 @@ impl RetimeFix {
         let grid = self.grid();
         let placed = self.placed_cues();
         let primary = place::resolve_with_skips_on_grid(&placed, skipped, grid)?;
+        // Derivation compares what the lines say, and the fields an ASS or SSA line has before its
+        // text would read as words of it.
+        let line = |raw: &str| shift::fields_and_text(self.kind.into(), raw).1.to_owned();
         let superset_orig: Vec<CueInput> = self
             .cues
             .iter()
@@ -537,34 +546,14 @@ impl RetimeFix {
                 index,
                 start_ms: c.old_start_ms,
                 end_ms: c.old_end_ms,
-                text: c.raw.clone(),
+                text: line(&c.raw),
             })
             .collect();
         let paired = self
             .paired
             .iter()
             .map(|p| {
-                let subset_orig: Vec<CueInput> = p
-                    .cues
-                    .iter()
-                    .enumerate()
-                    .map(|(index, c)| CueInput {
-                        index,
-                        start_ms: c.old_start_ms,
-                        end_ms: c.old_end_ms,
-                        text: c.raw.clone(),
-                    })
-                    .collect();
-                let twins: Vec<TwinMapping> = p
-                    .cues
-                    .iter()
-                    .enumerate()
-                    .map(|(subset_index, c)| TwinMapping {
-                        subset_index,
-                        superset_index: c.superset_index,
-                        exact_time: c.exact_time,
-                    })
-                    .collect();
+                let (subset_orig, twins) = p.derived_from(line);
                 let times = pair::derive_subset_times_on_grid(
                     &primary,
                     &superset_orig,
@@ -576,6 +565,41 @@ impl RetimeFix {
             })
             .collect();
         Ok(ResolvedRetime { primary, paired })
+    }
+}
+
+impl PairedRetimeTrack {
+    /// Its cues as scanned, each with the text `line` reads from its stored form, and their twins.
+    fn derived_from(&self, line: impl Fn(&str) -> String) -> (Vec<CueInput>, Vec<TwinMapping>) {
+        self.cues
+            .iter()
+            .enumerate()
+            .map(|(index, c)| {
+                let cue = CueInput {
+                    index,
+                    start_ms: c.old_start_ms,
+                    end_ms: c.old_end_ms,
+                    text: line(&c.raw),
+                };
+                let twin = TwinMapping {
+                    subset_index: index,
+                    superset_index: c.superset_index,
+                    exact_time: c.exact_time,
+                };
+                (cue, twin)
+            })
+            .unzip()
+    }
+
+    /// The times this track has in a file that was retimed by pairing's first rule
+    /// ([`pair::first_rule_times_on_grid`]), its superset placed at `primary`.
+    pub fn first_rule_times(
+        &self,
+        primary: &[(i64, i64)],
+        grid: place::TrackGrid,
+    ) -> Vec<(i64, i64)> {
+        let (cues, twins) = self.derived_from(str::to_owned);
+        pair::first_rule_times_on_grid(primary, &cues, &twins, grid)
     }
 }
 
@@ -1065,7 +1089,7 @@ mod tests {
         );
         assert_eq!(
             all_applied.paired,
-            vec![(4, vec![(1_400, 2_900), (4_500, 6_000)])]
+            vec![(4, Some(vec![(1_400, 2_900), (4_500, 6_000)]))]
         );
 
         let skipped_one = fix.resolve(&[1]).unwrap();
@@ -1075,7 +1099,7 @@ mod tests {
         );
         assert_eq!(
             skipped_one.paired,
-            vec![(4, vec![(1_400, 2_900), (4_000, 5_500)])]
+            vec![(4, Some(vec![(1_400, 2_900), (4_000, 5_500)]))]
         );
     }
 
@@ -1345,7 +1369,10 @@ mod tests {
         );
         assert_eq!(
             resolved.paired,
-            vec![(4, vec![(1_403, 3_403), (1_403, 2_903), (4_403, 5_403)])]
+            vec![(
+                4,
+                Some(vec![(1_403, 3_403), (1_403, 2_903), (4_403, 5_403)])
+            )]
         );
 
         assert_ne!(
@@ -1355,6 +1382,32 @@ mod tests {
         assert_ne!(
             ass_finding.carry_key(),
             ass_retime_finding(RetimeTrackKind::Ass, 0).carry_key()
+        );
+    }
+
+    #[test]
+    fn an_ass_paired_cue_is_the_same_line_as_its_twin_by_its_text_alone() {
+        // The twin moves 400 ms, from 4.003 s; the paired cue starts half a second before it.
+        let resolved = |twin: &str, paired: &str| {
+            let mut finding = ass_retime_finding(RetimeTrackKind::Ass, 3);
+            let fix = finding.retime.as_deref_mut().unwrap();
+            fix.cues[2].raw = twin.into();
+            fix.paired[0].cues[2] = paired_cue(5, "Default", paired, (3_503, 4_503), 2, false);
+            fix.resolve(&[]).unwrap().paired[0].1.as_ref().unwrap()[2]
+        };
+
+        // Two sounds share every field before their text, and no words: the cue moves as its twin.
+        assert_eq!(
+            resolved(
+                "0,Default,,0,0,0,,[phone rings]",
+                "0,Default,,0,0,0,,[sighs]"
+            ),
+            (3_903, 4_903)
+        );
+        // One line under two styles and names starts where the twin was placed.
+        assert_eq!(
+            resolved("0,Top,JOHN,0,0,0,,Come in", "0,Default,,0,0,0,,Come in"),
+            (4_403, 5_403)
         );
     }
 }

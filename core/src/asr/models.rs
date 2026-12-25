@@ -18,6 +18,10 @@ use ureq::http::Uri;
 use ureq::tls::{RootCerts, TlsConfig};
 
 const IO_BUF_SIZE: usize = 64 * 1024;
+/// What a download's temporary file is named after, in the directory its model goes to.
+const TEMP_PREFIX: &str = ".subcheck-download-";
+/// How long a temporary file must have lain untouched before it can be one a download left behind.
+const STALE_AFTER: Duration = Duration::from_secs(60);
 const EVENT_PROGRESS_INTERVAL: Duration = Duration::from_millis(75);
 
 /// A pinned upstream GGML model artifact with its expected SHA-256 digest.
@@ -221,6 +225,35 @@ fn sha256_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<(String, 
     Ok((digest_to_hex(hasher), total))
 }
 
+/// Remove from `dest_dir` the temporary files of downloads that died (a kill, a power cut): each
+/// is up to a model's size, and nothing else ever removes one. A running download holds a lock on
+/// its file for as long as it lives, here or in another process, so a file that can be locked is
+/// nobody's; its age covers the moment between a download creating its file and locking it. A
+/// file that cannot be looked at or locked is left where it is.
+fn sweep_stale_downloads(dest_dir: &Path) {
+    let Ok(entries) = fs::read_dir(dest_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX)
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let untouched = file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= STALE_AFTER));
+        if untouched && file.try_lock().is_ok() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn stream_response_to_temp(
     spec: &ModelSpec,
     dest_dir: &Path,
@@ -231,7 +264,7 @@ fn stream_response_to_temp(
     let total = response.body().content_length();
     // Create the temp file in `dest_dir` so `persist` is an atomic same-filesystem rename.
     let temp = tempfile::Builder::new()
-        .prefix(".subcheck-download-")
+        .prefix(TEMP_PREFIX)
         .tempfile_in(dest_dir)
         .map_err(|e| {
             FetchError::Failed(format!(
@@ -239,6 +272,10 @@ fn stream_response_to_temp(
                 dest_dir.display()
             ))
         })?;
+    // Held until the file is renamed or dropped, so that another download starting meanwhile does
+    // not take it for a dead one's ([`sweep_stale_downloads`]). Where the filesystem has no locks
+    // nothing can take that lock either, and nothing is swept.
+    let _ = temp.as_file().try_lock();
     let mut writer = BufWriter::new(temp);
 
     let mut hasher = Sha256::new();
@@ -296,6 +333,12 @@ fn stream_response_to_temp(
         )));
     }
 
+    // On disk before it takes the model's name: a file by that name is trusted without being
+    // hashed again, and after a crash the rename can have lasted where the data did not.
+    temp.as_file()
+        .sync_all()
+        .map_err(|e| FetchError::Failed(format!("failed syncing temporary file: {e}")))?;
+
     Ok((temp, downloaded))
 }
 
@@ -328,7 +371,8 @@ pub fn fetch_model_cancellable(
             return Ok(FetchOutcome::UpToDate { bytes });
         }
         return Err(FetchError::Failed(format!(
-            "existing file {} has SHA-256 {actual}, expected {}; re-run with --force to replace it",
+            "existing file {} has SHA-256 {actual}, expected {}; download again with --force \
+             (Re-download and overwrite existing files, in the app) to replace it",
             dest_path.display(),
             spec.sha256
         )));
@@ -344,6 +388,8 @@ pub fn fetch_model_cancellable(
             dest_dir.display()
         ))
     })?;
+
+    sweep_stale_downloads(dest_dir);
 
     if cancel.load(Ordering::Relaxed) {
         return Err(FetchError::Cancelled);
@@ -1204,7 +1250,13 @@ mod tests {
 
         let err = fetch_model(&spec, tmp.path(), false, &mut |_| {}).unwrap_err();
         assert!(err.contains(&target.display().to_string()), "got: {err}");
-        assert!(err.contains("--force"), "got: {err}");
+        assert!(
+            err.ends_with(
+                "; download again with --force (Re-download and overwrite existing files, in \
+                 the app) to replace it"
+            ),
+            "got: {err}"
+        );
         assert_eq!(std::fs::read(&target).unwrap(), corrupt);
     }
 
@@ -1373,6 +1425,89 @@ mod tests {
         assert_eq!(err, Err(FetchError::Cancelled));
         assert!(!tmp.path().join("model.bin").exists());
         assert_eq!(temp_dir_entries(tmp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fetch_model_sweeps_dead_downloads_temp_files_and_leaves_a_live_ones() {
+        let payload = vec![b'y'; 150_000];
+        let mut resp = MockResponse::ok(payload.clone());
+        resp.chunk_delay = Some((16 * 1024, Duration::from_millis(1)));
+        let server = TestServer::start(vec![resp]);
+        let spec = spec_for("model.bin", server.url("/model.bin"), &payload);
+        let tmp = TempDir::new().unwrap();
+        let hour_old = |name: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, b"partial").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+                .unwrap();
+            path
+        };
+
+        hour_old(".subcheck-download-dead");
+        // Another download's file: old, as one on a stalled connection could be, but locked.
+        let live = File::open(hour_old(".subcheck-download-live")).unwrap();
+        live.try_lock().unwrap();
+        // One created a moment ago, which its download may not have locked yet.
+        std::fs::write(tmp.path().join(".subcheck-download-new"), b"").unwrap();
+        hour_old("other-model.bin");
+        std::fs::create_dir(tmp.path().join(".subcheck-download-dir")).unwrap();
+
+        // While this download runs, its own file is locked against a sweep too.
+        let mut own_locked = None;
+        fetch_model(&spec, tmp.path(), false, &mut |p| {
+            if p.downloaded > 0 && own_locked.is_none() {
+                let own = temp_dir_entries(tmp.path())
+                    .into_iter()
+                    .find(|name| {
+                        name.starts_with(TEMP_PREFIX)
+                            && ![
+                                ".subcheck-download-live",
+                                ".subcheck-download-new",
+                                ".subcheck-download-dir",
+                            ]
+                            .contains(&name.as_str())
+                    })
+                    .expect("the download's temporary file");
+                let file = File::open(tmp.path().join(own)).unwrap();
+                own_locked = Some(matches!(
+                    file.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+            }
+        })
+        .unwrap();
+        assert_eq!(own_locked, Some(true));
+
+        let mut entries = temp_dir_entries(tmp.path());
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ".subcheck-download-dir",
+                ".subcheck-download-live",
+                ".subcheck-download-new",
+                "model.bin",
+                "other-model.bin",
+            ]
+        );
+
+        // Once the other download is gone its file goes with the next sweep. A test that starts
+        // a process at this moment holds a copy of the lock until the process is its program, so
+        // the sweep is given a few tries.
+        drop(live);
+        for _ in 0..100 {
+            sweep_stale_downloads(tmp.path());
+            if !tmp.path().join(".subcheck-download-live").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!tmp.path().join(".subcheck-download-live").exists());
+        sweep_stale_downloads(&tmp.path().join("no-such-directory"));
     }
 
     #[test]
