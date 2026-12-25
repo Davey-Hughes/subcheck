@@ -266,6 +266,13 @@ impl Server {
             .max_by_key(|&(_, cap)| cap)
     }
 
+    /// The room a call's reply is sized with ([`Budget::new`]), when it is not the usual share of
+    /// the context: the entry's own cap, or for Claude's API [`CLAUDE_REPLY`].
+    pub(super) fn reply_room(&self) -> Option<u64> {
+        let own = self.own_cap().map(|(_, cap)| cap);
+        own.or_else(|| (self.api == Api::Anthropic).then_some(CLAUDE_REPLY))
+    }
+
     /// One call: the prompt sent as a chat, its reply capped at `budget`'s cap when that is
     /// `Some`, and read as an OpenAI chat completion, or as Ollama's own API answers. A refusal
     /// for the context, or a prompt the server may have cut ([`Server::cut_at`]), is
@@ -568,7 +575,8 @@ impl Server {
                 "true".to_string(),
             ),
         ];
-        if self.entry.model.as_deref().is_some_and(falls_back) {
+        // By the model `claude_body` goes by: the API refuses `fallbacks` without the header.
+        if self.model.as_deref().is_some_and(falls_back) {
             headers.push(("anthropic-beta", ANTHROPIC_BETA.to_string()));
         }
         headers.extend(key.map(|key| ("x-api-key", key.bare())));
@@ -1262,8 +1270,9 @@ fn read_ollama(text: &str) -> Answer {
     }
 }
 
-/// How long a Claude reply may run when neither the entry nor the call says: the API takes no
-/// request without a limit, and the model's thinking counts against it.
+/// How long a Claude reply may run unless the entry says: the API takes no request without a
+/// limit, and the model's thinking counts against it, so [`MAX_REPLY`](super::MAX_REPLY) would
+/// cut replies off.
 const CLAUDE_REPLY: u64 = 32_000;
 
 /// A call's request body for Claude's API: the chat, streamed, since a long reply sent whole can
@@ -1733,6 +1742,54 @@ mod tests {
         let r = sent.iter().find(|r| r.path == "/v1/messages").unwrap();
         assert_eq!(r.header("anthropic-beta"), None);
         assert_eq!(r.json().get("fallbacks"), None);
+    }
+
+    #[test]
+    fn a_claude_call_asks_for_a_fallback_by_the_model_it_settled_on() {
+        let fake = FakeServer::start(|r| match r.path.as_str() {
+            "/v1/messages" => Reply::ok(streamed("NONE", "end_turn")),
+            _ => Reply::ok(r#"{"data": [{"id": "claude-opus-5-6"}]}"#),
+        });
+        let named = claude(&fake.url, "claude-opus-5-6");
+        let entry = ServerEntry {
+            model: None,
+            ..server(&named).entry.clone()
+        };
+        let unnamed = Backend {
+            via: Via::Server(Server::new("anthropic", &entry, None)),
+            ..named
+        };
+        let (b, _) = unnamed.ready(&|_| {}).unwrap();
+        b.call("P", TIMEOUT, None, &|_| {});
+        let sent = fake.requests();
+        let r = sent.iter().find(|r| r.path == "/v1/messages").unwrap();
+        // The API refuses the field without the header.
+        assert_eq!(r.json()["fallbacks"], "default");
+        assert_eq!(r.header("anthropic-beta"), Some(ANTHROPIC_BETA));
+    }
+
+    #[test]
+    fn a_scans_claude_calls_leave_the_reply_room_to_think_in() {
+        let fake = FakeServer::start(|r| match r.path.as_str() {
+            "/v1/messages" => Reply::ok(streamed("L1\thalf", "max_tokens")),
+            _ => Reply::ok(r#"{"data": [{"id": "claude-opus-5-6", "max_input_tokens": 1000000}]}"#),
+        });
+        let (b, _) = claude(&fake.url, "claude-opus-5-6").ready(&|_| {}).unwrap();
+        let a = b.call("P", TIMEOUT, b.budget(4), &|_| {});
+        let sent = fake.requests();
+        let r = sent.iter().find(|r| r.path == "/v1/messages").unwrap();
+        assert_eq!(r.json()["max_tokens"], CLAUDE_REPLY);
+        // The entry set no cap, so the failure does not say that it did.
+        let why = a.reply.unwrap_err();
+        assert!(why.contains("subcheck's cap of 32000 tokens"), "{why}");
+
+        let mut own = server(&b).clone();
+        own.entry.request.insert("max_tokens".into(), 9000.into());
+        let own = Backend {
+            via: Via::Server(own),
+            ..b
+        };
+        assert_eq!(own.budget(4).map(Budget::cap), Some(9000));
     }
 
     #[test]

@@ -34,7 +34,7 @@ sha2.workspace = true
 tempfile.workspace = true
 whisper-rs = { workspace = true, optional = true }
 
-# What a browser has none of: processes, signals, sockets. `group`, `disk` and `llm::server` say
+# What a browser has none of: processes, signals, sockets. `group`, `disk` and `llm::wire` say
 # what stands in for each there.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libc.workspace = true

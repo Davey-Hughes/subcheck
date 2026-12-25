@@ -55,7 +55,8 @@ pub const TOKENS_PER_LINE: u64 = 37;
 /// LLM calls a scan runs at once, unless `-j` or the LLM's entry in the settings file says.
 pub const JOBS: usize = 2;
 
-/// The most room a reply is given unless the entry's `request` sets its own cap ([`Budget::new`]).
+/// The most room a reply is given unless the entry's `request` sets its own cap, or the server is
+/// Claude's API, whose replies have thinking in them ([`Budget::new`]).
 /// A reply to [`CHUNK_LINES`] lines names only the lines with a fix, so it needs far less, and many
 /// hosted APIs refuse a call that lets its reply take more than they allow, however large the
 /// context. A longer reply is cut off at it ([`TooBig::Reply`]) and its chunk split once.
@@ -90,10 +91,10 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// A call's budget in a share of `share` tokens. The reply's room is `max_tokens`, an entry's
-    /// own cap on its replies, when it sets one, at most the whole share: the server lets a reply
-    /// run that far, so the prompt fits in what is left. Else it is the last quarter of the share,
-    /// at most [`MAX_REPLY`].
+    /// A call's budget in a share of `share` tokens. The reply's room is `max_tokens`, when
+    /// there is one (an entry's own cap, or Claude's), at most the whole share: the server lets a
+    /// reply run that far, so the prompt fits in what is left. Else it is the last quarter of the
+    /// share, at most [`MAX_REPLY`].
     pub fn new(share: u64, max_tokens: Option<u64>) -> Budget {
         let reply = max_tokens.map_or((share / 4).min(MAX_REPLY), |room| room.min(share));
         Budget { share, reply }
@@ -487,7 +488,7 @@ impl Backend {
         match server.context() {
             Context::Tokens(tokens) => Some(Budget::new(
                 tokens / sharing(server, jobs),
-                server.own_cap().map(|(_, cap)| cap),
+                server.reply_room(),
             )),
             Context::NotLoaded | Context::Unknown => None,
         }
@@ -522,8 +523,7 @@ impl Backend {
         if server.context() != Context::Unknown || self.chunk_lines.is_some() {
             return None;
         }
-        let own_cap = server.own_cap().map(|(_, cap)| cap);
-        let k = (full_chunk_context(own_cap) * sharing(server, jobs)).div_ceil(1024);
+        let k = (full_chunk_context(server.reply_room()) * sharing(server, jobs)).div_ceil(1024);
         Some(format!(
             "{} did not say its context size; set {} if it holds under {k}k tokens",
             server.name,
