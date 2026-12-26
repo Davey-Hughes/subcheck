@@ -40,9 +40,9 @@ pub enum JobEnd<T> {
 /// A browser page that review runs in ([`super::session::Turns`]), where a scan has no threads: it
 /// is a future the page polls, whose requests are the page's own.
 pub trait Page {
-    /// Polls `job` until it is done: when it asks to be, and whenever review has taken an input,
-    /// which may have cancelled it. What it sent review waits in review's queue
-    /// ([`super::session::Turns::take`]).
+    /// Polls `job` until it is done: when it asks to be, and whenever review has taken an input or
+    /// been let go of, either of which may have cancelled it. What it sent review waits in
+    /// review's queue ([`super::session::Turns::take`]).
     fn run(&self, job: Later<()>);
 
     /// Sends `request`; letting go of the answer gives the request up.

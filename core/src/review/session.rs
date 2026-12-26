@@ -6567,6 +6567,8 @@ mod tests {
         asked: std::cell::RefCell<Vec<String>>,
         /// It never answers a chat.
         silent: std::cell::Cell<bool>,
+        /// It answers each chat this many polls later than the one before it.
+        slower: std::cell::Cell<usize>,
         /// What it says to its first chats, before it answers as a model.
         first: std::cell::RefCell<std::collections::VecDeque<Reply>>,
         /// It says this to every chat after those.
@@ -6647,6 +6649,7 @@ mod tests {
         }
 
         fn send(&self, request: Request) -> jobs::Later<Reply> {
+            let later = self.slower.get() * self.chats();
             self.asked.borrow_mut().push(request.path.clone());
             let silent = self.silent.get();
             let instead = request.body.is_some().then(|| {
@@ -6661,6 +6664,9 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 soon().await;
+                for _ in 0..later {
+                    soon().await;
+                }
                 if let Some(instead) = instead.flatten() {
                     return instead;
                 }
@@ -7026,6 +7032,26 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(failed, [show.join("E1.mkv").to_string_lossy()]);
+    }
+
+    #[test]
+    fn a_page_scan_waits_for_its_last_call() {
+        let page = Rc::new(FakePage::default());
+        page.slower.set(5);
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 200);
+        assert!(page.jobs.borrow().is_empty(), "the scan never ended");
+        assert_eq!(page.chats(), 2);
+        let (failed, answered): (i64, i64) = records(dir.path())
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM checks WHERE error IS NOT NULL),
+                        (SELECT COUNT(*) FROM usage WHERE input_tokens IS NOT NULL)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((failed, answered), (0, 2));
     }
 
     #[test]

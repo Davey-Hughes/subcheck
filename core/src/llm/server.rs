@@ -599,7 +599,8 @@ impl Server {
     /// the server's limit is named beside it when that may have come first: with no `budget`, no
     /// size known, or with a cap over the call's share, which is all the room the reply has
     /// ([`Budget::new`]). Else the cap is subcheck's ([`Budget::cap`]) when there is a `budget`,
-    /// which an entry's `request.max_tokens` replaces and `ollama:<model>`, with no entry, keeps.
+    /// which an entry's `request.max_tokens` replaces; `ollama:<model>` and Claude's own API have no
+    /// entry in the settings file, so the words name none for them.
     /// `None` with neither: the server's limit was the only one.
     fn cut_off(&self, budget: Option<Budget>) -> Option<String> {
         let why = match (self.own_cap(), budget, self.api) {
@@ -610,12 +611,12 @@ impl Server {
                 "the reply was cut off at the entry's request.{field} of {cap} tokens or the \
                  server's length limit"
             ),
-            (None, Some(budget), Api::OpenAi | Api::Anthropic) => format!(
+            (None, Some(budget), Api::OpenAi) => format!(
                 "the reply was cut off at subcheck's cap of {} tokens; the entry's \
                  request.max_tokens sets another",
                 budget.cap()
             ),
-            (None, Some(budget), Api::Ollama) => format!(
+            (None, Some(budget), Api::Ollama | Api::Anthropic) => format!(
                 "the reply was cut off at subcheck's cap of {} tokens",
                 budget.cap()
             ),
@@ -673,7 +674,7 @@ impl Server {
         let context = models
             .iter()
             .find(|m| m.id == model)
-            .and_then(Listed::context);
+            .and_then(|m| m.context(self.api));
         self.model = Some(model);
         self.context = match context {
             Some(tokens) => Context::Tokens(tokens),
@@ -976,19 +977,23 @@ struct Listed {
     /// Some hosted APIs'.
     #[serde(default)]
     context_length: Value,
-    /// Claude's.
+    /// Claude's, read for Claude's own API alone.
     #[serde(default)]
     max_input_tokens: Value,
 }
 
 impl Listed {
-    /// The first field that gives a size: `meta.n_ctx`, `max_model_len`, `context_length`,
-    /// `max_input_tokens`.
-    fn context(&self) -> Option<u64> {
+    /// The first field that gives a size: `meta.n_ctx`, `max_model_len`, `context_length`; for
+    /// Claude's own API, `max_input_tokens`. Another server that gives that one, as Claude's
+    /// OpenAI-style API may, is one that says no size: a size brings [`MAX_REPLY`](super::MAX_REPLY),
+    /// and a model that always thinks would have its replies cut off by it.
+    fn context(&self, api: Api) -> Option<u64> {
+        if api == Api::Anthropic {
+            return tokens(&self.max_input_tokens);
+        }
         tokens(&self.meta["n_ctx"])
             .or_else(|| tokens(&self.max_model_len))
             .or_else(|| tokens(&self.context_length))
-            .or_else(|| tokens(&self.max_input_tokens))
     }
 }
 
@@ -1699,7 +1704,13 @@ mod tests {
             })
         );
         let sent = fake.requests();
+        assert_eq!(sent[0].path, "/v1/models?limit=1000");
+        assert_eq!(b.context(), Some(Context::Tokens(1_000_000)));
         let r = sent.iter().find(|r| r.path == "/v1/messages").unwrap();
+        assert_eq!(
+            r.header("anthropic-dangerous-direct-browser-access"),
+            Some("true")
+        );
         assert_eq!(r.header("x-api-key"), Some("sk-test"));
         assert_eq!(r.header("authorization"), None);
         assert_eq!(r.header("anthropic-version"), Some(ANTHROPIC_VERSION));
@@ -1781,7 +1792,7 @@ mod tests {
         assert_eq!(r.json()["max_tokens"], CLAUDE_REPLY);
         // The entry set no cap, so the failure does not say that it did.
         let why = a.reply.unwrap_err();
-        assert!(why.contains("subcheck's cap of 32000 tokens"), "{why}");
+        assert!(why.ends_with("subcheck's cap of 32000 tokens"), "{why}");
 
         let mut own = server(&b).clone();
         own.entry.request.insert("max_tokens".into(), 9000.into());
@@ -2785,6 +2796,7 @@ mod tests {
             r#"{"error":{"code":"context_length_exceeded","message":"x"}}"#,
             r#"{"object":"error","message":"This model's maximum context length is 16384 tokens."}"#,
             r#"{"error":"input length exceeds the context length"}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 9 tokens > 8 maximum"}}"#,
         ] {
             assert!(refused_for_context(400, body), "{body}");
         }
@@ -3385,6 +3397,10 @@ mod tests {
             ),
             (
                 r#"{"data":[{"id":"x","max_model_len":4096},{"id":"m"}]}"#,
+                Context::Unknown,
+            ),
+            (
+                r#"{"data":[{"id":"m","max_input_tokens":1000000}]}"#,
                 Context::Unknown,
             ),
         ] {
