@@ -351,10 +351,16 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(reports, QStringList{"opened paused"}, 10000);
         QTRY_VERIFY_WITH_TIMEOUT(pane->showing(), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(pane->paused(), 5000);
-        player.run(playback(Playback(Playback::kPause{})));
-        QTRY_VERIFY_WITH_TIMEOUT(!pane->paused(), 5000);
-        player.run(playback(Playback(Playback::kPause{})));
-        QTRY_VERIFY_WITH_TIMEOUT(pane->paused(), 5000);
+        // The report is waited for too: the pane can say how mpv is before the player reports the
+        // Pause, and that report would come in among the Close's.
+        for (const bool paused : {false, true}) {
+            reports.clear();
+            player.run(playback(Playback(Playback::kPause{})));
+            QTRY_COMPARE_WITH_TIMEOUT(pane->paused(), paused, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(reports.size(), 1, 5000);
+            QVERIFY2(reports[0].startsWith(paused ? "played paused " : "played playing "),
+                     qPrintable(reports[0]));
+        }
         reports.clear();
         player.run(PlayerCommand(PlayerCommand::kClose{}));
         QTRY_COMPARE_WITH_TIMEOUT(reports, QStringList{"closed"}, 5000);

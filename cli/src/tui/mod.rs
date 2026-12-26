@@ -924,6 +924,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (release, stat) = stuck();
         let (mut runner, _rx, mut player) = checking(dir.path(), stat);
+        // Held to the end, so that the runner's connection to the store is not the last: the last one
+        // to close syncs the store to disk, which on a busy disk can outlast the bound below.
+        let _store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
         let mut m = model::tests_support::sample();
         let mut s = Screen::default();
         let now = jiff::Timestamp::now();
