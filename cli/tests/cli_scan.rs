@@ -2062,11 +2062,12 @@ fn waits_that_end_within_a_second_say_nothing() {
 #[test]
 fn a_key_fetched_again_mid_scan_is_named_on_stderr() {
     let env = Env::new();
-    // The first run leaves the marker, so each run after it takes a while and prints the second
-    // key.
+    // The first run leaves the marker, so each run after it prints the second key. Every run takes
+    // a while, the first too: one meant to be quick can outlast the hold on a loaded machine, and
+    // is then named as well.
     let ran = env.state.path().join("ran");
     let cmd = format!(
-        "if test -e '{0}'; then sleep 3; echo sk-2; else touch '{0}'; echo sk-1; fi",
+        "sleep 3; if test -e '{0}'; then echo sk-2; else touch '{0}'; echo sk-1; fi",
         ran.display()
     );
     let first = AtomicBool::new(true);
@@ -2087,7 +2088,7 @@ fn a_key_fetched_again_mid_scan_is_named_on_stderr() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(
         times_said(&out, "srv: waiting for its key command"),
-        1,
+        2,
         "{}",
         stderr(&out)
     );

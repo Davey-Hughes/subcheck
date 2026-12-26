@@ -191,8 +191,9 @@ jobs:
     needs: subcheck
     runs-on: docker
     # A hang outside the tests, which CTest limits one by one (gui/qt/CMakeLists.txt), fails the job
-    # rather than holding the runner until its own limit: a download, pacman, a build.
-    timeout-minutes: 30
+    # rather than holding the runner until its own limit: a download, pacman, a build. The limit is
+    # loose because other work shares the machine, and a job slowed by it is not a hang.
+    timeout-minutes: 45
     container:
       image: archlinux:base-devel
     steps:
