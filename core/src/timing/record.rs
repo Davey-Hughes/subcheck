@@ -677,6 +677,7 @@ fn shown_frame_ms(video: &Video, time_ms: i64, frames: i64, centre: i64) -> i64 
 }
 
 /// The cut frame (in ms) that best demonstrates `stretch` across `events` within `[from_ms, to_ms]`.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn stretch_sample_frame(
     video: &Video,
     events: &[Event],

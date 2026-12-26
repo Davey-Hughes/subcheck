@@ -216,7 +216,7 @@ impl Screen {
 }
 
 /// The status line's text from review: the open question, as the terminal asks it ([`asked`]);
-/// else review's message, as the terminal words it ([`super::status::words`]); else how far the
+/// else review's message ([`words`](subcheck_core::review::words::words)); else how far the
 /// latest scan or apply is, or how it ended ([`Progress::line`]). With none, the screen may show
 /// its own there.
 ///
@@ -224,7 +224,7 @@ impl Screen {
 pub fn status(m: &Review) -> Option<String> {
     m.question()
         .map(|q| asked(&q))
-        .or_else(|| m.status.as_ref().map(super::status::words))
+        .or_else(|| m.status.as_ref().map(subcheck_core::review::words::words))
         .or_else(|| m.progress.line())
 }
 

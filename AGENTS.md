@@ -41,7 +41,12 @@
 # Standing decisions
 
 - Concurrency is plain threads and blocking `ureq`, no async runtime, until
-  something needs hundreds of connections or an async-only dependency.
+  something needs hundreds of connections or an async-only dependency. A
+  browser has neither, so core's LLM calls are `async` over a `Wire`: a
+  blocking one that is always ready natively (`llm::wire::now` runs it), and
+  in a browser one the page brings, which polls the scan on its one thread.
+- Core reads files through `disk`, which in a browser is the files the person
+  opened: `std::fs` directly in code a scan or apply reaches fails there.
 - The store is rusqlite with SQLite bundled; libsql and Turso were declined
   (scan and review share the store from separate processes).
 - A file core or the CLI writes takes its directory by core's XDG rule

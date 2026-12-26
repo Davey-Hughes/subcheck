@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::asr::PlaceConfig;
-use crate::llm::{Backend, Output};
+use crate::llm::{Backend, Key, Output};
 
 /// Where the settings file is, from explicit inputs: `SUBCHECK_CONFIG` (`config`) when it is set
 /// and not empty, which must be absolute, as a relative one would resolve against the cwd; else
@@ -238,6 +238,7 @@ pub struct ServerEntry {
     /// `None` when the file does not say: the server's only model, when it has one.
     pub model: Option<String>,
     pub key: KeySource,
+    pub api: Api,
     /// `Off` when the file does not say.
     pub thinking: Thinking,
     /// Fields added to every request body: sampling settings and the like.
@@ -249,10 +250,22 @@ pub struct ServerEntry {
     pub shared_context: bool,
 }
 
+/// Which API an entry's server speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Api {
+    /// `<url>/chat/completions`, as every server the file names does.
+    #[default]
+    OpenAi,
+    /// Claude's `<url>/messages`, which a browser calls: it has no `claude` command to run.
+    Anthropic,
+}
+
 /// Where a server's API key comes from. The key itself is never in the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
     None,
+    /// The key itself, for a browser, which has neither variables nor commands.
+    Held(Key),
     /// An environment variable's name.
     Env(String),
     /// A command that prints the key.
@@ -715,6 +728,7 @@ fn server_entry(shape: &EntryShape, url: &str) -> Result<ServerEntry, String> {
         url: url.trim_end_matches('/').to_string(),
         model: shape.model.clone(),
         key,
+        api: Api::OpenAi,
         thinking,
         request,
         shared_context: shape.shared_context.unwrap_or(true),
@@ -849,6 +863,7 @@ mod tests {
                     url: "http://127.0.0.1:8000/v1".into(),
                     model: Some("gemma4".into()),
                     key: KeySource::Command("pass show x".into()),
+                    api: Api::OpenAi,
                     thinking: Thinking::Server,
                     request: request.as_object().unwrap().clone(),
                     shared_context: false,
@@ -864,6 +879,7 @@ mod tests {
                 url: url.into(),
                 model: None,
                 key,
+                api: Api::OpenAi,
                 thinking: Thinking::Off,
                 request: serde_json::Map::new(),
                 shared_context: true,

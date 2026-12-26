@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,7 +16,7 @@ use std::time::Duration;
 use anyhow::Context;
 
 use super::checks::{self, Checks, LineBreakOf, SLOW_AFTER, Stat, ViewOf};
-use super::jobs;
+use super::jobs::{self, Page};
 use super::model;
 use super::progress;
 use super::update::{
@@ -23,6 +24,7 @@ use super::update::{
     ScanRequest, Switch, Task, WriteFor,
 };
 use crate::apply;
+use crate::disk;
 use crate::llm::Via;
 use crate::scan;
 use crate::settings::Settings;
@@ -39,6 +41,9 @@ pub struct Runner<T> {
     tx: Sender<T>,
     /// The settings file a recheck reads; `None` for this process's ([`Settings::load`]).
     settings: Option<PathBuf>,
+    /// The browser page its scans and rechecks run in, with the page's settings; `None` where
+    /// they run on threads.
+    page: Option<Rc<dyn Page>>,
     /// Review's disk checks, off this thread, which a file on a dead share would hold for good.
     checks: Checks<T>,
     /// Cooperative cancel flag for the currently active job, if any.
@@ -76,7 +81,17 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             state,
             tx,
             settings: None,
+            page: None,
             active_cancel: None,
+        }
+    }
+
+    /// This runner, its scans and rechecks run in `page`.
+    #[must_use]
+    pub fn on_page(self, page: Rc<dyn Page>) -> Runner<T> {
+        Runner {
+            page: Some(page),
+            ..self
         }
     }
 
@@ -88,11 +103,13 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             state,
             tx,
             settings,
+            page,
             active_cancel,
             ..
         } = self;
         Runner {
             settings,
+            page,
             active_cancel,
             ..Runner::checking(store, state, tx, stat, view_of, slow_after)
         }
@@ -152,6 +169,7 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
     /// Run `task` and say how it went, or hand a disk check to its lane and say nothing yet: its
     /// answer comes on the channel, as a job's do ([`Checks::take`]). A job it starts (`Recheck`,
     /// `StartApply`) runs on a thread of its own, which sends the rest to the channel.
+    #[allow(clippy::too_many_lines)] // one arm a task
     pub fn run(&mut self, task: Task) -> Option<Input> {
         let task = self.checks.take(task)?;
         let Runner {
@@ -159,9 +177,14 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
             state,
             tx,
             settings,
+            page,
             active_cancel,
             ..
         } = self;
+        let read = SettingsFrom {
+            file: settings.as_deref(),
+            page: page.as_ref(),
+        };
         Some(match task {
             Task::Write {
                 purpose,
@@ -223,7 +246,7 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                 Input::RunFound { path, found }
             }
             Task::Recheck { run, paths } => {
-                start_recheck(store, tx, settings.as_deref(), active_cancel, &run, paths)
+                start_recheck(store, tx, &read, active_cancel, &run, paths)
             }
             Task::StartApply { run, mode, karaoke } => {
                 start_apply(store, state, tx, active_cancel, run, mode, karaoke)
@@ -234,7 +257,7 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                 karaoke,
             } => return start_apply_target(store, state, tx, active_cancel, target, mode, karaoke),
             Task::StartScan(req) => {
-                return start_scan(store, tx, settings.as_deref(), active_cancel, req);
+                return start_scan(store, tx, &read, active_cancel, req);
             }
             Task::CancelJob => {
                 if let Some(flag) = active_cancel {
@@ -249,6 +272,22 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                 unreachable!("the check lanes take every disk check")
             }
         })
+    }
+}
+
+/// Where a scan's settings come from, and what it runs in: see [`Runner`]'s fields.
+struct SettingsFrom<'a> {
+    file: Option<&'a Path>,
+    page: Option<&'a Rc<dyn Page>>,
+}
+
+impl SettingsFrom<'_> {
+    fn read(&self) -> Result<Settings, String> {
+        match (self.page, self.file) {
+            (Some(page), _) => Ok(page.settings()),
+            (None, Some(path)) => Settings::read(path),
+            (None, None) => Settings::load(),
+        }
     }
 }
 
@@ -337,20 +376,22 @@ fn other_view(store: &Store, to: &Switch) -> anyhow::Result<Run> {
 fn start_recheck<T: From<Input> + Send + 'static>(
     store: &mut Store,
     tx: &Sender<T>,
-    settings: Option<&Path>,
+    from: &SettingsFrom<'_>,
     active_cancel: &mut Option<Arc<AtomicBool>>,
     run: &str,
     paths: Vec<String>,
 ) -> Input {
     *active_cancel = None;
-    let (here, missing): (Vec<String>, Vec<String>) =
-        paths.iter().cloned().partition(|p| Path::new(p).is_file());
+    let (here, missing): (Vec<String>, Vec<String>) = paths
+        .iter()
+        .cloned()
+        .partition(|p| disk::is_file(Path::new(p)));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = if here.is_empty() {
         Err("nothing to check".into())
     } else {
         let files: Vec<PathBuf> = here.iter().map(PathBuf::from).collect();
-        recheck(store, tx, settings, run, &files, Arc::clone(&cancel))
+        recheck(store, tx, from, run, &files, Arc::clone(&cancel))
     };
     if job.is_ok() {
         *active_cancel = Some(cancel);
@@ -435,7 +476,7 @@ fn start_apply_target<T: From<Input> + Send + 'static>(
 fn start_scan<T: From<Input> + Send + 'static>(
     store: &Store,
     tx: &Sender<T>,
-    settings: Option<&Path>,
+    from: &SettingsFrom<'_>,
     active_cancel: &mut Option<Arc<AtomicBool>>,
     request: ScanRequest,
 ) -> Option<Input> {
@@ -445,9 +486,13 @@ fn start_scan<T: From<Input> + Send + 'static>(
         .reopen()
         .map_err(|e| e.to_string())
         .and_then(|scan_store| {
+            if let Some(page) = from.page {
+                jobs::start_scan_on(page, request, scan_store, tx.clone(), Arc::clone(&cancel));
+                return Ok(());
+            }
             jobs::start_scan_until(
                 request,
-                settings.map(Path::to_path_buf),
+                from.file.map(Path::to_path_buf),
                 scan_store,
                 tx.clone(),
                 Arc::clone(&cancel),
@@ -513,16 +558,13 @@ fn recheck_options(
 fn recheck<T: From<Input> + Send + 'static>(
     store: &mut Store,
     tx: &Sender<T>,
-    settings: Option<&Path>,
+    from: &SettingsFrom<'_>,
     run: &str,
     files: &[PathBuf],
     cancel: Arc<AtomicBool>,
 ) -> Result<Job, String> {
     // Read each time, so an edit to the file reaches the next recheck.
-    let settings = match settings {
-        Some(path) => Settings::read(path)?,
-        None => Settings::load()?,
-    };
+    let settings = from.read()?;
     let scan = store
         .scan_named(run)
         .map_err(|e| e.to_string())?
@@ -533,7 +575,11 @@ fn recheck<T: From<Input> + Send + 'static>(
         return Err("nothing to check".into());
     };
     let scans = store.reopen().map_err(|e| e.to_string())?;
-    jobs::recheck_until(plan, opts, scans, tx.clone(), cancel).map_err(|e| e.to_string())?;
+    if let Some(page) = from.page {
+        jobs::recheck_on(page, plan, opts, scans, tx.clone(), cancel);
+    } else {
+        jobs::recheck_until(plan, opts, scans, tx.clone(), cancel).map_err(|e| e.to_string())?;
+    }
     Ok(Job {
         run: run.to_string(),
         resume: progress::again_command(run, files),

@@ -246,6 +246,10 @@ impl<Q: Send + 'static> Lane<Q> {
     }
 
     fn ask_or_else(&self, request: Q, spawn_failed: impl Fn(Q)) {
+        // A browser has no threads to spare, and no share to wait on: the check runs here.
+        if cfg!(target_family = "wasm") {
+            return (self.run)(request);
+        }
         {
             let mut slot = lock(&self.slot);
             if slot.running {
@@ -328,6 +332,10 @@ impl SlowWord {
     /// lane, so only it can be slow. It counts from here, whether its check has started or waits
     /// behind a stuck one.
     pub fn asked(&self, moment: Moment) {
+        // The check has run by the time a browser could count, on a clock it does not have.
+        if cfg!(target_family = "wasm") {
+            return;
+        }
         let due = Instant::now() + self.after;
         let mut timer = lock(&self.timer);
         if let Some(say) = timer.say.take() {

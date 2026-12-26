@@ -12,6 +12,7 @@ pub mod align;
 pub mod ass;
 pub mod audio;
 pub mod command;
+#[cfg(not(target_family = "wasm"))]
 pub mod models;
 pub mod pair;
 pub mod place;

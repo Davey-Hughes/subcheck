@@ -5,14 +5,18 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::process::CommandExt;
+#[cfg(not(target_family = "wasm"))]
+use std::os::{
+    fd::{AsRawFd, BorrowedFd},
+    unix::process::CommandExt,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Thread;
 use std::time::Duration;
 
+#[cfg(not(target_family = "wasm"))]
 use rustix::io::{FdFlags, fcntl_setfd};
 use serde::Deserialize;
 
@@ -465,6 +469,7 @@ fn watched<T>(
 /// Run `program` (mkvmerge) with `args` as [`run`] does, and kill its group when `cancel` becomes
 /// true ([`watched`]). mkvmerge keeps `lock` open until it ends, so a lock on that file lasts as
 /// long as it writes, whatever became of subcheck.
+#[cfg(not(target_family = "wasm"))]
 pub fn run_until(
     program: &OsStr,
     args: &[OsString],

@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use jiff::Timestamp;
 
 use super::detail::Detail;
-use super::jobs::panic_text;
+use super::jobs::{Page, panic_text};
 pub use super::model::FindOutcome;
 use super::model::{
     Entry, EntryKey, FileNote, Fix, LineBreakPreview, ListTrack, MarkKind, Pane, Question, Review,
@@ -29,7 +30,7 @@ use super::status::Status;
 use super::update::{self, Action, Effect, Input, Task, WriteFor};
 use crate::group;
 use crate::list::Filter;
-use crate::llm::Spent;
+use crate::llm::{Spent, Wait};
 use crate::player::{self, PlayState, PlayerCommand, PlayerError};
 use crate::store::{self, Check, Run, Selector, ShowFolder, State, Store};
 
@@ -154,6 +155,13 @@ pub struct Summary {
     pub question: Option<Question>,
     /// The job under way, or the last to end ([`Job`]), its files by the list's names for them.
     pub job: Option<Job>,
+    /// What the running scan waits on ([`Progress::waiting`]), a server that asked for time say:
+    /// here so that its start and its end are each a change, for a UI that shows
+    /// [`Progress::line`].
+    ///
+    /// [`Progress::waiting`]: crate::review::progress::Progress::waiting
+    /// [`Progress::line`]: crate::review::progress::Progress::line
+    pub waiting: Option<Wait>,
     /// An index into the files list the UI holds; `None` when it holds none.
     pub file_selected: Option<usize>,
     /// What the view's LLM calls used ([`Run::spent`]), which the terminal's box of keys shows.
@@ -414,6 +422,7 @@ fn summary(
         line_break_preview: m.line_break_preview(),
         question: m.question(),
         job: m.progress.job(&|p| m.label(p)),
+        waiting: m.progress.waiting().cloned(),
         file_selected: (m.file_selected < files).then_some(m.file_selected),
         spent: m.run.spent.clone(),
         of_paths: m.run.of_paths,
@@ -909,6 +918,107 @@ impl Drop for Session {
     }
 }
 
+/// One run under review with no thread of its own, for a browser's worker, which has one thread for
+/// everything: review moves when it is handed something ([`Turns::take`]), and what it says comes
+/// back at once, the same events in the same order as a [`Session`]'s. Its scans run in a
+/// [`Page`], and its applies before `take` returns.
+pub struct Turns {
+    review: Review,
+    runner: Runner<Msg>,
+    sent: Sent,
+    queue: Receiver<Msg>,
+    shared: Mutex<Shared>,
+    over: bool,
+}
+
+impl Turns {
+    /// Open the view `selector` names in `store`, with its first events, as [`Session::open`]
+    /// does in the process's.
+    pub fn open(
+        store: Store,
+        state: PathBuf,
+        selector: &[String],
+        karaoke: bool,
+        page: Rc<dyn Page>,
+    ) -> anyhow::Result<(Turns, Vec<Event>)> {
+        let Opened {
+            store,
+            state,
+            review,
+        } = opened(store, state, selector, karaoke)?;
+        let (inputs, queue) = mpsc::channel();
+        let mut turns = Turns {
+            review,
+            runner: Runner::new(store, state, inputs).on_page(page),
+            sent: Sent::default(),
+            queue,
+            shared: Mutex::default(),
+            over: false,
+        };
+        let mut events = Vec::new();
+        begin(
+            &mut turns.review,
+            &mut turns.runner,
+            &mut turns.sent,
+            &mut |event| events.push(event),
+            &turns.shared,
+        );
+        events.extend(turns.take(None));
+        Ok((turns, events))
+    }
+
+    /// Take `action`, when there is one, then everything the jobs have sent since, and say what
+    /// changed. After [`Event::Ended`] it takes nothing.
+    pub fn take(&mut self, action: Option<Action>) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut next = action.map(Input::Action);
+        while !self.over {
+            let input = match next.take() {
+                Some(input) => input,
+                None => match self.queue.try_recv() {
+                    Ok(Msg::Input(input)) => input,
+                    Ok(Msg::Stop) | Err(_) => break,
+                },
+            };
+            step(
+                &mut self.review,
+                &mut self.runner,
+                &mut self.sent,
+                input,
+                &mut |event| events.push(event),
+                &self.shared,
+            );
+            if self.review.should_quit {
+                self.over = true;
+                self.stop_job();
+                let fatal = self.review.fatal.take();
+                let outro = self.review.outro();
+                events.push(Event::Ended { fatal, outro });
+            }
+        }
+        events
+    }
+
+    /// Review as it is, for the words a UI in this process makes of it.
+    pub fn review(&self) -> &Review {
+        &self.review
+    }
+
+    /// Tells the job under way to stop, since nothing hears it from here on: it would otherwise
+    /// ask the LLM for every chunk left.
+    fn stop_job(&self) {
+        if let Some(cancel) = self.runner.job_cancel() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Turns {
+    fn drop(&mut self) {
+        self.stop_job();
+    }
+}
+
 /// What a panic becomes, for [`Event::Ended`].
 fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
     format!("review panicked: {}", panic_text(panic))
@@ -993,10 +1103,7 @@ fn serve(
         let _ = events.send(Item::Event(event));
     };
     // The record as it opens is `Shared::default()`'s: no job, and no outro yet.
-    sent.read(runner.show_folders());
-    sent.publish(review, &[], &mut emit);
-    let first = update::first_effects(review);
-    run_effects(review, runner, &mut sent, first, &mut emit, shared);
+    begin(review, runner, &mut sent, &mut emit, shared);
     // The message after the one a step takes, when it was waiting already: looked for so that the
     // step knows whether it is behind ([`Sent::moved`]), and taken next.
     let mut waiting: Option<Msg> = None;
@@ -1024,6 +1131,20 @@ fn serve(
             }
         }
     }
+}
+
+/// The opening state said, then what review asks as a view opens.
+fn begin(
+    review: &mut Review,
+    runner: &mut Runner<Msg>,
+    sent: &mut Sent,
+    emit: &mut dyn FnMut(Event),
+    shared: &Mutex<Shared>,
+) {
+    sent.read(runner.show_folders());
+    sent.publish(review, &[], emit);
+    let first = update::first_effects(review);
+    run_effects(review, runner, sent, first, emit, shared);
 }
 
 /// `review` as `close` needs it after a step ([`Review::ending`]): whether ending now would end
@@ -1200,9 +1321,10 @@ mod tests {
 
     use crate::apply;
     use crate::list::Filter;
+    use crate::llm::wire::{NoAnswer, Request, Response};
     use crate::player::{How, Moment, Playback};
     use crate::review::checks::{self, Stat, ViewOf};
-    use crate::review::jobs::JobEnd;
+    use crate::review::jobs::{self, JobEnd};
     use crate::review::model::tests_support::{self, finding, many, sample, with_timing};
     use crate::review::model::{Mark, Row, UndoRecord};
     use crate::review::progress::{ApplyAt, Counts, Scan};
@@ -1278,6 +1400,7 @@ mod tests {
                 line_break_preview: None,
                 question: None,
                 job: None,
+                waiting: None,
                 file_selected: Some(0),
                 spent: Spent::default(),
                 of_paths: false,
@@ -6434,5 +6557,522 @@ mod tests {
         assert_eq!(rows.inserted[1].state, Some(State::Pending));
         assert_eq!(rows.inserted[1].label, "E03");
         assert_eq!(*folders, Some(k_on_folder(1)));
+    }
+
+    /// A page whose jobs are polled when [`FakePage::pump`] says, and whose server corrects the
+    /// typos the fixtures plant, one poll after it is asked.
+    #[derive(Default)]
+    struct FakePage {
+        jobs: std::cell::RefCell<Vec<jobs::Later<()>>>,
+        asked: std::cell::RefCell<Vec<String>>,
+        /// It never answers a chat.
+        silent: std::cell::Cell<bool>,
+        /// It answers each chat this many polls later than the one before it.
+        slower: std::cell::Cell<usize>,
+        /// What it says to its first chats, before it answers as a model.
+        first: std::cell::RefCell<std::collections::VecDeque<Reply>>,
+        /// It says this to every chat after those.
+        always: std::cell::RefCell<Option<Reply>>,
+        /// The lines its settings put in a chunk, when they say.
+        chunk_lines: std::cell::Cell<Option<usize>>,
+        /// The waits a job asked for.
+        waited: std::cell::RefCell<Vec<Duration>>,
+        /// Those waits never end by themselves.
+        stalled: std::cell::Cell<bool>,
+        /// How many times a scan has rested, as it does before it reads a file.
+        rests: std::cell::Cell<usize>,
+    }
+
+    type Reply = Result<Response, NoAnswer>;
+
+    fn status(status: u16, text: &str) -> Response {
+        let text = text.into();
+        Response {
+            status,
+            text,
+            retry_after: None,
+        }
+    }
+
+    impl FakePage {
+        /// Polls each job once.
+        fn pump(&self) {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let jobs = std::mem::take(&mut *self.jobs.borrow_mut());
+            for mut job in jobs {
+                if job.as_mut().poll(&mut cx).is_pending() {
+                    self.jobs.borrow_mut().push(job);
+                }
+            }
+        }
+
+        fn chats(&self) -> usize {
+            let asked = self.asked.borrow();
+            asked.iter().filter(|p| *p == "chat/completions").count()
+        }
+    }
+
+    /// Ready the second time it is polled.
+    fn soon() -> impl Future<Output = ()> {
+        let mut polled = false;
+        std::future::poll_fn(move |_| {
+            if std::mem::replace(&mut polled, true) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+    }
+
+    fn corrected(prompt: &str) -> String {
+        let fixes: Vec<String> = prompt
+            .lines()
+            .filter_map(|line| {
+                let (id, rest) = line.strip_prefix('L')?.split_once(" [")?;
+                let (_, text) = rest.split_once(") ")?;
+                let fixed = text
+                    .replace("befor ", "before ")
+                    .replace("trough", "through");
+                (fixed != text).then(|| format!("L{id}\t{fixed}\tplanted typo"))
+            })
+            .collect();
+        if fixes.is_empty() {
+            "NONE".into()
+        } else {
+            fixes.join("\n")
+        }
+    }
+
+    impl Page for FakePage {
+        fn run(&self, job: jobs::Later<()>) {
+            self.jobs.borrow_mut().push(job);
+        }
+
+        fn send(&self, request: Request) -> jobs::Later<Reply> {
+            let later = self.slower.get() * self.chats();
+            self.asked.borrow_mut().push(request.path.clone());
+            let silent = self.silent.get();
+            let instead = request.body.is_some().then(|| {
+                let first = self.first.borrow_mut().pop_front();
+                first.or_else(|| self.always.borrow().clone())
+            });
+            Box::pin(async move {
+                let Some((_, body)) = &request.body else {
+                    return Ok(status(200, r#"{"data": [{"id": "m"}]}"#));
+                };
+                if silent {
+                    std::future::pending::<()>().await;
+                }
+                soon().await;
+                for _ in 0..later {
+                    soon().await;
+                }
+                if let Some(instead) = instead.flatten() {
+                    return instead;
+                }
+                let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let prompt = body["messages"][1]["content"].as_str().unwrap();
+                let answer = serde_json::json!({
+                    "choices": [{
+                        "message": {"content": corrected(prompt)},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+                });
+                Ok(status(200, &answer.to_string()))
+            })
+        }
+
+        fn pause(&self, wait: Duration) -> jobs::Later<()> {
+            self.waited.borrow_mut().push(wait);
+            if self.stalled.get() {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(soon())
+        }
+
+        fn rest(&self) -> jobs::Later<()> {
+            self.rests.set(self.rests.get() + 1);
+            Box::pin(soon())
+        }
+
+        fn settings(&self) -> crate::settings::Settings {
+            let own = self.chunk_lines.get();
+            let own = own.map_or_else(String::new, |lines| format!("chunk_lines = {lines}\n"));
+            let text = format!("[llm.srv]\nurl = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n{own}");
+            crate::settings::Settings::parse(Path::new("page"), &text).unwrap()
+        }
+    }
+
+    /// Everything said over the pumps it takes `page`'s jobs to end, or `most` of them.
+    fn pumped(turns: &mut Turns, page: &FakePage, most: usize) -> Vec<Event> {
+        let mut events = Vec::new();
+        for _ in 0..most {
+            page.pump();
+            events.extend(turns.take(None));
+            if page.jobs.borrow().is_empty() {
+                break;
+            }
+        }
+        events
+    }
+
+    fn last_summary(events: &[Event]) -> &Summary {
+        let last = events.iter().rev().find_map(|e| match e {
+            Event::Changed { summary, .. } => Some(summary),
+            _ => None,
+        });
+        last.expect("a change")
+    }
+
+    /// Two files, one with a planted typo, a database beside them, and an empty review of it in `page`.
+    fn on_page(page: &Rc<FakePage>) -> (tempfile::TempDir, Turns) {
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("show");
+        std::fs::create_dir(&show).unwrap();
+        for (from, name) in [("typos.mkv", "E1.mkv"), ("srt.mkv", "E2.mkv")] {
+            std::fs::copy(crate::test_support::fixture(from), show.join(name)).unwrap();
+        }
+        let store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let state = dir.path().to_path_buf();
+        let theirs: Rc<dyn Page> = Rc::<FakePage>::clone(page);
+        let (turns, events) = Turns::open(store, state, &[], false, theirs).unwrap();
+        assert!(!last_summary(&events).has_review);
+        (dir, turns)
+    }
+
+    /// What the review of [`on_page`] in `dir` has recorded.
+    fn records(dir: &Path) -> rusqlite::Connection {
+        rusqlite::Connection::open(dir.join("subcheck.db")).unwrap()
+    }
+
+    fn scan_of(dir: &Path) -> Action {
+        Action::StartScan(crate::review::update::ScanRequest {
+            paths: vec![dir.join("show")],
+            llm: Some("srv".into()),
+            langs: Vec::new(),
+            force: false,
+            asr_enabled: false,
+            asr_only: false,
+        })
+    }
+
+    #[test]
+    fn turns_scan_review_and_apply_on_one_thread() {
+        let page = Rc::new(FakePage::default());
+        let (dir, mut turns) = on_page(&page);
+        let events = turns.take(Some(scan_of(dir.path())));
+        assert_eq!(last_summary(&events).answered, 1);
+        assert_eq!(page.jobs.borrow().len(), 1);
+
+        let events = pumped(&mut turns, &page, 200);
+        assert!(page.jobs.borrow().is_empty(), "the scan never ended");
+        let summary = last_summary(&events);
+        assert!(summary.has_review && !summary.busy);
+        assert!(summary.pending > 0);
+        assert!(page.chats() > 0);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Changed { summary, .. } if summary.busy)),
+            "the scan was never seen under way"
+        );
+
+        let pending = summary.pending;
+        let events = turns.take(Some(Action::Accept));
+        let summary = last_summary(&events);
+        assert!(summary.accepted > 0 && summary.pending < pending);
+
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        turns.take(Some(Action::RunApply(
+            crate::review::update::ApplyRequest {
+                target: crate::review::update::ApplyTarget::Current,
+                mode: apply::Mode::TracksOnly(out.clone()),
+                karaoke: false,
+            },
+        )));
+        // Natively apply has a thread; a browser's runs before `take` returns.
+        let mut busy = true;
+        crate::test_support::tries(|| {
+            for event in turns.take(None) {
+                if let Event::Changed { summary, .. } = event {
+                    busy = summary.busy;
+                }
+            }
+            !busy
+        });
+        assert!(std::fs::read_dir(&out).unwrap().count() > 0);
+
+        // Every file is checked already, by the page's settings.
+        let chats = page.chats();
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 50);
+        assert_eq!(page.chats(), chats);
+        assert!(matches!(
+            turns.take(Some(Action::Quit)).last(),
+            Some(Event::Ended { fatal: None, .. })
+        ));
+        assert_eq!(turns.take(Some(Action::Accept)), []);
+    }
+
+    /// A scan of [`on_page`]'s files whose calls are never answered, with them out.
+    fn calls_out(page: &Rc<FakePage>) -> (tempfile::TempDir, Turns) {
+        page.silent.set(true);
+        let (dir, mut turns) = on_page(page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, page, 20);
+        assert_eq!((page.jobs.borrow().len(), page.chats()), (1, 2));
+        (dir, turns)
+    }
+
+    #[test]
+    fn quitting_stops_the_scan_a_page_runs() {
+        let page = Rc::new(FakePage::default());
+        let (_dir, mut turns) = calls_out(&page);
+        turns.take(Some(Action::Quit));
+        let events = turns.take(Some(Action::Answer(true)));
+        assert!(matches!(events.last(), Some(Event::Ended { .. })));
+        page.pump();
+        assert!(page.jobs.borrow().is_empty(), "the scan goes on");
+    }
+
+    #[test]
+    fn letting_go_of_a_review_stops_the_scan_a_page_runs() {
+        let page = Rc::new(FakePage::default());
+        let (_dir, turns) = calls_out(&page);
+        drop(turns);
+        page.pump();
+        assert!(page.jobs.borrow().is_empty(), "the scan goes on");
+    }
+
+    #[test]
+    fn a_page_scan_cancelled_before_a_file_leaves_it_unread() {
+        let page = Rc::new(FakePage::default());
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        for _ in 0..50 {
+            if page.rests.get() > 0 {
+                break;
+            }
+            page.pump();
+            turns.take(None);
+        }
+        assert_eq!(page.rests.get(), 1);
+        turns.take(Some(Action::CancelJob));
+        std::fs::remove_file(dir.path().join("show/E1.mkv")).unwrap();
+        pumped(&mut turns, &page, 5);
+        assert!(page.jobs.borrow().is_empty());
+        let checks: i64 = records(dir.path())
+            .query_row("SELECT COUNT(*) FROM checks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(checks, 0, "a file nobody could read is no failed check");
+    }
+
+    #[test]
+    fn a_cancel_ends_a_page_scans_wait_for_a_busy_server() {
+        let page = Rc::new(FakePage::default());
+        page.stalled.set(true);
+        *page.always.borrow_mut() = Some(Ok(status(429, "{}")));
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 20);
+        assert_eq!(page.waited.borrow().len(), 2);
+        assert_eq!(page.jobs.borrow().len(), 1);
+        turns.take(Some(Action::CancelJob));
+        pumped(&mut turns, &page, 1);
+        assert!(page.jobs.borrow().is_empty(), "the wait goes on");
+        // The wait's own end, not the scan letting go of it, or what was asked before it is lost.
+        let calls: i64 = records(dir.path())
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_page_scans_wait_ends_once_the_llm_is_down() {
+        let page = Rc::new(FakePage::default());
+        page.stalled.set(true);
+        page.first.borrow_mut().push_back(Ok(status(429, "{}")));
+        *page.always.borrow_mut() = Some(Ok(status(400, "{}")));
+        let (dir, mut turns) = on_page(&page);
+        let show = dir.path().join("show");
+        // Three files refused are what it takes, beside the one whose chunk waits.
+        for (from, name) in [
+            ("ssa.mkv", "E3.mkv"),
+            ("timed.mkv", "E4.mkv"),
+            ("multi.mkv", "E5.mkv"),
+        ] {
+            std::fs::copy(crate::test_support::fixture(from), show.join(name)).unwrap();
+        }
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 200);
+        assert_eq!(page.waited.borrow().len(), 1);
+        assert!(page.jobs.borrow().is_empty(), "the wait goes on");
+        let said: String = records(dir.path())
+            .query_row(
+                "SELECT error FROM checks WHERE path LIKE '%E1.mkv' AND error IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(said.contains("the LLM looks to be down"), "{said}");
+    }
+
+    #[test]
+    fn a_page_scan_ends_on_cancel_with_calls_still_out() {
+        let page = Rc::new(FakePage::default());
+        page.silent.set(true);
+        // One file alone then has more chunks than calls go out at once.
+        page.chunk_lines.set(Some(1));
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 20);
+        assert_eq!(page.jobs.borrow().len(), 1);
+        assert_eq!(page.chats(), 2, "two calls at once, as `-j` has it");
+        turns.take(Some(Action::CancelJob));
+        let events = pumped(&mut turns, &page, 1);
+        assert!(page.jobs.borrow().is_empty());
+        assert!(!last_summary(&events).busy);
+        // Given up, and paid for all the same: each is counted, its tokens not known.
+        let calls: i64 = records(dir.path())
+            .query_row(
+                "SELECT COUNT(*) FROM usage WHERE input_tokens IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_page_scan_waits_for_a_busy_server_and_asks_it_again() {
+        let page = Rc::new(FakePage::default());
+        let limited = Response {
+            status: 429,
+            text: "{}".into(),
+            retry_after: Some(Duration::from_secs(7)),
+        };
+        page.first
+            .borrow_mut()
+            .extend([Ok(limited), Ok(status(503, "{}"))]);
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        let events = pumped(&mut turns, &page, 200);
+        assert_eq!(page.chats(), 4, "two turned away, and both sent again");
+        let waited = page.waited.borrow();
+        assert_eq!(waited.len(), 2);
+        // The time the server asked for, and no less.
+        assert!(waited.iter().any(|w| *w >= Duration::from_secs(7)));
+        // Said while it lasted, though nothing else of the scan changed.
+        let said = events.iter().any(|e| match e {
+            Event::Changed { summary, .. } => summary
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.line().contains("HTTP 429, asking again in 7s")),
+            _ => false,
+        });
+        assert!(said);
+        let summary = last_summary(&events);
+        assert!(!summary.busy && summary.pending > 0 && summary.waiting.is_none());
+    }
+
+    #[test]
+    fn a_page_scan_stops_once_the_llm_is_down_and_leaves_the_rest_unread() {
+        let page = Rc::new(FakePage::default());
+        *page.always.borrow_mut() = Some(Err(NoAnswer {
+            why: "nothing answering".into(),
+            untracked: true,
+            fault: Some(crate::llm::Fault::NoAnswer),
+        }));
+        let (dir, mut turns) = on_page(&page);
+        let show = dir.path().join("show");
+        for (from, name) in [
+            ("ssa.mkv", "E3.mkv"),
+            ("ass-plain.mkv", "E4.mkv"),
+            ("timed.mkv", "E5.mkv"),
+            ("multi.mkv", "E6.mkv"),
+            ("typos.mkv", "E7.mkv"),
+            ("typos.mkv", "E8.mkv"),
+        ] {
+            std::fs::copy(crate::test_support::fixture(from), show.join(name)).unwrap();
+        }
+        turns.take(Some(scan_of(dir.path())));
+        let events = pumped(&mut turns, &page, 400);
+        assert!(page.jobs.borrow().is_empty(), "the scan never ended");
+        let summary = last_summary(&events);
+        assert!(!summary.busy);
+        let said = format!("{:?}", summary.job);
+        assert!(said.contains("the LLM looks to be down"), "{said}");
+        // A file not read has no check, not even a failed one, so the next scan reads it.
+        let checked: i64 = records(dir.path())
+            .query_row("SELECT COUNT(DISTINCT path) FROM checks", [], |r| r.get(0))
+            .unwrap();
+        assert!(checked < 8, "{checked}");
+    }
+
+    #[test]
+    fn a_page_scan_sends_a_failed_chunks_lines_again_for_the_next_file_with_them() {
+        let page = Rc::new(FakePage::default());
+        page.first.borrow_mut().push_back(Ok(status(400, "{}")));
+        let (dir, mut turns) = on_page(&page);
+        let show = dir.path().join("show");
+        // Read next after E1, so it already waits on E1's chunk when that is refused.
+        std::fs::copy(show.join("E1.mkv"), show.join("E1b.mkv")).unwrap();
+        turns.take(Some(scan_of(dir.path())));
+        let events = pumped(&mut turns, &page, 200);
+        assert!(page.jobs.borrow().is_empty(), "the scan never ended");
+        assert_eq!(page.chats(), 3, "E1's refused, its lines for E1b, and E2's");
+        assert!(last_summary(&events).pending > 0);
+        let failed: Vec<String> = records(dir.path())
+            .prepare("SELECT DISTINCT path FROM checks WHERE error IS NOT NULL")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(failed, [show.join("E1.mkv").to_string_lossy()]);
+    }
+
+    #[test]
+    fn a_page_scan_waits_for_its_last_call() {
+        let page = Rc::new(FakePage::default());
+        page.slower.set(5);
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 200);
+        assert!(page.jobs.borrow().is_empty(), "the scan never ended");
+        assert_eq!(page.chats(), 2);
+        let (failed, answered): (i64, i64) = records(dir.path())
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM checks WHERE error IS NOT NULL),
+                        (SELECT COUNT(*) FROM usage WHERE input_tokens IS NOT NULL)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((failed, answered), (0, 2));
+    }
+
+    #[test]
+    fn a_page_checks_a_file_again() {
+        let page = Rc::new(FakePage::default());
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        pumped(&mut turns, &page, 200);
+        let chats = page.chats();
+        let file = dir.path().join("show/E1.mkv");
+        turns.take(Some(Action::RecheckFile(
+            file.to_string_lossy().into_owned(),
+        )));
+        let events = turns.take(Some(Action::Answer(true)));
+        assert!(
+            !page.jobs.borrow().is_empty(),
+            "{:?}",
+            last_summary(&events).status
+        );
+        let events = pumped(&mut turns, &page, 200);
+        assert!(page.chats() > chats);
+        assert!(!last_summary(&events).busy);
     }
 }

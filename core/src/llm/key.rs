@@ -54,7 +54,7 @@ impl Kept {
 
 /// An API key. Its `Debug` hides it, so a derived `Debug` on anything holding one cannot leak it.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Key(String);
+pub struct Key(String);
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,6 +63,24 @@ impl fmt::Debug for Key {
 }
 
 impl Key {
+    /// `key` as given, but for the space around it, which comes with a paste; an error for one no
+    /// request could carry.
+    pub fn new(key: &str) -> Result<Key, String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("the API key is empty".into());
+        }
+        if !key.chars().all(|c| c.is_ascii_graphic()) {
+            return Err("the API key holds a space or a character no key has".into());
+        }
+        Ok(Key(key.to_string()))
+    }
+
+    /// The key alone, as Claude's `x-api-key` header takes it.
+    pub(crate) fn bare(&self) -> String {
+        self.0.clone()
+    }
+
     /// The `Authorization` header's value.
     pub(crate) fn bearer(&self) -> String {
         format!("Bearer {}", self.0)
@@ -87,6 +105,7 @@ impl Key {
 pub(crate) fn fetch(source: &KeySource, running: &dyn Fn(bool)) -> Result<Option<Key>, String> {
     match source {
         KeySource::None => Ok(None),
+        KeySource::Held(key) => Ok(Some(key.clone())),
         KeySource::Env(var) => from_env(var, std::env::var_os(var)).map(Some),
         KeySource::Command(cmd) => {
             let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);

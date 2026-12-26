@@ -1,7 +1,9 @@
 //! The database: where it is, how it is opened, and its schema.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, TransactionBehavior};
@@ -223,6 +225,7 @@ impl Store {
 
     /// [`Store::open`] once the location is known.
     pub(crate) fn open_location(at: &Location) -> anyhow::Result<Store> {
+        #[cfg(not(target_family = "wasm"))]
         if !at.from_env
             && let Some(dir) = at.path.parent()
         {
@@ -251,6 +254,25 @@ impl Store {
             bail!("not a subcheck database");
         }
         drop(read);
+        #[cfg(not(target_family = "wasm"))]
+        Store::write_ahead(&conn)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            Store::make_schema(&mut conn)?;
+        }
+        Store::add_indexes(&mut conn)?;
+        Ok(Store {
+            conn,
+            path: path.to_path_buf(),
+            from_env: false,
+        })
+    }
+
+    /// Put the file in WAL mode, so that scan and review write from separate processes without
+    /// waiting for each other's reads. A browser's one worker is alone with its file, on storage
+    /// that has no WAL.
+    #[cfg(not(target_family = "wasm"))]
+    fn write_ahead(conn: &Connection) -> rusqlite::Result<()> {
         // Switching a new file to WAL fails at once, not after the busy timeout, when another
         // connection is doing the same, so it is retried here for as long as one would wait.
         let began = Instant::now();
@@ -262,19 +284,9 @@ impl Store {
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                done => break done?,
+                done => return done,
             }
         }
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version != SCHEMA_VERSION {
-            Store::make_schema(&mut conn)?;
-        }
-        Store::add_indexes(&mut conn)?;
-        Ok(Store {
-            conn,
-            path: path.to_path_buf(),
-            from_env: false,
-        })
     }
 
     /// Whether the file has any table, index or view.
