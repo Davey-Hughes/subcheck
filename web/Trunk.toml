@@ -1,0 +1,15 @@
+# `trunk build --release` puts the site in dist/, which any web server can hand out.
+[build]
+target = "index.html"
+dist = "dist"
+# The scripts below name each other, so the names stay the same from one build to the next: the
+# server should send `Cache-Control: no-cache`, so that a browser asks whether there is a newer one.
+filehash = false
+# Relative, so that the site can be in any folder of a server.
+public_url = "./"
+# index.html has its own.
+inject_scripts = false
+
+[watch]
+watch = [".", "../core"]
+ignore = ["dist", "target", "end2end"]

@@ -1,0 +1,19 @@
+# cargo-deny's configuration for the web app's own Cargo.lock, as ../deny.toml is for the
+# workspace's, which says how each setting is meant. .forgejo/workflows/advisories.yml checks both:
+#
+#   cargo deny --manifest-path web/Cargo.toml --locked check advisories
+#
+# Matched against the RustSec database on 2026-12-24.
+
+[graph]
+all-features = true
+
+[advisories]
+unsound = "all"
+ignore = [
+  # paste 1.0.15, via leptos, reactive_graph, reactive_stores and tachys.
+  { id = "RUSTSEC-2024-0436", reason = """\
+    Unmaintained, not vulnerable, and no release will follow: its repository is \
+    archived. It is a proc macro, so it runs while Leptos compiles and none of it \
+    ships. Revisit when a Leptos release drops it.""" },
+]

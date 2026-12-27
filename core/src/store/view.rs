@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
+use jiff::Timestamp;
 use rusqlite::types::Type;
 use rusqlite::{Params, Row, Transaction, params};
 use serde::de::DeserializeOwned;
@@ -110,6 +111,32 @@ impl Store {
     /// from the same snapshot.
     pub(crate) fn rechecked_file(&self, path: &str) -> rusqlite::Result<(Run, HashSet<u64>)> {
         self.read_file(path, |tx| Ok((shown(tx)?, layout_replacements(tx, path)?)))
+    }
+
+    /// Every decided finding of the files' current checks, and of the older ones those whose fix is
+    /// in the file: a later check finds such a line no more, but what was decided on it is done.
+    pub fn decided_findings(&self) -> rusqlite::Result<Vec<DecidedFinding>> {
+        let mut stmt = self.conn.prepare(&format!(
+            r#"SELECT {FINDING_COLUMNS}, d.finding, d.state, d.edited, d.at, d.ass_layout,
+                      d.retime_skipped, c.size, c.replaced_by IS NULL AND c.error IS NULL AS current,
+                      (SELECT at FROM applied WHERE finding = f.id
+                       ORDER BY rtrim(at, 'Z') DESC LIMIT 1) AS applied
+               FROM findings f JOIN checks c ON c.id = f."check"
+               JOIN decisions d ON d.id = (SELECT MAX(id) FROM decisions WHERE finding = f.id)
+               WHERE current OR applied IS NOT NULL
+               ORDER BY f.id"#
+        ))?;
+        stmt.query_map([], |r| {
+            let applied: Option<String> = r.get(20)?;
+            Ok(DecidedFinding {
+                finding: finding(r)?,
+                decision: decision(r, 12)?,
+                size: r.get(18)?,
+                current: r.get(19)?,
+                applied: applied.map(|_| time(r, 20)).transpose()?,
+            })
+        })?
+        .collect()
     }
 
     fn read_file<T>(
@@ -327,6 +354,21 @@ pub(super) fn layout_replacements(
     )?
     .query_map([path], |r| r.get(0))?
     .collect()
+}
+
+/// A finding with the latest decision on it ([`Store::decided_findings`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecidedFinding {
+    pub finding: Finding,
+    /// Pending, when a decision was taken back.
+    pub decision: Decision,
+    /// The size of the file its check was made of, which another kind of check can have found
+    /// changed since.
+    pub size: u64,
+    /// Its check is current, so that a view shows it.
+    pub current: bool,
+    /// When its fix was put in the file last, or found there.
+    pub applied: Option<Timestamp>,
 }
 
 /// A show folder ([`Store::show_folders`]): its path, and how many of the findings recorded under
@@ -1218,6 +1260,65 @@ mod tests {
         assert_eq!(view.applied, [ids[0]].into());
         let nothing = store.file_view("/m/E03.mkv").unwrap();
         assert!(nothing.files.is_empty() && nothing.findings.is_empty());
+    }
+
+    #[test]
+    fn decided_findings_are_the_current_ones_and_those_whose_fix_is_in_the_file() {
+        let (_dir, mut store) = store();
+        let a = "/m/E01.mkv";
+        let scan = store
+            .begin_scan(&header("2026-10-17T10:00:00Z"), &[a.into()])
+            .unwrap();
+        let typos = [("teh", "the"), ("adn", "and"), ("wiht", "with")];
+        let old = checked(&mut store, &scan, a, &typos);
+        let decisions = [
+            decision(old[0], State::Accepted, Some("The")),
+            decision(old[1], State::Accepted, None),
+            decision(old[1], State::Pending, None),
+        ];
+        store.decide(&decisions).unwrap();
+        for (finding, time) in [
+            (old[0], "2026-10-17T12:00:00Z"),
+            // Later, though as text it sorts first ('.' before 'Z').
+            (old[0], "2026-10-17T12:00:00.5Z"),
+            (old[2], "2026-10-17T12:00:00Z"),
+        ] {
+            let at = at(time);
+            store
+                .mark_applied(&[Applied { finding, at }], None)
+                .unwrap();
+        }
+        let read = |store: &Store| -> Vec<(u64, State, bool, Option<Timestamp>)> {
+            let all = store.decided_findings().unwrap();
+            all.iter()
+                .map(|d| (d.finding.id, d.decision.state, d.current, d.applied))
+                .collect()
+        };
+        // The third has a fix in the file, which nobody decided on.
+        let fixed = Some(at("2026-10-17T12:00:00.5Z"));
+        assert_eq!(
+            read(&store),
+            [
+                (old[0], State::Accepted, true, fixed),
+                (old[1], State::Pending, true, None),
+            ]
+        );
+        let first = &store.decided_findings().unwrap()[0];
+        assert_eq!(first.decision.edited.as_deref(), Some("The"));
+        assert_eq!(first.size, store.file_view(a).unwrap().files[0].size);
+
+        // A later check finds neither again.
+        let new = checked(&mut store, &scan, a, &[("trough", "through")]);
+        store
+            .decide(&[decision(new[0], State::Rejected, None)])
+            .unwrap();
+        assert_eq!(
+            read(&store),
+            [
+                (old[0], State::Accepted, false, fixed),
+                (new[0], State::Rejected, true, None),
+            ]
+        );
     }
 
     #[test]

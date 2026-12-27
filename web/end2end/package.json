@@ -1,0 +1,21 @@
+{
+  "name": "end2end",
+  "version": "1.0.0",
+  "description": "End-to-end tests for subcheck in the browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:ui": "playwright test --ui",
+    "test:chromium": "playwright test --project=chromium",
+    "test:firefox": "playwright test --project=firefox",
+    "report": "playwright show-report"
+  },
+  "license": "GPL-3.0-or-later",
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "^20.12.12",
+    "typescript": "^5.4.5"
+  }
+}

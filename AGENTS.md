@@ -7,6 +7,9 @@
 - `gui/qt/` is the Qt/QML app (`subcheck-qt`, Linux); `gui/macos/` is the
   native Swift/AppKit app (`subcheck-macos`), whose Xcode project and Swift
   bindings are generated and gitignored.
+- `web/` is the web app (`subcheck-web`, Leptos), `core` compiled to
+  WebAssembly: a page, and a worker that holds the library, the opened files
+  and the store. It is a Cargo workspace of its own with its own lockfile.
 - `core/tests/fixtures/` holds small synthetic MKVs, with mkvextract's output
   under `expected/` as the oracle; `dev/make-fixtures.sh` rebuilds them.
   `core/tests/fake-llm.sh` stands in for an LLM.
@@ -14,10 +17,12 @@
 # Gates and CI
 
 - Before pushing, run `dev/check-all.sh`, plus `dev/check-gui.sh` when `gui/`
-  or any Rust changed and `dev/check-macos.sh` on a Mac for `gui/macos/`.
+  or any Rust changed, `dev/check-web.sh` when `web/` or `core/` changed, and
+  `dev/check-macos.sh` on a Mac for `gui/macos/`.
   README, Development, lists what each needs.
 - `check-all.sh` mirrors the `subcheck` and `scripts` jobs and `check-gui.sh`
-  the `gui` job in `.forgejo/workflows/ci.yml`; `check-macos.sh` mirrors
+  the `gui` job in `.forgejo/workflows/ci.yml`, whose `web` job runs
+  `check-web.sh` itself; `check-macos.sh` mirrors
   `gui-macos` in `.github/workflows/ci.yml`, whose `check` job repeats
   `subcheck`'s cargo steps. Change a step everywhere it appears. The coverage
   floors (`floor=`, `cpp_floor=`, `swift_floor=`) live only in the
@@ -44,7 +49,7 @@
   something needs hundreds of connections or an async-only dependency. A
   browser has neither, so core's LLM calls are `async` over a `Wire`: a
   blocking one that is always ready natively (`llm::wire::now` runs it), and
-  in a browser one the page brings, which polls the scan on its one thread.
+  `fetch` in `web/`, whose worker polls the scan on its one thread.
 - Core reads files through `disk`, which in a browser is the files the person
   opened: `std::fs` directly in code a scan or apply reaches fails there.
 - The store is rusqlite with SQLite bundled; libsql and Turso were declined
@@ -68,8 +73,10 @@
 
 # README and docs
 
-- `README.md` is the one committed doc. It opens with the commands; Install
-  and the sections from Review through Apply are the user manual.
+- `README.md` is the one committed doc. It opens with the commands; Install,
+  Which one to use, The web app and the sections from Review through Apply
+  are the user manual. A feature one program gets and another lacks goes in
+  Which one to use's tables.
   Development holds the gates, the GUIs' guide, build and macOS download,
   and the merge rules; other contributor material goes there too.
 - A workflow, script or config file gives its own why in its header, and the

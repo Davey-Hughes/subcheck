@@ -182,7 +182,7 @@ enum Command {
         mpv: bool,
     },
     /// Write a copy of everything recorded (runs, findings, decisions) to one file, for subcheck on
-    /// another computer to import.
+    /// another computer or the web app to import.
     ///
     /// The `--llm-cmd` of each run is in it, with anything written there, such as a key.
     Export {
@@ -190,7 +190,7 @@ enum Command {
         #[arg(value_name = "FILE")]
         to: PathBuf,
     },
-    /// Take in the runs, findings and decisions of a file that `export` wrote.
+    /// Take in the runs, findings and decisions of a file that `export`, or the web app, wrote.
     ///
     /// What is recorded here stays, and of two decisions on one finding the later counts, so the
     /// same file can be imported again. Records go to the file here that they were made of, which

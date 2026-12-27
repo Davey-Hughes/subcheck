@@ -256,7 +256,7 @@ pub enum Api {
     /// `<url>/chat/completions`, as every server the file names does.
     #[default]
     OpenAi,
-    /// Claude's `<url>/messages`, which a browser calls: it has no `claude` command to run.
+    /// Claude's `<url>/messages`, which the web app calls: it has no `claude` command to run.
     Anthropic,
 }
 
@@ -264,7 +264,8 @@ pub enum Api {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
     None,
-    /// The key itself, for a browser, which has neither variables nor commands.
+    /// The key itself, as the web app has it, which keeps its settings in the browser and has
+    /// neither variables nor commands.
     Held(Key),
     /// An environment variable's name.
     Env(String),

@@ -1,6 +1,6 @@
 //! One database's records taken into another ([`Store::import`]), and a copy of a database to hand
-//! over ([`Store::export`]): how subcheck on one computer and on another give each other their scans
-//! and decisions.
+//! over ([`Store::export`]): how the web app, whose database lives in the browser, and subcheck on
+//! a computer give each other their scans and decisions.
 //!
 //! An import adds what the other records and this does not, so taking the same file twice, or one
 //! that came from here and went on elsewhere, changes nothing it need not. Three rules settle the
@@ -202,7 +202,8 @@ impl Store {
         Store::of(conn, PathBuf::new())
     }
 
-    /// Forget everything recorded, for a browser, whose database is no file the person can delete.
+    /// Forget everything recorded, for the web app, whose database is no file the person can
+    /// delete.
     pub fn clear(&mut self) -> rusqlite::Result<()> {
         let tx = self.write()?;
         // Each before what it refers to; a check refers to another, which the commit asks after.

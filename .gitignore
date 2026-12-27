@@ -1,5 +1,12 @@
 /target
 
+# The web app's build, its browser tests' packages, and what those leave.
+/web/target
+/web/dist
+/web/end2end/node_modules
+/web/end2end/test-results
+/web/end2end/playwright-report
+
 # The build directories CI's commands make at the root (`-B build`, `-B build-release`), and those
 # an IDE can make in gui/qt/: kept out of git and out of dev/check-gui.sh's list. `build` and its
 # symlink alike (no trailing slash); build-* and cmake-build-*, the names Qt Creator and CLion give

@@ -291,6 +291,62 @@ jobs:
       - run: cmake -S gui/qt -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DSUBCHECK_WERROR=ON
       - run: cmake --build build-release
 
+  # The web app (web/): formatting, clippy for the browser's target, its Rust tests, the site as
+  # Trunk builds it, and the site in Chromium and Firefox, with the program at its side for the
+  # tests that hand records from one to the other. dev/check-web.sh is all of it, run here as it
+  # is run locally, so the two cannot differ; this job only installs what it needs. The image is
+  # Playwright's own, with the browsers its version drives: it moves together with
+  # web/end2end/package-lock.json. It waits for `subcheck` for the reason `gui` does.
+  web:
+    name: web
+    needs: subcheck
+    runs-on: docker
+    timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.1-noble
+    steps:
+      # git for the checkout, a C compiler for SQLite, clang and llvm-ar for SQLite in the browser
+      # (GCC does not compile for WebAssembly), and mkvtoolnix for the tests that import applied
+      # fixes. Ubuntu's own will do: they need a remux, and the subcheck job checks what is in one.
+      - name: Install the tools
+        run: apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates build-essential clang llvm mkvtoolnix python3
+
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+          git remote set-url origin "${scheme}://${host}/${FORGEJO_REPOSITORY}.git"
+
+      # rustup alone, then the toolchain rust-toolchain.toml names, with the browser's target. The
+      # path is exported to the steps after this one.
+      - name: Install Rust
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+          "$HOME/.cargo/bin/rustup" target add wasm32-unknown-unknown
+
+      # A prebuilt release, its digest from a download of it, as cargo-llvm-cov's above.
+      # dev/check-web.sh reads the version out of the URL, so it stays the one URL of its kind.
+      - name: Install Trunk
+        run: |
+          curl -fsSL -o /tmp/trunk.tar.gz \
+            https://github.com/trunk-rs/trunk/releases/download/v0.22.3/trunk-x86_64-unknown-linux-gnu.tar.gz
+          echo "755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797  /tmp/trunk.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin
+          trunk --version
+
+      - name: Check the web app
+        run: dev/check-web.sh
+        env:
+          CI: "1"
+
   # The tests of dev/forge-commit-message.mjs, the script pr-title.yml and merge-message.yml run.
   # Neither of those runs a test, so without this job the script's tests would run nowhere. A job of
   # its own because the subcheck and gui jobs' images carry no node. Node and git alone: the tests

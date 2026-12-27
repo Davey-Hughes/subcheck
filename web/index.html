@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Only this site's own scripts run, since the page holds an API key. It may call any address,
+         which the person types in for a server of their own. This tag binds the page alone, for a
+         host that sends no headers: the worker, which has the key too, goes by the header the
+         README's Hosting it gives, and only a header can keep the page out of frames. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self'; connect-src *; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="Proofread the subtitles in your MKV files, in your browser." />
+    <title>subcheck</title>
+    <link data-trunk rel="icon" href="public/icon.svg" />
+    <link data-trunk rel="scss" href="style/main.scss" />
+    <!-- js/ has the start of each: the policy above allows no script written into this page. The
+         features are those Rust compiles for, which wasm-opt has to be told. -->
+    <link data-trunk rel="rust" data-bin="page" data-wasm-opt="z"
+      data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue" />
+    <link data-trunk rel="rust" data-bin="worker" data-type="worker" data-bindgen-target="web" data-wasm-opt="z"
+      data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue" />
+    <link data-trunk rel="copy-file" href="js/start-page.js" />
+    <link data-trunk rel="copy-file" href="js/start-worker.js" />
+    <script type="module" src="start-page.js"></script>
+  </head>
+  <body>
+    <noscript>subcheck runs in your browser, which needs JavaScript and WebAssembly for it.</noscript>
+  </body>
+</html>

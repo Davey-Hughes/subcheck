@@ -1667,7 +1667,7 @@ mod tests {
         out
     }
 
-    /// The backend of an entry `claude-api` for Claude's `model` at `url`.
+    /// The backend of an entry `claude-api` for Claude's `model` at `url`, as the web app makes it.
     fn claude(url: &str, model: &str) -> Backend {
         let entry = ServerEntry {
             url: url.to_string(),

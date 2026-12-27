@@ -1,7 +1,8 @@
 name: advisories
 
 # `cargo deny check advisories`: Cargo.lock against the RustSec advisory database, configured by
-# deny.toml, which gives the command to run it locally. Advisories only, not licenses, bans or
+# deny.toml, which gives the command to run it locally; and the web app's web/Cargo.lock the same
+# way, by web/deny.toml. Advisories only, not licenses, bans or
 # sources.
 #
 # A workflow of its own, not a job in ci.yml, because it runs on other events (below) and its
@@ -42,8 +43,8 @@ on:
   pull_request:
     paths:
       - "**/Cargo.toml"
-      - "Cargo.lock"
-      - "deny.toml"
+      - "**/Cargo.lock"
+      - "**/deny.toml"
       - "rust-toolchain.toml"
       - ".cargo/config.toml"
       - ".cargo/config"
@@ -131,6 +132,7 @@ jobs:
         run: |
           set -eu
           cargo deny --log-level info --locked fetch db index
+          cargo deny --manifest-path web/Cargo.toml --log-level info --locked fetch db index
           # Informational only, so it can never fail the step.
           for db in "${CARGO_HOME:-$HOME/.cargo}"/advisory-dbs/*/; do
             [ -d "$db/.git" ] && git -C "$db" log -1 --format='advisory database snapshot: %H (committed %cI)' || true
@@ -164,12 +166,17 @@ jobs:
             '') ;;
             *) echo "ADVISORIES_MODE is '$MODE', not 'warn', so findings fail this step as usual" ;;
           esac
-          rc=0
-          cargo deny --log-level info --locked --offline check --show-stats advisories || rc=$?
-          if [ "$rc" -ne 0 ] && [ "$MODE" = warn ]; then
-            cargo deny --log-level error --locked --offline check \
-              -W vulnerability -W notice -W unmaintained -W unsound -W yanked advisories
-            echo "WARN-ONLY MODE: the check above failed, and passed again with every kind of finding demoted to a warning, so findings are all that failed it. This step passes only because ADVISORIES_MODE=warn; delete the variable to restore the check."
+          failed=0
+          for manifest in Cargo.toml web/Cargo.toml; do
+            echo "== $manifest"
             rc=0
-          fi
-          exit "$rc"
+            cargo deny --manifest-path "$manifest" --log-level info --locked --offline check --show-stats advisories || rc=$?
+            if [ "$rc" -ne 0 ] && [ "$MODE" = warn ]; then
+              cargo deny --manifest-path "$manifest" --log-level error --locked --offline check \
+                -W vulnerability -W notice -W unmaintained -W unsound -W yanked advisories
+              echo "WARN-ONLY MODE: the check above failed, and passed again with every kind of finding demoted to a warning, so findings are all that failed it. This step passes only because ADVISORIES_MODE=warn; delete the variable to restore the check."
+              rc=0
+            fi
+            [ "$rc" -eq 0 ] || failed=$rc
+          done
+          exit "$failed"

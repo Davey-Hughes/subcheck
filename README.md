@@ -66,9 +66,11 @@ subcheck apply                # make the accepted fixes, keeping each original a
   ([ASR retiming](#asr-retiming)). Needs `[asr]` in the [settings file](#llm-settings) and ffmpeg;
   nothing recorded.
 - `subcheck export` writes the whole database to a file, and `subcheck import` takes one in, from
-  another computer ([Moving records](#moving-records)).
+  another computer or [the web app](#the-web-app) ([Moving records](#moving-records)).
 - `subcheck asr fetch-models` downloads and SHA-256 verifies the default GGML Whisper and Silero VAD
   models ([Models](#models)) and prints the `[asr]` config snippet for `config.toml`.
+
+There are two desktop apps and a web app as well: [Which one to use](#which-one-to-use) compares them.
 
 ## Install
 
@@ -138,6 +140,142 @@ At run time:
 On an Apple Silicon Mac, [the macOS app](#the-macos-app) is the window with the CLI inside it,
 ready to download.
 
+## Which one to use
+
+subcheck comes as four programs over one library: the `subcheck` command with its terminal screen,
+the Qt app on Linux, the macOS app, and [the web app](#the-web-app). They find the same typos and
+timing errors with the same LLM, and record them alike, so work can move between them
+([Moving records](#moving-records)).
+
+What each can do:
+
+| | Command and terminal | Qt and macOS apps | Web app |
+|---|---|---|---|
+| Find typos with an LLM | yes | yes | yes |
+| Find shifted tracks by the video's keyframes | yes | yes | yes |
+| Accept, reject, reword, undo, filter, find | yes | yes | yes, all but the line-break preview |
+| Show a finding in the video | in mpv (`o`) | in the window | no |
+| Put the fixes in the MKVs | `subcheck apply` | Apply Fixes | no: it downloads the fixed subtitle tracks |
+| [Retime by speech](#asr-retiming), [compare audio tracks](#audio) | yes | yes | no |
+| `claude` and `codex`, on their subscriptions | yes | yes | no: a page cannot run a command |
+| Claude by its API key | through `claude`, or a service like OpenRouter | as the command | yes |
+| OpenAI, OpenRouter, Ollama, a server of your own | yes | yes | yes, where the server allows web pages |
+| `extract`, dry runs, scripts | yes | dry runs | no |
+
+What each is more or less convenient for:
+
+| | More convenient | Less convenient |
+|---|---|---|
+| Command and terminal | A whole library at once, over ssh on the machine that has the videos, or from a script. One command from finding to fixed MKVs. | Building it, and installing mkvtoolnix and an LLM's command. |
+| Qt and macOS apps | Deciding by eye and ear: the video plays beside each finding, and Apply Fixes is a click away. | Building the Qt app; a Mac needs Apple Silicon and macOS 26. |
+| Web app | Nothing to install, on any system: open the page, enter an API key, open a folder. Good for a few episodes, for a computer that is not yours to install on, or to try subcheck. | Every call is billed to an API key. The folder is opened again at each visit, the tab has to stay open while it scans, and the fixes take another step to get into the MKVs. |
+
+The web app reads as little of each file as the others do, a few megabytes of an episode, so an
+episode of many gigabytes is no slower to open. A good way to use two of them: scan and review in
+the browser, wherever you are, then take the records to the computer with the videos and let
+`subcheck apply` make the fixes there.
+
+## The web app
+
+The web app is subcheck compiled to WebAssembly, with a page around it. It is hosted as plain files,
+and everything runs in the browser that opens it: the site gets no video, no subtitle, no key and no
+record.
+
+1. In Settings, choose the LLM and enter an API key, or the address of a server of your own.
+2. Open Folder takes a folder of MKVs, with the folders in it; Open Files takes single files.
+3. Scan checks them. Findings join the list as each file is done, and are decided as in
+   [Review](#review), with the terminal's keys (`?` lists them; `t` stands for its `Tab`). Other files
+   can be opened once the scan has ended.
+4. Download Fixes makes the accepted fixes in copies of the subtitle tracks and saves those: one
+   track as a file, several as `subcheck-fixes.zip`, with the mkvmerge commands that would put them
+   in the MKVs. To have [apply](#apply) do that, with its checks and backups, take the records to the
+   command ([Moving records](#moving-records)).
+
+**Two files with one name.** A page knows a file only by its path in the folder you opened, so the
+`Season 1/E01.mkv` of two shows look like one file. When a scan would replace decisions made on a
+file of another size, the page says how many and in which folder, and asks: leave those files out of
+the scan, scan and replace, or cancel. It asks for a video that has changed in size since too, as by
+[apply](#apply), since it cannot tell the two apart; one that changed and kept its size is checked
+again without a question. To keep every decision, export the records first; to have them back, open
+the folder they are of and import them. That puts them in the place of the other show's, so the page
+asks before an import too, when it would take decisions out of sight: export those as well, then
+import and replace, or cancel. A decision whose fix has been put in the file since is no such loss.
+An answer is for the files the question was about: when others that open meanwhile have decisions to
+lose too, it asks again.
+
+**What goes where.** The subtitle lines go from the browser straight to the LLM's service, with the
+key. The records are kept in the browser's private storage for the page, and the settings, the key
+among them, in its `localStorage`. Records ▸ Erase Everything clears all of it, and names what the
+browser would not let go of. Anyone who can use the browser can use the key, so give it a spending
+limit. A browser can clear a site's storage: Safari does after seven days of use without a click or a
+key in the page, others when the disk is full. Export the records to keep them for certain. A private
+window may keep nothing, and the page then says so.
+
+**LLMs.** Claude is called by its own API, with `claude-opus-5-6` unless you choose another model, at
+the effort the model has by default. An organization with a zero data retention arrangement cannot
+use Claude here, whichever the model: the API refuses its calls from web pages. It needs the
+`subcheck` command, or another service. When one of Claude's safety checks turns a call down, the
+API has another Claude model answer it (Haiku has no such stand-in). OpenAI and OpenRouter work with
+a key of theirs. Any other server has to speak OpenAI's chat completions and allow requests from web
+pages (CORS):
+
+- Ollama allows them from the sites in `OLLAMA_ORIGINS`: start it as
+  `OLLAMA_ORIGINS=https://subcheck.example.com ollama serve`.
+- A page on `https` may call `http://localhost` in Chrome, Edge and Firefox, but not in Safari. The
+  browser may ask you first.
+- A server on another machine, on your own network too, needs `https`: a page on `https` cannot call
+  it over plain `http`.
+
+A busy service is waited for and asked again, and a scan stops once the LLM looks to be down, both as
+[the command's do](#llm-settings). A `Retry-After` counts where the service lets a page read it.
+
+A file is checked again when a scan uses another LLM than the one that checked it, and the web app's
+Claude, by its API, counts as another than the command's `claude`.
+
+**Browsers.** Its tests run in Chromium and Firefox. Chrome and Edge remember the folder, so that
+opening it again is one click; the others ask for it at each visit. Safari has all that the page
+uses, but nobody has tried it there. One tab at a time has the records open; a second says so.
+
+### Hosting it
+
+The site needs [Trunk](https://trunkrs.dev) 0.22.3, the browser's Rust target, and `clang` with
+`llvm-ar` (SQLite is compiled for the browser, which GCC cannot do) to build:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked --version 0.22.3
+cd web && trunk build --release
+```
+
+That leaves the whole site in `web/dist/`, about 4.5 MB, 2 MB of it to download when compressed. Any
+server of files can host it, in any folder:
+
+- It has to be `https` (or `localhost`): a browser gives other pages no private storage.
+- Give it a domain or subdomain of its own. A script on any page of the same origin could read the
+  key.
+- Have the server send `Cache-Control: no-cache`, so that a browser asks for a newer version at each
+  visit, and `.wasm` as `application/wasm`.
+- Have it send the `Content-Security-Policy` below. It lets no script run but the site's own, in the
+  page and in the worker that holds the key, and no other site show the page in a frame. The page
+  has the same policy in itself, but there it covers neither the worker nor frames.
+
+With Caddy:
+
+```
+subcheck.example.com {
+	root * /srv/subcheck
+	encode
+	header {
+		Cache-Control no-cache
+		Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self'; connect-src *; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	}
+	file_server
+}
+```
+
+To work on it, `trunk serve` in `web/` builds it at each change and serves it on
+`http://localhost:8080`.
+
 ## Development
 
 `dev/check-all.sh` runs what CI gates on (rustfmt, clippy, the tests), with the `apply` and `audio`
@@ -162,6 +300,13 @@ missing or at another tag. On Linux, two tests run real mpv, each on an X displa
 pane's and the app's end to end, so the script needs Xvfb and xdotool there too, and a font, which
 mpv needs to draw the subtitle the pane's test looks for; those displays are the tests' alone, and
 nothing they play makes a sound.
+
+`dev/check-web.sh` is the gate for the web app under `web/`, which CI's `web` job runs as it is:
+rustfmt, clippy, the Rust tests, the site as it is hosted, and Playwright over that site in Chromium
+and Firefox against stand-in LLMs. `web/` is a Cargo workspace of its own, so the commands above leave
+it alone, but the site is mostly `core/`: run the script when that changes too. It needs Trunk and
+`clang` (as [Hosting it](#hosting-it) says), node, python3, mkvtoolnix and Playwright's
+browsers, and its header says how to get them and how to leave Firefox out.
 
 `dev/check-macos.sh` is the local mirror of GitHub's `gui-macos` job for the native macOS app under
 `gui/macos/`: shell script syntax checks (`bash -n dev/*.sh gui/macos/scripts/*.sh`), testing the
@@ -483,12 +628,13 @@ the others:
 gui/macos/scripts/check-bundle.sh ~/.cache/subcheck-macos-app/Subcheck.app self-contained signed cli licenses
 ```
 
-CI also checks `Cargo.lock` against the [RustSec](https://rustsec.org) advisory database, in a
-workflow of its own, `.forgejo/workflows/advisories.yml`: weekly, after each merge to main, and on
-a pull request that changes one of the files the workflow lists. A new advisory can turn it red
+CI also checks `Cargo.lock` and `web/Cargo.lock` against the [RustSec](https://rustsec.org)
+advisory database, in a workflow of its own, `.forgejo/workflows/advisories.yml`: weekly, after each
+merge to main, and on a pull request that changes one of the files the workflow lists. A new advisory can turn it red
 with nothing changed here, so no merge waits on it. To run it locally, install
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and run
-`cargo deny --locked check advisories`, which reads `deny.toml`. How to accept a finding is in the
+`cargo deny --locked check advisories`, which reads `deny.toml`, and the same with
+`--manifest-path web/Cargo.toml`, which reads `web/deny.toml`. How to accept a finding is in the
 workflow's header, the one place that describes it.
 
 A pull request is merged as one squash commit, whose subject is the PR's title and ` (#N)`, and
@@ -932,10 +1078,11 @@ it only to recheck, so all else works with it broken.
 A call to a server sends as many lines as fit the context the server reports, at most 400. With
 `shared_context` (the default), the calls in flight share it, so each call fits the context divided
 by `-j` or the entry's `jobs`. The last quarter of that, up to 4096 tokens, is left for the reply,
-and by an estimate of its tokens, the prompt takes the rest. `--chunk-lines`, or the entry's
-`chunk_lines`, sets the lines instead: at most as many as fit the context the server reports, with
-no limit of 400, and exactly that many when it reports none. `ollama:<model>` gives each call the
-whole context, as Ollama does.
+and by an estimate of its tokens, the prompt takes the rest. Claude's own API, which only
+[the web app](#the-web-app) calls, gets 32,000 for the reply, as the model's thinking counts in it.
+`--chunk-lines`, or the entry's `chunk_lines`, sets the lines instead: at most as many as fit the
+context the server reports, with no limit of 400, and exactly that many when it reports none.
+`ollama:<model>` gives each call the whole context, as Ollama does.
 
 That is the most a call sends. A file's lines go in as few calls as that allows, of even size: 401
 lines at 400 a call are sent as 201 and 200, not as 400 and a call for the one line left over.
@@ -1331,7 +1478,8 @@ read, and can be deleted.
 ### Moving records
 
 `subcheck export <file>` writes the whole database, every run, finding and decision, to one file, and
-`subcheck import <file>` takes such a file in, on another computer say:
+`subcheck import <file>` takes such a file in. The web app has both under Records, so the same file
+goes from a computer to a browser, from a browser to a computer, or between two computers:
 
 ```
 subcheck export records.db
@@ -1344,11 +1492,13 @@ back and forth. Setting a finding back to undecided is a decision too. Of two ma
 the one that approves less counts. The two desktop apps use the command's database, so they show an
 import too, once the review is opened again.
 
-Records go to the file they were made of, which can have another path on another computer. `import`
+Records go to the file they were made of, which can have another path on another computer, and in a
+browser, which knows a path only from the folder that was opened (`/Show/E01.mkv`). `import`
 looks for it at its path, under the paths you give and among the files already recorded: one with the
 same name and size, or one whose records here share a check with it, as after an earlier import, even
 if `apply` has changed its size since. Of several it takes the one with the most of the path in
-common. It prints each file it found at another path, and names each it left out:
+common. It prints each file it found at another path, and names each it left out. The web app looks
+among the files that are open instead of under paths, and again as you open more:
 
 - `it is not here`: give the folder it is in, and import again.
 - `a file of its name is here with another size`: often the file was fixed there, and the one here
@@ -1363,11 +1513,12 @@ applied here only when the file here has that fixed file's size and time, or can
 A retime that is applied keeps the skipped cues it was applied with.
 
 An import comes in whole or not at all: a file with a record subcheck cannot read is refused, as is
-one that is damaged or has more in it than subcheck's own tables, and nothing is written. The fixes
-accepted there are accepted here, so look through a file from someone else before `apply`. Nothing
-in it is run. A run made with `--llm-cmd` names a command of the
-computer it was made on, so to add to such a run, or to check its files again, give an LLM of your
-own: `subcheck scan --run <run> --llm-cmd <command> <paths>`, or `--llm`, with `--force` to check
+one that is damaged or has more in it than subcheck's own tables, and nothing is written. One of many
+hundreds of megabytes can be too large for the web app, which then says so: use the command for it.
+The fixes accepted there are accepted here, so look through a file from someone else before `apply`.
+Nothing in it is run. A run made with `--llm-cmd` names a command of the computer it was made on, so
+to add to such a run, or to check its files again, give an LLM of your own:
+`subcheck scan --run <run> --llm-cmd <command> <paths>`, or `--llm`, with `--force` to check
 files again that are unchanged. `c` in the review says so.
 
 An export is a SQLite database like the one it came from, so it is a backup too. The settings file is
@@ -1403,7 +1554,10 @@ directory it stands for below, on macOS too; an empty or relative one is ignored
   after `--tracks-only`.
 - The file `subcheck export` was given. While it is written it is in a hidden folder beside it,
   `.subcheck-export-…`: one found later was left by an export that was killed.
-- From building: `target/` in the checkout; `dev/check-gui.sh`'s build directories under
+- Nothing outside the browser from [the web app](#the-web-app) but the files you have it save.
+- From building: `target/` in the checkout, and for the web app `web/target/`, `web/dist/` and
+  `web/end2end/node_modules/`, with Playwright's browsers under `~/.cache/ms-playwright`;
+  `dev/check-gui.sh`'s build directories under
   `~/.cache/subcheck-check-gui/` (`XDG_CACHE_HOME` moves them, and its header says how they are
   named); and whichever directory the Qt build's commands were given, `~/.cache/subcheck-qt-build`
   as [Development](#development) has them. On a Mac, `~/.cache/subcheck-libmpv` (the patched

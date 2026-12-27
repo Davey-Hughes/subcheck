@@ -1,0 +1,138 @@
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { type Download, expect, type Page } from "@playwright/test";
+
+const fixtures = fileURLToPath(new URL("../../../core/tests/fixtures/", import.meta.url));
+
+/** The program itself, which `cargo build` left. */
+export const program = fileURLToPath(new URL("../../../target/debug/subcheck", import.meta.url));
+
+/** The stand-in LLM of the program's own tests. */
+export const fakeLlm = fileURLToPath(new URL("../../../core/tests/fake-llm.sh", import.meta.url));
+
+export const fixture = (name: string) => readFileSync(join(fixtures, name));
+
+/** The bytes mkvextract has for a fixture's track. */
+export const expected = (name: string) => readFileSync(join(fixtures, "expected", name));
+
+/** `<under>/<folder>/` with copies of fixtures: a name here to the fixture it is. */
+export function folder(under: string, name: string, files: Record<string, string>): string {
+  for (const [to, from] of Object.entries(files)) {
+    const path = join(under, name, to);
+    mkdirSync(dirname(path), { recursive: true });
+    copyFileSync(join(fixtures, from), path);
+  }
+  return join(under, name);
+}
+
+/** The typos the fixtures plant, corrected in subcheck's reply format, as fake-llm.sh does. */
+export function reply(prompt: string): string {
+  const fixes: string[] = [];
+  for (const [, id, text] of prompt.matchAll(/^L(\d+) \[[^\]]*\] \([^)]*\) (.*)$/gm)) {
+    const fixed = text.replaceAll("befor ", "before ").replaceAll("trough", "through");
+    if (fixed !== text) fixes.push(`L${id}\t${fixed}\tplanted typo`);
+  }
+  return fixes.join("\n") || "NONE";
+}
+
+/** An LLM server of one's own, on a port of its own. */
+export class FakeServer {
+  chats = 0;
+  /** Requests are held until it is let go. */
+  hold: Promise<void> = Promise.resolve();
+  /** Whether it allows a page's requests. */
+  open = true;
+  /** How many chats it turns away yet, as busy, for two seconds each. */
+  busy = 0;
+  /** Whether it refuses every chat, as one it cannot answer. */
+  broken = false;
+  private constructor(private readonly server: Server) {}
+
+  static async start(): Promise<FakeServer> {
+    const server = createServer();
+    const fake = new FakeServer(server);
+    server.on("request", async (request, response) => {
+      const allow = fake.open
+        ? { "access-control-allow-origin": "*", "access-control-allow-headers": "*" }
+        : {};
+      if (request.method === "OPTIONS") return void response.writeHead(204, allow).end();
+      let body = "";
+      for await (const part of request) body += part;
+      const answer = (json: unknown) =>
+        response
+          .writeHead(200, { ...allow, "content-type": "application/json" })
+          .end(JSON.stringify(json));
+      if (request.url === "/v1/models") return answer({ data: [{ id: "fake" }] });
+      if (request.url !== "/v1/chat/completions") {
+        return void response.writeHead(404, allow).end();
+      }
+      fake.chats += 1;
+      if (fake.busy > 0) {
+        fake.busy -= 1;
+        const wait = { "retry-after": "2", "access-control-expose-headers": "retry-after" };
+        return void response.writeHead(429, { ...allow, ...wait }).end("{}");
+      }
+      if (fake.broken) {
+        const error = { message: "no such model" };
+        return void response.writeHead(400, allow).end(JSON.stringify({ error }));
+      }
+      await fake.hold;
+      const messages: { content: string }[] = JSON.parse(body).messages;
+      const content = reply(messages.map((m) => m.content).join("\n"));
+      answer({
+        choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 900, completion_tokens: 40 },
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    return fake;
+  }
+
+  get url() {
+    return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/v1`;
+  }
+
+  stop() {
+    this.server.closeAllConnections();
+    this.server.close();
+  }
+}
+
+/** Has the page use the server at `url`. */
+export async function useServer(page: Page, url: string) {
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByLabel("LLM").selectOption("Another server");
+  await page.getByLabel("Address").fill(url);
+  await page.getByRole("button", { name: "Save" }).click();
+}
+
+/** Opens the page, and waits for the worker behind it. */
+export async function visit(page: Page) {
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Open files" })).toBeEnabled();
+}
+
+export async function open(page: Page, path: string, files: number) {
+  await page.locator("#folder").setInputFiles(path);
+  await expect(page.getByRole("status")).toHaveText(
+    files === 1 ? "1 file is open." : `${files} files are open.`,
+  );
+}
+
+/** Opens the folder at `path`, scans it and waits until that is done. */
+export async function scanned(page: Page, path: string, files: number, found: number) {
+  await open(page, path, files);
+  await page.getByRole("button", { name: /^Scan/ }).click();
+  await expect(rows(page)).toHaveCount(found);
+  await expect(page.getByRole("button", { name: /^Scan/ })).toBeVisible();
+}
+
+export const rows = (page: Page) =>
+  page.getByRole("listbox", { name: "Findings" }).getByRole("option");
+
+export async function bytes(download: Download): Promise<Buffer> {
+  return readFileSync(await download.path());
+}
