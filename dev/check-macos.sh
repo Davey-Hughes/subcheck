@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The local mirror of the gui-macos job in .github/workflows/ci.yml: shell script syntax checks,
-# patched libmpv, Rust FFI + Swift UniFFI bindings, XcodeGen project generation, Debug unit &
-# seeded integration tests under coverage against CI's SubcheckCore floor, and the Release
-# self-contained Subcheck.app bundle + check-bundle.sh verification.
+# libmpv cache tests and patched libmpv, Rust FFI + Swift UniFFI bindings, XcodeGen project generation,
+# Debug unit & seeded integration tests under coverage against CI's SubcheckCore floor, and the
+# Release self-contained Subcheck.app bundle + check-bundle.sh verification.
 #
 #   dev/check-macos.sh
 #
@@ -60,6 +60,7 @@ echo; echo "==> bash -n dev/*.sh gui/macos/scripts/*.sh"
 bash -n dev/*.sh gui/macos/scripts/*.sh
 
 run rustc --version
+run bash gui/macos/scripts/test-libmpv-cache.sh
 run gui/macos/scripts/build-libmpv.sh
 
 # Debug leg: build FFI + Swift bindings, run unit & integration tests, and enforce SubcheckCore line coverage.

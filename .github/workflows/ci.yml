@@ -72,9 +72,9 @@ jobs:
   # does not gate Forgejo PRs, so inspect both legs before merging.
   #
   # Caches:
-  # - ~/.cache/subcheck-libmpv: keyed on mpv tag/commit, mpv-macvk-wid.patch hash, Homebrew dep
-  #   versions, and month, so patched libmpv builds only when mpv, its patch, its Homebrew deps, or
-  #   the month changes.
+  # - ~/.cache/subcheck-libmpv: keyed on runner OS/arch, mpv tag/commit, a hash of build-libmpv.sh,
+  #   libmpv-deps.sh, and mpv-macvk-wid.patch, Homebrew dependency versions, and UTC month. The
+  #   build script validates restored installs and rebuilds even on an exact hit if eager loading fails.
   # - gui/macos/bindgen/target: keyed on bindgen manifests/sources and rust-toolchain.toml.
   # - Cargo registry + target/: keyed on build type, Cargo manifests/lockfile, rust-toolchain.toml,
   #   and month, matching the previous layout while compiling workspace crates from the checkout.
@@ -99,14 +99,18 @@ jobs:
       - name: Install mkvtoolnix for integration tests
         if: matrix.build == 'Debug'
         run: brew install mkvtoolnix
+      - name: Test libmpv cache validation
+        run: bash gui/macos/scripts/test-libmpv-cache.sh
       - name: Name the libmpv cache key
         id: libmpv-key
+        shell: bash
         env:
-          PATCH_HASH: ${{ hashFiles('gui/macos/scripts/build-libmpv.sh', 'gui/macos/patches/mpv-macvk-wid.patch') }}
+          PATCH_HASH: ${{ hashFiles('gui/macos/scripts/build-libmpv.sh', 'gui/macos/scripts/libmpv-deps.sh', 'gui/macos/patches/mpv-macvk-wid.patch') }}
         run: |
           mpv_tag=$(sed -n 's/^MPV_TAG="\([^"]*\)"/\1/p' gui/macos/scripts/build-libmpv.sh)
           mpv_commit=$(sed -n 's/^MPV_COMMIT="\([^"]*\)"/\1/p' gui/macos/scripts/build-libmpv.sh)
-          deps_hash=$(brew list --versions ffmpeg libass libplacebo vulkan-loader molten-vk | shasum -a 256 | awk '{print $1}')
+          deps=$(gui/macos/scripts/libmpv-deps.sh)
+          deps_hash=$(printf '%s\n' "$deps" | shasum -a 256 | awk '{print $1}')
           echo "key=gui-macos-libmpv-$RUNNER_OS-$RUNNER_ARCH-${mpv_tag}-${mpv_commit}-${PATCH_HASH}-${deps_hash}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore libmpv
         id: libmpv

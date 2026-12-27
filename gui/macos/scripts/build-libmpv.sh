@@ -18,7 +18,7 @@ MPV_COMMIT="b0841e8c4d156b8403dc1876c4cbd9011eb583f3"
   exit 1
 }
 
-for cmd in git meson ninja pkgconf shasum; do
+for cmd in brew git meson ninja pkgconf shasum /usr/bin/python3; do
   command -v "$cmd" >/dev/null 2>&1 || {
     echo "error: missing required tool: $cmd" >&2
     exit 1
@@ -28,18 +28,41 @@ done
 patch_sha=$(shasum -a 256 "$PATCH_PATH" | awk '{print $1}')
 stamp="tag=${MPV_TAG} commit=${MPV_COMMIT} patch=${patch_sha}"
 
+deps=$("$SCRIPT_DIR/libmpv-deps.sh")
+
+check_install() {
+  local dylib="$PREFIX/lib/libmpv.2.dylib"
+  local header="$PREFIX/include/mpv/client.h"
+  if [ ! -f "$dylib" ] || [ ! -f "$header" ]; then
+    echo "error: expected $dylib and $header" >&2
+    return 1
+  fi
+  # Use a fresh process so previously loaded libraries cannot satisfy imports.
+  /usr/bin/python3 - "$dylib" <<'PY'
+import ctypes
+import os
+import sys
+
+try:
+    ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW)
+except OSError as error:
+    sys.exit(f"error: {error}")
+PY
+}
+
 if [ -f "$PREFIX/.stamp" ] &&
    [ "$(cat "$PREFIX/.stamp")" = "$stamp" ] &&
-   [ -f "$PREFIX/lib/libmpv.2.dylib" ] &&
-   [ -f "$PREFIX/include/mpv/client.h" ]; then
-  echo "libmpv already up to date in $PREFIX"
-  exit 0
+   [ -f "$PREFIX/.deps" ] &&
+   [ "$(cat "$PREFIX/.deps")" = "$deps" ]; then
+  if check_install; then
+    echo "libmpv already up to date in $PREFIX"
+    exit 0
+  fi
+  echo "==> Cached libmpv failed validation; rebuilding"
 fi
 
-if command -v brew >/dev/null 2>&1; then
-  brew_prefix=$(brew --prefix)
-  export PKG_CONFIG_PATH="${brew_prefix}/lib/pkgconfig:${brew_prefix}/opt/vulkan-loader/lib/pkgconfig:${brew_prefix}/opt/libplacebo/lib/pkgconfig:${brew_prefix}/opt/ffmpeg/lib/pkgconfig:${brew_prefix}/opt/libass/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-fi
+brew_prefix=$(brew --prefix)
+export PKG_CONFIG_PATH="${brew_prefix}/lib/pkgconfig:${brew_prefix}/opt/vulkan-loader/lib/pkgconfig:${brew_prefix}/opt/libplacebo/lib/pkgconfig:${brew_prefix}/opt/ffmpeg/lib/pkgconfig:${brew_prefix}/opt/libass/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/subcheck-libmpv.XXXXXX")
 cleanup() {
@@ -98,7 +121,10 @@ meson compile -C "$WORK_DIR/build"
 
 echo "==> Installing libmpv into $PREFIX"
 mkdir -p "$PREFIX"
+rm -f "$PREFIX/.stamp" "$PREFIX/.deps"
 meson install -C "$WORK_DIR/build" --no-rebuild
+check_install
+printf '%s\n' "$deps" > "$PREFIX/.deps"
 printf '%s\n' "$stamp" > "$PREFIX/.stamp"
 
 echo "==> Installed libmpv into $PREFIX"

@@ -162,12 +162,12 @@ mpv needs to draw the subtitle the pane's test looks for; those displays are the
 nothing they play makes a sound.
 
 `dev/check-macos.sh` is the local mirror of GitHub's `gui-macos` job for the native macOS app under
-`gui/macos/`: shell script syntax checks (`bash -n dev/*.sh gui/macos/scripts/*.sh`), building the
-minimal patched `libmpv` and Swift UniFFI bindings, generating the Xcode project with `xcodegen`,
-running Debug unit and seeded integration tests under coverage against CI's `SubcheckCore` floor
-(`xcrun xccov`), building Release `Subcheck.app` and the `subcheck` CLI, bundling with
-`finish-bundle.sh`, and running `check-bundle.sh` over the self-contained app. Besides Xcode and
-Rust from rustup (`rust-toolchain.toml`), it needs `ffmpeg`, `libass`, `libplacebo`,
+`gui/macos/`: shell script syntax checks (`bash -n dev/*.sh gui/macos/scripts/*.sh`), testing the
+`libmpv` cache, building the minimal patched `libmpv` and Swift UniFFI bindings, generating the
+Xcode project with `xcodegen`, running Debug unit and seeded integration tests under coverage
+against CI's `SubcheckCore` floor (`xcrun xccov`), building Release `Subcheck.app` and the `subcheck`
+CLI, bundling with `finish-bundle.sh`, and running `check-bundle.sh` over the self-contained app.
+Besides Xcode and Rust from rustup (`rust-toolchain.toml`), it needs `ffmpeg`, `libass`, `libplacebo`,
 `vulkan-loader`, `molten-vk`, `meson`, `ninja`, `pkgconf`, and `xcodegen` from Homebrew.
 
 The app is `subcheck-qt [run | paths…]` on Linux and `subcheck-macos [run | paths…]` on macOS,
@@ -443,6 +443,10 @@ xcodegen generate --spec gui/macos/project.yml
 xcodebuild build -project gui/macos/Subcheck.xcodeproj -scheme Subcheck -configuration Release
 gui/macos/build/Release/Subcheck.app/Contents/MacOS/subcheck-macos
 ```
+
+After upgrading Homebrew dependencies or if a development build stops playing video, rerun
+`gui/macos/scripts/build-libmpv.sh` before launching the app. The script compares installed
+Homebrew versions and checks that macOS can resolve the cached library's symbols before reusing it.
 
 Set `SUBCHECK_ASR_GPU=metal` for `build-ffi.sh` and `finish-bundle.sh` (and pass
 `--features asr-metal` to `cargo build`) to enable Metal-accelerated `whisper.cpp` (default `OFF`).
