@@ -1389,7 +1389,6 @@ impl<W: Wire> Asker<'_, W> {
                 too_big,
                 fault,
             } = called.await;
-            drop(calling);
             match used {
                 Used::Reported(usage) => self.calls.push((lines.len(), Some(usage))),
                 Used::Unreported => self.calls.push((lines.len(), None)),
@@ -1399,6 +1398,9 @@ impl<W: Wire> Asker<'_, W> {
             if reply.is_ok() || too_big == Some(TooBig::Reply) {
                 self.outage.answered();
             }
+            // Only now, with its answer counted: over before that, it would leave a busy server
+            // that has just answered looking down at another worker's refusal.
+            drop(calling);
             let failed = match (too_big, reply) {
                 (Some(TooBig::Prompt), _) if several => return Asked::Halve { may_split_reply },
                 (Some(TooBig::Reply), _) if several && may_split_reply => {

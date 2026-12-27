@@ -10022,7 +10022,9 @@ Window {
                         : listed;
                 from = w.bridge.sent.size();
                 QTest::keyClick(video, key);
-                QVERIFY2(w.since(from) == actions,
+                // The Wake that follows a move with a video open can go out during a later key's
+                // check.
+                QVERIFY2(withoutWakes(w.since(from)) == actions,
                          qPrintable(QStringLiteral("round %1, %2: %3")
                                         .arg(round)
                                         .arg(QKeySequence(key).toString(),
@@ -10030,14 +10032,14 @@ Window {
             }
             from = w.bridge.sent.size();
             QTest::keyClick(video, Qt::Key_W, Qt::ControlModifier);
-            QCOMPARE(w.since(from), QStringList());
+            QCOMPARE(withoutWakes(w.since(from)), QStringList());
             QCOMPARE(container->property("window").value<QWindow *>(), video);
             QVERIFY(!popOut->property("checked").toBool());
         }
         QCOMPARE(finished.count(), 0);
         const qsizetype from = w.bridge.sent.size();
         QTest::keyClick(w.window, Qt::Key_J);
-        QCOMPARE(w.since(from), QStringList{"Move 1"});
+        QCOMPARE(withoutWakes(w.since(from)), QStringList{"Move 1"});
     }
 
     // Where windows cannot place themselves, as on Wayland, the video's window has its native

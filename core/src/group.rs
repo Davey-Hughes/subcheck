@@ -692,6 +692,19 @@ mod tests {
     const HELD_LONG: Duration = Duration::from_secs(10);
     const HELD_PAST: Duration = Duration::from_millis(1500);
 
+    /// Have `sig` end this process again, should it have started with it ignored, which the module
+    /// would leave so, or blocked, which would keep it from ever arriving.
+    fn make_deadly(sig: libc::c_int) {
+        // SAFETY: SIG_DFL is a valid disposition, and `set` is emptied before it is used.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, sig);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        }
+    }
+
     /// Run by `signal`, as the child it signals: registers $SUBCHECK_TEST_REMOVE the way
     /// $SUBCHECK_TEST_HOW says, writes `<path>.ready`, and waits.
     #[test]
@@ -710,11 +723,8 @@ mod tests {
             // `dir-dropped` its guard is dropped before the signal.
             "dir" | "dir-written" | "dir-dropped" => {
                 // Ctrl+C is the signal these tests send, and a test run in the background of a
-                // script inherits it ignored, which the module would leave so.
-                // SAFETY: setting a disposition to SIG_DFL.
-                unsafe {
-                    libc::signal(libc::SIGINT, libc::SIG_DFL);
-                }
+                // script inherits it ignored.
+                make_deadly(libc::SIGINT);
                 let (dir, removing) = create_removing_dir(|| {
                     std::fs::create_dir(&path)?;
                     Ok(path.clone())
@@ -740,6 +750,8 @@ mod tests {
                 removing
             }
             "nohup" => {
+                // Unblocked first: a blocked one would not end it either, ignored or not.
+                make_deadly(libc::SIGHUP);
                 // SAFETY: setting a disposition to SIG_IGN.
                 unsafe {
                     libc::signal(libc::SIGHUP, libc::SIG_IGN);
@@ -945,13 +957,17 @@ mod tests {
             }
             // The signal comes while the registry is held, the file made but not yet registered;
             // held longer than PATIENCE in `create-long`.
-            "create" | "create-long" => create_removing(&path, |path| {
-                std::fs::write(path, "half a remux")?;
-                ready();
-                std::thread::sleep(if how == "create" { HELD } else { HELD_PAST });
-                Ok(())
-            })
-            .unwrap(),
+            "create" | "create-long" => {
+                // `create-long` is sent a hang-up, which a test run under `nohup` inherits ignored.
+                make_deadly(libc::SIGHUP);
+                create_removing(&path, |path| {
+                    std::fs::write(path, "half a remux")?;
+                    ready();
+                    std::thread::sleep(if how == "create" { HELD } else { HELD_PAST });
+                    Ok(())
+                })
+                .unwrap()
+            }
             _ => remove_on_signal(&path),
         };
         ready();
