@@ -1,6 +1,39 @@
-import Foundation
+import AppKit
 import XCTest
 @testable import SubcheckCore
+
+@MainActor
+enum TestAccessibility {
+    static func setEnhancedUI(_ enabled: Bool) {
+        // SwiftUI builds its tree on request. No newer method sets this attribute by name.
+        _ = NSApplication.shared.perform(
+            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+            with: NSNumber(value: enabled),
+            with: "AXEnhancedUserInterface"
+        )
+    }
+
+    static func elements(in root: NSObject, matching matches: (NSObject) -> Bool) -> [NSObject] {
+        var found = matches(root) ? [root] : []
+        for child in object("accessibilityChildren", of: root) as? [NSObject] ?? [] {
+            found += elements(in: child, matching: matches)
+        }
+        return found
+    }
+
+    static func text(_ name: String, of element: NSObject) -> String? {
+        object(name, of: element) as? String
+    }
+
+    // SwiftUI's elements answer these selectors without declaring NSAccessibilityProtocol.
+    private static func object(_ name: String, of element: NSObject) -> Any? {
+        let selector = NSSelectorFromString(name)
+        guard element.responds(to: selector) else {
+            return nil
+        }
+        return element.perform(selector)?.takeUnretainedValue()
+    }
+}
 
 @MainActor
 final class TestMpvBackend: MpvBackend {

@@ -521,6 +521,9 @@ final class ToolVideoWindowTests: IsolatedBridgeTestCase {
     }
 
     func testAudioSwitcherVisibilityAndLiveLibMpvVoNullLifecycle() async throws {
+        TestAccessibility.setEnhancedUI(true)
+        defer { TestAccessibility.setEnhancedUI(false) }
+
         // 1. Audio switcher visibility, selection updates, and narrow/large-text layout in hosted transport bar.
         let spyPlayer = PlayerPort(onReport: { _ in })
         let spyBridge = ToolVideoBridge(player: spyPlayer)
@@ -554,9 +557,10 @@ final class ToolVideoWindowTests: IsolatedBridgeTestCase {
             )
         )
         let spyWindow = try XCTUnwrap(spyController.window)
+        let contentView = try XCTUnwrap(spyWindow.contentView)
         spyWindow.layoutIfNeeded()
-        try await waitUntil("transport bar hides audio switcher when <= 1 choice") {
-            Self.findVisibleAudioSwitcher(in: spyWindow.contentView) == nil
+        try await waitUntil("transport bar hides audio switcher when there are no choices") {
+            Self.isAudioSwitcherHidden(in: contentView)
         }
 
         // Two choices shows the Audio switcher and keeps it synced with currentAid.
@@ -574,33 +578,29 @@ final class ToolVideoWindowTests: IsolatedBridgeTestCase {
             )
         )
         try await waitUntil("audio switcher renders for > 1 choices") {
-            Self.findVisibleAudioSwitcher(in: spyWindow.contentView) != nil
+            Self.selectedAudioTrack(in: contentView) == "Track 1 · Eng"
         }
 
+        // Wait for the new selection after resizing so the layout check reads the redrawn picker.
+        settings.windowTextSize = 24.0
+        spyWindow.setContentSize(CGSize(width: 480, height: 320))
         spyBridge.selectAudioTrack(2)
         XCTAssertEqual(spyBridge.currentAid, 2)
         XCTAssertTrue(spy.requests.contains { $0.kind == .setProperty("aid", .int(2)) })
         try await waitUntil("audio switcher updates to Track 2 · Jpn") {
-            guard let control = Self.findVisibleAudioSwitcher(in: spyWindow.contentView) else {
-                return false
-            }
-            if let popUp = control as? NSPopUpButton {
-                return popUp.titleOfSelectedItem == "Track 2 · Jpn"
-            }
-            return (control.accessibilityValue() as? String) == "Track 2 · Jpn"
+            Self.selectedAudioTrack(in: contentView) == "Track 2 · Jpn"
         }
 
         // Large text size at minimum 480x320 wraps cleanly without clipping horizontally.
-        settings.windowTextSize = 24.0
-        spyWindow.setContentSize(CGSize(width: 480, height: 320))
         spyWindow.layoutIfNeeded()
         try await waitUntil("wrapped transport bar fits within 480pt min width") {
-            guard let contentView = spyWindow.contentView,
-                  let control = Self.findVisibleAudioSwitcher(in: contentView)
+            guard abs(contentView.bounds.width - 480) <= 0.5,
+                  let picker = Self.audioPicker(in: contentView),
+                  let screenFrame = (picker as AnyObject).accessibilityFrame?()
             else {
                 return false
             }
-            let frame = control.convert(control.bounds, to: contentView)
+            let frame = contentView.convert(spyWindow.convertFromScreen(screenFrame), from: nil)
             return frame.width > 0
                 && frame.minX >= contentView.bounds.minX - 0.5
                 && frame.maxX <= contentView.bounds.maxX + 0.5
@@ -608,7 +608,7 @@ final class ToolVideoWindowTests: IsolatedBridgeTestCase {
 
         spyBridge.closePreview()
         try await waitUntil("audio switcher hides after closePreview") {
-            Self.findVisibleAudioSwitcher(in: spyWindow.contentView) == nil
+            Self.isAudioSwitcherHidden(in: contentView)
         }
         spyController.shutdown()
         spyWindow.close()
@@ -1079,24 +1079,29 @@ final class ToolVideoWindowTests: IsolatedBridgeTestCase {
         repoRoot.appendingPathComponent("core/tests/fixtures/\(name)").path
     }
 
-    private static func findVisibleAudioSwitcher(in view: NSView?) -> NSView? {
-        findVisibleView(in: view) { $0 is NSPopUpButton }
-            ?? findVisibleView(in: view) { $0.accessibilityLabel() == "Audio track" }
+    private static func audioPicker(in root: NSView) -> NSObject? {
+        TestAccessibility.elements(in: root) { element in
+            let label = TestAccessibility.text("accessibilityLabel", of: element)
+            return TestAccessibility.text("accessibilityRole", of: element) == NSAccessibility.Role.popUpButton.rawValue
+                && (label == "Audio track" || label == "Audio track, Audio track")
+        }.first
     }
 
-    private static func findVisibleView(in view: NSView?, matching predicate: (NSView) -> Bool) -> NSView? {
-        guard let view, !view.isHiddenOrHasHiddenAncestor else {
+    private static func selectedAudioTrack(in root: NSView) -> String? {
+        guard let picker = audioPicker(in: root) else {
             return nil
         }
-        if predicate(view) {
-            return view
+        return (picker as? NSPopUpButton)?.titleOfSelectedItem
+            ?? TestAccessibility.text("accessibilityValue", of: picker)
+    }
+
+    private static func isAudioSwitcherHidden(in root: NSView) -> Bool {
+        // The transport stays accessible after closePreview; an empty tree cannot prove absence.
+        let transportButtons = TestAccessibility.elements(in: root) { element in
+            TestAccessibility.text("accessibilityRole", of: element) == NSAccessibility.Role.button.rawValue
+                && TestAccessibility.text("accessibilityLabel", of: element) == "Play/Pause"
         }
-        for subview in view.subviews {
-            if let match = findVisibleView(in: subview, matching: predicate) {
-                return match
-            }
-        }
-        return nil
+        return !transportButtons.isEmpty && audioPicker(in: root) == nil
     }
 
     private static func makeKeyEvent(

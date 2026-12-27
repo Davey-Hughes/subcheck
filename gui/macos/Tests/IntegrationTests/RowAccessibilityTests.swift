@@ -11,15 +11,13 @@ final class RowAccessibilityTests: IsolatedBridgeTestCase {
 
     override func setUp() async throws {
         try await super.setUp()
-        // SwiftUI builds its accessibility tree only once an assistive app has asked for it, which
-        // VoiceOver does by setting this attribute.
-        Self.askForAccessibility(true)
+        TestAccessibility.setEnhancedUI(true)
     }
 
     override func tearDown() async throws {
         window?.close()
         window = nil
-        Self.askForAccessibility(false)
+        TestAccessibility.setEnhancedUI(false)
         try await super.tearDown()
     }
 
@@ -90,15 +88,6 @@ final class RowAccessibilityTests: IsolatedBridgeTestCase {
         XCTAssertEqual(exitStatus, 0)
     }
 
-    private static func askForAccessibility(_ on: Bool) {
-        // By selector, as the method is deprecated and no newer one sets an attribute by name.
-        _ = NSApplication.shared.perform(
-            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
-            with: NSNumber(value: on),
-            with: "AXEnhancedUserInterface"
-        )
-    }
-
     private func show(_ view: some View) -> NSView {
         window?.close()
         let frame = NSRect(x: 0, y: 0, width: 700, height: 500)
@@ -117,29 +106,10 @@ final class RowAccessibilityTests: IsolatedBridgeTestCase {
     }
 
     private static func buttons(in root: NSObject, labelled part: String) -> [NSObject] {
-        var found: [NSObject] = []
-        if text("accessibilityRole", of: root) == NSAccessibility.Role.button.rawValue,
-           text("accessibilityLabel", of: root)?.contains(part) == true {
-            found.append(root)
+        TestAccessibility.elements(in: root) { element in
+            TestAccessibility.text("accessibilityRole", of: element) == NSAccessibility.Role.button.rawValue
+                && TestAccessibility.text("accessibilityLabel", of: element)?.contains(part) == true
         }
-        for child in object("accessibilityChildren", of: root) as? [NSObject] ?? [] {
-            found += buttons(in: child, labelled: part)
-        }
-        return found
-    }
-
-    // SwiftUI's elements answer the accessibility methods without declaring NSAccessibilityProtocol,
-    // so each is asked by selector.
-    private static func object(_ name: String, of element: NSObject) -> Any? {
-        let selector = NSSelectorFromString(name)
-        guard element.responds(to: selector) else {
-            return nil
-        }
-        return element.perform(selector)?.takeUnretainedValue()
-    }
-
-    private static func text(_ name: String, of element: NSObject) -> String? {
-        object(name, of: element) as? String
     }
 
     private static func flag(_ name: String, of element: NSObject) -> Bool {
