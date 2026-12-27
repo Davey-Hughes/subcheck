@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 import {
   bytes,
   expected,
@@ -13,6 +13,8 @@ import {
   program,
   reply,
   rows,
+  scanned,
+  test,
   useServer,
   visit,
 } from "./helpers.js";
@@ -201,6 +203,60 @@ test("Claude is asked by its own API", async ({ page, context }, info) => {
   expect(asked[0].body).not.toHaveProperty("output_config");
 });
 
+for (const [name, address, key] of [
+  ["OpenAI", /^https:\/\/api\.openai\.com\/v1/, "sk-test"],
+  ["OpenRouter", /^https:\/\/openrouter\.ai\/api\/v1/, "sk-or-test"],
+] as const) {
+  test(`${name} is asked at its own address`, async ({ page, context }, info) => {
+    const keys = new Set<string>();
+    await context.route(address, async (route) => {
+      const request = route.request();
+      if (request.method() === "POST") keys.add((await request.allHeaders()).authorization);
+      const url = request.url().replace(address, llm.url);
+      await route.fulfill({ response: await route.fetch({ url }) });
+    });
+    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByLabel("LLM").selectOption(name);
+    await page.getByLabel("API key").fill(key);
+    await page.getByRole("button", { name: "List its models" }).click();
+    await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
+    await page.getByLabel("Model", { exact: true }).fill("fake");
+    await page.getByRole("button", { name: "Save" }).click();
+    await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+    expect([...keys]).toEqual([`Bearer ${key}`]);
+  });
+}
+
+test("Ollama is asked by its own API", async ({ page, context }, info) => {
+  const asked: string[] = [];
+  const model = "fake:8b";
+  const allow = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
+  // All it could be asked, so that no run of the tests gets through to an Ollama that is there.
+  await context.route(/^http:\/\/(localhost|127\.0\.0\.1):11434\//, async (route) => {
+    const request = route.request();
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers: allow });
+    const path = new URL(request.url()).pathname;
+    asked.push(path);
+    const answer = (json: unknown) => route.fulfill({ headers: allow, json });
+    if (path === "/v1/models") return answer({ data: [{ id: model }] });
+    if (path === "/api/ps") return answer({ models: [{ name: model, model, context_length: 8192 }] });
+    if (path !== "/api/chat") return route.fulfill({ status: 404, headers: allow });
+    const messages: { content: string }[] = request.postDataJSON().messages;
+    const content = reply(messages.map((m) => m.content).join("\n"));
+    const counts = { prompt_eval_count: 900, eval_count: 40 };
+    await answer({ model, message: { role: "assistant", content }, done: true, done_reason: "stop", ...counts });
+  });
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByLabel("LLM").selectOption("Ollama on this computer");
+  await expect(page.getByLabel("API key")).toHaveCount(0);
+  await page.getByRole("button", { name: "List its models" }).click();
+  await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
+  await page.getByLabel("Model", { exact: true }).fill(model);
+  await page.getByRole("button", { name: "Save" }).click();
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  expect(asked).toContain("/api/chat");
+});
+
 for (const openFirst of [true, false]) {
   test(`records go to the program and back, the folder opened ${openFirst ? "first" : "after"}`, async ({ page }, info) => {
     const home = info.outputPath("home");
@@ -298,4 +354,61 @@ test("lists a server's models", async ({ page }) => {
   await page.getByRole("button", { name: "List its models" }).click();
   await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
   await expect(page.locator("#models option")).toHaveAttribute("value", "fake");
+});
+
+test("the files are gone through and checked again by the keys", async ({ page }, info) => {
+  const show = folder(info.outputPath(), "Show", {
+    "E01.mkv": "typos.mkv",
+    "E02.mkv": "srt.mkv",
+    "E03.mkv": "typos.mkv",
+  });
+  await useServer(page, llm.url);
+  await scanned(page, show, 3, 2);
+  const files = page.getByRole("listbox", { name: "Files" }).getByRole("option");
+  const chosen = (at: number) => expect(files.nth(at)).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("t");
+  await expect(files).toHaveCount(3);
+  for (const [key, at] of [
+    ["End", 2],
+    ["k", 1],
+    ["g", 0],
+    ["j", 1],
+    ["PageDown", 2],
+    ["PageUp", 0],
+    ["G", 2],
+  ] as const) {
+    await page.keyboard.press(key);
+    await chosen(at);
+  }
+  await page.keyboard.press("Enter");
+  await expect(rows(page)).toHaveCount(2);
+  await page.keyboard.press("t");
+  await chosen(2);
+
+  const asked = llm.chats;
+  const question = page.locator("footer").getByRole("alert");
+  await page.keyboard.press("c");
+  await expect(question).toContainText("E03");
+  await page.keyboard.press("n");
+  await expect(question).toHaveCount(0);
+  expect(llm.chats).toBe(asked);
+  await page.keyboard.press("c");
+  await expect(question).toContainText("E03");
+  await page.keyboard.press("y");
+  await expect.poll(() => llm.chats).toBe(asked + 1);
+  await page.keyboard.press("t");
+  await expect(rows(page)).toHaveCount(2);
+});
+
+test("the keys go through the filters, and are listed", async ({ page }, info) => {
+  await useServer(page, llm.url);
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  for (const shown of [/^Pending/, /^Accepted/, /^Rejected/, /^All/]) {
+    await page.keyboard.press("f");
+    await expect(page.getByRole("button", { name: shown })).toHaveAttribute("aria-pressed", "true");
+  }
+  await page.keyboard.press("?");
+  await expect(page.getByRole("dialog")).toContainText("back to pending");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });

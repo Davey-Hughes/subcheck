@@ -1,9 +1,32 @@
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Download, expect, type Page } from "@playwright/test";
+import { test as base, type Download, expect, type Page } from "@playwright/test";
+
+/** Where a run over the site that counts which lines run leaves the counts (dev/check-web.sh). */
+const counts = process.env.SUBCHECK_WEB_COUNTS;
+
+/** Keeps what the page and its worker counted, which goes when the page is left. */
+async function keepCounts(page: Page) {
+  // A page not opened yet, or one of a test's own server, has none.
+  if (!counts || !page.url().startsWith(base.info().project.use.baseURL!)) return;
+  const take = (name: string) => `import("/${name}.js").then((m) => m.coverage().toBase64())`;
+  const taken = [page.evaluate<string>(take("page"))];
+  for (const worker of page.workers()) taken.push(worker.evaluate<string>(take("worker")));
+  for (const text of await Promise.all(taken)) {
+    writeFileSync(join(counts, `${randomUUID()}.profraw`), Buffer.from(text, "base64"));
+  }
+}
+
+export const test = base.extend({
+  context: async ({ context }, use) => {
+    await use(context);
+    for (const page of context.pages()) await keepCounts(page);
+  },
+});
 
 const fixtures = fileURLToPath(new URL("../../../core/tests/fixtures/", import.meta.url));
 
@@ -111,6 +134,7 @@ export async function useServer(page: Page, url: string) {
 
 /** Opens the page, and waits for the worker behind it. */
 export async function visit(page: Page) {
+  await keepCounts(page);
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Open files" })).toBeEnabled();
 }

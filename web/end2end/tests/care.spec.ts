@@ -5,7 +5,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
   FakeServer,
   fakeLlm,
@@ -15,6 +15,7 @@ import {
   program,
   rows,
   scanned,
+  test,
   useServer,
   visit,
 } from "./helpers.js";

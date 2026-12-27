@@ -303,9 +303,10 @@ nothing they play makes a sound.
 
 `dev/check-web.sh` is the gate for the web app under `web/`, which CI's `web` job runs as it is:
 rustfmt, clippy, the Rust tests, the site as it is hosted, and Playwright over that site in Chromium
-and Firefox against stand-in LLMs. `web/` is a Cargo workspace of its own, so the commands above leave
+and Firefox against stand-in LLMs. It then runs Playwright once more over a site built to count which
+lines run, and fails when the tests reach too few of `web/`'s Rust. `web/` is a Cargo workspace of its own, so the commands above leave
 it alone, but the site is mostly `core/`: run the script when that changes too. It needs Trunk and
-`clang` (as [Hosting it](#hosting-it) says), node, python3, mkvtoolnix and Playwright's
+`clang` (as [Hosting it](#hosting-it) says), llvm-tools, node, python3, mkvtoolnix and Playwright's
 browsers, and its header says how to get them and how to leave Firefox out.
 
 `dev/check-macos.sh` is the local mirror of GitHub's `gui-macos` job for the native macOS app under

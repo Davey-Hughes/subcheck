@@ -9,7 +9,8 @@
 # version -- rustup honours the file inside the image too, and the advisories job installs its
 # channel -- but the jobs then download it first. An editor's rust-analyzer, through rustup's
 # proxy, needs `rustup component add rust-analyzer` after a bump; it is not listed below because
-# CI would then download it in every job.
+# CI would then download it in every job. When its LLVM is a new one, `minicov` in web/Cargo.toml has
+# to move with it.
 [toolchain]
 channel = "1.99.1"
 profile = "minimal"

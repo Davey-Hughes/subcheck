@@ -26,7 +26,8 @@
   `gui-macos` in `.github/workflows/ci.yml`, whose `check` job repeats
   `subcheck`'s cargo steps. Change a step everywhere it appears. The coverage
   floors (`floor=`, `cpp_floor=`, `swift_floor=`) live only in the
-  workflows; a new language in a GUI gets a floor of its own.
+  workflows, and `web_floor=` only in `check-web.sh`; a new language in a GUI
+  gets a floor of its own.
 - Forgejo gates the merge. The GitHub mirror runs the macOS jobs on every
   branch, but its result never reaches the PR: look at the branch's runs
   there before merging (the Forgejo ci.yml's header). Only those runs cover

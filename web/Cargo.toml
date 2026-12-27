@@ -40,6 +40,9 @@ serde_json = "1"
 console_error_panic_hook = "0.1"
 js-sys = "0.3"
 leptos = { version = "0.8.23", features = ["csr"] }
+# Hands out what a build for coverage counted. It writes the format of one LLVM, which has to be
+# Rust's: with another, reading the counts takes the tab down. 0.3.9 is for LLVM 23.
+minicov = { version = "0.3.9", optional = true }
 # What rusqlite links in a browser. `wasm-bindgen` gives SQLite its clock and random numbers there.
 sqlite-wasm-rs = { version = "0.6", default-features = false, features = ["wasm-bindgen"] }
 # The database's file, in the browser's private storage (OPFS).
@@ -82,6 +85,10 @@ web-sys = { version = "0.3", features = [
   "WorkerType",
 ] }
 
+[features]
+# For the `coverage` profile alone: `dev/check-web.sh` builds with both.
+coverage = ["dep:minicov"]
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 must_use_candidate = "allow"
@@ -96,6 +103,15 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The site that counts which lines the browser tests reach: quick to build, and each line still one
+# of its own.
+[profile.coverage]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+strip = false
 
 # SQLite and the parsers are too slow to try things with otherwise.
 [profile.dev.package."*"]

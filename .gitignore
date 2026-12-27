@@ -3,6 +3,7 @@
 # The web app's build, its browser tests' packages, and what those leave.
 /web/target
 /web/dist
+/web/dist-coverage
 /web/end2end/node_modules
 /web/end2end/test-results
 /web/end2end/playwright-report

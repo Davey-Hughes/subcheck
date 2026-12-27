@@ -12,4 +12,4 @@ inject_scripts = false
 
 [watch]
 watch = [".", "../core"]
-ignore = ["dist", "target", "end2end"]
+ignore = ["dist", "dist-coverage", "target", "end2end"]

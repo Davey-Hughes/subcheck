@@ -1,12 +1,14 @@
 // Hands out ../dist as a plain web server does, with the headers the README has a host send:
-// `node serve.mjs [port]`.
+// `node serve.mjs [port]`. With SUBCHECK_WEB_COUNTS set it is ../dist-coverage, the site that counts
+// which lines run (dev/check-web.sh).
 import { createReadStream, readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = fileURLToPath(new URL("../dist", import.meta.url));
+const dist = process.env.SUBCHECK_WEB_COUNTS ? "../dist-coverage" : "../dist";
+const root = fileURLToPath(new URL(dist, import.meta.url));
 // Read from there, so that the tests run under the very policy it gives.
 const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
 const policies = [...readme.matchAll(/^\s*Content-Security-Policy "(.*)"$/gm)];
