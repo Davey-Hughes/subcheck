@@ -1,7 +1,53 @@
-//! What a command prints on stdout, written so that a reader that has gone ends the command
-//! quietly instead of with `print!`'s panic.
+//! What a command prints: on stdout so that a reader that has gone ends the command quietly instead
+//! of with `print!`'s panic, and nowhere with a character the terminal would act on.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{self, Write};
+
+/// `text` with its control characters, but for line ends and tabs, written out (`\u{1b}`). The name
+/// of a file or a track, a line of subtitles, and all that an import brought in can hold them, and
+/// a terminal obeys them: one sequence sets the clipboard.
+pub fn escaped(text: &str) -> Cow<'_, str> {
+    let acted_on = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if !text.contains(acted_on) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if acted_on(c) {
+            let _ = write!(out, "{}", c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// An output that takes text, in whole characters as `write!` gives it, and writes it [`escaped`].
+pub struct Escaped<W>(pub W);
+
+impl<W: Write> Write for Escaped<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(bytes);
+        self.0.write_all(escaped(&text).as_bytes())?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// `line` on stderr, [`escaped`]. Nothing is left to say it on when that fails.
+pub fn say(line: &str) {
+    let _ = io::stderr().write_all(escaped(&format!("{line}\n")).as_bytes());
+}
+
+/// [`print`], for text, which is [`escaped`].
+pub fn print_text(text: &str) -> io::Result<bool> {
+    print(escaped(text).as_bytes())
+}
 
 /// `bytes` written to stdout and flushed. `Ok(false)` when stdout is a pipe whose reader has gone
 /// (`subcheck list | head`, a pager quit early). That is no error: whoever closed it has read all
@@ -34,6 +80,19 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_control_character_is_written_out_and_the_rest_is_as_it_was() {
+        let plain = "Pokémon\t– 01\n日本語\n";
+        assert!(matches!(escaped(plain), Cow::Borrowed(text) if text == plain));
+        // The last is the one-character form of ESC [.
+        let acted_on = "é\u{1b}]52;c;eA==\u{7}\r\n\u{9b}2J";
+        let shown = "é\\u{1b}]52;c;eA==\\u{7}\\u{d}\n\\u{9b}2J";
+        assert_eq!(escaped(acted_on), shown);
+        let mut out = Escaped(Vec::new());
+        writeln!(out, "why: {acted_on}").unwrap();
+        assert_eq!(String::from_utf8(out.0).unwrap(), format!("why: {shown}\n"));
     }
 
     #[test]

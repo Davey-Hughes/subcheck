@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,10 +19,17 @@ use subcheck_core::mkv;
 use subcheck_core::review;
 use subcheck_core::scan::{self, ExecuteEnd, Planned};
 use subcheck_core::settings::{MAX_TIMEOUT_MINUTES, Settings, config_path};
-use subcheck_core::store::{self, Selector, State, Store};
+use subcheck_core::store::{self, LeftOut, Selector, State, Store};
 use subcheck_core::subs;
 use subcheck_core::timing;
 use subcheck_core::tools;
+
+/// The standard one, with nothing in what it prints that a terminal acts on ([`out::escaped`]).
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        out::say(&format!($($line)*))
+    };
+}
 
 #[derive(Parser)]
 #[command(
@@ -173,6 +181,29 @@ enum Command {
         #[arg(long)]
         mpv: bool,
     },
+    /// Write a copy of everything recorded (runs, findings, decisions) to one file, for subcheck on
+    /// another computer to import.
+    ///
+    /// The `--llm-cmd` of each run is in it, with anything written there, such as a key.
+    Export {
+        /// The file to write. It must not exist.
+        #[arg(value_name = "FILE")]
+        to: PathBuf,
+    },
+    /// Take in the runs, findings and decisions of a file that `export` wrote.
+    ///
+    /// What is recorded here stays, and of two decisions on one finding the later counts, so the
+    /// same file can be imported again. Records go to the file here that they were made of, which
+    /// is looked for by its name and size at its path, among PATHS and among the files already
+    /// recorded. A command a run was made with is not run from an import: `scan --run` then needs
+    /// `--llm-cmd` or `--llm`.
+    Import {
+        /// The file to read; it is not changed.
+        #[arg(value_name = "FILE")]
+        from: PathBuf,
+        /// MKV files, or directories to search for them.
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -204,7 +235,8 @@ struct ScanArgs {
     #[arg(long, conflicts_with = "dry_run")]
     run: Option<String>,
     /// claude, gpt (Codex), ollama:<model>, or an entry in the settings file. Default: the
-    /// settings file's `default`, else claude; with --run, the run's.
+    /// settings file's `default`, else claude; with --run, the run's, unless that is a command
+    /// which came by import.
     #[arg(long)]
     llm: Option<String>,
     /// Any other LLM: a shell command that reads the prompt on stdin and prints the reply. It
@@ -396,10 +428,76 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 _ => Filter::All,
             };
             // A reader that has gone (`subcheck list | head`) has what it wanted.
-            out::print(list::render(&run, filter, mpv).as_bytes()).context(STDOUT)?;
+            out::print_text(&list::render(&run, filter, mpv)).context(STDOUT)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Export { to } => {
+            Store::open()?.export(&to)?;
+            out::print_text(&format!("wrote {}\n", to.display())).context(STDOUT)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Import { from, paths } => {
+            import(&from, &paths)?;
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// `subcheck import`: what came in on stdout, and the files left out on stderr.
+fn import(from: &Path, paths: &[PathBuf]) -> Result<()> {
+    let took = Store::open()?.import_file(from, paths)?;
+    let mut said = String::new();
+    for (there, here) in &took.moved {
+        let _ = writeln!(said, "{} is {here}", one_line(there));
+    }
+    let _ = writeln!(
+        said,
+        "imported {} file{}: {} new finding{}, {} decided anew",
+        took.files,
+        plural(took.files),
+        took.findings,
+        plural(took.findings),
+        took.decided
+    );
+    // The files left out are named though the reader has gone: the records are in.
+    out::print_text(&said).context(STDOUT)?;
+    for warning in &took.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for (path, why) in &took.left_out {
+        let why = match why {
+            LeftOut::NotHere => "it is not here",
+            LeftOut::Another => {
+                "a file of its name is here with another size, as when fixes were applied there: \
+                 copy that file here, or scan the one here"
+            }
+            LeftOut::Several => "more than one file here could be it",
+        };
+        eprintln!("subcheck: left out {}: {why}", one_line(path));
+    }
+    // A file that only shares its name can be another show's, and hide that this one is not here.
+    let away = |(path, why): &(String, LeftOut)| match why {
+        LeftOut::NotHere => true,
+        LeftOut::Another => !Path::new(path).exists(),
+        LeftOut::Several => false,
+    };
+    if paths.is_empty() && took.left_out.iter().any(away) {
+        eprintln!(
+            "subcheck: name the folder your files are in after {}",
+            from.display()
+        );
+    }
+    Ok(())
+}
+
+/// A path from another computer's records, which can hold anything: a line end in it would let it
+/// say more than a path.
+fn one_line(path: &str) -> String {
+    path.replace('\n', "\\n")
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 /// `backend` made ready for calls ([`Backend::ready`]), each of its warnings written to `log` and
@@ -439,7 +537,7 @@ fn apply_run(a: ApplyArgs) -> Result<ExitCode> {
         &mode,
         a.karaoke,
         a.mkvmerge.as_os_str(),
-        &mut std::io::stdout().lock(),
+        &mut out::Escaped(std::io::stdout().lock()),
         &warn,
     )?;
     Ok(if s.failed == 0 {
@@ -554,8 +652,8 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
     let settings = Settings::load().map_err(anyhow::Error::msg)?;
     let state = store::state_dir()?;
     let mut db = Store::open()?;
-    let mut log = tui::Tee::new(std::io::stderr());
-    let wait_lines = WaitLines::new(Box::new(std::io::stderr()), llm::HOLD);
+    let mut log = tui::Tee::new(out::Escaped(std::io::stderr()));
+    let wait_lines = WaitLines::new(Box::new(out::Escaped(std::io::stderr())), llm::HOLD);
     let waits: Waits = &|wait| wait_lines.say(wait);
     let mut opts = resolve_scan_options(&args, &settings, &db)?;
     let ScanArgs {
@@ -575,8 +673,8 @@ fn scan_cmd(args: ScanArgs) -> Result<ExitCode> {
             &paths,
             &opts,
             &db,
-            &mut std::io::stdout().lock(),
-            &mut std::io::stderr(),
+            &mut out::Escaped(std::io::stdout().lock()),
+            &mut out::Escaped(std::io::stderr()),
         )?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -670,7 +768,7 @@ fn scan_without_screen(
             waits(wait);
         }
     };
-    let log = &mut std::io::stderr();
+    let log = &mut out::Escaped(std::io::stderr());
     Ok(
         match scan::execute_until(plan, opts, db, log, &report, cancel)? {
             ExecuteEnd::Done(s) | ExecuteEnd::Cancelled(s) => (s, None),
@@ -760,7 +858,7 @@ fn timing(paths: &[PathBuf], langs: &[String], verbose: bool) -> Result<ExitCode
                 failed |= analyzed.unread;
                 let block =
                     timing::render(name, analyzed.video.as_ref(), &analyzed.tracks, verbose);
-                if !out::print(block.as_bytes()).context(STDOUT)? {
+                if !out::print_text(&block).context(STDOUT)? {
                     break;
                 }
             }
@@ -799,7 +897,7 @@ fn audio(paths: &[PathBuf], ffmpeg: &std::ffi::OsStr, verbose: bool) -> Result<E
                     &analyzed.pairs,
                     verbose,
                 );
-                if !out::print(block.as_bytes()).context(STDOUT)? {
+                if !out::print_text(&block).context(STDOUT)? {
                     break;
                 }
             }
@@ -846,7 +944,7 @@ fn retime(
                     failed = true;
                 }
                 let block = asr::run::render(name, &report, verbose);
-                if !out::print(block.as_bytes()).context(STDOUT)? {
+                if !out::print_text(&block).context(STDOUT)? {
                     break;
                 }
             }

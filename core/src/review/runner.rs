@@ -153,6 +153,11 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
         }
     }
 
+    /// The connection review's tasks write through.
+    pub(crate) fn store(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
     /// The store's show folders ([`Store::show_folders`]), read through the connection review's
     /// tasks write through.
     pub fn show_folders(&self) -> rusqlite::Result<Vec<ShowFolder>> {
@@ -236,7 +241,11 @@ impl<T: From<Input> + Send + 'static> Runner<T> {
                     None => store.newest_scan_naming(&path),
                 };
                 let found = match found {
-                    Ok(Some(scan)) => Ok((scan.name, scan.header.backend)),
+                    // Said here, before the question: a yes could only be refused.
+                    Ok(Some(scan)) => match scan::imported_command(&scan) {
+                        Some(why) => Err(why),
+                        None => Ok((scan.name, scan.header.backend)),
+                    },
                     Ok(None) => Err(match run {
                         Some(name) => format!("no run named {name}"),
                         None => format!("{}: no run named it", model::episode(&path)),
@@ -535,7 +544,8 @@ fn recheck_options(
     if asr_mode != crate::asr::AsrMode::AsrOnly
         && let Via::Unknown(why) = &backend.via
     {
-        return Err(format!("run {run} was scanned with {why}"));
+        return Err(scan::imported_command(scan)
+            .unwrap_or_else(|| format!("run {run} was scanned with {why}")));
     }
     Ok(scan::Options {
         chunk_lines: None,
@@ -630,6 +640,15 @@ mod tests {
         assert_eq!(
             (opts.jobs, opts.lines_per_chunk()),
             (llm::JOBS, llm::CHUNK_LINES)
+        );
+        let imported = scan_row(&llm::imported("cmd:my-llm"), &["eng"]);
+        assert_eq!(
+            recheck_options(&imported, "r", &s).err(),
+            Some(
+                "run r came by import, so its command is not run: add --llm-cmd or --llm to \
+                 subcheck scan --run r (it was my-llm)"
+                    .into()
+            )
         );
         let none = Settings::parse(Path::new("/c/config.toml"), "").unwrap();
         assert_eq!(
@@ -1034,6 +1053,31 @@ mod tests {
         assert!(said.starts_with("nothing recorded under "), "{said}");
         assert!(said.contains(&folder), "{said}");
         assert_eq!(open(vec!["nope".into()]), Err("no run named nope".into()));
+    }
+
+    #[test]
+    fn a_check_again_into_a_run_that_came_by_import_is_refused_before_it_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let path = "/m/E01.mkv".to_string();
+        for (label, refused) in [("cmd:mine", false), ("imported cmd:mine", true)] {
+            let header = scan_row(label, &["eng"]).header;
+            let scan = store.begin_scan(&header, &[PathBuf::from(&path)]).unwrap();
+            let (tx, _rx) = mpsc::channel::<Input>();
+            let mut runner = Runner::new(store.reopen().unwrap(), dir.path().join("state"), tx);
+            let run = Some(scan.name.clone());
+            let found = runner.run(Task::FindRun {
+                path: path.clone(),
+                run,
+            });
+            let Some(Input::RunFound { found, .. }) = found else {
+                panic!("no answer");
+            };
+            match found {
+                Ok((name, _)) => assert!(!refused && name == scan.name),
+                Err(why) => assert!(refused && why.contains("came by import"), "{why}"),
+            }
+        }
     }
 
     // A folder not on disk, as a share not mounted is: by its path it opens, and as a selector's

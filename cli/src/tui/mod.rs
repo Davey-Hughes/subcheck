@@ -35,6 +35,7 @@ use ratatui::layout::Rect;
 use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
 
 use crate::mpv::{self, Player};
+use crate::out::Escaped;
 use jobs::JobEnd;
 use model::Review;
 use progress::Scan;
@@ -345,7 +346,7 @@ pub fn run(open: Open, store: Store, state: &Path, karaoke: bool) -> anyhow::Res
     };
     if run.findings.is_empty() && scanning.is_none() {
         // A reader that has gone has what it wanted, as `list`'s has.
-        crate::out::print(format!("No findings in {}.\n", run.called()).as_bytes())
+        crate::out::print_text(&format!("No findings in {}.\n", run.called()))
             .context("writing to stdout")?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -418,8 +419,8 @@ pub fn run(open: Open, store: Store, state: &Path, karaoke: bool) -> anyhow::Res
     outcome(
         &mut model,
         looped,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        &mut Escaped(io::stdout().lock()),
+        &mut Escaped(io::stderr().lock()),
     )
 }
 

@@ -380,14 +380,18 @@ pub(super) const FINDING_COLUMNS: &str = "f.id, f.path, f.style, f.original, f.s
 fn shown(tx: &Transaction) -> rusqlite::Result<Run> {
     let mut run = Run::default();
     let mut at: HashMap<String, usize> = HashMap::new();
-    // Each file's current checks, then its latest attempt if that failed, oldest first, merged as
-    // review's model takes a scan's records.
+    // Each file's current checks, oldest first, then its latest attempt if that failed, merged as
+    // review's model takes a scan's records. By their times, not their IDs, which an import gives
+    // as the checks come in; without its Z, which sorts after a fraction, a time's text sorts as
+    // the time does.
     let mut files = tx.prepare(
         "SELECT c.path, c.kind, c.size, c.mtime, c.lines, c.tracks, c.truncated, c.error
          FROM temp.shown s JOIN checks c ON c.path = s.path
          WHERE (c.replaced_by IS NULL AND c.error IS NULL)
-             OR (c.error IS NOT NULL AND c.id = (SELECT MAX(id) FROM checks WHERE path = c.path))
-         ORDER BY s.pos, s.path, c.id",
+             OR (c.error IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM checks n WHERE n.path = c.path
+                                 AND (rtrim(n.at, 'Z'), n.id) > (rtrim(c.at, 'Z'), c.id)))
+         ORDER BY s.pos, s.path, c.error IS NOT NULL, rtrim(c.at, 'Z'), c.id",
     )?;
     for f in files.query_map([], file_record)? {
         let f = f?;
@@ -466,7 +470,7 @@ fn add_calls(tx: &Transaction, run: &mut Run, sql: &str, p: impl Params) -> rusq
 }
 
 /// A `checks` row as a file record of that one check: of no check when it is a failed attempt.
-fn file_record(r: &Row) -> rusqlite::Result<FileRecord> {
+pub(super) fn file_record(r: &Row) -> rusqlite::Result<FileRecord> {
     let error: Option<String> = r.get(7)?;
     let checks = if error.is_some() {
         Vec::new()
@@ -856,7 +860,17 @@ mod tests {
         assert_eq!(found(&view), [(1, "befor")]);
         assert_eq!(view.files[0].tracks, tracks);
         // Checked again, it is no longer failed.
-        checked(&mut store, &scan, a, &[("befor", "before")]);
+        let again = Made {
+            with: llm(),
+            lines: 4,
+            findings: vec![typo(a, "befor", "before")],
+        };
+        store
+            .save(
+                &attempt(scan.id, a, &tracks, "2026-10-17T12:00:00Z"),
+                vec![again],
+            )
+            .unwrap();
         let view = store.run_view(&scan).unwrap();
         assert_eq!(view.files[0].error, None);
         let timing = CheckedWith::timing(&["eng".into()], 1);

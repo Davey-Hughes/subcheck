@@ -1,5 +1,6 @@
 //! The database: where it is, how it is opened, and its schema.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
@@ -150,6 +151,32 @@ const INDEXES: [(&str, &str); 3] = [
     ("checks_scan", "checks(scan)"),
 ];
 
+/// The error for a database whose schema is newer than [`SCHEMA_VERSION`].
+pub(super) const LATER: &str = "subcheck.db was made by a later subcheck";
+
+/// The names of the tables a database of subcheck's has, and the SQL of each index it can have, the
+/// same whichever subcheck made it, with one space between its words.
+pub(super) fn own_schema() -> rusqlite::Result<(HashSet<String>, HashSet<String>)> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(SCHEMA)?;
+    for (name, on) in INDEXES {
+        conn.execute_batch(&format!("CREATE INDEX {name} ON {on};"))?;
+    }
+    let texts = |sql: &str| -> rusqlite::Result<HashSet<String>> {
+        conn.prepare(sql)?
+            .query_map([], |r| Ok(one_spaced(&r.get::<_, String>(0)?)))?
+            .collect()
+    };
+    Ok((
+        texts("SELECT name FROM sqlite_schema WHERE type = 'table'")?,
+        texts("SELECT sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL")?,
+    ))
+}
+
+pub(super) fn one_spaced(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Where the database is, and whether `SUBCHECK_DB` said so: an error opening it names both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
@@ -240,7 +267,11 @@ impl Store {
     /// The database at `path`, made at [`SCHEMA_VERSION`] if it is new. WAL, so readers never
     /// wait for a writer; a writer waits [`BUSY_TIMEOUT`] for another; foreign keys enforced.
     pub fn open_at(path: &Path) -> anyhow::Result<Store> {
-        let mut conn = Connection::open(path)?;
+        Store::of(Connection::open(path)?, path.to_path_buf())
+    }
+
+    /// The database `conn` is open on, as [`Store::open_at`] opens the one at `path`.
+    pub(super) fn of(mut conn: Connection, path: PathBuf) -> anyhow::Result<Store> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // A plain read first: WAL is stored in the file, so another program's database must be
@@ -263,7 +294,7 @@ impl Store {
         Store::add_indexes(&mut conn)?;
         Ok(Store {
             conn,
-            path: path.to_path_buf(),
+            path,
             from_env: false,
         })
     }
@@ -315,7 +346,7 @@ impl Store {
                     }
                     tx.execute_batch(MIGRATE_V2_TO_V3)?;
                 }
-                v if v > SCHEMA_VERSION => bail!("subcheck.db was made by a later subcheck"),
+                v if v > SCHEMA_VERSION => bail!(LATER),
                 v => bail!("subcheck.db has schema version {v}, which no subcheck made"),
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

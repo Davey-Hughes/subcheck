@@ -200,6 +200,26 @@ const SYSTEM: &str = "You are a careful English proofreader. Follow the reply fo
 /// Why a reply cut off at the server's length limit fails, whichever API it came through.
 const CUT_OFF: &str = "the reply was cut off at the server's length limit";
 
+/// What a run's `--llm-cmd` is recorded as once the run came in by import, where its own label is
+/// `cmd:<command>`. No entry's name has a `:`, so no setting can give it a meaning.
+const IMPORTED_COMMAND: &str = "imported cmd:";
+
+/// `label`, a run's as another database has it, as it is recorded here. An import can be anyone's
+/// file, and a run's command is run again to add to the run, so one that came in is kept to be shown
+/// and never run ([`Backend::from_label`]). Nor does it get to a terminal as it is.
+pub fn imported(label: &str) -> String {
+    let label = match label.strip_prefix("cmd:") {
+        Some(command) => format!("{IMPORTED_COMMAND}{command}"),
+        None => label.to_string(),
+    };
+    label.replace(char::is_control, " ")
+}
+
+/// The command a run used that came in by import, from the run's label ([`imported`]).
+pub fn imported_command(label: &str) -> Option<&str> {
+    label.strip_prefix(IMPORTED_COMMAND)
+}
+
 impl Backend {
     /// `claude`, `gpt` or `ollama:<model>`.
     pub fn preset(name: &str) -> Result<Backend, String> {
@@ -363,10 +383,14 @@ impl Backend {
     }
 
     /// The backend a run records, by its label; an entry as `settings` has it now. An entry that
-    /// is gone, or is no longer what the run called, is refused, saying which.
+    /// is gone, or is no longer what the run called, is refused, saying which; and so is a command
+    /// that came by import ([`imported`]).
     pub fn from_label(label: &str, settings: &Settings) -> Result<Backend, String> {
         if let Some(command) = label.strip_prefix("cmd:") {
             return Ok(Backend::shell(command));
+        }
+        if let Some(command) = imported_command(label) {
+            return Err(format!("a command that came by import ({command})"));
         }
         // Before the split at `@`: an ollama model may hold one.
         if let Ok(preset) = Backend::preset(label) {

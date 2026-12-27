@@ -10,6 +10,7 @@
 //! in memory, assembled from the database, and a scan's events carry [`Record`]s to it.
 
 mod db;
+mod exchange;
 mod view;
 mod write;
 
@@ -30,6 +31,7 @@ use crate::mkv::{self, Truncated};
 use crate::text::Occurrence;
 
 pub use db::{BUSY_TIMEOUT, Location, SCHEMA_VERSION, Store, location, location_from};
+pub use exchange::{Imported, Known, LeftOut, Missing, same_file, same_time};
 pub use view::{Selector, ShowFolder};
 pub use write::{Attempt, Decided, Made, Saved, ScanRow, Swapped, is_busy};
 

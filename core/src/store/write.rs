@@ -198,10 +198,10 @@ pub(super) fn add_files(tx: &Transaction, scan: i64, files: &[PathBuf]) -> rusql
     Ok(())
 }
 
-const SCAN_COLUMNS: &str =
+pub(super) const SCAN_COLUMNS: &str =
     "id, name, started, backend, langs, prompt_version, version, command, asr_backend";
 
-fn scan_row(r: &Row) -> rusqlite::Result<ScanRow> {
+pub(super) fn scan_row(r: &Row) -> rusqlite::Result<ScanRow> {
     Ok(ScanRow {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -309,7 +309,8 @@ impl Store {
                 "SELECT size, mtime, backend, langs, version, truncated, tracks FROM checks c
                  WHERE path = ?1 AND kind = ?2 AND replaced_by IS NULL AND error IS NULL
                    AND NOT EXISTS (SELECT 1 FROM checks f WHERE f.path = c.path
-                                   AND f.kind = c.kind AND f.error IS NOT NULL AND f.id > c.id)",
+                                   AND f.kind = c.kind AND f.error IS NOT NULL
+                                   AND (rtrim(f.at, 'Z'), f.id) > (rtrim(c.at, 'Z'), c.id))",
                 params![path, check_text(with.check)],
                 |r| {
                     let tracks: Vec<TrackRecord> = from_json(r, 6)?;
@@ -346,6 +347,7 @@ impl Store {
         made: Vec<Made>,
     ) -> rusqlite::Result<Saved> {
         let tx = self.write()?;
+        let a = &after_the_last(&tx, a)?;
         if let Some((with, lines, error)) = failed {
             insert_check(&tx, a, with, lines, Some(error))?;
         }
@@ -375,6 +377,7 @@ impl Store {
         error: &str,
     ) -> rusqlite::Result<()> {
         let tx = self.write()?;
+        let a = &after_the_last(&tx, a)?;
         for (with, lines) in tried {
             insert_check(&tx, a, with, *lines, Some(error))?;
         }
@@ -559,6 +562,30 @@ impl Store {
     }
 }
 
+/// `a`, no earlier than the attempts recorded of its file: which one is the latest goes by their
+/// times, and a clock can be set back, or that of the computer an import came from be ahead. Read
+/// under the write lock, as another process may record one too.
+fn after_the_last<'a>(tx: &Transaction, a: &Attempt<'a>) -> rusqlite::Result<Attempt<'a>> {
+    let last: Option<String> = tx.query_row(
+        "SELECT MAX(rtrim(at, 'Z')) || 'Z' FROM checks WHERE path = ?1",
+        [a.path],
+        |r| r.get(0),
+    )?;
+    let last: Option<Timestamp> = last.and_then(|at| at.parse().ok());
+    let at = match last {
+        // Later by a time of its own: an import knows a check by its time, and another database can
+        // have the same last attempt. After the last time there is, the two are equal, and the IDs
+        // say which is later.
+        Some(last) if last >= a.at => {
+            let own = 1 + i64::from(a.at.subsec_nanosecond().abs());
+            last.checked_add(jiff::SignedDuration::from_nanos(own))
+                .unwrap_or(Timestamp::MAX)
+        }
+        _ => a.at,
+    };
+    Ok(Attempt { at, ..*a })
+}
+
 /// Insert a check of the file `a` read, and return its ID and that of the current check it
 /// replaced. A failed one (`error`) replaces nothing.
 ///
@@ -645,9 +672,9 @@ pub(super) fn insert_finding(tx: &Transaction, check: i64, f: &Finding) -> rusql
 /// approved layout. Of the ordinary decisions that match (non-pending, or pending with non-empty
 /// `retime_skipped`), use the one decided last.
 fn carry(tx: &Transaction, path: &str, old: i64, new: i64) -> rusqlite::Result<Vec<Decision>> {
-    // `old`'s findings decided, each by its latest decision, and of one key the one decided last:
-    // decisions are numbered as they are made.
-    let mut decided: HashMap<CarryKey, (i64, Decision)> = HashMap::new();
+    // `old`'s findings decided, each by its latest decision, and of one key the one decided last: by
+    // its time, as an import numbers a decision when it comes in, and of one time by its number.
+    let mut decided: HashMap<CarryKey, ((Timestamp, i64), Decision)> = HashMap::new();
     let mut stmt = tx.prepare_cached(&format!(
         r#"SELECT {FINDING_COLUMNS}, d.id, d.finding, d.state, d.edited, d.at, d.ass_layout,
                   d.retime_skipped
@@ -663,13 +690,14 @@ fn carry(tx: &Transaction, path: &str, old: i64, new: i64) -> rusqlite::Result<V
     })?;
     for row in rows {
         let (f, number, d) = row?;
+        let made = (d.at, number);
         match decided.entry(f.carry_key()) {
-            Slot::Occupied(mut slot) if slot.get().0 < number => {
-                slot.insert((number, d));
+            Slot::Occupied(mut slot) if slot.get().0 < made => {
+                slot.insert((made, d));
             }
             Slot::Occupied(_) => {}
             Slot::Vacant(slot) => {
-                slot.insert((number, d));
+                slot.insert((made, d));
             }
         }
     }
@@ -1616,6 +1644,59 @@ pub(super) mod tests {
             panic!("forced recheck skipped a restamped file");
         };
         assert_eq!(recheck.todo(), &[(file, vec![Check::Llm, Check::Timing])]);
+    }
+
+    /// Whether a scan at `when` that failed on `A`, or checked it, leaves it fresh.
+    fn tried(store: &mut Store, when: &str, failed: bool) -> bool {
+        let scan = store.begin_scan(&header(when), &[A.into()]).unwrap();
+        let tracks = [track("[eng]")];
+        let a = attempt(scan.id, A, &tracks, when);
+        if failed {
+            store.fail(&a, &[(llm(), 1)], "HTTP 400").unwrap();
+        } else {
+            let made = Made {
+                with: llm(),
+                lines: 1,
+                findings: vec![],
+            };
+            store.save(&a, vec![made]).unwrap();
+        }
+        store.is_fresh(A, a.size, a.mtime, &llm()).unwrap()
+    }
+
+    #[test]
+    fn the_attempt_made_last_is_the_latest_though_the_clock_was_set_back_before_it() {
+        let (dir, mut store) = store();
+        // Two processes, each with a connection of its own.
+        let mut other = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        let failed = |store: &Store| store.file_view(A).unwrap().files[0].error.is_some();
+        for (ahead, back) in [
+            ("2026-10-18T10:00:00Z", "2026-10-17T10:00:00Z"),
+            // Less than the later attempt's part of a second before the last moment there is.
+            ("9999-12-30T22:00:00.9Z", "2026-10-17T10:00:00.999999999Z"),
+            // The last moment there is.
+            ("9999-12-30T22:00:00.999999999Z", "2026-10-17T10:00:00Z"),
+        ] {
+            assert!(!tried(&mut store, ahead, true));
+            assert!(tried(&mut other, back, false));
+            assert!(!failed(&store));
+            assert!(tried(&mut store, ahead, false));
+            assert!(!tried(&mut other, back, true));
+            assert!(failed(&store));
+        }
+    }
+
+    #[test]
+    fn a_file_with_an_attempt_from_the_future_is_checked_once_more_and_not_every_time() {
+        let (_dir, mut store) = store();
+        tried(&mut store, "2026-10-16T10:00:00Z", true);
+        tried(&mut store, "2026-10-17T10:00:00Z", false);
+        // As a subcheck that took a scan's time as it was could leave it.
+        let ahead = "UPDATE checks SET at = '2030-01-01T00:00:00Z' WHERE error IS NOT NULL";
+        store.conn.execute(ahead, []).unwrap();
+        let a = attempt(1, A, &[], "2026-10-18T10:00:00Z");
+        assert!(!store.is_fresh(A, a.size, a.mtime, &llm()).unwrap());
+        assert!(tried(&mut store, "2026-10-18T10:00:00Z", false));
     }
 
     #[test]

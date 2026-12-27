@@ -1590,7 +1590,9 @@ fn read_one(
 
 /// The backend and languages for adding to the run `scan` (`scan --run`): the run's own, which
 /// `llm`, `llm_cmd` and `langs`, when given, must match. A run has one backend and one set of
-/// languages. An entry's backend is as `settings` has it now, with the model the run recorded.
+/// languages. An entry's backend is as `settings` has it now, with the model the run recorded. A run
+/// that came by import with a command is the exception: its own is never run ([`imported_command`]),
+/// so it takes whichever LLM is given.
 pub fn resume(
     scan: &ScanRow,
     llm: Option<&str>,
@@ -1614,7 +1616,8 @@ pub fn resume(
                     && s.model.as_deref().is_none_or(|asked| llm::same_model(asked, model))
             ))
     };
-    if given.is_some_and(|b| !same_llm(&b)) {
+    let imported = llm::imported_command(&header.backend).is_some();
+    if !imported && given.as_ref().is_some_and(|b| !same_llm(b)) {
         return Err(format!(
             "run {} was scanned with {}; leave out --llm and --llm-cmd to use it",
             scan.name, header.backend
@@ -1622,6 +1625,8 @@ pub fn resume(
     }
     let backend = if header.backend == "asr" {
         Backend::asr_only()
+    } else if let Some(given) = given.filter(|_| imported) {
+        given
     } else {
         // An LLM that cannot be built again is refused when a file needs it: the command the run
         // recorded may not work as it did, and an entry changed since is not what the run called.
@@ -1642,6 +1647,17 @@ pub fn resume(
         ));
     }
     Ok((backend, header.langs.clone()))
+}
+
+/// Why run `scan` does not go on with the LLM it records, when that is a command which came by import
+/// ([`llm::imported`]): the person has to give one.
+pub fn imported_command(scan: &ScanRow) -> Option<String> {
+    let command = llm::imported_command(&scan.header.backend)?;
+    let name = &scan.name;
+    Some(format!(
+        "run {name} came by import, so its command is not run: add --llm-cmd or --llm to subcheck \
+         scan --run {name} (it was {command})"
+    ))
 }
 
 /// What a scan records under: the files to read and their checks, and the run.
@@ -1735,6 +1751,9 @@ fn start_adding(
             );
         }
         if let Via::Unknown(why) = &opts.backend.via {
+            if let Some(why) = imported_command(&scan) {
+                anyhow::bail!(why);
+            }
             anyhow::bail!(
                 "run {} was scanned with {why}: scan the files it lacks into a new run",
                 scan.name
@@ -2864,6 +2883,15 @@ mod tests {
         let cmd = scan_row("cmd:my-llm --x", &["eng"]);
         let (b, _) = resume(&cmd, None, None, &[]).unwrap();
         assert_eq!(b.command_line(), ["sh", "-c", "my-llm --x"]);
+        // One that came by import does not, and the run goes on with the LLM given, whichever.
+        let imported = scan_row(&llm::imported("cmd:my-llm --x"), &["eng"]);
+        let (b, _) = resume(&imported, None, None, &[]).unwrap();
+        assert!(matches!(b.via, Via::Unknown(_)));
+        assert_eq!(b.command_line(), Vec::<String>::new());
+        let (b, _) = resume(&imported, None, Some("mine"), &[]).unwrap();
+        assert_eq!(b.command_line(), ["sh", "-c", "mine"]);
+        let (b, _) = resume(&imported, Some("claude"), None, &[]).unwrap();
+        assert_eq!(b.label, "claude");
         // A backend this subcheck does not know: unknown, refused later if a file needs it,
         // whatever command the run recorded.
         let mut gone = scan_row("gemini", &["eng"]);

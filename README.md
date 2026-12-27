@@ -65,6 +65,8 @@ subcheck apply                # make the accepted fixes, keeping each original a
   against matching-language audio using Whisper DTW word timestamps and Silero VAD
   ([ASR retiming](#asr-retiming)). Needs `[asr]` in the [settings file](#llm-settings) and ffmpeg;
   nothing recorded.
+- `subcheck export` writes the whole database to a file, and `subcheck import` takes one in, from
+  another computer ([Moving records](#moving-records)).
 - `subcheck asr fetch-models` downloads and SHA-256 verifies the default GGML Whisper and Silero VAD
   models ([Models](#models)) and prints the `[asr]` config snippet for `config.toml`.
 
@@ -634,7 +636,8 @@ findings. A run with no findings opens no screen, and says so either way.
 what the scan said of it. `⏎` on a file goes to its first finding, and `u` undoes there as it does
 in the list. `c` checks the file again, as `subcheck scan --run <run> --force <file>` does: into
 the run you are reviewing, or in a view of files and folders, the newest run that named it, with
-that run's LLM and languages. It asks first, since it spends money, and while a scan runs it waits
+that run's LLM and languages. A run that came by import with a command for its LLM is refused
+([Moving records](#moving-records)). It asks first, since it spends money, and while a scan runs it waits
 for that to end. After `y`, when no scan runs, the status line says `checking E04 again…` until the
 scan's line takes its place. While the scan runs, the list's title and the status line say how far
 it is, and while it waits on something before its LLM can answer, such as a key command, the status
@@ -1312,9 +1315,11 @@ warning: /m/Show/ep�02.mkv: skipped: its name is not valid UTF-8, so its findi
 
 `timing`, `audio`, `retime` and `extract` record nothing, and read such a file as any other.
 
-The database is in WAL mode, so to back it up copy it with
-`sqlite3 ~/.local/state/subcheck/subcheck.db ".backup 'subcheck-backup.db'"`, not `cp`, which can
-miss what is still in `subcheck.db-wal`.
+A control character in a name, a subtitle or a record is printed as its code (`\u{1b}`), and left out
+of the review's screen, so nothing in a file can make the terminal act on it.
+
+The database is in WAL mode, so to back it up use `subcheck export <file>`
+([Moving records](#moving-records)), not `cp`, which can miss what is still in `subcheck.db-wal`.
 
 To look inside, `sqlite3 ~/.local/state/subcheck/subcheck.db`: `scans` and `scan_files` are the
 runs, `checks` each attempt to check a file (the current one has no `replaced_by` and no `error`),
@@ -1322,6 +1327,52 @@ then `findings`, `decisions` (a finding's latest is its current one), `applied` 
 
 Run files from before the database (`runs/` and `cache.jsonl` in the state directory) are no longer
 read, and can be deleted.
+
+### Moving records
+
+`subcheck export <file>` writes the whole database, every run, finding and decision, to one file, and
+`subcheck import <file>` takes such a file in, on another computer say:
+
+```
+subcheck export records.db
+subcheck import records.db ~/Videos
+```
+
+An import adds to what is there. A finding both have is one finding, and where both have decided
+it the later decision counts, by each computer's clock, so a file can be imported twice, or taken
+back and forth. Setting a finding back to undecided is a decision too. Of two made at the same moment
+the one that approves less counts. The two desktop apps use the command's database, so they show an
+import too, once the review is opened again.
+
+Records go to the file they were made of, which can have another path on another computer. `import`
+looks for it at its path, under the paths you give and among the files already recorded: one with the
+same name and size, or one whose records here share a check with it, as after an earlier import, even
+if `apply` has changed its size since. Of several it takes the one with the most of the path in
+common. It prints each file it found at another path, and names each it left out:
+
+- `it is not here`: give the folder it is in, and import again.
+- `a file of its name is here with another size`: often the file was fixed there, and the one here
+  was not. Copy the fixed file over, keeping its time (`cp -p`), and import again, or scan the one
+  here. It can also be another file that has the same name.
+- `more than one file here could be it`: two copies have as much of the path in common. Import again
+  with only one of them there.
+
+Where the file is here, a check of it as it is now stays its current check, even if the other
+computer has a later one of a copy that has changed. A fix that was applied there is marked as
+applied here only when the file here has that fixed file's size and time, or cannot be read.
+A retime that is applied keeps the skipped cues it was applied with.
+
+An import comes in whole or not at all: a file with a record subcheck cannot read is refused, as is
+one that is damaged or has more in it than subcheck's own tables, and nothing is written. The fixes
+accepted there are accepted here, so look through a file from someone else before `apply`. Nothing
+in it is run. A run made with `--llm-cmd` names a command of the
+computer it was made on, so to add to such a run, or to check its files again, give an LLM of your
+own: `subcheck scan --run <run> --llm-cmd <command> <paths>`, or `--llm`, with `--force` to check
+files again that are unchanged. `c` in the review says so.
+
+An export is a SQLite database like the one it came from, so it is a backup too. The settings file is
+not in it, nor the keys it names. The `--llm-cmd` each run was given is, as it was typed: a key
+written in one goes to whoever gets the file.
 
 ## Files subcheck writes
 
@@ -1350,6 +1401,8 @@ directory it stands for below, on macOS too; an empty or relative one is ignored
   copy of the file as it was, and as large. The remux in the making, `.<name>.mkv.subcheck`, is
   removed as apply ends; one found later was left by an apply that was killed, or made by hand
   after `--tracks-only`.
+- The file `subcheck export` was given. While it is written it is in a hidden folder beside it,
+  `.subcheck-export-…`: one found later was left by an export that was killed.
 - From building: `target/` in the checkout; `dev/check-gui.sh`'s build directories under
   `~/.cache/subcheck-check-gui/` (`XDG_CACHE_HOME` moves them, and its header says how they are
   named); and whichever directory the Qt build's commands were given, `~/.cache/subcheck-qt-build`

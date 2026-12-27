@@ -1004,6 +1004,12 @@ impl Turns {
         &self.review
     }
 
+    /// The store review writes through, for what is done to it between turns: its export, and an
+    /// import, after which review is opened anew.
+    pub fn store(&mut self) -> &mut Store {
+        self.runner.store()
+    }
+
     /// Tells the job under way to stop, since nothing hears it from here on: it would otherwise
     /// ask the LLM for every chunk left.
     fn stop_job(&self) {
@@ -6809,6 +6815,7 @@ mod tests {
         turns.take(Some(scan_of(dir.path())));
         pumped(&mut turns, &page, 50);
         assert_eq!(page.chats(), chats);
+        assert_eq!(turns.store().show_folders().unwrap().len(), 1);
         assert!(matches!(
             turns.take(Some(Action::Quit)).last(),
             Some(Event::Ended { fatal: None, .. })

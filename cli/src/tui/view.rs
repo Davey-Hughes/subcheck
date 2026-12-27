@@ -1505,6 +1505,24 @@ mod tests {
     }
 
     #[test]
+    fn nothing_on_the_screen_is_a_character_the_terminal_acts_on() {
+        let mut m = sample();
+        let evil = "\u{1b}]52;c;eA==\u{7}\u{9b}2J";
+        for f in &mut m.run.findings {
+            f.original.push_str(evil);
+            f.reason.push_str(evil);
+            f.style.push_str(evil);
+        }
+        m.status = Some(Status::Warned {
+            first: evil.into(),
+            more: 0,
+        });
+        let screen = render(&m, 110, 40);
+        assert!(screen.contains("]52;c;eA=="), "{screen}");
+        assert!(!screen.contains(|c: char| c.is_control() && c != '\n'));
+    }
+
+    #[test]
     fn the_title_marks_the_tab_you_are_on() {
         let mut m = sample();
         let mut s = Screen::default();

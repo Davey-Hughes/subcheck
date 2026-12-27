@@ -2629,7 +2629,7 @@ fn swap(
 /// network or foreign filesystem can refuse where it takes a plain fsync, so that is tried there.
 /// Only then: on Linux a second fsync after one that failed can succeed with the data lost.
 #[cfg(not(target_family = "wasm"))]
-fn flush(file: &fs::File) -> io::Result<()> {
+pub(crate) fn flush(file: &fs::File) -> io::Result<()> {
     match file.sync_all() {
         Err(e) if no_flush(&e) => rustix::fs::fsync(file).map_err(io::Error::from),
         flushed => flushed,
