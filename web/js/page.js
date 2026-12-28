@@ -1,6 +1,6 @@
-// What the page asks of the browser that has no plain Rust call: opening folders, and remembering
-// the ones opened. Chrome and Edge let a page ask for a folder again; the others only have the
-// file input's.
+// What the page asks of the browser that has no plain Rust call: opening folders, picked or dropped,
+// and remembering the ones opened. Chrome and Edge let a page ask for a folder again; the others only
+// have the file input's.
 
 const DATABASE = "subcheck-folders";
 const STORE = "folders";
@@ -58,25 +58,30 @@ const isMkv = (name) => name.toLowerCase().endsWith(".mkv");
 // a file left out names the others one by one, and would take them.
 const isHidden = (name) => name.startsWith(".");
 
-// The MKV files in `folder`, each [path, File]. A file or a folder in it that cannot be read is named
-// in `skipped`, with nothing of that folder taken, and the rest goes on.
+// The MKV files in `folder`, each [path, File]. What in it cannot be read is left out, as `take` has
+// it, and the rest goes on.
 async function walk(folder, path, skipped) {
   const inside = [];
-  const reading = (at, work) =>
-    inside.push(
-      work.catch(() => {
-        skipped.push(at);
-        return [];
-      }),
-    );
   for await (const entry of folder.values()) {
-    const at = `${path}/${entry.name}`;
-    if (isHidden(entry.name)) continue;
-    if (entry.kind === "directory") reading(at, walk(entry, at, skipped));
-    else if (isMkv(entry.name)) reading(at, entry.getFile().then((file) => [[at, file]]));
+    if (!isHidden(entry.name)) inside.push(take(entry, path, skipped));
   }
   return (await Promise.all(inside)).flat();
 }
+
+// The same of `entry`, a file or a folder in the folder at `path`. One that cannot be read is named in
+// `skipped`, with nothing of it taken.
+async function take(entry, path, skipped) {
+  const at = `${path}/${entry.name}`;
+  try {
+    if (entry.kind === "directory") return await walk(entry, at, skipped);
+    return isMkv(entry.name) ? [[at, await entry.getFile()]] : [];
+  } catch {
+    skipped.push(at);
+    return [];
+  }
+}
+
+const inOrder = (files) => files.sort(([a], [b]) => (a < b ? -1 : 1));
 
 async function filesOf(folder) {
   let found;
@@ -86,11 +91,18 @@ async function filesOf(folder) {
   } catch {
     throw new Error(
       `The folder ${folder.name} could not be read. It may have been moved, renamed or deleted: ` +
-        "open it with Open folder.",
+        "use Open… to find it again.",
     );
   }
-  found.sort(([a], [b]) => (a < b ? -1 : 1));
-  return { folders: [folder.name], files: found, skipped: skipped.sort() };
+  return { folders: [folder.name], files: inOrder(found), skipped: skipped.sort() };
+}
+
+async function remember(folder) {
+  try {
+    await records("readwrite", (store) => store.put(folder, folder.name));
+  } catch {
+    // It has to be picked again next time.
+  }
 }
 
 // Asks for a folder. What is in it: `files`, its MKV files, each [path, File]; `skipped`, the paths
@@ -103,11 +115,7 @@ export async function pickFolder() {
     if (error.name === "AbortError") return null;
     throw error;
   }
-  try {
-    await records("readwrite", (store) => store.put(folder, folder.name));
-  } catch {
-    // It has to be picked again next time.
-  }
+  await remember(folder);
   return filesOf(folder);
 }
 
@@ -130,6 +138,97 @@ export function filesOfInput(input) {
   // The same choice made again is to be heard again.
   input.value = "";
   return { folders, files, skipped: [] };
+}
+
+// Whether what is dragged is for the page to take: files, and not text on its way to a field, nor what
+// is over a file input, which takes files itself.
+export function dropsHere(event) {
+  const over = event.target.closest?.('input[type="file"]:enabled') ?? null;
+  return over === null && (event.dataTransfer?.types.includes("Files") ?? false);
+}
+
+// A dropped file or folder as every browser gives it, in the shape of the handle that Chrome and Edge
+// have for it too.
+const asHandle = (entry) => ({
+  kind: entry.isDirectory ? "directory" : "file",
+  name: entry.name,
+  getFile: () => new Promise((resolve, reject) => entry.file(resolve, reject)),
+  async *values() {
+    const reader = entry.createReader();
+    // It gives a part of them at a time, and none once it has given all.
+    for (;;) {
+      const some = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (some.length === 0) return;
+      yield* some.map(asHandle);
+    }
+  },
+});
+
+const unreadable = async () => {
+  throw new Error("there is no more of it than its name");
+};
+
+// The dropped `item`, null if it is no file. All is asked of it before the first wait, after which it
+// has nothing more to give. One such as a link that leads nowhere has a name alone.
+async function dropped(item) {
+  const entry = item.webkitGetAsEntry();
+  const name = item.getAsFile()?.name;
+  // Only the handle can be remembered, but the browser can refuse it for some folders. It is not asked
+  // for where nothing is remembered: Chromium ends a page on plain http that does.
+  const asked = remembersFolders() ? item.getAsFileSystemHandle?.() : null;
+  const handle = await asked?.catch(() => null);
+  if (handle) return handle;
+  if (entry) return asHandle(entry);
+  return name === undefined ? null : { kind: "file", name, getFile: unreadable };
+}
+
+const isOpened = (one) => one.kind === "directory" || isMkv(one.name);
+
+const numbered = (name, n) => name.replace(/(\.[^.]*)?$/, (end) => ` (${n})${end}`);
+
+// Firefox gives what is dropped its own name. Chromium, which Chrome, Edge and Brave are made of, does
+// not always, and has no sign of its own that is there on every page. So any browser that is not Firefox
+// counts as one that may not: that refuses a real name too many at worst, and opens nothing by a wrong
+// one.
+const keepsNames = () => "mozInnerScreenX" in window;
+
+// The name that two of `all` that is dropped have, of which one is to be opened. Chromium never says so:
+// it numbers each further one of a name from 1 on, past the numbers that are taken, and a file that is
+// not opened counts as any other. Two real names can look the same.
+function nameOfTwo(all) {
+  const opened = all.filter(isOpened).map((one) => one.name);
+  const twice = opened.find((name, at) => opened.indexOf(name) < at);
+  if (twice !== undefined || keepsNames()) return twice;
+  const names = all.map((one) => one.name);
+  return names.find((name) => {
+    const run = [name];
+    while (names.includes(numbered(name, run.length))) run.push(numbered(name, run.length));
+    return run.length > 1 && run.some((one) => opened.includes(one));
+  });
+}
+
+// What is dropped, in the same shape as what is picked. As there, a hidden name counts only inside a
+// folder. Rejects when two have one name: their files would have one path, by which alone the page
+// tells files apart, or a path that they do not have when picked, and their records with it.
+export async function filesOfDrop(event) {
+  const items = [...event.dataTransfer.items].filter((item) => item.kind === "file");
+  const all = (await Promise.all(items.map(dropped))).filter((one) => one !== null);
+  const twice = nameOfTwo(all);
+  if (twice !== undefined) {
+    throw new Error(
+      `Nothing was opened: two of what you dropped seem to have one name, ${twice}, and the page ` +
+        "could not tell their files apart. Open and scan one, then the other.",
+    );
+  }
+  const folders = all.filter((one) => one.kind === "directory");
+  if (remembersFolders()) await Promise.all(folders.map(remember));
+  const skipped = [];
+  const files = (await Promise.all(all.map((one) => take(one, "", skipped)))).flat();
+  return {
+    folders: folders.map((one) => one.name).filter((name) => !skipped.includes(`/${name}`)),
+    files: inOrder(files),
+    skipped: skipped.sort(),
+  };
 }
 
 // Asks the browser not to clear the records away when the disk is short of space.
@@ -159,18 +258,28 @@ export function isTyping() {
   );
 }
 
-// Whether a button has the focus, which Enter then presses.
+// Whether a button or a summary has the focus, which Enter then presses.
 export function isOnButton() {
-  return document.activeElement instanceof HTMLButtonElement;
+  return document.activeElement?.matches("button, summary") ?? false;
 }
 
-// Scrolls to the selected line, once the page has marked it.
-export function showSelected() {
+// Scrolls the list `id` to the entry that is selected or current, once the page has marked it.
+export function showMarked(id) {
   requestAnimationFrame(() => {
-    document.querySelector('.rows [aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+    const marked = `:is([aria-selected="true"], [aria-current="true"])`;
+    document.querySelector(`#${id} ${marked}`)?.scrollIntoView({ block: "nearest" });
   });
 }
 
 export function focus(id) {
   document.getElementById(id)?.focus();
+}
+
+// Gives the focus to the entry of the menu `id` that `key` goes to: the first or the last, or the one
+// after or before that which has it.
+export function focusEntry(id, key) {
+  const entries = [...document.querySelectorAll(`#${id} [role="menuitem"]`)];
+  const at = entries.indexOf(document.activeElement);
+  const to = { Home: 0, End: -1, ArrowDown: at + 1, ArrowUp: Math.max(at, 0) - 1 }[key];
+  entries.at(to % entries.length)?.focus();
 }

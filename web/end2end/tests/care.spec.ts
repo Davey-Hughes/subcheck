@@ -7,14 +7,20 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, type Page } from "@playwright/test";
 import {
+  choose,
+  contrast,
+  episode,
   FakeServer,
   fakeLlm,
   fixture,
   folder,
   open,
+  opener,
   program,
+  review,
   rows,
   scanned,
+  side,
   test,
   useServer,
   visit,
@@ -47,8 +53,8 @@ async function import_(page: Page, from: string) {
 
 async function erase(page: Page) {
   await button(page, "Records").click();
-  await button(page, "Erase everything").click();
-  await button(page, "Erase it all").click();
+  await button(page, "Erase Everything").click();
+  await button(page, "Erase It All").click();
 }
 
 /** Decides every row of the list by `key`, each a finding of `files` files. */
@@ -76,7 +82,7 @@ async function pickable(page: Page) {
 }
 
 /**
- * Has "Open folder" be given the folder `name`, with a copy of `from` as E01.mkv, from a disk that
+ * Has Folder… be given the folder `name`, with a copy of `from` as E01.mkv, from a disk that
  * takes until `arrive` to list it.
  */
 async function openSlowly(page: Page, name: string, from: string) {
@@ -103,7 +109,7 @@ async function openSlowly(page: Page, name: string, from: string) {
     },
     [name, [...fixture(from)]] as const,
   );
-  await button(page, "Open folder").click();
+  await choose(page, "Folder…");
   return {
     arrive: () => page.evaluate(() => (window as unknown as { listed(): void }).listed()),
   };
@@ -135,7 +141,7 @@ test("a scan asks before it replaces the decisions on another file", async ({ pa
   const { first, second } = await twoShows(page, info.outputPath());
   await open(page, second, 2);
   const asked = llm.chats;
-  await button(page, "Scan 2 files").click();
+  await button(page, "Scan 2 Files").click();
   const box = page.getByRole("dialog");
   await expect(box).toContainText("Season 1");
   await expect(box).toContainText("2 decisions");
@@ -143,7 +149,7 @@ test("a scan asks before it replaces the decisions on another file", async ({ pa
   await expect(box).toContainText("another show");
   await expect(box).toContainText("changed");
   const saving = page.waitForEvent("download");
-  await button(page, "Export my records").click();
+  await button(page, "Export My Records").click();
   const records = info.outputPath("records.db");
   expect((await saving).suggestedFilename()).toMatch(/\.db$/);
   await (await saving).saveAs(records);
@@ -151,29 +157,33 @@ test("a scan asks before it replaces the decisions on another file", async ({ pa
 
   await page.keyboard.press("Escape");
   await expect(box).toHaveCount(0);
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   expect(llm.chats).toBe(asked);
 
   // Enter, pressed without a look, loses nothing.
-  await button(page, "Scan 2 files").click();
-  await expect(button(page, "Leave it out")).toBeFocused();
+  await button(page, "Scan 2 Files").click();
+  await expect(button(page, "Leave It Out")).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(box).toHaveCount(0);
   await expect.poll(() => llm.chats).toBe(asked + 1);
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   await expect(button(page, /^Accepted/)).toContainText("2");
 
-  await button(page, "Scan 2 files").click();
-  await button(page, "Scan and replace").click();
+  await button(page, "Scan 2 Files").click();
+  await button(page, "Scan and Replace").click();
   await expect(button(page, /^All/)).toContainText("0");
   // They are of the file here now, so there is nothing more to ask.
-  await expect(button(page, "Scan 2 files")).toBeVisible();
-  await button(page, "Scan 2 files").click();
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
+  await button(page, "Scan 2 Files").click();
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   await expect(box).toHaveCount(0);
 
-  // The way back that the box names.
-  await open(page, first, 1);
+  // The way back that the box names. Scan is there until the page hears that one runs, so that can be
+  // still on, and nothing is opened until it has ended.
+  await expect(async () => {
+    await page.locator("#folder").setInputFiles(first);
+    await expect(status(page)).toHaveText("1 file is open.", { timeout: 1000 });
+  }).toPass();
   await button(page, "Records").click();
   await page.locator("#import").setInputFiles(records);
   await expect(button(page, /^Accepted/)).toContainText("2");
@@ -185,18 +195,17 @@ test("a file checked again asks before it replaces the decisions on another", as
   rmSync(join(second, "E02.mkv"));
   await open(page, second, 1);
   const asked = llm.chats;
-  await button(page, /^Files/).click();
-  await button(page, "Check again").click();
+  await button(page, "Check Episode Again…").click();
   const box = page.getByRole("dialog");
   await expect(box).toContainText("2 decisions");
   // With no other file to go on with, there is nothing to leave it out of.
-  await expect(button(page, "Leave it out")).toHaveCount(0);
+  await expect(button(page, "Leave It Out")).toHaveCount(0);
   await expect(button(page, "Cancel")).toBeFocused();
   await button(page, "Cancel").click();
   await expect(box).toHaveCount(0);
   expect(llm.chats).toBe(asked);
-  await button(page, "Check again").click();
-  await button(page, "Scan and replace").click();
+  await button(page, "Check Episode Again…").click();
+  await button(page, "Scan and Replace").click();
   await expect(button(page, /^All/)).toContainText("0");
 });
 
@@ -244,18 +253,17 @@ test("files are not opened while a scan reads those before", async ({ page }, in
     go = done;
   });
   const asked = llm.chats;
-  await button(page, "Scan 3 files").click();
+  await button(page, "Scan 3 Files").click();
   await expect.poll(() => llm.chats).toBe(asked + 1);
-  await expect(button(page, "Open folder")).toBeDisabled();
-  await expect(button(page, "Open files")).toBeDisabled();
+  await expect(opener(page)).toBeDisabled();
   // Given all the same, as by a box that was open when the scan began.
   await page.locator("#folder").setInputFiles(second);
   await expect(status(page)).toContainText("Wait for the scan to end");
   go();
-  await expect(button(page, "Scan 3 files")).toBeVisible();
+  await expect(button(page, "Scan 3 Files")).toBeVisible();
   await expect(button(page, /^Accepted/)).toContainText("6");
   await expect(page.getByText("file changed")).toHaveCount(0);
-  await expect(button(page, "Open folder")).toBeEnabled();
+  await expect(opener(page)).toBeEnabled();
 });
 
 test("an import asks before it takes decisions out of sight", async ({ page }, info) => {
@@ -272,8 +280,8 @@ test("an import asks before it takes decisions out of sight", async ({ page }, i
 
   await open(page, second, 1);
   await button(page, "Scan").click();
-  await button(page, "Scan and replace").click();
-  await expect(rows(page).first()).toHaveClass(/pending/);
+  await button(page, "Scan and Replace").click();
+  await expect(rows(page).first()).toContainText("● To review");
   await expect(button(page, "Scan")).toBeVisible();
   const rejected = await decideAll(page, "r");
   expect(rejected).toBeGreaterThan(0);
@@ -293,9 +301,9 @@ test("an import asks before it takes decisions out of sight", async ({ page }, i
 
   await import_(page, a);
   const saving = page.waitForEvent("download");
-  await button(page, "Export my records").click();
+  await button(page, "Export My Records").click();
   await (await saving).saveAs(b);
-  await button(page, "Import and replace").click();
+  await button(page, "Import and Replace").click();
   await expect(status(page)).toContainText("Imported 1 file");
   await expect(button(page, /^Accepted/)).toContainText("2");
   await expect(button(page, /^Rejected/)).toContainText("0");
@@ -304,7 +312,7 @@ test("an import asks before it takes decisions out of sight", async ({ page }, i
   await open(page, second, 1);
   await import_(page, b);
   await expect(box).toContainText("2 decisions");
-  await button(page, "Import and replace").click();
+  await button(page, "Import and Replace").click();
   await expect(button(page, /^Rejected/)).toContainText(String(rejected));
   await expect(button(page, /^Accepted/)).toContainText("0");
 });
@@ -322,13 +330,13 @@ test("files that arrive under a scan's question are asked about too", async ({ p
   const asked = llm.chats;
 
   const late = await openSlowly(page, "Season 1", "srt.mkv");
-  await button(page, "Scan 2 files").click();
+  await button(page, "Scan 2 Files").click();
   const box = page.getByRole("dialog");
   await expect(box).toContainText("Season 2: 2 decisions, on 1 file");
   await expect(box).not.toContainText("Season 1");
   await late.arrive();
   await expect(page.locator("footer")).toContainText("2 files are open.");
-  await button(page, "Scan and replace").click();
+  await button(page, "Scan and Replace").click();
   await expect(box).toContainText("Season 1: 2 decisions, on 1 file");
   await expect(box).toContainText("Season 2: 2 decisions, on 1 file");
   await expect(button(page, "Cancel")).toBeFocused();
@@ -336,7 +344,7 @@ test("files that arrive under a scan's question are asked about too", async ({ p
   expect(llm.chats).toBe(asked);
 
   // Both are named now, and that is what the answer is to.
-  await button(page, "Scan and replace").click();
+  await button(page, "Scan and Replace").click();
   await expect(button(page, /^All/)).toContainText("0");
   await expect(box).toHaveCount(0);
 });
@@ -349,10 +357,10 @@ test("files that arrive under an import's question are asked about too", async (
   const records = info.outputPath("records.db");
   await export_(page, records);
   for (const other of seasons(info.outputPath("B"), "bench.mkv")) await open(page, other, 2);
-  await button(page, "Scan 2 files").click();
-  await button(page, "Scan and replace").click();
-  await expect(rows(page).first()).toHaveClass(/pending/);
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await button(page, "Scan 2 Files").click();
+  await button(page, "Scan and Replace").click();
+  await expect(rows(page).first()).toContainText("● To review");
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   const rejected = await decideAll(page, "r", 2);
 
   await open(page, first, 2);
@@ -363,11 +371,11 @@ test("files that arrive under an import's question are asked about too", async (
   await expect(box).not.toContainText("Season 2");
   await late.arrive();
   await expect(page.locator("footer")).toContainText("2 files are open.");
-  await button(page, "Import and replace").click();
+  await button(page, "Import and Replace").click();
   await expect(box).toContainText(`Season 2: ${rejected / 2} decision`);
   await expect(button(page, /^Rejected/)).toContainText(String(rejected));
 
-  await button(page, "Import and replace").click();
+  await button(page, "Import and Replace").click();
   await expect(button(page, /^Accepted/)).toContainText("4");
   await expect(button(page, /^Rejected/)).toContainText("0");
   await expect(box).toHaveCount(0);
@@ -376,7 +384,7 @@ test("files that arrive under an import's question are asked about too", async (
 test("a folder that arrives late leaves a wording being written alone", async ({ page }, info) => {
   await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
   const late = await openSlowly(page, "Other", "srt.mkv");
-  await button(page, "Reword").click();
+  await button(page, "Edit Wording…").click();
   await wording(page).fill("Half a wor");
   await late.arrive();
   await expect(status(page)).toContainText("Accept or cancel your wording");
@@ -407,14 +415,12 @@ test("a scan asks of a file that fits neither record of its name", async ({ page
   await expect(status(page)).toContainText("Imported 2 files");
 
   await open(page, show, 2);
-  await button(page, /^Files/).click();
-  const listed = (path: string) =>
-    page.getByRole("listbox", { name: "Files" }).getByTitle(path, { exact: true });
+  const listed = (path: string) => side(page, "Episodes").getByTitle(path, { exact: true });
   await expect(listed(join(show, "E01.mkv"))).toHaveCount(1);
   await expect(listed("/Season 1/E02.mkv")).toHaveCount(1);
   // The first show's first episode is not open.
   await expect(listed("/Season 1/E01.mkv")).toHaveCount(0);
-  await button(page, "Scan 2 files").click();
+  await button(page, "Scan 2 Files").click();
   await expect(page.getByRole("dialog")).toContainText("Season 1: 2 decisions, on 1 file");
 });
 
@@ -529,11 +535,11 @@ test("Enter presses the button that has the focus, and else unfolds the row", as
 
   await tabTo(page, "Reject");
   await page.keyboard.press("Enter");
-  await expect(rows(page).first()).toHaveClass(/rejected/);
+  await expect(rows(page).first()).toContainText("✕ Rejected");
   // The focus stays, for the next.
   await expect(rows(page).nth(1)).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Enter");
-  await expect(rows(page).nth(1)).toHaveClass(/rejected/);
+  await expect(rows(page).nth(1)).toContainText("✕ Rejected");
   await tabTo(page, "Settings", "Shift+Tab");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
@@ -558,36 +564,31 @@ test("after a click on a decision, Enter unfolds the row it is on", async ({ pag
   await page.keyboard.press("Space");
   await expect(rows(page)).toHaveCount(4);
   await expect(button(page, /^Rejected/)).toContainText("2");
-  // Reword still puts the cursor in the wording.
-  await button(page, "Reword").click();
+  // Edit Wording… still puts the cursor in the wording.
+  await button(page, "Edit Wording…").click();
   await expect(wording(page)).toBeFocused();
 });
 
 test("a row says its state without its colour", async ({ page }, info) => {
   await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
-  await expect(rows(page).first()).toHaveAccessibleName(/pending/);
+  await expect(rows(page).first()).toHaveAccessibleName(/, To review$/);
   await page.keyboard.press("a");
   await page.keyboard.press("r");
   const [yes, no] = [rows(page).first(), rows(page).nth(1)];
-  await expect(yes).toHaveAccessibleName(/accepted/);
-  await expect(yes).toContainText("✓");
-  await expect(no).toHaveAccessibleName(/rejected/);
-  await expect(no).toContainText("✗");
+  await expect(yes).toHaveAccessibleName(/, Accepted$/);
+  await expect(yes).toContainText("✓ Accepted");
+  await expect(no).toHaveAccessibleName(/, Rejected$/);
+  await expect(no).toContainText("✕ Rejected");
 
-  // The stripes differ in lightness as well as in colour: a contrast of 1.5 to 1.
-  const light = (row: typeof yes) =>
-    row.evaluate((e) => {
-      const parts = getComputedStyle(e).borderLeftColor.match(/[\d.]+/g) ?? [];
-      const [r, g, b] = parts.map((p) => {
-        const c = Number(p) / 255;
-        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    });
+  // For who sees no colours the two states' own differ in lightness, by a contrast of 1.5 to 1. Only
+  // in that palette: in the others hue tells them apart, and in all of them the mark and the word do.
+  await button(page, "Settings").click();
+  await page.getByLabel("Palette").selectOption("Little or no colour vision");
+  await button(page, "Save").click();
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
-    const [a, b] = [await light(yes), await light(no)].sort((x, y) => y - x);
-    expect((a + 0.05) / (b + 0.05), colorScheme).toBeGreaterThan(1.5);
+    const apart = await contrast(yes.getByText("✓ Accepted"), no.getByText("✕ Rejected"));
+    expect(apart, colorScheme).toBeGreaterThan(1.5);
   }
 
   // The list takes the focus, and names the line that is selected.
@@ -602,7 +603,7 @@ test("a second tab neither imports nor erases", async ({ page, context }) => {
   const second = await context.newPage();
   await second.goto("/");
   await expect(second.getByRole("alert")).toContainText("open in another tab");
-  await expect(button(second, "Import its records")).toBeDisabled();
+  await expect(button(second, "Import Its Records")).toBeDisabled();
   await expect(button(second, "Records")).toBeDisabled();
   expect(await page.evaluate(() => localStorage.length)).toBe(1);
 });
@@ -616,7 +617,7 @@ test("what cannot be erased yet keeps the settings too", async ({ page }, info) 
   const box = page.getByRole("dialog");
   await expect(box).toContainText("once the scan has ended");
   await expect(button(page, "Import")).toBeDisabled();
-  await expect(button(page, "Erase everything")).toBeDisabled();
+  await expect(button(page, "Erase Everything")).toBeDisabled();
   // Pressed all the same, as when a scan starts in between: the worker refuses, and the page
   // forgets nothing.
   const press = (name: string) =>
@@ -624,15 +625,15 @@ test("what cannot be erased yet keeps the settings too", async ({ page }, info) 
       e.disabled = false;
       e.click();
     });
-  await press("Erase everything");
-  await press("Erase it all");
+  await press("Erase Everything");
+  await press("Erase It All");
   await expect(status(page)).toContainText("Wait for the scan to end");
   expect(await page.evaluate(() => localStorage.length)).toBe(1);
 });
 
 test("what stays after an erase is named", async ({ page }) => {
   await pickable(page);
-  await button(page, "Open folder").click();
+  await choose(page, "Folder…");
   await expect(status(page)).toHaveText("1 file is open.");
   await page.evaluate(() => {
     const clear = IDBObjectStore.prototype.clear;
@@ -722,69 +723,271 @@ test("a wording being written outlasts a new check of its file", async ({ page }
   llm.hold = new Promise<void>((done) => {
     go = done;
   });
-  await button(page, /^Files/).click();
-  await button(page, "Check again").click();
+  await button(page, "Check Episode Again…").click();
   await button(page, "Yes").click();
-  await button(page, /^All/).click();
-  await button(page, "Reword").click();
+  await expect(rows(page).first()).toContainText("Checking…");
+  await button(page, "Edit Wording…").click();
   await wording(page).fill("Half a wor");
   // Neither makes sense in the middle of it.
-  await expect(button(page, "Download fixes")).toBeDisabled();
-  await expect(button(page, "Open folder")).toBeDisabled();
-  await expect(button(page, "Open files")).toBeDisabled();
+  await expect(button(page, "Download Fixes")).toBeDisabled();
+  await expect(opener(page)).toBeDisabled();
   go();
   await expect(button(page, "Scan")).toBeVisible();
   await expect(button(page, "Scan")).toBeDisabled();
-  await expect(page.getByText("Checking again")).toHaveCount(0);
+  await expect(page.getByText(/Checking/)).toHaveCount(0);
   await expect(wording(page)).toHaveValue("Half a wor");
   await expect(wording(page)).toBeFocused();
-  await expect(button(page, "Open folder")).toBeDisabled();
+  await expect(opener(page)).toBeDisabled();
   await button(page, "Records").click();
   await expect(button(page, "Import")).toBeDisabled();
   await button(page, "Close").click();
   await wording(page).focus();
 
-  // An Enter that ends an input method's composition is not the person's.
-  await wording(page).evaluate((e) =>
-    e.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true })),
-  );
+  // One that ends an input method's composition is not the person's.
+  for (const key of ["Enter", "Escape"]) {
+    await wording(page).evaluate(
+      (e, key) => e.dispatchEvent(new KeyboardEvent("keydown", { key, isComposing: true, bubbles: true })),
+      key,
+    );
+  }
   await page.keyboard.type("ding.");
   await page.keyboard.press("Enter");
   await expect(rows(page).first()).toContainText("Half a wording.");
   await expect(button(page, "Scan")).toBeEnabled();
-  await expect(button(page, "Download fixes")).toBeEnabled();
+  await expect(button(page, "Download Fixes")).toBeEnabled();
 });
 
-test("a wording being written is not left for the files or another folder", async ({ page }, info) => {
-  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
-  await open(page, folder(info.outputPath(), "Other", { "E05.mkv": "typos.mkv" }), 2);
-  await button(page, "Scan 2 files").click();
-  const menu = page.getByRole("combobox", { name: "Folder" });
-  await expect(menu).toBeEnabled();
-  await rows(page).first().click();
-  await button(page, "Reword").click();
+/** Scans two typos and has a wording of the first half written, as each way to lose it is tried. */
+async function halfWritten(page: Page, under: string) {
+  await scanned(page, folder(under, "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  await button(page, "Edit Wording…").click();
   await wording(page).fill("Half a wor");
-  // The key for the files, pressed with the cursor out of the wording.
-  await page.getByRole("heading", { name: "subcheck" }).click();
-  await expect(wording(page)).not.toBeFocused();
-  await page.keyboard.press("t");
-  // What the key would have asked for is done by the time this is.
-  await page.keyboard.press("f");
-  await expect(button(page, /^Pending/)).toHaveAttribute("aria-pressed", "true");
-  await expect(wording(page)).toHaveValue("Half a wor");
-  for (const way of [button(page, /^Files/), menu]) {
-    await expect(way).toBeDisabled();
-    await expect(way).toHaveAttribute("title", "Accept or cancel your wording first");
+}
+
+/** The wording goes on where it was, and is the first finding's. */
+async function goesOn(page: Page) {
+  await page.keyboard.type("ding.");
+  await page.keyboard.press("Enter");
+  await expect(rows(page).first()).toContainText("Half a wording.");
+  await expect(rows(page).first()).toContainText("✓ Accepted");
+}
+
+test("a click on a row leaves a wording being written alone, and says why", async ({ page }, info) => {
+  await halfWritten(page, info.outputPath());
+  for (const row of [rows(page).nth(1), rows(page).first()]) {
+    await row.click();
+    await expect(wording(page)).toBeFocused();
+    await expect(status(page)).toHaveText("Accept or cancel your wording first");
+    await expect(rows(page).first()).toHaveAttribute("aria-selected", "true");
   }
-  await wording(page).press("Escape");
-  await expect(menu).toBeEnabled();
-  await button(page, /^Files/).click();
-  await expect(page.getByRole("listbox", { name: "Files" })).toBeVisible();
+  await goesOn(page);
+  // It is said no longer than it holds.
+  await expect(status(page)).not.toContainText("Accept or cancel");
+  await rows(page).first().click();
+  await expect(rows(page).first()).toHaveAttribute("aria-selected", "true");
 });
 
-/** Asks to check the file selected in the files again, which the footer then asks about. */
+test("a row is not unfolded while a wording is being written", async ({ page }, info) => {
+  const show = folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv", "E02.mkv": "typos.mkv" });
+  await scanned(page, show, 2, 2);
+  await button(page, "Edit Wording…").click();
+  await wording(page).fill("Half a wor");
+  await rows(page).nth(1).locator(".fold").click();
+  await expect(wording(page)).toBeFocused();
+  await expect(status(page)).toHaveText("Accept or cancel your wording first");
+  await goesOn(page);
+  await expect(rows(page)).toHaveCount(2);
+});
+
+test("the Find box is off while a wording is being written", async ({ page }, info) => {
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  const find = page.getByRole("searchbox", { name: "Find" });
+  // Words that an Enter there would go to the second finding for.
+  await find.fill("trough");
+  await button(page, "Edit Wording…").click();
+  await wording(page).fill("Half a wor");
+  await expect(find).toBeDisabled();
+  await expect(find).toHaveAttribute("title", "Accept or cancel your wording first");
+  const at = (await find.boundingBox())!;
+  await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
+  await page.keyboard.press("Enter");
+  await expect(find).not.toBeFocused();
+  await expect(wording(page)).toHaveValue("Half a wor");
+  await wording(page).focus();
+  await page.keyboard.press("End");
+  await goesOn(page);
+  await expect(find).toBeEnabled();
+  await find.press("Enter");
+  await expect(rows(page).nth(1)).toHaveAttribute("aria-selected", "true");
+});
+
+test("a click beside the sidebar's entries leaves a wording being written alone", async ({ page }, info) => {
+  await halfWritten(page, info.outputPath());
+  const sidebar = page.getByRole("navigation", { name: "Sidebar" });
+  const last = (await side(page, "Episodes").getByRole("button").last().boundingBox())!;
+  const ways = [
+    () => page.getByRole("heading", { name: "Episodes" }).click(),
+    () => page.mouse.click(last.x + last.width / 2, last.y + last.height + 60),
+  ];
+  for (const click of ways) {
+    await click();
+    await expect(wording(page)).toBeFocused();
+  }
+  await goesOn(page);
+  // With none being written the click leaves the keys to the list.
+  await sidebar.getByRole("heading", { name: "Show" }).click();
+  await expect(page.getByRole("listbox", { name: "Findings" })).toBeFocused();
+});
+
+// Each of these would decide the finding, take a decision back, leave the finding or the list, or
+// have its file checked again.
+const held = ["a", "r", "x", "u", "e", "f", "c", "n", "p", "j", "k", "g", "G", "Enter", "/"].concat([
+  "ArrowDown",
+  "ArrowUp",
+  "PageDown",
+  "PageUp",
+  "Home",
+  "End",
+]);
+
+test("the list's keys do nothing while a wording is being written", async ({ page }, info) => {
+  const show = folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv", "E02.mkv": "typos.mkv" });
+  await scanned(page, show, 2, 2);
+  await page.keyboard.press("Enter");
+  await expect(rows(page)).toHaveCount(4);
+  // One with a line above it and one below, and a decision before it to undo.
+  const [before, row] = [rows(page).nth(1), rows(page).nth(2)];
+  await before.click();
+  await page.keyboard.press("a");
+  await expect(before).toContainText("✓ Accepted");
+  for (const key of held) {
+    await test.step(key, async () => {
+      await row.click();
+      await button(page, "Edit Wording…").click();
+      await wording(page).fill(`Not ${key}.`);
+      await page.getByRole("heading", { level: 1 }).click();
+      await expect(wording(page)).not.toBeFocused();
+      await page.keyboard.press(key);
+      await expect(page.getByRole("searchbox")).not.toBeFocused();
+      // What the key would have asked for is done by the time the wording is saved.
+      await wording(page).press("Enter");
+      await expect(row).toContainText(`Not ${key}.`);
+      await expect(row).toContainText("✓ Accepted");
+      await expect(before).toContainText("✓ Accepted");
+      await expect(rows(page)).toHaveCount(4);
+      await expect(button(page, /^All/)).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("u");
+      await expect(row).toContainText("● To review");
+    });
+  }
+});
+
+/** Presses `e`, then the keys and the buttons of `next`, all before the worker can answer any of it. */
+async function editAnd(page: Page, ...next: { key?: string; click?: string }[]) {
+  await page.evaluate((next) => {
+    for (const { key, click } of [{ key: "e", click: undefined }, ...next]) {
+      if (click) document.querySelector<HTMLElement>(click)!.click();
+      else window.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    }
+  }, next);
+}
+
+test("what is done before a wording's field is there neither ends it nor decides", async ({ page }, info) => {
+  const show = folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv", "E02.mkv": "typos.mkv" });
+  await scanned(page, show, 2, 2);
+  await page.keyboard.press("Enter");
+  await expect(rows(page)).toHaveCount(4);
+  const [before, row] = [rows(page).nth(1), rows(page).nth(2)];
+  await before.click();
+  await page.keyboard.press("a");
+  await expect(before).toContainText("✓ Accepted");
+  // The two left out take nothing from the wording.
+  const keys = held.filter((key) => key !== "c" && key !== "/").map((key) => ({ key }));
+  const clicks = [
+    ".decisions .yes",
+    ".decisions .no",
+    ".decisions [title=u]",
+    "#findings li:first-child",
+    "#findings li:first-child .fold",
+    '#sidebar [aria-pressed="false"]',
+    "#reviews button",
+    "#episodes button",
+  ].map((click) => ({ click }));
+  for (const way of [...keys, ...clicks]) {
+    const name = Object.values(way)[0];
+    await test.step(name, async () => {
+      await row.click();
+      if (name === "x") {
+        // Of one to review it would take nothing back.
+        await page.keyboard.press("r");
+        await expect(row).toContainText("✕ Rejected");
+        await row.click();
+      }
+      await expect(row).toHaveAttribute("aria-selected", "true");
+      await editAnd(page, way);
+      await wording(page).fill(`Not ${name}.`);
+      await wording(page).press("Enter");
+      await expect(row).toContainText(`Not ${name}.`);
+      await expect(row).toContainText("✓ Accepted");
+      await expect(before).toContainText("✓ Accepted");
+      await expect(rows(page)).toHaveCount(4);
+      await expect(button(page, /^All/)).toHaveAttribute("aria-pressed", "true");
+      await row.click();
+      await page.keyboard.press("x");
+      await expect(row).toContainText("● To review");
+    });
+  }
+});
+
+test("a question that comes with a wording's field is answered, and the wording goes on", async ({ page }, info) => {
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  const question = page.locator("footer").getByRole("alert");
+  let asked = llm.chats;
+  for (const answer of ["No", "Yes"]) {
+    await editAnd(page, { key: "c" });
+    await expect(question).toContainText("again");
+    await wording(page).fill("Half a wor");
+    await button(page, answer).click();
+    await expect(question).toHaveCount(0);
+    if (answer === "Yes") asked += 1;
+    await expect.poll(() => llm.chats).toBe(asked);
+    await expect(button(page, "Scan")).toBeVisible();
+    await expect(wording(page)).toHaveValue("Half a wor");
+    await wording(page).press("Escape");
+    await expect(wording(page)).toHaveCount(0);
+  }
+  // A filter lets the question go, as at any other time, and is itself for after the wording.
+  await editAnd(page, { key: "c" }, { key: "f" });
+  await wording(page).fill("Half a wor");
+  await expect(question).toHaveCount(0);
+  await expect(button(page, /^All/)).toHaveAttribute("aria-pressed", "true");
+  await wording(page).press("End");
+  await goesOn(page);
+  expect(llm.chats).toBe(asked);
+});
+
+test("a click beside a wording being written leaves the cursor in it", async ({ page }, info) => {
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  await button(page, "Edit Wording…").click();
+  await wording(page).fill("Half a wor");
+  const label = page.getByRole("heading", { name: "+ With the fix" });
+  await label.click();
+  await expect(wording(page)).toBeFocused();
+  await page.keyboard.type("ding");
+  await expect(wording(page)).toHaveValue("Half a wording");
+  // From elsewhere it brings the cursor back.
+  await page.getByRole("heading", { level: 1 }).click();
+  await expect(wording(page)).not.toBeFocused();
+  await label.click();
+  await expect(wording(page)).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(wording(page)).toHaveCount(0);
+  await expect(rows(page).first()).toContainText("● To review");
+});
+
+/** Asks to check the episode shown again, which the footer then asks about. */
 async function askAgain(page: Page) {
-  await button(page, "Check again").click();
+  await button(page, "Check Episode Again…").click();
   await expect(page.locator("footer").getByRole("alert")).toContainText("again");
 }
 
@@ -793,42 +996,47 @@ test("what is asked for while a question stands is done, and the question let go
   const other = folder(info.outputPath(), "Other", { "E05.mkv": "bench.mkv" });
   await open(page, other, 2);
   const question = page.locator("footer").getByRole("alert");
-  const files = page.getByRole("listbox", { name: "Files" });
+  const episodes = side(page, "Episodes").getByRole("button");
   let asked = llm.chats;
-  await button(page, /^Files/).click();
   await askAgain(page);
-  await button(page, "Scan 2 files").click();
-  await expect(files).toContainText("E05");
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await button(page, "Scan 2 Files").click();
+  await expect(episode(page, "E05")).toBeVisible();
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   await expect(question).toHaveCount(0);
   // Of the two files the new one alone: the question was not taken for answered.
   expect(llm.chats).toBe(asked + 1);
 
-  const menu = page.getByRole("combobox", { name: "Folder" });
-  await button(page, /^Files/).click();
-  await files.getByRole("option").first().click();
+  await episode(page, "E01").click();
   await askAgain(page);
-  await menu.selectOption({ label: await menu.locator("option", { hasText: "Show" }).innerText() });
-  await expect(button(page, /^Files/)).toContainText("1");
+  await episode(page, "E05").click();
+  await expect(page.getByText("What the check said of E05")).toBeVisible();
   await expect(question).toHaveCount(0);
 
-  await button(page, /^Files/).click();
-  await files.getByRole("option").first().click();
+  await askAgain(page);
+  await button(page, /^To Review/).click();
+  await expect(button(page, /^To Review/)).toHaveAttribute("aria-pressed", "true");
+  await expect(question).toHaveCount(0);
+  await button(page, /^All/).click();
+
+  await episode(page, "E01").click();
+  await askAgain(page);
+  await review(page, "Show").click();
+  await expect(episodes).toHaveCount(1);
+  await expect(question).toHaveCount(0);
+
   await askAgain(page);
   await open(page, other, 2);
-  await expect(button(page, /^Files/)).toContainText("2");
+  await expect(episodes).toHaveCount(2);
   await expect(question).toHaveCount(0);
 
-  await button(page, /^All/).click();
-  await rows(page).first().click();
+  await episode(page, "E01").click();
   await page.keyboard.press("a");
   await expect(button(page, /^Accepted/)).toContainText("1");
-  await button(page, /^Files/).click();
-  await files.getByRole("option").first().click();
+  await episode(page, "E01").click();
   asked = llm.chats;
   await askAgain(page);
   const saving = page.waitForEvent("download");
-  await button(page, "Download fixes").click();
+  await button(page, "Download Fixes").click();
   await saving;
   await expect(question).toHaveCount(0);
   expect(llm.chats).toBe(asked);
@@ -836,7 +1044,7 @@ test("what is asked for while a question stands is done, and the question let go
   // Asked for twice, it is asked about twice, and done at the yes.
   await button(page, "Close").click();
   await askAgain(page);
-  await button(page, "Check again").click();
+  await button(page, "Check Episode Again…").click();
   await page.waitForTimeout(300);
   await expect(question).toContainText("again");
   expect(llm.chats).toBe(asked);
@@ -847,28 +1055,26 @@ test("what is asked for while a question stands is done, and the question let go
 test("a question that stands is not answered by the one on what a scan replaces", async ({ page }, info) => {
   const { second } = await twoShows(page, info.outputPath());
   await open(page, folder(info.outputPath(), "Other", { "E05.mkv": "bench.mkv" }), 2);
-  await button(page, "Scan 2 files").click();
-  await expect(button(page, /^Files/)).toContainText("2");
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await button(page, "Scan 2 Files").click();
+  await expect(side(page, "Episodes").getByRole("button")).toHaveCount(2);
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   await open(page, second, 3);
   const question = page.locator("footer").getByRole("alert");
-  await button(page, /^Files/).click();
-  const files = page.getByRole("listbox", { name: "Files" });
-  await files.getByRole("option", { name: "E05" }).click();
+  await episode(page, "E05").click();
   await askAgain(page);
   const asked = llm.chats;
   const box = page.getByRole("dialog");
-  await button(page, "Scan 3 files").click();
+  await button(page, "Scan 3 Files").click();
   await expect(box).toContainText("Season 1: 2 decisions, on 1 file");
   await button(page, "Cancel").click();
   await expect(box).toHaveCount(0);
   await expect(question).toContainText("E05");
   expect(llm.chats).toBe(asked);
 
-  await button(page, "Scan 3 files").click();
-  await button(page, "Leave it out").click();
+  await button(page, "Scan 3 Files").click();
+  await button(page, "Leave It Out").click();
   await expect.poll(() => llm.chats).toBe(asked + 1);
-  await expect(button(page, "Scan 3 files")).toBeVisible();
+  await expect(button(page, "Scan 3 Files")).toBeVisible();
   await expect(question).toHaveCount(0);
   await expect(button(page, /^Accepted/)).toContainText("2");
   expect(llm.chats).toBe(asked + 1);
@@ -898,7 +1104,7 @@ test("the findings of a file that is gone say that it is not open", async ({ pag
   writeFileSync(join(show, "notes.txt"), "");
   await page.locator("#folder").setInputFiles(show);
   await expect(status(page)).toContainText("There are no MKV files in Show.");
-  await expect(rows(page).first()).toContainText("not open");
+  await expect(rows(page).first()).toContainText("Not open");
 });
 
 test("what a scan skips in a folder is not opened, nor checked when a file is left out", async ({ page }, info) => {
@@ -907,15 +1113,13 @@ test("what a scan skips in a folder is not opened, nor checked when a file is le
   writeFileSync(join(second, "._E02.mkv"), "what macOS leaves beside a file");
   await open(page, second, 2);
   const asked = llm.chats;
-  await button(page, "Scan 2 files").click();
-  await button(page, "Leave it out").click();
+  await button(page, "Scan 2 Files").click();
+  await button(page, "Leave It Out").click();
   await expect.poll(() => llm.chats).toBe(asked + 1);
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   await expect(page.locator("footer")).not.toContainText("failed");
-  await button(page, /^Files/).click();
-  const files = page.getByRole("listbox", { name: "Files" });
-  await expect(files).toContainText("E02");
-  await expect(files).not.toContainText("E09");
+  await expect(side(page, "Episodes")).toContainText("E02");
+  await expect(side(page, "Episodes")).not.toContainText("E09");
   expect(llm.chats).toBe(asked + 1);
 });
 
@@ -923,7 +1127,7 @@ test("the commands name a folder called fixed as it is", async ({ page }, info) 
   const show = folder(info.outputPath(), "fixed", { "fixed/E01.mkv": "typos.mkv" });
   await scanned(page, show, 1, 2);
   await page.keyboard.press("a");
-  await button(page, "Download fixes").click();
+  await button(page, "Download Fixes").click();
   const commands = page.getByRole("dialog").locator("pre");
   await expect(commands).toContainText("'/fixed/fixed/E01.mkv'");
   await expect(commands).toContainText("'./E01.track0.ass'");
@@ -1055,7 +1259,7 @@ test("a file that cannot be read does not keep the others out", async ({ page })
   };
   await visit(page);
   await page.evaluate(pick, [...fixture("typos.mkv")]);
-  await button(page, "Open folder").click();
+  await choose(page, "Folder…");
   await expect(status(page)).toContainText("1 file is open.");
   await expect(status(page)).toContainText("could not read Show/E02.mkv, Show/Extras, so");
   await button(page, "Scan").click();
@@ -1073,23 +1277,64 @@ test("a folder that cannot be remembered is opened all the same", async ({ page 
       return request;
     };
   });
-  await button(page, "Open folder").click();
+  await choose(page, "Folder…");
   await expect(status(page)).toHaveText("1 file is open.");
 });
 
-test("the folder menu waits for the scan", async ({ page }, info) => {
+test("a remembered folder that has gone says how to open it", async ({ page }) => {
+  await page.evaluate(() => {
+    const show = {
+      kind: "directory",
+      name: "Show",
+      values() {
+        throw new DOMException("no such folder", "NotFoundError");
+      },
+    };
+    Object.assign(window, { showDirectoryPicker: async () => show });
+  });
+  await choose(page, "Folder…");
+  await expect(status(page)).toHaveText(
+    "The folder Show could not be read. It may have been moved, renamed or deleted: " +
+      "use Open… to find it again.",
+  );
+});
+
+test("a folder's box closed with nothing chosen changes nothing", async ({ page }, info) => {
+  await open(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1);
+  await page.evaluate(() => {
+    const showDirectoryPicker = async () => {
+      document.title = "asked";
+      throw new DOMException("The user aborted a request.", "AbortError");
+    };
+    Object.assign(window, { showDirectoryPicker });
+  });
+  await choose(page, "Folder…");
+  await expect(page).toHaveTitle("asked");
+  // What it would say is said by the time the scan is done.
+  await button(page, "Scan").click();
+  await expect(rows(page)).toHaveCount(2);
+  await expect(page.locator("footer .failed")).toHaveCount(0);
+});
+
+test("the reviews wait for the scan", async ({ page }, info) => {
   await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
   await open(page, folder(info.outputPath(), "Other", { "E05.mkv": "typos.mkv" }), 2);
-  await button(page, "Scan 2 files").click();
-  const menu = page.getByRole("combobox", { name: "Folder" });
-  await expect(menu).toBeEnabled();
+  await button(page, "Scan 2 Files").click();
+  const other = review(page, "Show");
+  await expect(episode(page, "E05")).toHaveText("E05 Checked");
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
+  await expect(other).toBeEnabled();
   llm.hold = new Promise(() => {});
   await open(page, folder(info.outputPath(), "Third", { "E07.mkv": "srt.mkv" }), 3);
-  await button(page, "Scan 3 files").click();
+  await button(page, "Scan 3 Files").click();
   await expect(button(page, "Cancel")).toBeVisible();
-  await expect(menu).toBeDisabled();
+  await expect(other).toBeDisabled();
+  await expect(other).toHaveAttribute("title", "Wait for the scan to end, or cancel it, first");
   await button(page, "Cancel").click();
-  await expect(menu).toBeEnabled();
+  await expect(other).toBeEnabled();
+  await other.click();
+  await expect(other).toHaveAttribute("aria-current", "true");
+  await expect(side(page, "Episodes").getByRole("button")).toHaveText([/^E01/]);
 });
 
 test("a scan whose files failed does not say that nothing was found", async ({ page }, info) => {
@@ -1097,9 +1342,9 @@ test("a scan whose files failed does not say that nothing was found", async ({ p
   await open(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1);
   await button(page, "Scan").click();
   await expect(page.locator(".none")).toContainText("could not be checked");
-  await expect(page.getByText("Nothing was found")).toHaveCount(0);
+  await expect(page.getByText("No findings in this run")).toHaveCount(0);
   await button(page, "See why").click();
-  await expect(page.getByRole("listbox", { name: "Files" })).toContainText("no such model");
+  await expect(page.getByRole("region", { name: "Selected" })).toContainText("no such model");
 });
 
 test("a scan cancelled after a file failed says that it did not get to the end", async ({ page }, info) => {
@@ -1110,7 +1355,7 @@ test("a scan cancelled after a file failed says that it did not get to the end",
   writeFileSync(join(show, "E01.mkv"), "no video");
   llm.hold = new Promise(() => {});
   await open(page, show, 3);
-  await button(page, "Scan 3 files").click();
+  await button(page, "Scan 3 Files").click();
   await expect.poll(() => llm.chats).toBe(1);
   await button(page, "Cancel").click();
   await expect(page.locator(".none")).toContainText("did not get to the end");
@@ -1126,9 +1371,9 @@ test("an import names the records it left out, and takes them once their folder 
   await expect(status(page)).toContainText("are erased");
   await useServer(page, llm.url);
   await open(page, second, 2);
-  await button(page, "Scan 2 files").click();
-  await expect(page.locator(".none")).toContainText("Nothing was found");
-  await expect(button(page, "Scan 2 files")).toBeVisible();
+  await button(page, "Scan 2 Files").click();
+  await expect(page.locator(".none")).toHaveText("No findings in this run");
+  await expect(button(page, "Scan 2 Files")).toBeVisible();
   await button(page, "Records").click();
   await page.locator("#import").setInputFiles(records);
   const box = page.getByRole("dialog", { name: "Left out of the import" });

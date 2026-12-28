@@ -182,14 +182,68 @@ and everything runs in the browser that opens it: the site gets no video, no sub
 record.
 
 1. In Settings, choose the LLM and enter an API key, or the address of a server of your own.
-2. Open Folder takes a folder of MKVs, with the folders in it; Open Files takes single files.
-3. Scan checks them. Findings join the list as each file is done, and are decided as in
-   [Review](#review), with the terminal's keys (`?` lists them; `t` stands for its `Tab`). Other files
-   can be opened once the scan has ended.
+2. Open… asks for a folder of MKVs, which it takes with the folders in it, or for single files. Or drop
+   folders and files anywhere on the page: all that is dropped at once is opened together.
+3. Scan checks them. Findings join the list as each file is done: Accept or Reject each, in the
+   details beside the list or by its key. Other files can be opened once the scan has ended.
 4. Download Fixes makes the accepted fixes in copies of the subtitle tracks and saves those: one
    track as a file, several as `subcheck-fixes.zip`, with the mkvmerge commands that would put them
    in the MKVs. To have [apply](#apply) do that, with its checks and backups, take the records to the
    command ([Moving records](#moving-records)).
+
+**The page.** It is laid out as the Qt app is. The header starts with the review's name, over what
+runs, or how it ended and how many findings are to review, accepted and rejected. Beside the name is
+Open…, a menu of Folder…, Files… and each folder the browser remembers, such as Open Season 1 Again.
+Then come the other buttons of the steps above, Records, Settings, `?` and the Find box. Scan is
+Cancel while one runs. Nothing is opened, by the menu or a drop, while a scan runs or a wording is
+being written. The sidebar has three lists:
+
+- **Reviews**: one for each show's folder there are records of, with how many of its findings are to
+  review. A click opens it, but not while a scan runs.
+- **Show**: All, To Review, Accepted and Rejected, each with its count. The one chosen is what the
+  list holds.
+- **Episodes**: the review's, each with where its check is: Waiting, Waiting to check again, Checking,
+  Checked, No findings or Failed. A click goes to the episode's first finding in the list. Of one with
+  no findings it shows what the check said, which for a failed one is why.
+
+A finding that several episodes share is one row; ▸ at its left, or Enter, opens it into its episodes,
+and the row or one of them is decided as in [Review](#review). The details have the selected finding:
+the line in the subtitles now, over the line with the fix, then why, the lines around it, and its
+file and track under Technical details. Edit Wording…, or a click on the fix, writes a wording of
+your own, which Enter accepts and Esc leaves; until then the sidebar, the list and the Find box wait.
+Back to Undecided takes a decision back, and Undo the last thing decided. Under a finding of the
+episode you last clicked, or of the review's first until you click one, is what the check said of that
+episode, with Check Episode Again…, which asks first.
+
+In a window of 960 pixels or less the sidebar is folded away, and the Sidebar button opens it over the
+list; in one of 768 or less, as on a phone or a small tablet held upright, the details are under the
+list. With larger text set in the browser, both come at a wider window.
+
+**Keys.** `?`, or the button with that sign, lists them:
+
+| Key | Does |
+|---|---|
+| `j` `k` ↓ ↑ | next, previous finding |
+| `n` `p` | next, previous episode |
+| PgDn PgUp | ten findings down, up |
+| `g` `G` Home End | first, last finding |
+| Enter | show or hide each episode of a row |
+| `a` `r` | accept, reject |
+| `e` | edit the wording |
+| `x` | back to undecided |
+| `u` | undo |
+| `f` | the next of All, To Review, Accepted and Rejected |
+| `/` | to the Find box, where Enter finds the next and Shift+Enter the one before |
+| `c` | check the episode again |
+| `y` `n` | yes, no to a question |
+| Esc | no to a question; leave a wording, the Find box, the sidebar or a menu |
+
+Tab goes through the page's buttons, as on any page.
+
+**Colours.** The page is light or dark as the browser asks for. Palette, under Colours in Settings, has
+the Qt app's five: the default, and one each for deuteranomaly/deuteranopia, protanomaly/protanopia,
+tritanomaly/tritanopia, and little or no colour vision. A sample shows the one picked, and Save puts
+it on the page. A state has its mark and its word in all of them.
 
 **Two files with one name.** A page knows a file only by its path in the folder you opened, so the
 `Season 1/E01.mkv` of two shows look like one file. When a scan would replace decisions made on a
@@ -201,7 +255,10 @@ the folder they are of and import them. That puts them in the place of the other
 asks before an import too, when it would take decisions out of sight: export those as well, then
 import and replace, or cancel. A decision whose fix has been put in the file since is no such loss.
 An answer is for the files the question was about: when others that open meanwhile have decisions to
-lose too, it asks again.
+lose too, it asks again. Two folders of one name, or two files, are not opened when they are dropped
+together: open and scan one, then the other. Chrome, Edge and others made of Chromium call the second
+`Film (1).mkv`, so in any browser but Firefox a real file of that name is not opened together with
+`Film.mkv` either: Files… takes both.
 
 **What goes where.** The subtitle lines go from the browser straight to the LLM's service, with the
 key. The records are kept in the browser's private storage for the page, and the settings, the key
@@ -232,9 +289,10 @@ A busy service is waited for and asked again, and a scan stops once the LLM look
 A file is checked again when a scan uses another LLM than the one that checked it, and the web app's
 Claude, by its API, counts as another than the command's `claude`.
 
-**Browsers.** Its tests run in Chromium and Firefox. Chrome and Edge remember the folder, so that
-opening it again is one click; the others ask for it at each visit. Safari has all that the page
-uses, but nobody has tried it there. One tab at a time has the records open; a second says so.
+**Browsers.** Its tests run in Chromium and Firefox. Chrome and Edge remember a folder, picked or
+dropped, so that opening it again is one click; the others ask for it at each visit. Safari has all
+that the page uses, but nobody has tried it there. One tab at a time has the records open; a second
+says so.
 
 ### Hosting it
 
@@ -304,10 +362,12 @@ nothing they play makes a sound.
 `dev/check-web.sh` is the gate for the web app under `web/`, which CI's `web` job runs as it is:
 rustfmt, clippy, the Rust tests, the site as it is hosted, and Playwright over that site in Chromium
 and Firefox against stand-in LLMs. It then runs Playwright once more over a site built to count which
-lines run, and fails when the tests reach too few of `web/`'s Rust. `web/` is a Cargo workspace of its own, so the commands above leave
-it alone, but the site is mostly `core/`: run the script when that changes too. It needs Trunk and
-`clang` (as [Hosting it](#hosting-it) says), llvm-tools, node, python3, mkvtoolnix and Playwright's
-browsers, and its header says how to get them and how to leave Firefox out.
+lines run, and fails when the tests reach too few of `web/`'s Rust or of its JavaScript. `web/` is a
+Cargo workspace of its own, so the commands above leave it alone, but the site is mostly `core/`: run
+the script when that changes too, and when the colour table in `gui/qt/src/words.cpp` does, which the
+Rust tests compare the page's palettes with. It needs Trunk and `clang` (as
+[Hosting it](#hosting-it) says), llvm-tools, node, python3, mkvtoolnix and Playwright's browsers, and
+its header says how to get them and how to leave Firefox out.
 
 `dev/check-macos.sh` is the local mirror of GitHub's `gui-macos` job for the native macOS app under
 `gui/macos/`: shell script syntax checks (`bash -n dev/*.sh gui/macos/scripts/*.sh`), testing the

@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { expect } from "@playwright/test";
 import {
   bytes,
+  choose,
+  episode,
   expected,
   FakeServer,
   fakeLlm,
@@ -42,19 +44,19 @@ test("scans, reviews and hands out the fixed track", async ({ page }, info) => {
   });
   await useServer(page, llm.url);
   await open(page, show, 2);
-  await page.getByRole("button", { name: "Scan 2 files" }).click();
+  await page.getByRole("button", { name: "Scan 2 Files" }).click();
   await expect(rows(page)).toHaveCount(2);
   await expect(rows(page).first()).toContainText("before");
 
   // A line at a time by the keys, as in the terminal.
   await page.keyboard.press("a");
-  await expect(rows(page).first()).toHaveClass(/accepted/);
+  await expect(rows(page).first()).toContainText("✓ Accepted");
   await expect(rows(page).nth(1)).toHaveAttribute("aria-selected", "true");
   await page.getByRole("button", { name: "Accept", exact: true }).click();
   await expect(page.getByRole("button", { name: /^Accepted/ })).toContainText("2");
 
   const saving = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download fixes" }).click();
+  await page.getByRole("button", { name: "Download Fixes" }).click();
   const saved = await saving;
   expect(saved.suggestedFilename()).toBe("S01E01.track0.ass");
   expect((await bytes(saved)).toString("latin1")).toBe(fixed);
@@ -68,10 +70,10 @@ test("keeps the records and the settings over a reload", async ({ page }, info) 
   await page.getByRole("button", { name: "Scan" }).click();
   await expect(rows(page)).toHaveCount(2);
   await page.keyboard.press("r");
-  await expect(rows(page).first()).toHaveClass(/rejected/);
+  await expect(rows(page).first()).toContainText("✕ Rejected");
   await visit(page);
-  await expect(rows(page).first()).toHaveClass(/rejected/);
-  await expect(rows(page).nth(1)).toHaveClass(/pending/);
+  await expect(rows(page).first()).toContainText("✕ Rejected");
+  await expect(rows(page).nth(1)).toContainText("● To review");
 
   // A file checked already is not asked about again.
   const asked = llm.chats;
@@ -80,7 +82,7 @@ test("keeps the records and the settings over a reload", async ({ page }, info) 
   await expect(page.getByRole("button", { name: "Scan" })).toBeVisible();
   await page.waitForTimeout(300);
   expect(llm.chats).toBe(asked);
-  await expect(rows(page).first()).toHaveClass(/rejected/);
+  await expect(rows(page).first()).toContainText("✕ Rejected");
 });
 
 test("rewords, undoes, filters and finds", async ({ page }, info) => {
@@ -94,11 +96,11 @@ test("rewords, undoes, filters and finds", async ({ page }, info) => {
   const wording = page.getByRole("textbox", { name: "Your wording" });
   await wording.fill("We should go before it rains.");
   await wording.press("Enter");
-  await expect(rows(page).first()).toContainText("We should go before it rains.");
-  await expect(rows(page).first()).toHaveClass(/accepted/);
+  await expect(rows(page).first()).toContainText("We should leave befor go before it rains.");
+  await expect(rows(page).first()).toContainText("✓ Accepted");
   await page.keyboard.press("u");
-  await expect(rows(page).first()).toHaveClass(/pending/);
-  await expect(rows(page).first()).toContainText("leave");
+  await expect(rows(page).first()).toContainText("● To review");
+  await expect(rows(page).first()).toContainText("We should leave befor before it rains.");
 
   await page.getByRole("button", { name: /^Accepted/ }).click();
   await expect(rows(page)).toHaveCount(0);
@@ -113,17 +115,17 @@ test("several fixed tracks come in one archive", async ({ page }, info) => {
   const show = folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv", "E02.mkv": "typos.mkv" });
   await useServer(page, llm.url);
   await open(page, show, 2);
-  await page.getByRole("button", { name: "Scan 2 files" }).click();
+  await page.getByRole("button", { name: "Scan 2 Files" }).click();
   // The same fix in both files is one row, for both.
   await expect(rows(page)).toHaveCount(2);
-  await expect(rows(page).first()).toContainText("×2");
+  await expect(rows(page).first()).toContainText("In 2 places");
   await page.keyboard.press("Enter");
   await expect(rows(page)).toHaveCount(4);
   await page.keyboard.press("Enter");
   await page.keyboard.press("a");
   await page.keyboard.press("a");
   const saving = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download fixes" }).click();
+  await page.getByRole("button", { name: "Download Fixes" }).click();
   const path = info.outputPath("fixes.zip");
   await (await saving).saveAs(path);
   const read = "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]);";
@@ -144,7 +146,7 @@ test("a cancelled scan ends, its calls with it", async ({ page }, info) => {
   await expect.poll(() => llm.chats).toBe(1);
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("button", { name: "Scan" })).toBeVisible();
-  await expect(page.getByRole("contentinfo")).toContainText("cancelled");
+  await expect(page.getByRole("banner")).toContainText("Check cancelled");
 });
 
 test("a busy server is waited for and asked again", async ({ page }, info) => {
@@ -153,7 +155,7 @@ test("a busy server is waited for and asked again", async ({ page }, info) => {
   await useServer(page, llm.url);
   await open(page, show, 1);
   await page.getByRole("button", { name: "Scan" }).click();
-  await expect(page.getByRole("contentinfo")).toContainText("HTTP 429, asking again in 2s");
+  await expect(page.getByRole("banner")).toContainText("HTTP 429, asking again in 2s");
   await expect(rows(page)).toHaveCount(2);
   expect(llm.chats).toBe(2);
 });
@@ -218,7 +220,7 @@ for (const [name, address, key] of [
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByLabel("LLM").selectOption(name);
     await page.getByLabel("API key").fill(key);
-    await page.getByRole("button", { name: "List its models" }).click();
+    await page.getByRole("button", { name: "List Its Models" }).click();
     await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
     await page.getByLabel("Model", { exact: true }).fill("fake");
     await page.getByRole("button", { name: "Save" }).click();
@@ -249,7 +251,7 @@ test("Ollama is asked by its own API", async ({ page, context }, info) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByLabel("LLM").selectOption("Ollama on this computer");
   await expect(page.getByLabel("API key")).toHaveCount(0);
-  await page.getByRole("button", { name: "List its models" }).click();
+  await page.getByRole("button", { name: "List Its Models" }).click();
   await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
   await page.getByLabel("Model", { exact: true }).fill(model);
   await page.getByRole("button", { name: "Save" }).click();
@@ -282,7 +284,7 @@ for (const openFirst of [true, false]) {
     if (!openFirst) await open(page, show, 1);
     await expect(page.getByText("not open")).toHaveCount(0);
     await page.keyboard.press("a");
-    await expect(rows(page).first()).toHaveClass(/accepted/);
+    await expect(rows(page).first()).toContainText("✓ Accepted");
     await page.getByRole("button", { name: "Records", exact: true }).click();
     const saving = page.waitForEvent("download");
     await page.getByRole("button", { name: "Export" }).click();
@@ -309,8 +311,8 @@ test("erasing leaves nothing", async ({ page }, info) => {
   await page.getByRole("button", { name: "Scan" }).click();
   await expect(rows(page)).toHaveCount(2);
   await page.getByRole("button", { name: "Records", exact: true }).click();
-  await page.getByRole("button", { name: "Erase everything" }).click();
-  await page.getByRole("button", { name: "Erase it all" }).click();
+  await page.getByRole("button", { name: "Erase Everything" }).click();
+  await page.getByRole("button", { name: "Erase It All" }).click();
   await expect(rows(page)).toHaveCount(0);
   await visit(page);
   await expect(page.getByText("Proofread the subtitles")).toBeVisible();
@@ -337,10 +339,10 @@ test("a picked folder is offered again on the next visit", async ({ page, browse
     Object.assign(window, { showDirectoryPicker: async () => show });
   };
   await page.evaluate(pick, [...fixture("typos.mkv")]);
-  await page.getByRole("button", { name: "Open folder" }).click();
+  await choose(page, "Folder…");
   await expect(page.getByRole("status")).toHaveText("1 file is open.");
   await visit(page);
-  await page.getByRole("button", { name: "Open Show again" }).click();
+  await choose(page, "Open Show Again");
   await expect(page.getByRole("status")).toHaveText("1 file is open.");
   await useServer(page, llm.url);
   await page.getByRole("button", { name: "Scan" }).click();
@@ -351,12 +353,12 @@ test("lists a server's models", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByLabel("LLM").selectOption("Another server");
   await page.getByLabel("Address").fill(llm.url);
-  await page.getByRole("button", { name: "List its models" }).click();
+  await page.getByRole("button", { name: "List Its Models" }).click();
   await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
   await expect(page.locator("#models option")).toHaveAttribute("value", "fake");
 });
 
-test("the files are gone through and checked again by the keys", async ({ page }, info) => {
+test("the episodes are gone through and checked again by the keys", async ({ page }, info) => {
   const show = folder(info.outputPath(), "Show", {
     "E01.mkv": "typos.mkv",
     "E02.mkv": "srt.mkv",
@@ -364,51 +366,59 @@ test("the files are gone through and checked again by the keys", async ({ page }
   });
   await useServer(page, llm.url);
   await scanned(page, show, 3, 2);
-  const files = page.getByRole("listbox", { name: "Files" }).getByRole("option");
-  const chosen = (at: number) => expect(files.nth(at)).toHaveAttribute("aria-selected", "true");
-  await page.keyboard.press("t");
-  await expect(files).toHaveCount(3);
-  for (const [key, at] of [
-    ["End", 2],
-    ["k", 1],
-    ["g", 0],
-    ["j", 1],
-    ["PageDown", 2],
-    ["PageUp", 0],
-    ["G", 2],
-  ] as const) {
-    await page.keyboard.press(key);
-    await chosen(at);
-  }
+  // Each typo is in both episodes, and unfolded its row has a line for each.
   await page.keyboard.press("Enter");
-  await expect(rows(page)).toHaveCount(2);
-  await page.keyboard.press("t");
-  await chosen(2);
+  await expect(rows(page)).toHaveCount(4);
+  const at = async (label: string, line: number) => {
+    await expect(rows(page).nth(line)).toHaveAttribute("aria-selected", "true");
+    await expect(episode(page, label)).toHaveAttribute("aria-current", "true");
+  };
+  await at("E01", 0);
+  await page.keyboard.press("n");
+  await at("E03", 2);
+  await page.keyboard.press("n");
+  await at("E01", 3);
+  await page.keyboard.press("p");
+  await at("E03", 2);
+  // Its first is in the row that both share, which is then its own.
+  await episode(page, "E03").click();
+  await at("E03", 0);
+  await page.keyboard.press("j");
+  await at("E01", 1);
 
   const asked = llm.chats;
   const question = page.locator("footer").getByRole("alert");
-  await page.keyboard.press("c");
-  await expect(question).toContainText("E03");
-  await page.keyboard.press("n");
-  await expect(question).toHaveCount(0);
+  for (const label of ["E02", "E03"]) {
+    await episode(page, label).click();
+    await expect(episode(page, label)).toHaveAttribute("aria-current", "true");
+    await page.keyboard.press("c");
+    await expect(question).toContainText(label);
+    await page.keyboard.press("n");
+    await expect(question).toHaveCount(0);
+  }
   expect(llm.chats).toBe(asked);
+  // By the finding selected, whatever was clicked before.
+  await page.keyboard.press("j");
+  await at("E01", 1);
   await page.keyboard.press("c");
-  await expect(question).toContainText("E03");
+  await expect(question).toContainText("E01");
   await page.keyboard.press("y");
   await expect.poll(() => llm.chats).toBe(asked + 1);
-  await page.keyboard.press("t");
-  await expect(rows(page)).toHaveCount(2);
+  await expect(rows(page)).toHaveCount(4);
 });
 
 test("the keys go through the filters, and are listed", async ({ page }, info) => {
   await useServer(page, llm.url);
   await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
-  for (const shown of [/^Pending/, /^Accepted/, /^Rejected/, /^All/]) {
+  for (const shown of [/^To Review/, /^Accepted/, /^Rejected/, /^All/]) {
     await page.keyboard.press("f");
     await expect(page.getByRole("button", { name: shown })).toHaveAttribute("aria-pressed", "true");
   }
   await page.keyboard.press("?");
-  await expect(page.getByRole("dialog")).toContainText("back to pending");
+  const box = page.getByRole("dialog", { name: "Keyboard Shortcuts" });
+  await expect(box).toContainText("back to undecided");
+  await expect(box).toContainText("all, to review, accepted, rejected");
+  await expect(box).not.toContainText("pending");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });

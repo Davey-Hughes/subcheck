@@ -293,10 +293,10 @@ jobs:
 
   # The web app (web/): formatting, clippy for the browser's target, its Rust tests, the site as
   # Trunk builds it, and the site in Chromium and Firefox, with the program at its side for the
-  # tests that hand records from one to the other, and the floor under the share of web/'s lines
-  # those tests reach. dev/check-web.sh is all of it, the floor's number too, run here as it
-  # is run locally, so the two cannot differ; this job only installs what it needs. The image is
-  # Playwright's own, with the browsers its version drives: it moves together with
+  # tests that hand records from one to the other, and the floors under the shares of web/'s Rust and
+  # of its JavaScript those tests reach. dev/check-web.sh is all of it, the floors' numbers too, run
+  # here as it is run locally, so the two cannot differ; this job only installs what it needs. The
+  # image is Playwright's own, with the browsers its version drives: it moves together with
   # web/end2end/package-lock.json. It waits for `subcheck` for the reason `gui` does.
   web:
     name: web

@@ -6,7 +6,8 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use super::link::{Asked, Link, js};
-use crate::msg::{Ask, Imported, Llm, Replacing, Service, Settings, Waiting};
+use crate::look;
+use crate::msg::{Ask, Imported, Llm, Palette, Replacing, Service, Settings, Waiting};
 use crate::setup::CLAUDE_MODEL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +209,7 @@ fn SettingsBox() -> impl IntoView {
                         link.list_models(service);
                     }
                 >
-                    "List its models"
+                    "List Its Models"
                 </button>
                 <p role="status">{said}</p>
                 <p class="about">{about}</p>
@@ -239,11 +240,64 @@ fn SettingsBox() -> impl IntoView {
                      use this browser can use it: give it a spending limit, and on a shared \
                      computer erase it when you are done."
                 </p>
+                <Colours draft/>
                 <button class="main" type="submit" disabled=move || fault().is_some()>
                     "Save"
                 </button>
             </form>
         </Frame>
+    }
+}
+
+/// The palette, and a sample of the one picked: the page itself changes once it is saved.
+#[component]
+fn Colours(draft: RwSignal<Settings>) -> impl IntoView {
+    let picked = Memo::new(move |_| draft.with(|d| d.palette));
+    view! {
+        <fieldset>
+            <legend>"Colours"</legend>
+            <label>
+                "Palette"
+                <select on:change=move |event| {
+                    let palette = Palette::from(event_target_value(&event));
+                    draft.update(|d| d.palette = palette);
+                }>
+                    {Palette::ALL
+                        .into_iter()
+                        .map(|palette| view! {
+                            <option value=palette.key() selected=move || picked.get() == palette>
+                                {palette.label()}
+                            </option>
+                        })
+                        .collect_view()}
+                </select>
+            </label>
+            <div
+                class="sample"
+                role="group"
+                aria-label="Sample"
+                data-palette=move || picked.get().key()
+            >
+                <div class="was">
+                    <p class="label">"− In the subtitles now"</p>
+                    <p class="line">
+                        "We should " <mark class="out"><s>"of"</s></mark> " left before it got dark."
+                    </p>
+                </div>
+                <div class="fixed">
+                    <p class="label">"+ With the fix"</p>
+                    <p class="line">
+                        "We should " <mark><b>"have"</b></mark> " left before it got dark."
+                    </p>
+                </div>
+                <p class="states">
+                    <span class="tone-pending">"● To review"</span>
+                    <span class="tone-accepted">"✓ Accepted"</span>
+                    <span class="tone-rejected">"✕ Rejected"</span>
+                    <span class="tone-mixed">"◐ Mixed"</span>
+                </p>
+            </div>
+        </fieldset>
     }
 }
 
@@ -280,7 +334,7 @@ fn RecordsBox() -> impl IntoView {
     let sure = RwSignal::new(false);
     let ready = move || link.ready.get();
     let busy = move || link.summary.with(|s| s.busy);
-    let wording = move || link.summary.with(|s| s.edit.is_some());
+    let wording = move || link.wording();
     view! {
         <Frame title="Records">
             <p>
@@ -350,7 +404,7 @@ fn RecordsBox() -> impl IntoView {
                         disabled=move || !ready() || busy()
                         on:click=move |_| sure.set(true)
                     >
-                        "Erase everything"
+                        "Erase Everything"
                     </button>
                 }
             >
@@ -366,7 +420,7 @@ fn RecordsBox() -> impl IntoView {
                         link.dialog.set(None);
                     }
                 >
-                    "Erase it all"
+                    "Erase It All"
                 </button>
             </Show>
         </Frame>
@@ -378,10 +432,7 @@ fn RecordsBox() -> impl IntoView {
 fn ReplaceBox(asked: Asked) -> impl IntoView {
     let link = expect_context::<Link>();
     let Asked { stakes, waiting } = asked;
-    let count = |n: usize, what: &str| match n {
-        1 => format!("1 {what}"),
-        n => format!("{n} {what}s"),
-    };
+    let of_files = |n: usize| look::counted(n as u64, "file", "files");
     let files: usize = stakes.iter().map(|s| s.files).sum();
     let several = files > 1;
     let import = waiting == Waiting::Import;
@@ -410,8 +461,8 @@ fn ReplaceBox(asked: Asked) -> impl IntoView {
                 {stakes
                     .into_iter()
                     .map(|stake| {
-                        let decisions = count(stake.decisions, "decision");
-                        let files = count(stake.files, "file");
+                        let decisions = look::counted(stake.decisions as u64, "decision", "decisions");
+                        let files = of_files(stake.files);
                         view! { <li><b>{stake.name}</b> {format!(": {decisions}, on {files}")}</li> }
                     })
                     .collect_view()}
@@ -451,7 +502,7 @@ fn ReplaceBox(asked: Asked) -> impl IntoView {
                         link.ask(&Ask::Export);
                     }
                 >
-                    "Export my records"
+                    "Export My Records"
                 </button>
                 <span role="status">
                     {move || {
@@ -470,7 +521,7 @@ fn ReplaceBox(asked: Asked) -> impl IntoView {
                             link.scan(Replacing::LeaveOut);
                         }
                     >
-                        {if several { "Leave them out" } else { "Leave it out" }}
+                        {if several { "Leave Them Out" } else { "Leave It Out" }}
                     </button>
                 })}
                 <button
@@ -484,7 +535,7 @@ fn ReplaceBox(asked: Asked) -> impl IntoView {
                         }
                     }
                 >
-                    {if import { "Import and replace" } else { "Scan and replace" }}
+                    {if import { "Import and Replace" } else { "Scan and Replace" }}
                 </button>
                 <button autofocus=!leave on:click=move |_| link.dialog.set(None)>"Cancel"</button>
             </div>
@@ -493,7 +544,7 @@ fn ReplaceBox(asked: Asked) -> impl IntoView {
                     {format!(
                         "Left out, {} and the scan checks the other {}.",
                         if several { "they stay as they are" } else { "it stays as it is" },
-                        if others == 1 { "file".into() } else { count(others, "file") },
+                        if others == 1 { "file".into() } else { of_files(others) },
                     )}
                 </p>
             })}
@@ -574,23 +625,28 @@ fn FixedBox() -> impl IntoView {
 #[component]
 fn KeysBox() -> impl IntoView {
     let keys = [
-        ("j k ↓ ↑", "next, previous"),
-        ("n p", "next, previous file"),
+        ("j k ↓ ↑", "next, previous finding"),
+        ("n p", "next, previous episode"),
+        ("PgDn PgUp", "ten findings down, up"),
+        ("g G Home End", "first, last finding"),
+        ("Enter", "show or hide each episode of a row"),
         ("a", "accept"),
         ("r", "reject"),
-        ("e", "reword"),
-        ("x", "back to pending"),
+        ("e", "edit wording"),
+        ("x", "back to undecided"),
         ("u", "undo"),
-        ("Enter", "show each file of a row; a file's findings"),
-        ("f", "all, pending, accepted, rejected"),
+        ("f", "all, to review, accepted, rejected"),
         ("/", "find; Shift+Enter finds back"),
-        ("t", "findings or files"),
-        ("c", "check the selected file again"),
-        ("g G", "first, last"),
-        ("?", "these keys"),
+        ("c", "check the episode again"),
+        ("y n", "yes, no to a question"),
+        (
+            "Esc",
+            "no to a question; leave a wording, the Find box, the sidebar or a menu",
+        ),
+        ("?", "keyboard shortcuts"),
     ];
     view! {
-        <Frame title="Keys">
+        <Frame title="Keyboard Shortcuts">
             <dl class="keys">
                 {keys
                     .into_iter()

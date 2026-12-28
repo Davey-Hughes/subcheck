@@ -17,8 +17,9 @@
 # Gates and CI
 
 - Before pushing, run `dev/check-all.sh`, plus `dev/check-gui.sh` when `gui/`
-  or any Rust changed, `dev/check-web.sh` when `web/` or `core/` changed, and
-  `dev/check-macos.sh` on a Mac for `gui/macos/`.
+  or any Rust changed, `dev/check-web.sh` when `web/`, `core/` or the colour
+  table in `gui/qt/src/words.cpp` changed (`web/tests/palettes.rs` compares the
+  page's palettes with it), and `dev/check-macos.sh` on a Mac for `gui/macos/`.
   README, Development, lists what each needs.
 - `check-all.sh` mirrors the `subcheck` and `scripts` jobs and `check-gui.sh`
   the `gui` job in `.forgejo/workflows/ci.yml`, whose `web` job runs
@@ -26,8 +27,8 @@
   `gui-macos` in `.github/workflows/ci.yml`, whose `check` job repeats
   `subcheck`'s cargo steps. Change a step everywhere it appears. The coverage
   floors (`floor=`, `cpp_floor=`, `swift_floor=`) live only in the
-  workflows, and `web_floor=` only in `check-web.sh`; a new language in a GUI
-  gets a floor of its own.
+  workflows, and `web_floor=` and `js_floor=` only in `check-web.sh`; a new
+  language in a GUI gets a floor of its own.
 - Forgejo gates the merge. The GitHub mirror runs the macOS jobs on every
   branch, but its result never reaches the PR: look at the branch's runs
   there before merging (the Forgejo ci.yml's header). Only those runs cover

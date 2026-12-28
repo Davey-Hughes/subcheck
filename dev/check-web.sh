@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The gate for the web app under web/, which CI's web job (.forgejo/workflows/ci.yml) runs as it is:
 # rustfmt, clippy for the browser and for the tests, the Rust tests, the site as it is hosted,
-# Playwright over that site, and the share of web/'s lines that Playwright reaches. Run it, as well as dev/check-all.sh, before you push a branch that
-# changes web/ or core/, which the site is mostly made of.
+# Playwright over that site, and the shares of web/'s Rust and of its JavaScript that Playwright
+# reaches. Run it, as well as dev/check-all.sh, before you push a branch that changes web/; core/,
+# which the site is mostly made of; or the colour table in gui/qt/src/words.cpp, which the page's
+# palettes are compared with (web/tests/palettes.rs).
 #
 #   dev/check-web.sh
 #
@@ -11,7 +13,7 @@
 # python3 with its sqlite3, which reads back the archive the page makes and puts a check of another
 # kind in an export. Playwright's packages are installed under web/end2end/ the first time and when
 # its lockfile has changed, and its browsers must be there too (`npx playwright install chromium
-# firefox` in that directory); SUBCHECK_WEB_BROWSERS="chromium" leaves Firefox out. The share is
+# firefox` in that directory); SUBCHECK_WEB_BROWSERS="chromium" leaves Firefox out. The shares are
 # taken in Chromium whatever that says.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -68,14 +70,16 @@ for browser in ${SUBCHECK_WEB_BROWSERS:-chromium firefox}; do projects+=(--proje
 run npx playwright test "${projects[@]}"
 cd ../..
 
-# The share of web/'s lines that the browser tests reach. The Rust tests are not in it: the page and
-# the worker compile for a browser alone, so a share of those tests' would leave out most of web/
-# without saying so. js/ is not in it either, being no Rust, nor is core/, which has the floor of
-# its own tests. The tests run over a second site here, built to count (dev/rustc-for-coverage.sh);
-# the one that is hosted is tested above as it is.
+# The share of web/'s Rust lines that the browser tests reach, and that of web/js/. Each has a floor
+# of its own: js/ is so small beside the Rust that in one share it could go untested unseen. The Rust
+# tests are not in the first: the page and the worker compile for a browser alone, so a share of
+# those tests' would leave out most of web/ without saying so. core/ is in neither, having the floor
+# of its own tests. The tests run over a second site here, built to count (dev/rustc-for-coverage.sh
+# and web/end2end/js-coverage.mjs); the one that is hosted is tested above as it is.
 #
 # 90 is chosen, as the other floors are (.forgejo/workflows/ci.yml, the subcheck job).
 web_floor=90
+js_floor=90
 counts=$(mktemp -d)
 trap 'rm -rf "${counts:?}"' EXIT
 (
@@ -83,6 +87,7 @@ trap 'rm -rf "${counts:?}"' EXIT
   export RUSTC_WORKSPACE_WRAPPER=$PWD/../dev/rustc-for-coverage.sh
   run trunk build --cargo-profile coverage --features coverage --locked --dist dist-coverage
 )
+run node web/end2end/js-coverage.mjs instrument web/dist-coverage
 (cd web/end2end && SUBCHECK_WEB_COUNTS=$counts run npx playwright test --project chromium)
 llvm=$(rustc --print target-libdir)/../bin
 built=web/target/wasm32-unknown-unknown/coverage
@@ -97,6 +102,7 @@ if lines["covered"] * 100 < floor * lines["count"]:
     sys.exit(f"error: the browser tests reach {share}, under the {floor}% floor")
 print(f"the browser tests reach {share} (floor: {floor}%)")
 ' "$web_floor"
+run node web/end2end/js-coverage.mjs report "$counts" "$js_floor"
 
 echo
 echo "all green"

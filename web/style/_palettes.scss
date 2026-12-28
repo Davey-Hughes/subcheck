@@ -1,0 +1,117 @@
+// The colours that tell something, in five palettes: the Qt app's, value for value, which are the
+// `table` of gui/qt/src/words.cpp. tests/palettes.rs holds the two to each other, and reads this file
+// line by line.
+//
+// An element with a `data-palette` of its own is drawn in that one, whatever the page is drawn in:
+// Settings shows a palette so before it is chosen.
+
+:root,
+[data-palette="default"] {
+  --old: #c62828;
+  --added: #1a7f37;
+  --old-tint: #f19d9d;
+  --added-tint: #4ce678;
+  --pending: #1f5fbf;
+  --mixed: #9a6700;
+  --typo-badge: #dbe7fb;
+  --timing-badge: #f1e5c6;
+
+  @media (prefers-color-scheme: dark) {
+    --old: #ff7b72;
+    --added: #56d364;
+    --old-tint: #943841;
+    --added-tint: #1d633a;
+    --pending: #8ab4f8;
+    --mixed: #e3b341;
+    --typo-badge: #1e3557;
+    --timing-badge: #4a3b12;
+  }
+}
+
+[data-palette="deuteran"] {
+  --old: #c73800;
+  --added: #0073ad;
+  --old-tint: #ed9d7e;
+  --added-tint: #c9e8f7;
+  --pending: #57606a;
+  --mixed: #80680a;
+  --typo-badge: #dbe7fb;
+  --timing-badge: #f1e5c6;
+
+  @media (prefers-color-scheme: dark) {
+    --old: #ff9166;
+    --added: #5cc8ff;
+    --old-tint: #70301a;
+    --added-tint: #0e4d73;
+    --pending: #d0d7de;
+    --mixed: #f2d45c;
+    --typo-badge: #1e3557;
+    --timing-badge: #4a3b12;
+  }
+}
+
+[data-palette="protan"] {
+  --old: #8f6300;
+  --added: #0069d1;
+  --old-tint: #e6b64c;
+  --added-tint: #7eb5ed;
+  --pending: #57606a;
+  --mixed: #d02536;
+  --typo-badge: #dbe7fb;
+  --timing-badge: #f1e5c6;
+
+  @media (prefers-color-scheme: dark) {
+    --old: #ffb000;
+    --added: #6cb6ff;
+    --old-tint: #6e4600;
+    --added-tint: #114a80;
+    --pending: #d0d7de;
+    --mixed: #e87d88;
+    --typo-badge: #1e3557;
+    --timing-badge: #4a3b12;
+  }
+}
+
+[data-palette="tritan"] {
+  --old: #d61100;
+  --added: #00757f;
+  --old-tint: #f09b94;
+  --added-tint: #4cd9e6;
+  --pending: #57606a;
+  --mixed: #3367cc;
+  --typo-badge: #dbe7fb;
+  --timing-badge: #f1c6f1;
+
+  @media (prefers-color-scheme: dark) {
+    --old: #ff6052;
+    --added: #1aecff;
+    --old-tint: #a12217;
+    --added-tint: #0b4b50;
+    --pending: #d0d7de;
+    --mixed: #648bd8;
+    --typo-badge: #1e3557;
+    --timing-badge: #8b188b;
+  }
+}
+
+[data-palette="monochrome"] {
+  --old: #646a73;
+  --added: #111315;
+  --old-tint: #e3e5e7;
+  --added-tint: #b4b9c0;
+  --pending: #57606a;
+  --mixed: #6a7079;
+  --typo-badge: #e3e5e7;
+  --timing-badge: #c9cdd1;
+
+  @media (prefers-color-scheme: dark) {
+    --old: #a9afb7;
+    --added: #ffffff;
+    --old-tint: #33373c;
+    --added-tint: #6a7079;
+    --pending: #c8cdd3;
+    --mixed: #8f959d;
+    --typo-badge: #2e3238;
+    --timing-badge: #565b63;
+  }
+}

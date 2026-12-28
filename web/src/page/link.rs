@@ -7,9 +7,10 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{Event, File, MessageEvent, Worker, WorkerOptions, WorkerType};
 
 use super::dialogs::Dialog;
+use super::{SCAN_FIRST, WORDING_FIRST};
 use crate::msg::{
-    Act, Ask, Detail, FileRow, Folder, Llm, Opened, Replacing, Row, Service, Settings, Stake,
-    Summary, Told, Waiting,
+    Act, Ask, Detail, FileRow, Folder, Key, Llm, Opened, Replacing, Row, Service, Settings, Stake,
+    Summary, Told, View, Waiting,
 };
 
 /// Where the settings are kept.
@@ -54,7 +55,10 @@ pub struct Link {
     pub files: RwSignal<Vec<FileRow>>,
     pub folders: RwSignal<Vec<Folder>>,
     pub detail: RwSignal<Option<Detail>>,
+    /// What the check of review's selected file said.
     pub logs: RwSignal<Vec<String>>,
+    /// The path of the episode whose log stands in place of a finding, as the worker has it.
+    pub episode: RwSignal<Option<String>>,
     pub summary: RwSignal<Summary>,
     pub settings: RwSignal<Settings>,
     /// The models a service listed, or why it did not; `None` before it is asked.
@@ -85,6 +89,7 @@ impl Link {
             folders: RwSignal::new(Vec::new()),
             detail: RwSignal::new(None),
             logs: RwSignal::new(Vec::new()),
+            episode: RwSignal::new(None),
             summary: RwSignal::new(Summary::default()),
             settings: RwSignal::new(load().unwrap_or_default()),
             models: RwSignal::new(None),
@@ -100,7 +105,19 @@ impl Link {
         }
         spawn_local(async move { link.remembered.set(js::remembered().await) });
         link.follow_settings();
+        link.follow_palette();
         link
+    }
+
+    /// Draws the page in the settings' palette, whichever way they come to change.
+    fn follow_palette(self) {
+        Effect::new(move |_| {
+            let palette = self.settings.with(|s| s.palette);
+            if let Some(root) = document().document_element() {
+                // It fails only for a name that no attribute can have.
+                let _ = root.set_attribute("data-palette", palette.key());
+            }
+        });
     }
 
     /// Takes over the settings another tab changed or erased: this one, saving what it still had,
@@ -190,27 +207,12 @@ impl Link {
                 self.rows.set(Vec::new());
                 self.files.set(Vec::new());
             }
-            Told::View(view) => {
-                // The selection is an index into the rows as they are now, so those come first.
-                batch(|| {
-                    if let Some(rows) = view.rows {
-                        self.rows.update(|now| rows.apply(now));
-                    }
-                    if let Some(files) = view.files {
-                        self.files.update(|now| files.apply(now));
-                    }
-                    if let Some(detail) = view.detail {
-                        self.detail.set(detail);
-                    }
-                    if let Some(logs) = view.logs {
-                        self.logs.set(logs);
-                    }
-                    if let Some(folders) = view.folders {
-                        self.folders.set(folders);
-                    }
-                    self.summary.set(view.summary);
-                });
-            }
+            Told::Views { views, episode } => batch(|| {
+                for view in views {
+                    self.show(view);
+                }
+                self.episode.set(episode);
+            }),
             Told::Opened { files } => {
                 self.opened.set(files);
                 let open = match files {
@@ -246,6 +248,36 @@ impl Link {
             Told::Models { which, names } => self.models.set(Some((which, names))),
             Told::Failed(why) => self.warn(why),
         }
+    }
+
+    fn show(self, view: View) {
+        // The selection is an index into the rows as they are now, so those come first.
+        if let Some(rows) = view.rows {
+            self.rows.update(|now| rows.apply(now));
+        }
+        if let Some(files) = view.files {
+            self.files.update(|now| files.apply(now));
+        }
+        if let Some(detail) = view.detail {
+            self.detail.set(detail);
+        }
+        if let Some(logs) = view.logs {
+            self.logs.set(logs);
+        }
+        if let Some(folders) = view.folders {
+            self.folders.set(folders);
+        }
+        // With the wording or the scan at its end these hold no longer, and review may have said how
+        // it ended.
+        let over = self.notice.with_untracked(|n| match n.as_deref() {
+            Some(WORDING_FIRST) => view.summary.edit.is_none(),
+            Some(SCAN_FIRST) => !view.summary.busy,
+            _ => false,
+        });
+        if over {
+            self.notice.set(None);
+        }
+        self.summary.set(view.summary);
     }
 
     pub fn say(self, words: String) {
@@ -291,6 +323,57 @@ impl Link {
         self.ask(&Ask::Act(act));
     }
 
+    /// Whether a wording is being written.
+    pub fn wording(self) -> bool {
+        self.summary.with(|s| s.edit.is_some())
+    }
+
+    /// Why what would take its files or its review from a scan, or end a wording, is off.
+    pub fn why_off(self) -> Option<&'static str> {
+        if self.summary.with(|s| s.busy) {
+            return Some(SCAN_FIRST);
+        }
+        self.wording().then_some(WORDING_FIRST)
+    }
+
+    /// Whether a wording is being written, which what the person has just done would end: they are
+    /// told what comes first.
+    pub fn held(self) -> bool {
+        let writing = untrack(|| self.wording());
+        if writing {
+            self.say(WORDING_FIRST.into());
+        }
+        writing
+    }
+
+    /// The row review has selected.
+    pub fn selected(self) -> Option<Key> {
+        let at = self.summary.with(|s| s.selected)?;
+        self.rows
+            .with(|rows| rows.get(at).map(|row| row.key.clone()))
+    }
+
+    fn selected_file(self) -> Option<FileRow> {
+        let at = self.summary.with(|s| s.file_selected)?;
+        self.files.with(|files| files.get(at).cloned())
+    }
+
+    /// The episode whose log the details have. Review's selected file stays as the selected finding
+    /// moves on, and beside a finding of another episode its log is out of place.
+    pub fn logged(self) -> Option<FileRow> {
+        let file = self.selected_file()?;
+        let is_of = |d: &Detail| d.path == file.path || d.others.contains(&file.path);
+        let shown = self.episode.with(Option::is_some)
+            || self.detail.with(|d| d.as_ref().is_some_and(is_of));
+        shown.then_some(file)
+    }
+
+    /// The path of the episode the details are of.
+    pub fn marked(self) -> Option<String> {
+        let logged = self.logged().map(|file| file.path);
+        logged.or_else(|| self.detail.with(|d| d.as_ref().map(|d| d.path.clone())))
+    }
+
     /// Opens what `js/page.js` found: the `files`, each a path and a `File`, with the `folders` they
     /// came in and the paths it `skipped`.
     pub fn open(self, found: &JsValue) {
@@ -316,7 +399,9 @@ impl Link {
             });
             handles.push(&file);
         }
-        let none = files.is_empty().then(|| match &folders[..] {
+        // Of what could not be read there is nothing to say but that.
+        let unknown = folders.is_empty() && !skipped.is_empty();
+        let none = (files.is_empty() && !unknown).then(|| match &folders[..] {
             [] => "There are no MKV files there.".to_string(),
             folders => format!("There are no MKV files in {}.", folders.join(", ")),
         });
@@ -451,9 +536,9 @@ fn words(error: &JsValue) -> String {
 }
 
 pub mod js {
-    use js_sys::{Array, Uint8Array};
+    use js_sys::{Array, Promise, Uint8Array};
     use wasm_bindgen::prelude::*;
-    use web_sys::HtmlInputElement;
+    use web_sys::{DragEvent, HtmlInputElement};
 
     #[wasm_bindgen(module = "/js/page.js")]
     extern "C" {
@@ -469,6 +554,10 @@ pub mod js {
         pub async fn reopen_folder(name: &str) -> Result<JsValue, JsValue>;
         #[wasm_bindgen(js_name = filesOfInput)]
         pub fn files_of_input(input: &HtmlInputElement) -> JsValue;
+        #[wasm_bindgen(js_name = dropsHere)]
+        pub fn drops_here(event: &DragEvent) -> bool;
+        #[wasm_bindgen(js_name = filesOfDrop)]
+        pub fn files_of_drop(event: &DragEvent) -> Promise;
         #[wasm_bindgen(js_name = keepRecords)]
         pub fn keep_records();
         pub fn save(name: &str, bytes: &Uint8Array);
@@ -478,9 +567,11 @@ pub mod js {
         pub fn is_typing() -> bool;
         #[wasm_bindgen(js_name = isOnButton)]
         pub fn is_on_button() -> bool;
-        #[wasm_bindgen(js_name = showSelected)]
-        pub fn show_selected();
+        #[wasm_bindgen(js_name = showMarked)]
+        pub fn show_marked(id: &str);
         pub fn focus(id: &str);
+        #[wasm_bindgen(js_name = focusEntry)]
+        pub fn focus_entry(menu: &str, key: &str);
     }
 
     /// The names of the folders opened before.

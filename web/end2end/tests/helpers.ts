@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test as base, type Download, expect, type Page } from "@playwright/test";
+import { test as base, type Download, expect, type Locator, type Page } from "@playwright/test";
 
 /** Where a run over the site that counts which lines run leaves the counts (dev/check-web.sh). */
 const counts = process.env.SUBCHECK_WEB_COUNTS;
@@ -13,11 +13,15 @@ const counts = process.env.SUBCHECK_WEB_COUNTS;
 async function keepCounts(page: Page) {
   // A page not opened yet, or one of a test's own server, has none.
   if (!counts || !page.url().startsWith(base.info().project.use.baseURL!)) return;
-  const take = (name: string) => `import("/${name}.js").then((m) => m.coverage().toBase64())`;
-  const taken = [page.evaluate<string>(take("page"))];
-  for (const worker of page.workers()) taken.push(worker.evaluate<string>(take("worker")));
-  for (const text of await Promise.all(taken)) {
-    writeFileSync(join(counts, `${randomUUID()}.profraw`), Buffer.from(text, "base64"));
+  // The Rust's counts cover only what is compiled to WebAssembly, so the JavaScript has counters of
+  // its own (js-coverage.mjs).
+  const take = (name: string) =>
+    `import("/${name}.js").then((m) => [m.coverage().toBase64(), JSON.stringify(globalThis.__coverage__)])`;
+  const taken = [page.evaluate<[string, string]>(take("page"))];
+  for (const worker of page.workers()) taken.push(worker.evaluate<[string, string]>(take("worker")));
+  for (const [rust, js] of await Promise.all(taken)) {
+    writeFileSync(join(counts, `${randomUUID()}.profraw`), Buffer.from(rust, "base64"));
+    writeFileSync(join(counts, `${randomUUID()}.json`), js);
   }
 }
 
@@ -72,6 +76,8 @@ export class FakeServer {
   busy = 0;
   /** Whether it refuses every chat, as one it cannot answer. */
   broken = false;
+  /** Whether it corrects the typos, or finds nothing wrong. */
+  corrects = true;
   private constructor(private readonly server: Server) {}
 
   static async start(): Promise<FakeServer> {
@@ -104,7 +110,7 @@ export class FakeServer {
       }
       await fake.hold;
       const messages: { content: string }[] = JSON.parse(body).messages;
-      const content = reply(messages.map((m) => m.content).join("\n"));
+      const content = fake.corrects ? reply(messages.map((m) => m.content).join("\n")) : "NONE";
       answer({
         choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
         usage: { prompt_tokens: 900, completion_tokens: 40 },
@@ -136,7 +142,16 @@ export async function useServer(page: Page, url: string) {
 export async function visit(page: Page) {
   await keepCounts(page);
   await page.goto("/");
-  await expect(page.getByRole("button", { name: "Open files" })).toBeEnabled();
+  await expect(opener(page)).toBeEnabled();
+}
+
+/** The button that opens the menu of ways to open files. */
+export const opener = (page: Page) => page.getByRole("button", { name: "Open…", exact: true });
+
+/** Chooses `entry` in the menu of the button Open…. */
+export async function choose(page: Page, entry: string) {
+  await opener(page).click();
+  await page.getByRole("menuitem", { name: entry, exact: true }).click();
 }
 
 export async function open(page: Page, path: string, files: number) {
@@ -156,6 +171,56 @@ export async function scanned(page: Page, path: string, files: number, found: nu
 
 export const rows = (page: Page) =>
   page.getByRole("listbox", { name: "Findings" }).getByRole("option");
+
+/** A part of the sidebar, whose entries are its buttons. */
+export const side = (page: Page, part: "Reviews" | "Show" | "Episodes") =>
+  page.getByRole("navigation", { name: "Sidebar" }).getByRole("group", { name: part, exact: true });
+
+/** The sidebar's entry of the episode `label`. */
+export const episode = (page: Page, label: string) =>
+  side(page, "Episodes").getByRole("button", { name: new RegExp(`^${label} `) });
+
+/** The sidebar's entry of the review `name`, however much of it is to review. */
+export const review = (page: Page, name: string) =>
+  side(page, "Reviews").getByRole("button", { name: new RegExp(`^${name}(,|$)`) });
+
+/** The contrast of an element's text with what is behind it, or with another element's text. */
+export async function contrast(words: Locator, others?: Locator): Promise<number> {
+  /** The relative luminance of its text, and of its background, as they come out on the screen. */
+  const lights = (of: Locator) =>
+    of.evaluate((element) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const pixel = canvas.getContext("2d")!;
+      const light = () => {
+        const parts = [...pixel.getImageData(0, 0, 1, 1).data].map((part) => {
+          const c = part / 255;
+          return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2];
+      };
+      const paint = (colour: string) => {
+        pixel.fillStyle = colour;
+        pixel.fillRect(0, 0, 1, 1);
+      };
+      // A tint lets through what is behind it, and a faded element what is behind its text.
+      const grounds: string[] = [];
+      let opacity = 1;
+      for (let at: Element | null = element; at; at = at.parentElement) {
+        const style = getComputedStyle(at);
+        grounds.unshift(style.backgroundColor);
+        opacity *= Number(style.opacity);
+      }
+      grounds.forEach(paint);
+      const ground = light();
+      pixel.globalAlpha = opacity;
+      paint(getComputedStyle(element).color);
+      return { ink: light(), ground };
+    });
+  const { ink, ground } = await lights(words);
+  const other = others ? (await lights(others)).ink : ground;
+  return (Math.max(ink, other) + 0.05) / (Math.min(ink, other) + 0.05);
+}
 
 export async function bytes(download: Download): Promise<Buffer> {
   return readFileSync(await download.path());

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The page to the worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,7 +67,10 @@ pub enum Act {
     Select(Key),
     Move(i32),
     Toggle(Key),
-    Find { query: String, back: bool },
+    Find {
+        query: String,
+        back: bool,
+    },
     Show(Shown),
     NextFile,
     PreviousFile,
@@ -78,13 +81,41 @@ pub enum Act {
     Edit,
     Reword(String),
     CancelEdit,
-    Files(bool),
-    SelectFile(String),
-    FileFindings,
+    /// Go to the first finding of the episode at this path, or to what its check said where it has
+    /// none.
+    OpenEpisode(String),
     OpenFolder(String),
     Answer(bool),
     Cancel,
     Dismiss,
+}
+
+impl Act {
+    /// Whether review does it while a question stands, and lets that go. Of any other but an answer
+    /// it only lets the question go: a click meant for the list cannot act behind one not yet read.
+    pub fn past_a_question(&self) -> bool {
+        matches!(
+            self,
+            Act::OpenFolder(_) | Act::OpenEpisode(_) | Act::Show(_)
+        )
+    }
+
+    /// Whether it moves the selection, or what there is to select from.
+    pub fn moves(&self) -> bool {
+        matches!(
+            self,
+            Act::Select(_)
+                | Act::Move(_)
+                | Act::Toggle(_)
+                | Act::Find { .. }
+                | Act::Show(_)
+                | Act::NextFile
+                | Act::PreviousFile
+                | Act::Undo
+                | Act::OpenEpisode(_)
+                | Act::OpenFolder(_)
+        )
+    }
 }
 
 /// What names a line of the list.
@@ -132,6 +163,21 @@ pub struct Settings {
     /// Subtitle lines per call at most, for a model that can hold few; as many as the library
     /// finds to fit when `None`.
     pub lines: Option<usize>,
+    /// The colours the page is drawn in.
+    pub palette: Palette,
+}
+
+/// The colours that a state, a change and a badge are drawn in, one set for each kind of colour
+/// vision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "&'static str")]
+pub enum Palette {
+    #[default]
+    Default,
+    Deuteran,
+    Protan,
+    Tritan,
+    Monochrome,
 }
 
 /// Each service's own settings, so that changing service keeps them.
@@ -184,7 +230,13 @@ pub enum Told {
     Stopped(String),
     /// What follows is of a list begun anew.
     Reset,
-    View(Box<View>),
+    /// Review's answer to what was asked, or how its jobs go on: what changed, in order, and as one,
+    /// so that the page shows none of the steps between.
+    Views {
+        views: Vec<View>,
+        /// The path of the episode whose log stands in place of a finding. Review has it selected.
+        episode: Option<String>,
+    },
     /// How many files are open, in all.
     Opened {
         files: usize,
@@ -239,10 +291,26 @@ pub struct Imported {
 pub struct View {
     pub rows: Option<Splice<Row>>,
     pub files: Option<Splice<FileRow>>,
+    /// JSON has one null for a change to no finding and for no change, which is left out instead.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "changed_to"
+    )]
     pub detail: Option<Option<Detail>>,
     pub logs: Option<Vec<String>>,
     pub folders: Option<Vec<Folder>>,
     pub summary: Summary,
+}
+
+/// What is there is a change, a null one too.
+#[allow(clippy::option_option)] // the field's own type
+fn changed_to<'de, D, T>(from: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(from).map(Some)
 }
 
 /// The `removed` items at `at` give way to `inserted`.
@@ -271,8 +339,6 @@ pub struct Summary {
     pub accepted: usize,
     pub rejected: usize,
     pub shown: Shown,
-    /// The files are listed, not the findings.
-    pub files: bool,
     pub busy: bool,
     /// The last scan was cancelled or failed as a whole.
     pub cut_short: bool,
@@ -288,22 +354,65 @@ pub struct Summary {
     pub edit: Option<(Key, String)>,
 }
 
+impl Summary {
+    /// How many of the view's findings there are to see with `shown`.
+    pub fn count(&self, shown: Shown) -> usize {
+        match shown {
+            Shown::All => self.pending + self.accepted + self.rejected,
+            Shown::Only(State::Pending) => self.pending,
+            Shown::Only(State::Accepted) => self.accepted,
+            Shown::Only(State::Rejected) => self.rejected,
+        }
+    }
+}
+
+/// What a finding is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Sort {
+    Typo,
+    Timing,
+    Retime,
+}
+
+/// The second line of a row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RowLine {
+    /// Text before the change, taken out, put in, after it; `cut` when the start was left off.
+    Words {
+        cut: bool,
+        before: String,
+        out: String,
+        new: String,
+        after: String,
+    },
+    /// What the shown members differ by: `2 frames late × 3 · in sync × 1`.
+    Fixes(String),
+}
+
 /// A line of the findings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // they are of separate things, not states of one
 pub struct Row {
     pub key: Key,
+    pub sort: Sort,
+    /// `None` once the members it shows are all decided, and not alike.
     pub state: Option<State>,
+    /// The decisions of the members it shows differ.
+    pub mixed: bool,
     pub member: bool,
+    /// It has members to show, and `expanded` when it does.
+    pub folds: bool,
     pub expanded: bool,
-    /// How many findings it stands for, of how many: `(1, 1)` for one alone.
-    pub count: (usize, usize),
-    pub label: String,
-    pub at: String,
-    pub original: Changed,
-    pub wording: Changed,
-    /// What it says of a whole track, in place of the two wordings.
-    pub track: Option<String>,
+    /// How many places it is in, for a row of several.
+    pub several: Option<String>,
+    /// Its episode, and where in it.
+    pub place: String,
+    pub line: RowLine,
+    /// The whole of its line, in words alone.
+    pub heard: String,
+    /// What apply did or would do with it.
     pub mark: Option<String>,
+    /// What there is to know of its file now.
     pub note: Option<String>,
 }
 
@@ -329,29 +438,45 @@ impl Changed {
 /// The selected finding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Detail {
-    pub label: String,
-    pub file: String,
-    pub group: Option<String>,
+    pub sort: Sort,
+    /// Its file.
+    pub path: String,
+    /// The files of its row's other members, those the filter shows.
+    pub others: Vec<String>,
+    /// Its episode, and where in it.
     pub place: String,
-    pub warnings: Vec<String>,
     pub state: State,
-    pub state_words: String,
+    /// The wording is the person's own.
+    pub edited: bool,
     pub original: Changed,
     pub wording: Changed,
+    /// What sets its file apart now.
+    pub banners: Vec<String>,
+    /// What apply did or would do with it.
+    pub mark: Option<String>,
     pub reason: String,
     pub before: Vec<String>,
     pub after: Vec<String>,
-    /// What there is to say of a whole track's fix.
+    /// Where the findings of its row are, for a row of several.
+    pub places: Option<String>,
+    /// What there is to say of a whole track's fix. One of them can be of several lines.
     pub lines: Vec<String>,
+    pub technical: Vec<String>,
     pub editable: bool,
 }
 
+/// An episode of the view.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileRow {
     pub path: String,
     pub label: String,
+    /// Where its check is.
     pub stage: String,
-    pub failed: bool,
+    /// The check is done, and found nothing.
+    pub quiet: bool,
+    /// The view has no finding of it to go to, only what the check said: it is quiet, or its check
+    /// failed.
+    pub log_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -378,6 +503,18 @@ mod tests {
             part: 0..1,
         };
         assert_eq!(whole.cut(), ("", "é", ""));
+    }
+
+    #[test]
+    fn a_finding_gone_is_told_from_one_unchanged() {
+        for detail in [None, Some(None)] {
+            let view = View {
+                detail,
+                ..View::default()
+            };
+            let text = serde_json::to_string(&view).unwrap();
+            assert_eq!(serde_json::from_str::<View>(&text).unwrap(), view);
+        }
     }
 
     #[test]

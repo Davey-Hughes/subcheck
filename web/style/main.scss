@@ -1,3 +1,5 @@
+@use "palettes";
+
 :root {
   color-scheme: light dark;
   --ground: #fbfbfa;
@@ -7,13 +9,6 @@
   --soft: #62656b;
   --accent: #1f5f8b;
   --on-accent: #ffffff;
-  --chosen: #e3eef6;
-  // Accepted and rejected are told apart by lightness too, and never by these alone.
-  --good: #0b4f45;
-  --bad: #b93d0b;
-  --was: #f5cfc4;
-  --now: #d9f2ec;
-  --wait: #8a5a00;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -25,12 +20,6 @@
     --soft: #a3a6ac;
     --accent: #7db7de;
     --on-accent: #10202c;
-    --chosen: #24394a;
-    --good: #9be8d8;
-    --bad: #ec8a72;
-    --was: #54261c;
-    --now: #1d5c50;
-    --wait: #e5b567;
   }
 }
 
@@ -49,8 +38,11 @@ body {
   flex-direction: column;
   background: var(--ground);
   color: var(--ink);
+  // The system's font can lack the states' marks. DejaVu Sans draws them in full, where others that a
+  // browser may take instead have the half disc as a sliver.
   font:
     15px/1.45 system-ui,
+    "DejaVu Sans",
     sans-serif;
 }
 
@@ -62,8 +54,7 @@ h3 {
 }
 
 small,
-.about,
-.place {
+.about {
   color: var(--soft);
   font-size: 0.85rem;
 }
@@ -100,12 +91,12 @@ button {
   }
 
   &.yes {
-    color: var(--good);
+    color: var(--added);
     border-color: currentcolor;
   }
 
   &.no {
-    color: var(--bad);
+    color: var(--old);
     border-color: currentcolor;
   }
 
@@ -136,21 +127,118 @@ footer {
 header {
   border-bottom: 1px solid var(--line);
 
-  h1 {
-    margin-right: 0.5rem;
+  // Gives way first, down to a width that a short title still fits.
+  .title {
+    flex: 1 1 16rem;
+    min-width: 0;
+
+    p {
+      color: var(--soft);
+      font-size: 0.9rem;
+      overflow-wrap: anywhere;
+    }
   }
 
-  .gap {
-    flex: 1;
+  h1,
+  button {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
+
+  .name {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  // So far and no further, which leaves the menu beside it its room.
+  h1 {
+    max-width: 30rem;
+  }
+}
+
+// What a dropdown of the page's own offers. The one that Enter takes is marked, whether the mouse or
+// a key went there, and has the focus. A browser marks those of a `select` itself.
+.pick:focus {
+  background: var(--accent);
+  color: var(--on-accent);
+  // Drawn where the system's own colors take the place of the page's, and the mark's with them.
+  // Inside, since a menu that scrolls cuts off what is outside.
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+}
+
+.opener {
+  position: relative;
+  flex: none;
+}
+
+#open-menu {
+  position: absolute;
+  top: calc(100% + 0.25rem);
+  left: 0;
+  // Over the sidebar too, where that lies over the list.
+  z-index: 3;
+  min-width: 100%;
+  // There is this much right of its button, however long the names are: see the header's h1.
+  max-width: min(26rem, calc(100vw - 28rem));
+  max-height: 70vh;
+  overflow: auto;
+  padding: 0.25rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  box-shadow: 0 0.3rem 1rem rgb(0 0 0 / 30%);
+
+  button {
+    display: block;
+    width: 100%;
+    border-color: transparent;
+    text-align: left;
+  }
+}
+
+// Seen while files are dragged over the page, and no part of what they are dragged over.
+.drop {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  border: 3px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  pointer-events: none;
+
+  p {
+    padding: 0.6rem 1.2rem;
+    border-radius: 6px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 1.2rem;
+    font-weight: 650;
+  }
+}
+
+#find {
+  flex: 1 1 8.5rem;
+  min-width: 0;
+  max-width: 14rem;
+  margin-left: auto;
+}
+
+#sidebar-button {
+  display: none;
 }
 
 footer {
   border-top: 1px solid var(--line);
   min-height: 2.9rem;
 
-  .job {
-    color: var(--soft);
+  span {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   progress {
@@ -163,11 +251,28 @@ footer {
 }
 
 .failed {
-  color: var(--bad);
+  color: var(--old);
 }
 
 .warning {
-  color: var(--wait);
+  color: var(--mixed);
+}
+
+// A state's mark and word, which are always there to say it without the colour.
+.tone-pending {
+  color: var(--pending);
+}
+
+.tone-accepted {
+  color: var(--added);
+}
+
+.tone-rejected {
+  color: var(--old);
+}
+
+.tone-mixed {
+  color: var(--mixed);
 }
 
 body > .warning,
@@ -177,14 +282,15 @@ body > .warning,
 }
 
 .stopped {
-  color: var(--bad);
+  color: var(--old);
 }
 
 main {
   flex: 1;
   min-height: 0;
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-columns: 14rem minmax(0, 3fr) minmax(0, 2fr);
 
   &.empty {
     display: block;
@@ -212,39 +318,92 @@ main {
   }
 }
 
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-height: 0;
+  padding: 0.6rem 0.4rem;
+  overflow: auto;
+  border-right: 1px solid var(--line);
+
+  h2 {
+    padding: 0 0.5rem 0.2rem;
+    font-size: inherit;
+    color: var(--soft);
+  }
+
+  .entries {
+    min-height: 0;
+    overflow: auto;
+  }
+
+  // However many reviews there are, the filters and the episodes stay in sight.
+  .reviews {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100% / 3);
+  }
+
+  .episodes {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    // Its heading and a few episodes, on a low window too.
+    min-height: 8rem;
+  }
+}
+
+.entry {
+  display: flex;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.2rem 0.5rem;
+  border-color: transparent;
+  background: none;
+  text-align: left;
+
+  // Inside, since its list cuts off what is outside.
+  &:focus-visible {
+    outline-offset: -2px;
+  }
+
+  .name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .side,
+  &.quiet {
+    color: var(--soft);
+  }
+
+  // All of it in the accent's own ink, a greyed episode's too, so that it can be read there.
+  &[aria-current="true"],
+  &[aria-pressed="true"] {
+    background: var(--accent);
+
+    &,
+    .side {
+      color: var(--on-accent);
+    }
+
+    // The accent's own would not show on it.
+    &:focus-visible {
+      outline-color: var(--on-accent);
+    }
+  }
+}
+
 .list {
   display: flex;
   flex-direction: column;
   min-height: 0;
 
-  .title,
-  nav,
-  > input {
+  > h2 {
     margin: 0.6rem 1rem 0;
-  }
-
-  nav {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.3rem;
-
-    button {
-      border-color: transparent;
-      background: none;
-
-      &[aria-pressed="true"] {
-        background: var(--chosen);
-      }
-    }
-
-    // The files are another list, not one more of the findings'.
-    button:last-child {
-      margin-left: auto;
-    }
-  }
-
-  select {
-    max-width: 100%;
   }
 }
 
@@ -257,91 +416,131 @@ main {
   border-top: 1px solid var(--line);
 }
 
-.row {
+// A row as the Qt app's Two Lines draws it.
+.finding {
   display: flex;
-  align-items: baseline;
-  gap: 0.6rem;
-  padding: 0.35rem 1rem 0.35rem 0.8rem;
-  border-left: 4px solid transparent;
-  border-bottom: 1px solid var(--line);
+  padding: 0.3rem 0.9rem 0.3rem 0;
+  border: 1px solid transparent;
+  border-bottom-color: var(--line);
   cursor: default;
 
-  &.accepted {
-    border-left-color: var(--good);
-  }
-
-  &.rejected {
-    border-left-color: var(--bad);
-
-    .text {
-      opacity: 0.65;
-    }
-  }
-
-  &.member {
-    padding-left: 2.6rem;
-  }
-
+  // A faint tint, since the row's own colours have to read over it, with an edge to show the row by.
   &[aria-selected="true"] {
-    background: var(--chosen);
-  }
-
-  .sign {
-    flex: 0 0 1rem;
-    font-weight: 700;
-    text-align: center;
-  }
-
-  &.accepted .sign {
-    color: var(--good);
-  }
-
-  &.rejected .sign {
-    color: var(--bad);
-  }
-
-  .who {
-    flex: 0 0 5rem;
-    color: var(--soft);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .text {
-    flex: 1;
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .note {
-    color: var(--wait);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+    border-color: var(--accent);
   }
 
   .fold {
+    flex: 0 0 1.8rem;
+    padding: 0;
     border: 0;
-    padding: 0 0.3rem 0 0;
     background: none;
   }
 
-  del,
-  ins {
-    display: block;
-    text-decoration: none;
+  &.member .fold {
+    flex-basis: 3rem;
   }
 
-  del {
-    color: var(--soft);
+  .lines {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .first {
+    display: flex;
+    align-items: baseline;
+    gap: 0.4rem;
+
+    // The badge and the state stay whole on a narrow row, and the others give way.
+    > * {
+      flex: 0 0 auto;
+      white-space: nowrap;
+    }
+
+    .aside,
+    .where {
+      flex-shrink: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .aside {
+      opacity: 0.7;
+    }
+
+    .state {
+      margin-left: auto;
+    }
+  }
+
+  .line {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  s {
+    color: var(--old);
+  }
+
+  b {
+    color: var(--added);
   }
 }
 
-mark {
-  color: inherit;
+.badge {
+  padding: 0 0.35rem;
   border-radius: 3px;
-  background: var(--now);
+
+  &.typo {
+    background: var(--typo-badge);
+  }
+
+  &.timing {
+    background: var(--timing-badge);
+  }
 }
 
-del mark,
-.was mark {
-  background: var(--was);
+// In ink whatever its line is in: the soft colour is hard to read on some of the tints.
+mark {
+  color: var(--ink);
+  border-radius: 3px;
+  background: var(--added-tint);
+
+  &.out {
+    background: var(--old-tint);
+  }
+}
+
+// A line as it is and as the fix has it, in the details and in the sample in Settings. The bar and
+// the label are in the block's tone.
+.was,
+.fixed {
+  padding: 0.4rem 0.6rem;
+  border-left: 3px solid;
+  border-radius: 0 4px 4px 0;
+  background: var(--raised);
+
+  .label {
+    font-size: 0.8rem;
+    font-weight: 650;
+    text-transform: uppercase;
+  }
+
+  .line {
+    color: var(--ink);
+    font-size: 1.1rem;
+    overflow-wrap: anywhere;
+  }
+}
+
+.was {
+  color: var(--old);
+}
+
+.fixed {
+  color: var(--added);
 }
 
 .none {
@@ -362,56 +561,101 @@ del mark,
 
 .detail {
   overflow: auto;
-  padding: 0.9rem 1.1rem;
+  padding: 0 1.1rem 0.9rem;
   border-left: 1px solid var(--line);
+  overflow-wrap: anywhere;
+
+  > :first-child {
+    padding-top: 0.9rem;
+  }
 
   > * + * {
     margin-top: 0.6rem;
   }
 
-  dt {
-    color: var(--soft);
-    font-size: 0.85rem;
-    margin-top: 0.6rem;
+  // In reach however far the finding is scrolled.
+  .decisions {
+    position: sticky;
+    top: 0;
+    // Faded text is a layer of its own, which comes over this one as the later of the two.
+    z-index: 1;
+    justify-content: flex-end;
+    padding-bottom: 0.6rem;
+    background: var(--ground);
   }
 
-  dd {
-    margin: 0;
-    overflow-wrap: anywhere;
+  // The badge and the state stay whole, and the place gives way.
+  .what {
+    display: flex;
+    align-items: baseline;
+    gap: 0.4rem;
+    margin-top: 0;
+
+    > * {
+      flex: 0 0 auto;
+    }
+
+    h3 {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
   }
 
-  .was,
-  .fixed {
-    font-size: 1.1rem;
+  // Room for two lines, so that most findings have what is below in one place.
+  .line {
+    min-height: 2.9em;
+  }
+
+  .editable {
+    cursor: text;
   }
 
   textarea {
     width: 100%;
-    margin-bottom: 0.5rem;
+    margin-top: 0.3rem;
+    font-size: 1.1rem;
+    color: var(--ink);
   }
 
-  .state {
-    font-weight: 400;
-    color: var(--soft);
+  h4,
+  .near {
+    opacity: 0.7;
+  }
 
-    &.accepted {
-      color: var(--good);
-    }
+  // In its block's tone, which fading would make hard to read.
+  .label {
+    opacity: 1;
+  }
 
-    &.rejected {
-      color: var(--bad);
+  h4:not(.label) {
+    font-size: inherit;
+    font-weight: 650;
+
+    + * {
+      margin-top: 0;
     }
   }
 
-  .around {
-    margin-top: 1rem;
-    padding-top: 0.6rem;
-    border-top: 1px solid var(--line);
-    color: var(--soft);
+  .said {
+    padding-bottom: 0.3rem;
 
-    .this {
-      color: var(--ink);
+    // Set off from the finding above it.
+    &:not(:first-child) {
+      padding-top: 0.6rem;
+      border-top: 1px solid var(--line);
     }
+  }
+
+  // A flagged cue is of several lines.
+  .of-track p {
+    white-space: pre-line;
+  }
+
+  summary {
+    cursor: pointer;
   }
 }
 
@@ -488,6 +732,31 @@ dialog {
     gap: 0.25rem;
   }
 
+  fieldset {
+    display: grid;
+    gap: 0.8rem;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  legend {
+    padding: 0;
+    margin-bottom: 0.4rem;
+    font-weight: 650;
+  }
+
+  .sample {
+    display: grid;
+    gap: 0.6rem;
+
+    .states {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.2rem 1.2rem;
+    }
+  }
+
   pre {
     max-height: 12rem;
     padding: 0.6rem;
@@ -527,11 +796,78 @@ dialog {
   }
 }
 
+// Where all three do not fit beside each other the sidebar is folded away, and opens over the list.
+@media (max-width: 60rem) {
+  main {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+
+  // The first line is the title's and the sidebar button's before it.
+  header .title {
+    flex-basis: calc(100% - 7rem);
+  }
+
+  header h1 {
+    max-width: 20rem;
+  }
+
+  #sidebar-button {
+    display: block;
+  }
+
+  .sidebar {
+    display: none;
+    position: absolute;
+    inset: 0 auto 0 0;
+    // Over the decisions too, which stay in place over the details.
+    z-index: 2;
+    width: min(18rem, calc(100% - 2rem));
+    background: var(--ground);
+    box-shadow: 0 0 1.5rem rgb(0 0 0 / 40%);
+
+    &.open {
+      display: flex;
+    }
+
+    &:focus-visible {
+      outline-offset: -2px;
+    }
+  }
+}
+
 // One above the other where they do not fit beside each other.
 @media (max-width: 48rem) {
   main {
-    grid-template-columns: none;
+    // Not a column's own width, which a row's long line would stretch past the page.
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  header {
+    gap: 0.4rem;
+    padding-inline: 0.75rem;
+
+    // So that a phone has its buttons in two lines, and leaves the list more.
+    button {
+      padding-inline: 0.5rem;
+    }
+
+    // The menu goes by the whole line: right of its button there is too little.
+    .name {
+      position: relative;
+    }
+  }
+
+  .opener {
+    position: static;
+  }
+
+  #open-menu {
+    max-width: 100%;
+  }
+
+  #find {
+    max-width: none;
   }
 
   .detail {

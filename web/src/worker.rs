@@ -20,7 +20,6 @@ use subcheck_core::disk;
 use subcheck_core::llm::Server;
 use subcheck_core::llm::wire::{NoAnswer, Request, Response, Wire};
 use subcheck_core::review::jobs::{Later, Page};
-use subcheck_core::review::model::Pane;
 use subcheck_core::review::progress::Job;
 use subcheck_core::review::session::{Event, Turns};
 use subcheck_core::review::update::{Action, ApplyRequest, ApplyTarget, ScanRequest};
@@ -30,7 +29,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{DedicatedWorkerGlobalScope, File, MessageEvent};
 
 use crate::msg::{Act, Ask, Imported, Opened, Replacing, Settings, Told, Waiting};
-use crate::{place, setup, zip};
+use crate::{look, place, setup, zip};
 
 /// The database's name in the browser's storage.
 const DATABASE: &str = "subcheck.db";
@@ -121,6 +120,7 @@ async fn open() -> Result<(Rc<Worker>, Vec<Event>, bool), String> {
         opened: RefCell::default(),
         known: RefCell::default(),
         named: RefCell::default(),
+        episode: RefCell::default(),
     });
     drive(&worker);
     Ok((worker, first, kept))
@@ -197,6 +197,8 @@ struct Worker {
     known: RefCell<Vec<place::Place>>,
     /// What the last question named, which is all that a yes to it is for.
     named: RefCell<AtStake>,
+    /// The path of the episode whose log stands in place of a finding ([`Told::Views`]).
+    episode: RefCell<Option<String>>,
 }
 
 /// The files whose decisions would go, each by the path it is known by, with what the page names it
@@ -224,12 +226,8 @@ impl Worker {
                 *self.host.settings.borrow_mut() = *settings;
                 Ok(())
             }
-            Ask::Act(act @ Act::OpenFolder(_)) => {
-                self.take_instead(action(act));
-                Ok(())
-            }
             Ask::Act(act) => {
-                self.take(Some(action(act)));
+                self.act(act);
                 Ok(())
             }
             Ask::Scan(replacing) => self.scan(replacing),
@@ -264,6 +262,69 @@ impl Worker {
         }
     }
 
+    /// Does what the person asks of review, with a no first to a question that stands where `act`
+    /// goes past one. Any other but an answer review takes for that no, and stays where it is.
+    fn act(&self, act: Act) {
+        if self.asking() {
+            if !act.past_a_question() {
+                self.take(Some(action(act)));
+                return;
+            }
+            self.take(Some(Action::Answer(false)));
+        }
+        if self.too_soon(&act) {
+            return;
+        }
+        let stood = act.moves().then(|| self.episode.take()).flatten();
+        match act {
+            Act::OpenEpisode(path) => self.open_episode(path, stood.as_deref()),
+            act => self.take(Some(action(act))),
+        }
+    }
+
+    /// Whether the person asked for `act` before the page could show them the log that stands or the
+    /// wording that is begun. The page holds these itself once it has been told, and until then
+    /// sends them: a finding would be decided behind its log, or the wording lost.
+    fn too_soon(&self, act: &Act) -> bool {
+        let writing = self.turns.borrow().review().editing.is_some();
+        match act {
+            Act::Accept | Act::Reject | Act::Clear => writing || self.episode.borrow().is_some(),
+            Act::Edit => self.episode.borrow().is_some(),
+            act => writing && act.moves(),
+        }
+    }
+
+    /// Goes to the first finding of the episode at `path`, or has its log stand alone, as it goes on
+    /// doing where it `stood` and the episode is being checked again. Told as one: between the two
+    /// actions review has the episode, and still the finding of another.
+    fn open_episode(&self, path: String, stood: Option<&str>) {
+        let mut events = {
+            let mut turns = self.turns.borrow_mut();
+            turns.take(Some(Action::SelectFile(path.clone())))
+        };
+        let (selected, alone) = {
+            let turns = self.turns.borrow();
+            let review = turns.review();
+            (
+                words::is_selected(review, &path),
+                words::has_log_alone(review, &path)
+                    || (stood == Some(path.as_str()) && words::log_stands(review, &path)),
+            )
+        };
+        if alone {
+            *self.episode.borrow_mut() = Some(path);
+        } else if selected {
+            let mut turns = self.turns.borrow_mut();
+            events.extend(turns.take(Some(Action::ShowFileFindings)));
+        }
+        self.say(events);
+        self.host.wake();
+    }
+
+    fn asking(&self) -> bool {
+        self.turns.borrow().review().question().is_some()
+    }
+
     /// Hands review `action`, or nothing but what its jobs have sent, and says what it says.
     fn take(&self, action: Option<Action>) {
         let acted = action.is_some();
@@ -278,8 +339,7 @@ impl Worker {
     /// Hands review `action`, with a no first to a question that is open: review takes any action
     /// for that no, and does nothing else with it.
     fn take_instead(&self, action: Action) {
-        let asking = self.turns.borrow().review().question().is_some();
-        if asking {
+        if self.asking() {
             self.take(Some(Action::Answer(false)));
         }
         self.take(Some(action));
@@ -287,19 +347,27 @@ impl Worker {
 
     fn say(&self, events: Vec<Event>) {
         let turns = self.turns.borrow();
+        let review = turns.review();
+        let (mut views, mut answered, mut ended) = (Vec::new(), false, None);
         for event in events {
             match event {
-                Event::Changed { .. } => {
-                    if let Some(view) = words::view(turns.review(), event) {
-                        tell(&Told::View(Box::new(view)), None);
-                    }
-                }
+                Event::Changed { .. } => views.extend(words::view(review, event)),
                 Event::Ended { fatal, .. } => {
-                    let why = fatal.unwrap_or_else(|| "review ended".into());
-                    tell(&Told::Stopped(why), None);
+                    ended = Some(fatal.unwrap_or_else(|| "review ended".into()));
                 }
-                Event::Answered { .. } | Event::Player(_) => {}
+                // What changed can be the log alone, which review knows nothing of.
+                Event::Answered { .. } => answered = true,
+                Event::Player(_) => {}
             }
+        }
+        if answered || !views.is_empty() {
+            let mut episode = self.episode.borrow_mut();
+            episode.take_if(|path| !words::log_stands(review, path));
+            let episode = episode.clone();
+            tell(&Told::Views { views, episode }, None);
+        }
+        if let Some(why) = ended {
+            tell(&Told::Stopped(why), None);
         }
     }
 
@@ -577,10 +645,6 @@ impl Worker {
             .import(&from, &folders, Missing::Keep)?;
         self.place()?;
         self.reopen()?;
-        let count = |n: usize, what: &str| match n {
-            1 => format!("1 {what}"),
-            n => format!("{n} {what}s"),
-        };
         let left_out = took.left_out.into_iter().map(|(path, why)| {
             let why = match why {
                 LeftOut::NotHere => "it is not open: open its folder and import again",
@@ -598,8 +662,8 @@ impl Worker {
         let imported = Imported {
             words: format!(
                 "Imported {}: {}, {} decided anew.",
-                count(took.files, "file"),
-                count(took.findings, "new finding"),
+                look::counted(took.files as u64, "file", "files"),
+                look::counted(took.findings as u64, "new finding", "new findings"),
                 took.decided
             ),
             left_out: left_out.collect(),
@@ -676,10 +740,8 @@ fn action(act: Act) -> Action {
         Act::Edit => Action::Edit,
         Act::Reword(text) => Action::Reword(text),
         Act::CancelEdit => Action::CancelEdit,
-        Act::Files(true) => Action::ShowPane(Pane::Files),
-        Act::Files(false) => Action::ShowPane(Pane::Findings),
-        Act::SelectFile(path) => Action::SelectFile(path),
-        Act::FileFindings => Action::ShowFileFindings,
+        // The first half of it: `Worker::open_episode` goes on.
+        Act::OpenEpisode(path) => Action::SelectFile(path),
         Act::OpenFolder(path) => Action::OpenFolder(path),
         Act::Answer(yes) => Action::Answer(yes),
         Act::Cancel => Action::CancelJob,

@@ -6,7 +6,7 @@ use serde_json::Map;
 use subcheck_core::llm::Key;
 use subcheck_core::settings::{self, Api, Entry, EntryKind, KeySource, ServerEntry, Thinking};
 
-use crate::msg::{Access, Llm, Service, Services, Settings};
+use crate::msg::{Access, Llm, Palette, Service, Services, Settings};
 
 /// The first model of each service to be tried: Claude's, since the others name theirs.
 pub const CLAUDE_MODEL: &str = "claude-opus-5-6";
@@ -19,6 +19,7 @@ impl Default for Settings {
             langs: "eng".into(),
             jobs: None,
             lines: None,
+            palette: Palette::default(),
         }
     }
 }
@@ -93,6 +94,52 @@ impl Llm {
     /// Whether it answers nobody without a key.
     pub fn needs_key(self) -> bool {
         matches!(self, Llm::Claude | Llm::OpenAi | Llm::OpenRouter)
+    }
+}
+
+impl Palette {
+    pub const ALL: [Palette; 5] = [
+        Palette::Default,
+        Palette::Deuteran,
+        Palette::Protan,
+        Palette::Tritan,
+        Palette::Monochrome,
+    ];
+
+    /// Its name in the kept settings and in the style sheet, which never changes.
+    pub fn key(self) -> &'static str {
+        match self {
+            Palette::Default => "default",
+            Palette::Deuteran => "deuteran",
+            Palette::Protan => "protan",
+            Palette::Tritan => "tritan",
+            Palette::Monochrome => "monochrome",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Palette::Default => "Default",
+            Palette::Deuteran => "Deuteranomaly/deuteranopia",
+            Palette::Protan => "Protanomaly/protanopia",
+            Palette::Tritan => "Tritanomaly/tritanopia",
+            Palette::Monochrome => "Little or no colour vision",
+        }
+    }
+}
+
+impl From<Palette> for &'static str {
+    fn from(palette: Palette) -> &'static str {
+        palette.key()
+    }
+}
+
+/// A key that no palette has is the default's: refused, it would take the rest of the kept
+/// settings with it, the API keys among them.
+impl From<String> for Palette {
+    fn from(key: String) -> Palette {
+        let named = Palette::ALL.into_iter().find(|p| p.key() == key);
+        named.unwrap_or_default()
     }
 }
 
@@ -295,5 +342,29 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"langs": "jpn"}"#).unwrap();
         assert_eq!(old.langs, "jpn");
         assert_eq!(old.services.claude.model, CLAUDE_MODEL);
+        assert_eq!(old.palette, Palette::Default);
+    }
+
+    #[test]
+    fn a_palette_this_page_does_not_know_is_the_default_one() {
+        let kept =
+            r#"{"services": {"claude": {"key": "sk-1"}}, "langs": "jpn", "palette": "sepia"}"#;
+        let settings: Settings = serde_json::from_str(kept).unwrap();
+        assert_eq!(settings.palette, Palette::Default);
+        assert_eq!(settings.services.claude.key, "sk-1");
+        assert_eq!(settings.langs, "jpn");
+    }
+
+    #[test]
+    fn a_palette_is_kept_by_its_key() {
+        for palette in Palette::ALL {
+            let settings = Settings {
+                palette,
+                ..Settings::default()
+            };
+            let kept = serde_json::to_value(&settings).unwrap();
+            assert_eq!(kept["palette"], palette.key());
+            assert_eq!(serde_json::from_value::<Settings>(kept).unwrap(), settings);
+        }
     }
 }
