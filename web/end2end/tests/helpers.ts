@@ -55,11 +55,15 @@ export function folder(under: string, name: string, files: Record<string, string
   return join(under, name);
 }
 
-/** The typos the fixtures plant, corrected in subcheck's reply format, as fake-llm.sh does. */
-export function reply(prompt: string): string {
+/**
+ * The typos the fixtures plant, corrected in subcheck's reply format, as fake-llm.sh does, but for a
+ * line that has `misses`.
+ */
+export function reply(prompt: string, misses?: string): string {
   const fixes: string[] = [];
   for (const [, id, text] of prompt.matchAll(/^L(\d+) \[[^\]]*\] \([^)]*\) (.*)$/gm)) {
     const fixed = text.replaceAll("befor ", "before ").replaceAll("trough", "through");
+    if (misses && text.includes(misses)) continue;
     if (fixed !== text) fixes.push(`L${id}\t${fixed}\tplanted typo`);
   }
   return fixes.join("\n") || "NONE";
@@ -78,6 +82,8 @@ export class FakeServer {
   broken = false;
   /** Whether it corrects the typos, or finds nothing wrong. */
   corrects = true;
+  /** A typo it does not see. */
+  misses?: string;
   models = ["fake"];
   private constructor(private readonly server: Server) {}
 
@@ -111,7 +117,7 @@ export class FakeServer {
       }
       await fake.hold;
       const messages: { content: string }[] = JSON.parse(body).messages;
-      const content = fake.corrects ? reply(messages.map((m) => m.content).join("\n")) : "NONE";
+      const content = fake.corrects ? reply(messages.map((m) => m.content).join("\n"), fake.misses) : "NONE";
       answer({
         choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
         usage: { prompt_tokens: 900, completion_tokens: 40 },

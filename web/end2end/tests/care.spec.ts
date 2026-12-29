@@ -744,12 +744,15 @@ test("a wording being written outlasts a new check of its file", async ({ page }
   await button(page, "Close").click();
   await wording(page).focus();
 
-  // One that ends an input method's composition is not the person's.
-  for (const key of ["Enter", "Escape"]) {
-    await wording(page).evaluate(
-      (e, key) => e.dispatchEvent(new KeyboardEvent("keydown", { key, isComposing: true, bubbles: true })),
-      key,
-    );
+  // One that ends an input method's composition is not the person's. Safari's Enter that does has the
+  // number alone.
+  for (const how of [{ isComposing: true }, { keyCode: 229 }]) {
+    for (const key of ["Enter", "Escape"]) {
+      await wording(page).evaluate(
+        (e, init) => e.dispatchEvent(new KeyboardEvent("keydown", init)),
+        { key, bubbles: true, ...how },
+      );
+    }
   }
   await page.keyboard.type("ding.");
   await page.keyboard.press("Enter");
@@ -772,6 +775,69 @@ async function goesOn(page: Page) {
   await expect(rows(page).first()).toContainText("Half a wording.");
   await expect(rows(page).first()).toContainText("✓ Accepted");
 }
+
+test("a reload asks before it loses a wording, and at no other time", async ({ page }, info) => {
+  await page.addInitScript(() => {
+    // How many listen for the page being left, which keeps it out of the back/forward cache.
+    const counted = Object.assign(window, { listening: 0 });
+    for (const [name, by] of [["addEventListener", 1], ["removeEventListener", -1]] as const) {
+      const real = window[name].bind(window) as (type: string, ...rest: unknown[]) => void;
+      window[name] = (type: string, ...rest: unknown[]) => {
+        if (type === "beforeunload") counted.listening += by;
+        real(type, ...rest);
+      };
+    }
+  });
+  await visit(page);
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  const listening = () => page.evaluate(() => (window as unknown as { listening: number }).listening);
+  const asked: string[] = [];
+  page.on("dialog", async (dialog) => {
+    asked.push(dialog.type());
+    await dialog.dismiss();
+  });
+  // Playwright's own would wait for the page that does not come.
+  const reload = () => page.evaluate(() => void setTimeout(() => location.reload()));
+  /** Reloads, which nothing keeps from being done: the page that comes has no wording. */
+  const reloads = async () => {
+    expect(await listening()).toBe(0);
+    await page.reload();
+    await expect(rows(page)).toHaveCount(2);
+    expect(asked).toEqual([]);
+  };
+  const edit = () => button(page, "Edit Wording…").click();
+
+  await reloads();
+  await edit();
+  await expect(wording(page)).toBeFocused();
+  await reloads();
+
+  await edit();
+  const begun = await wording(page).inputValue();
+  await page.keyboard.type(" Half a wor");
+  expect(await listening()).toBe(1);
+  for (const leave of [reload, () => page.close({ runBeforeUnload: true })]) {
+    await leave();
+    await expect.poll(() => asked).toEqual(["beforeunload"]);
+    await expect(wording(page)).toHaveValue(`${begun} Half a wor`);
+    asked.length = 0;
+  }
+  // What the page saves is no way out of it.
+  const to = info.outputPath("records.db");
+  await export_(page, to);
+  expect(asked).toEqual([]);
+  await wording(page).fill(begun);
+  await reloads();
+
+  for (const end of ["Cancel", "Accept"]) {
+    await edit();
+    await wording(page).fill("Half a wor");
+    expect(await listening()).toBe(1);
+    await button(page, end).click();
+    await expect(wording(page)).toHaveCount(0);
+    await reloads();
+  }
+});
 
 test("a click on a row leaves a wording being written alone, and says why", async ({ page }, info) => {
   await halfWritten(page, info.outputPath());

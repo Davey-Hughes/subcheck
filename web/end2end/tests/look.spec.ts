@@ -570,6 +570,17 @@ const scrolled = (page: Page, part: string) =>
 const toEnd = (page: Page) =>
   details(page).evaluate((panel) => panel.scrollTo(0, panel.scrollHeight));
 
+/** Scrolls the details until `part` of them is as far up as it goes with nothing over it. */
+const toPart = (page: Page, part: string) =>
+  details(page).evaluate((panel, part) => {
+    const [at, over] = [part, ".decisions"].map((of) => panel.querySelector(of)!.getBoundingClientRect());
+    panel.scrollBy(0, Math.floor(at.top - over.bottom));
+  }, part);
+
+/** As long as what has just come takes to be drawn. */
+const drawn = (page: Page) =>
+  page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+
 test("the next finding opens at its top, however far the last was scrolled", async ({ page }, info) => {
   await page.setViewportSize({ width: 360, height: 740 });
   await useServer(page, llm.url);
@@ -607,11 +618,7 @@ test("a wording being written does not scroll away under a new check", async ({ 
   await expect(rows(page).first()).toContainText("Checking…");
   await button(page, "Edit Wording…").click();
   await wording(page).fill("Half a wor");
-  // The field is as far up as it goes with nothing over it.
-  await details(page).evaluate((panel) => {
-    const [field, over] = ["textarea", ".decisions"].map((at) => panel.querySelector(at)!.getBoundingClientRect());
-    panel.scrollBy(0, Math.floor(field.top - over.bottom));
-  });
+  await toPart(page, "textarea");
   const before = await scrolled(page, "textarea");
   expect(before).toMatchObject({ inSight: true });
   expect(before.by).toBeGreaterThan(0);
@@ -621,9 +628,167 @@ test("a wording being written does not scroll away under a new check", async ({ 
   // The new check's finding, by whose name the list has it, is another one.
   await expect(rows(page).first()).not.toHaveAttribute("id", row!);
   await expect(wording(page)).toHaveValue("Half a wor");
-  // As long as what the check brought takes to be drawn.
-  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await drawn(page);
   expect(await scrolled(page, "textarea")).toEqual(before);
+});
+
+/** The selected finding's line, as it is and with the fix. */
+const lines = (page: Page) => details(page).locator(".was .line, .fixed .line").allTextContents();
+
+/** Scrolls the details down their finding, and gives how to look whether they are still there. */
+async function scrolledDown(page: Page) {
+  await toPart(page, ".fixed");
+  const [before, words] = [await scrolled(page, ".fixed"), await lines(page)];
+  expect(before.by).toBeGreaterThan(0);
+  return async () => {
+    await drawn(page);
+    expect(await lines(page)).toEqual(words);
+    expect(await scrolled(page, ".fixed")).toEqual(before);
+  };
+}
+
+test("the details stay where they are as a later episode's finding joins the row", async ({ page }, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await useServer(page, llm.url);
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  await open(page, folder(info.outputPath(), "Show", { "E02.mkv": "typos.mkv" }), 2);
+  const go = held();
+  const asked = llm.chats;
+  await button(page, "Scan 2 Files").click();
+  await expect.poll(() => llm.chats).toBe(asked + 1);
+  const stays = await scrolledDown(page);
+  go();
+  await expect(rows(page).first()).toContainText("In 2 places");
+  await stays();
+});
+
+test("the details stay where they are as their finding is checked again", async ({ page }, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await useServer(page, llm.url);
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  for (const _ of ["once", "and once more"]) {
+    const go = held();
+    await again(page, "E01");
+    await expect(rows(page).first()).toContainText("Checking…");
+    const stays = await scrolledDown(page);
+    const name = await rows(page).first().getAttribute("id");
+    go();
+    await expect(page.getByText(/Checking/)).toHaveCount(0);
+    // The list has the finding by another name.
+    await expect(rows(page).first()).not.toHaveAttribute("id", name!);
+    await stays();
+  }
+});
+
+test("a finding that takes the place of one that is gone opens at its top", async ({ page }, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await useServer(page, llm.url);
+  await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
+  const go = held();
+  await again(page, "E01");
+  await expect(rows(page).first()).toContainText("Checking…");
+  await scrolledDown(page);
+  llm.misses = "befor ";
+  go();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(details(page).locator(".fixed b")).toHaveText("through");
+  await expect.poll(() => scrolled(page, ".fixed")).toMatchObject({ by: 0 });
+});
+
+test("the details stay where they are from a row to its first episode, and not to the next", async ({ page }, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await twoOfEach(page, info.outputPath());
+  await expect(rows(page).first()).toHaveAttribute("aria-selected", "true");
+  const stays = await scrolledDown(page);
+  await page.keyboard.press("j");
+  await expect(rows(page).nth(1)).toHaveAttribute("aria-selected", "true");
+  await stays();
+  await page.keyboard.press("j");
+  await expect(details(page).getByRole("heading", { level: 3 })).toHaveText("E02 · 0:01");
+  await expect.poll(() => scrolled(page, ".fixed")).toMatchObject({ by: 0 });
+});
+
+test("another episode's finding in a timing row opens at its top", async ({ page }, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await import_(page, unlikeTimingRecords(info));
+  const [row, first, second] = [rows(page).first(), rows(page).nth(1), rows(page).nth(2)];
+  await row.locator(".fold").click();
+  await expect(rows(page)).toHaveCount(4);
+  const picks = async (one: Locator) => {
+    await one.click();
+    await expect(one).toHaveAttribute("aria-selected", "true");
+  };
+  await picks(row);
+  let stays = await scrolledDown(page);
+  // The row shows its first episode's.
+  await picks(first);
+  await stays();
+  await picks(second);
+  await expect.poll(() => scrolled(page, ".fixed")).toMatchObject({ by: 0 });
+  stays = await scrolledDown(page);
+  await picks(row);
+  await expect.poll(() => scrolled(page, ".fixed")).toMatchObject({ by: 0 });
+});
+
+test("an earlier episode's finding that joins the row opens at its top, but not over a wording", async ({ page }, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await useServer(page, llm.url);
+  await scanned(page, folder(info.outputPath(), "Show", { "E02.mkv": "typos.mkv" }), 1, 2);
+  await open(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 2);
+  const go = held();
+  const asked = llm.chats;
+  await button(page, "Scan 2 Files").click();
+  await expect.poll(() => llm.chats).toBe(asked + 1);
+  await button(page, "Edit Wording…").click();
+  await wording(page).fill("Half a wor");
+  await toPart(page, "textarea");
+  const before = await scrolled(page, "textarea");
+  expect(before.by).toBeGreaterThan(0);
+  go();
+  await expect(rows(page).first()).toContainText("In 2 places");
+  await drawn(page);
+  expect(await scrolled(page, "textarea")).toEqual(before);
+  await button(page, "Cancel").click();
+  await expect(wording(page)).toHaveCount(0);
+  await expect.poll(() => scrolled(page, ".fixed")).toMatchObject({ by: 0 });
+});
+
+test("a finding that comes with an import opens at its top", async ({ page }, info) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  const typo = typoRecords(info, "We should leave befor it rains.", "We should leave before it rains.");
+  const timing = timingRecords(info);
+  await import_(page, typo);
+  await expect(rows(page)).toHaveCount(1);
+  await scrolledDown(page);
+  await import_(page, timing);
+  await expect(rows(page).first()).toContainText("a frame late");
+  await expect.poll(() => scrolled(page, ".fixed")).toMatchObject({ by: 0 });
+});
+
+test("a log alone stays where it is as the finding behind it changes, which then opens at its top", async ({ page }, info) => {
+  await page.setViewportSize({ width: 1280, height: 170 });
+  await useServer(page, llm.url);
+  const later = folder(info.outputPath(), "Show", { "E02.mkv": "typos.mkv", "E03.mkv": "srt.mkv" });
+  await scanned(page, later, 2, 2);
+  await open(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 3);
+  const go = held();
+  const asked = llm.chats;
+  await button(page, "Scan 3 Files").click();
+  await expect.poll(() => llm.chats).toBe(asked + 1);
+  await episode(page, "E03").click();
+  await expect(details(page).getByRole("heading")).toHaveText(["What the check said of E03"]);
+  const down = () => details(page).evaluate((panel) => panel.scrollTop);
+  await toEnd(page);
+  const before = await down();
+  expect(before).toBeGreaterThan(0);
+  go();
+  await expect(rows(page).first()).toContainText("In 2 places");
+  await expect(details(page).getByRole("heading")).toHaveText(["What the check said of E03"]);
+  await drawn(page);
+  expect(await down()).toBe(before);
+  await rows(page).first().click();
+  await expect(details(page).getByRole("heading", { level: 3 })).toHaveText(/^E01/);
+  await expect.poll(down).toBe(0);
 });
 
 test("an episode with no findings shows what its check said", async ({ page }, info) => {

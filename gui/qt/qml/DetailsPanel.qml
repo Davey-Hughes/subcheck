@@ -132,9 +132,10 @@ Control {
     // Where the field's cursor goes as the edit a click on the fix asked for opens: at the line's
     // character nearest the click, or at the end for -1. It waits for editOpened, as the field
     // takes review's wording only then, and goes with review's answer to the Edit, which can open
-    // none, with the selection, and with an Edit asked otherwise, by E or a menu (Main.qml), so
-    // that a click's place never reaches a later edit, another finding's, or one asked before
-    // review answered it.
+    // none, with a move to another finding, and with an Edit asked otherwise, by E or a menu
+    // (Main.qml), so that a click's place never reaches a later edit, another finding's, or one
+    // asked before review answered it. It stays as a new check or a later episode's finding
+    // changes what names the finding: the Edit the click asked for is still this one's.
     property int cursorAt: -1
 
     // A right-click on the finding asks for its row's menu, at `at` in the panel's coordinates. A
@@ -227,13 +228,14 @@ Control {
         }
     }
 
-    // Another finding opens at its top; the same one, refreshed, stays where it was scrolled to.
-    // What the check said of an episode with no findings, shown for a click on it, is scrolled to:
-    // the panel can be scrolled down the finding it takes the place of.
+    // Another finding opens at its top, once a wording being written is done; the same one,
+    // refreshed or named anew, stays where it was scrolled to, and so does a log alone, whatever
+    // finding is behind it. What the check said of an episode with no findings, shown for a click
+    // on it, is scrolled to: the panel can be scrolled down the finding it takes the place of.
     Connections {
         target: panel.bridge
 
-        function onSelectionMoved() {
+        function onDetailsMoved() {
             (scroll.contentItem as Flickable).contentY = 0;
             panel.cursorAt = -1;
         }

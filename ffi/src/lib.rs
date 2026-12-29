@@ -993,6 +993,13 @@ pub struct Summary {
     /// answered, by the first event to carry its count: a change, or `Event::Answered` when
     /// nothing else changed.
     pub answered: u64,
+    /// A higher number each time the detail comes to show another finding, or none, in this session
+    /// or a later one: a UI's details go to their top as it changes, and stay where they are
+    /// scrolled to while it does not. The selected entry's key cannot
+    /// tell: a new check names the same finding anew, and a row's shown finding can change under
+    /// one key.
+    #[uniffi(default = 0)]
+    pub finding: u64,
 }
 
 /// Outcome of the last non-empty `Find` ([`model::FindOutcome`]).
@@ -2500,6 +2507,7 @@ impl From<session::Summary> for Summary {
             view_paths,
             last_find,
             answered,
+            finding,
         } = summary;
         Summary {
             has_review,
@@ -2536,6 +2544,7 @@ impl From<session::Summary> for Summary {
             view_paths,
             last_find: last_find.map(FindOutcome::from),
             answered,
+            finding,
         }
     }
 }
@@ -5028,6 +5037,7 @@ mod tests {
             view_paths: Vec::new(),
             last_find: None,
             answered: 0,
+            finding: 0,
         }
     }
 
@@ -5439,6 +5449,7 @@ mod tests {
                     matched: true,
                 }),
                 answered: 12,
+                finding: 13,
             },
             detail: Some(Some(core_detail())),
             files: Some(session::Splice {
@@ -5542,6 +5553,7 @@ mod tests {
                     matched: true,
                 }),
                 answered: 12,
+                finding: 13,
             },
             detail: Some(DetailNow {
                 detail: Some(detail()),

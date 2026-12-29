@@ -106,6 +106,7 @@ fn shown_summary(review: &Review, s: session::Summary) -> Summary {
         status: s.status.as_ref().map(look::status),
         question: s.question.as_ref().map(asked),
         edit: s.edit.map(|e| (key(e.entry), e.wording)),
+        finding: s.finding,
     }
 }
 

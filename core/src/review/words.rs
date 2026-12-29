@@ -1,5 +1,5 @@
-//! Review's status message in words, naming the keys that answer it: the terminal's, and the web
-//! app's, whose keys are the same.
+//! Review's status message in words, naming the keys that answer it: the terminal's. The web app words
+//! most of them itself (`web/src/look/status.rs`), and takes these for the rest.
 
 use crate::list::label;
 use crate::review::progress::findings_text;

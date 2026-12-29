@@ -4,6 +4,7 @@
 use leptos::prelude::*;
 use web_sys::{EventTarget, FocusEvent, HtmlElement, KeyboardEvent};
 
+use super::keys::composes;
 use super::link::js;
 use super::sidebar::is_in;
 
@@ -263,9 +264,7 @@ pub fn Suggestions(
         names.with_untracked(|names| names.get(at).cloned())
     };
     let on_key = move |event: KeyboardEvent| {
-        // They are the input method's while it composes a character. Safari's Enter that ends that says
-        // so by its number alone.
-        if event.is_composing() || event.key_code() == 229 {
+        if composes(&event) {
             return;
         }
         if event.ctrl_key() || event.meta_key() || event.alt_key() {

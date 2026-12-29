@@ -1420,6 +1420,17 @@ impl Review {
             .and_then(|e| self.targets(e).first().copied())
     }
 
+    /// Whether the detail pane shows the finding it did when that one's ID was `was` (none with
+    /// none shown): that one still, or the one a re-check put in its place. A UI keeps its details
+    /// scrolled where they are only then. Not for all of a row: its members' fixes can differ, and
+    /// one that came in scrolled down could be decided with its top never seen.
+    pub fn still_shows(&self, was: Option<u64>) -> bool {
+        match (was, self.focus()) {
+            (Some(was), Some(now)) => self.index_of(was) == Some(now),
+            (was, now) => was.is_none() && now.is_none(),
+        }
+    }
+
     /// Whether a question or an edit is open, which holds the follow of the selection: [`wake`]
     /// asks for none while it is, and update's `settle` puts a follow it held a settle after it
     /// ends. The two go by this one test so that they agree: a hold that `wake` kept and `settle`

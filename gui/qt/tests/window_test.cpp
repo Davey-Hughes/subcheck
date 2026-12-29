@@ -2357,6 +2357,15 @@ struct StandIn {
     }
 };
 
+// The IDs that name the selected row.
+std::vector<uint64_t> selectedIds(Shown &w) {
+    const std::optional<subcheck_ffi::EntryKey> key =
+        w.bridge.findings()->keyAt(w.bridge.selected());
+    const auto *row =
+        key ? std::get_if<subcheck_ffi::EntryKey::kRow>(&key->get_variant()) : nullptr;
+    return row ? row->v1 : std::vector<uint64_t>{};
+}
+
 // Counts transitions into `Job::kApplyDone` on `w.bridge` (and captures any `Job::kApplyFailed`
 // error text immediately) so tests wait for each Apply/Preview run to finish before inspecting
 // results. Disconnected via `context` before `count`/`failedError` or `w` tears down.
@@ -5914,6 +5923,204 @@ Window {
         QTest::keyClick(w.window, Qt::Key_K);
         QTRY_COMPARE(w.bridge.selected(), 0);
         QTRY_COMPARE(scroll->property("contentY").toReal(), 0.0);
+    }
+
+    // The same finding keeps the details where they were scrolled to, and a click's place for the
+    // cursor with them, as the edit asked for is this finding's, though a new check of its episode
+    // gives it another ID.
+    void aFindingCheckedAgainKeepsTheDetailsWhereTheyWere() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("typos.mkv"));
+        QVERIFY(store.scan());
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        w.window->resize(w.window->minimumSize());
+        QTRY_COMPARE(w.window->height(), 480);
+        QQuickItem *details = w.item("details");
+        QObject *dialog = w.find("questionDialog");
+        QQuickItem *view = detailsView(w);
+        QVERIFY(details && dialog && view);
+        const qreal down = 40;
+        QTRY_VERIFY(view->property("contentHeight").toReal() - view->height() > down);
+
+        store.setGate(true);
+        const auto releaseGate = qScopeGuard([&] { store.setGate(false); });
+        QTest::keyClick(w.window, Qt::Key_C);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        w.click(dialogItem(w, "questionAccept"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(w.bridge.jobRunning());
+        view->setProperty("contentY", down);
+        QVERIFY(details->setProperty("cursorAt", 3));
+        const QString line = w.bridge.detail()->now();
+        const std::vector<uint64_t> before = selectedIds(w);
+        store.setGate(false);
+        QTRY_VERIFY(!w.bridge.jobRunning());
+        QVERIFY(selectedIds(w) != before);
+        QCOMPARE(w.bridge.detail()->now(), line);
+        QCOMPARE(view->property("contentY").toReal(), down);
+        QCOMPARE(details->property("cursorAt").toInt(), 3);
+    }
+
+    // So does a later episode's finding that joins its row; a finding that takes its place opens at
+    // its top, with no place for the cursor.
+    void aFindingsRowJoinedByAnotherKeepsTheDetailsWhereTheyWere() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        w.window->resize(w.window->minimumSize());
+        QTRY_COMPARE(w.window->height(), 480);
+        standIn.holdQuiet();
+        QQuickItem *details = w.item("details");
+        QQuickItem *view = detailsView(w);
+        QVERIFY(details && view);
+        const qreal down = 40;
+        QTRY_VERIFY(view->property("contentHeight").toReal() - view->height() > down);
+        view->setProperty("contentY", down);
+        QVERIFY(details->setProperty("cursorAt", 3));
+
+        subcheck_ffi::EntryView row = *w.bridge.findings()->at(0);
+        std::vector<uint64_t> joined = selectedIds(w);
+        joined.push_back(900);
+        row.key = subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{joined});
+        row.shown = row.total = joined.size();
+        standIn.emitChanged(standIn.last->summary, subcheck_ffi::Splice{0, 1, {row}});
+        QTRY_COMPARE(selectedIds(w), joined);
+        QCOMPARE(view->property("contentY").toReal(), down);
+        QCOMPARE(details->property("cursorAt").toInt(), 3);
+
+        row.key = subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{{901}});
+        subcheck_ffi::Summary summary = standIn.last->summary;
+        summary.finding += 1;
+        standIn.emitChanged(summary, subcheck_ffi::Splice{0, 1, {row}});
+        QTRY_COMPARE(view->property("contentY").toReal(), 0.0);
+        QCOMPARE(details->property("cursorAt").toInt(), -1);
+    }
+
+    // A timing row has a fix for each episode, and shows the first's: another's opens at its top,
+    // and so does the first's again as the selection goes from there to the row.
+    void anotherMembersFindingOpensAtTheTopOfTheDetails() {
+        IsolatedStore store;
+        QVERIFY(store.init());
+        QVERIFY(store.copyFixture("timing.mkv", "E01.mkv"));
+        QVERIFY(store.copyFixture("timing.mkv", "E02.mkv"));
+        QVERIFY(store.scan());
+        const auto env = store.isolateEnv();
+        Shown w({store.mediaDir()});
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        QCOMPARE(w.bridge.findings()->at(0)->check, subcheck_ffi::Check::kTiming);
+        w.window->resize(w.window->minimumSize());
+        QTRY_COMPARE(w.window->height(), 480);
+        QQuickItem *details = w.item("details");
+        QQuickItem *view = detailsView(w);
+        QVERIFY(details && view);
+        QTest::keyClick(w.window, Qt::Key_Return);
+        QTRY_COMPARE(w.rows(), 4);
+        const qreal down = 40;
+        const auto scrollDown = [&] {
+            QTRY_VERIFY(view->property("contentHeight").toReal() - view->height() > down);
+            view->setProperty("contentY", down);
+            QVERIFY(details->setProperty("cursorAt", 3));
+        };
+        const auto move = [&](Qt::Key key, int to) {
+            QTest::keyClick(w.window, key);
+            QTRY_COMPARE(w.bridge.selected(), to);
+        };
+        scrollDown();
+        move(Qt::Key_J, 1);
+        QCOMPARE(view->property("contentY").toReal(), down);
+        QCOMPARE(details->property("cursorAt").toInt(), 3);
+        move(Qt::Key_J, 2);
+        QTRY_COMPARE(view->property("contentY").toReal(), 0.0);
+        QCOMPARE(details->property("cursorAt").toInt(), -1);
+        scrollDown();
+        w.bridge.toggleRow(2);
+        QTRY_COMPARE(w.rows(), 2);
+        QCOMPARE(w.bridge.selected(), 0);
+        QTRY_COMPARE(view->property("contentY").toReal(), 0.0);
+        QCOMPARE(details->property("cursorAt").toInt(), -1);
+    }
+
+    // An earlier episode's finding that joins the row while a wording is written is the one shown,
+    // but the field stays where it is until the edit ends, and then the finding is at its top.
+    void aWordingBeingWrittenStaysWhereItIsAsAnotherFindingComesToShow() {
+        Shown w({media()});
+        StandIn standIn(w);
+        QVERIFY(w.start());
+        QTRY_COMPARE(w.rows(), 2);
+        w.window->resize(w.window->minimumSize());
+        QTRY_COMPARE(w.window->height(), 480);
+        QQuickItem *field = inEdit(w, "editField");
+        QQuickItem *view = detailsView(w);
+        QVERIFY(field && view);
+        QTest::keyClick(w.window, Qt::Key_E);
+        QTRY_VERIFY(field->hasActiveFocus());
+        standIn.holdQuiet();
+        QTRY_VERIFY(view->property("contentHeight").toReal() > view->height());
+        const qreal most = view->property("contentHeight").toReal() - view->height();
+        const qreal down = std::min(most, view->property("contentY").toReal() + 20);
+        view->setProperty("contentY", down);
+        QVERIFY(down > 0);
+        QVERIFY(inDetailsView(w, field));
+
+        subcheck_ffi::EntryView row = *w.bridge.findings()->at(0);
+        std::vector<uint64_t> joined = selectedIds(w);
+        joined.insert(joined.begin(), 900);
+        row.key = subcheck_ffi::EntryKey(subcheck_ffi::EntryKey::kRow{joined});
+        row.shown = row.total = joined.size();
+        subcheck_ffi::Summary summary = standIn.last->summary;
+        QVERIFY(summary.edit);
+        summary.edit->entry = row.key;
+        summary.finding += 1;
+        standIn.emitChanged(summary, subcheck_ffi::Splice{0, 1, {row}});
+        QTRY_COMPARE(selectedIds(w), joined);
+        QVERIFY(w.bridge.editing());
+        QCOMPARE(view->property("contentY").toReal(), down);
+        QVERIFY(inDetailsView(w, field));
+
+        summary.edit.reset();
+        standIn.emitChanged(summary);
+        QTRY_VERIFY(!field->isVisible());
+        QTRY_COMPARE(view->property("contentY").toReal(), 0.0);
+    }
+
+    // What the check said of an episode with no findings stays where it is scrolled to as another
+    // finding comes to be the one behind it, which is at its top once the log goes.
+    void aLogAloneStaysWhereItIsAsTheFindingBehindItChanges() {
+        Shown w({clean(), media()});
+        StandIn standIn(w);
+        clickE01AtTheLeastSize(w);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        w.click(w.item("episode0"));
+        QTRY_VERIFY(w.bridge.showingEpisode());
+        standIn.holdQuiet();
+        QQuickItem *view = detailsView(w);
+        subcheck_ffi::Summary summary = standIn.last->summary;
+        const subcheck_ffi::FileLogs log{std::vector<std::string>(60, "a line"), {}};
+        standIn.emitChanged(summary, std::nullopt, std::nullopt, std::nullopt,
+                            subcheck_ffi::LogsNow{log});
+        const qreal down = 40;
+        QTRY_VERIFY(view->property("contentHeight").toReal() - view->height() > down);
+        view->setProperty("contentY", down);
+
+        summary.finding += 1;
+        QSignalSpy changed(&w.bridge, &SessionBridge::summaryChanged);
+        standIn.emitChanged(summary);
+        QTRY_COMPARE(changed.count(), 1);
+        QVERIFY(w.bridge.showingEpisode());
+        QCOMPARE(view->property("contentY").toReal(), down);
+
+        w.bridge.holding = false;
+        w.click(w.delegate(w.bridge.selected()));
+        QTRY_VERIFY(!w.bridge.showingEpisode());
+        QTRY_COMPARE(view->property("contentY").toReal(), 0.0);
     }
 
     // However long a row's count of places, at the list's least width its state stays inside
@@ -12931,7 +13138,7 @@ Window {
             const qsizetype before = w.bridge.sent.size();
             std::optional<QStringList> answered;
             QObject watching;
-            QObject::connect(&w.bridge, &SessionBridge::selectionMoved, &watching,
+            QObject::connect(&w.bridge, &SessionBridge::detailsMoved, &watching,
                              [&w, &answered, before] {
                                  if (!answered) {
                                      answered = w.since(before);

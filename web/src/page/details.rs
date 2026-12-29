@@ -5,6 +5,7 @@ use web_sys::{KeyboardEvent, MouseEvent};
 
 use super::WORDING_FIRST;
 use super::findings::{badge, class_of, keys_to_list};
+use super::keys::composes;
 use super::link::Link;
 use crate::look;
 use crate::msg::{Act, Changed, Detail, Replacing};
@@ -12,28 +13,43 @@ use crate::msg::{Act, Changed, Detail, Replacing};
 /// The field a wording is written in.
 type Field = NodeRef<leptos::html::Textarea>;
 
+/// What the details are of. They go to their top as it changes.
+#[derive(Clone, PartialEq)]
+enum Shows {
+    /// The log alone of the episode at this path, whatever finding is behind it.
+    Log(String),
+    /// The finding of this number ([`crate::msg::Summary::finding`]), its log under it.
+    Finding(u64),
+}
+
 /// Beside the list: the selected finding with its episode's log, or the log of an episode alone.
 #[component]
 pub fn DetailPane() -> impl IntoView {
     let link = expect_context::<Link>();
     let panel = NodeRef::<leptos::html::Section>::new();
-    let alone = Memo::new(move |_| link.episode.get());
-    let selected = Memo::new(move |_| link.selected());
-    Effect::new(move |_| {
-        alone.track();
-        selected.track();
-        // The panel can be scrolled down what this takes the place of, and Accept, which stays in
-        // reach, would decide it unseen. A new check can name the finding of a wording being written
-        // anew: that one stays where it is.
-        if !untrack(|| link.wording())
-            && let Some(panel) = panel.get_untracked()
+    let shows = Memo::new(move |_| match link.episode.get() {
+        Some(path) => Shows::Log(path),
+        None => Shows::Finding(link.summary.with(|s| s.finding)),
+    });
+    let writing = Memo::new(move |_| link.wording());
+    Effect::new(move |shown: Option<Shows>| {
+        let shows = shows.get();
+        // One can join the row of a wording being written, which stays where it is until it is done.
+        if let Some(shown) = shown
+            && (shown == shows || writing.get())
         {
+            return shown;
+        }
+        // The panel can be scrolled down what this takes the place of, and Accept, which stays in
+        // reach, would decide it unseen.
+        if let Some(panel) = panel.get_untracked() {
             panel.set_scroll_top(0);
         }
+        shows
     });
     view! {
         <section class="detail" aria-label="Selected" node_ref=panel>
-            <Show when=move || alone.with(Option::is_none) && link.detail.with(Option::is_some)>
+            <Show when=move || link.episode.with(Option::is_none) && link.detail.with(Option::is_some)>
                 <Finding/>
             </Show>
             <Log/>
@@ -263,12 +279,26 @@ fn save(link: Link, field: Field) {
     }
 }
 
-/// The wording being written, from the finding's as it was when the edit began.
+/// The wording being written, from the finding's as it was when the edit began. The browser asks before
+/// the page is left with another.
 #[component]
 fn Editor(field: Field) -> impl IntoView {
     let link = expect_context::<Link>();
     let text = link.summary.with_untracked(|s| s.edit.clone());
     let text = text.map(|(_, text)| text).unwrap_or_default();
+    let typed = RwSignal::new(text.clone());
+    let begun = text.clone();
+    let changed = Memo::new(move |_| typed.with(|typed| *typed != begun));
+    Effect::new(move |_| {
+        if changed.get() {
+            // Only for as long: with one that is always there, a browser keeps the page out of its
+            // back/forward cache.
+            let asks = window_event_listener(leptos::ev::beforeunload, |leaving| {
+                leaving.prevent_default();
+            });
+            on_cleanup(move || asks.remove());
+        }
+    });
     Effect::new(move |_| {
         if let Some(field) = field.get() {
             // Failing leaves the cursor where it is.
@@ -281,10 +311,12 @@ fn Editor(field: Field) -> impl IntoView {
             aria-label="Your wording"
             rows="2"
             prop:value=text
+            on:input=move |event| typed.set(event_target_value(&event))
             on:keydown=move |event: KeyboardEvent| {
+                if composes(&event) {
+                    return;
+                }
                 match event.key().as_str() {
-                    // They end the composition of a character, not the wording.
-                    "Enter" | "Escape" if event.is_composing() => {}
                     "Enter" => {
                         event.prevent_default();
                         save(link, field);

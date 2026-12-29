@@ -1,6 +1,7 @@
 //! The keyboard: what each key does while nothing is typed in.
 
 use leptos::prelude::*;
+use web_sys::KeyboardEvent;
 
 use super::dialogs::Dialog;
 use super::link::{Link, js};
@@ -80,6 +81,12 @@ pub(super) fn keys(link: Link, fold: Fold, menu: OpenMenu) {
     });
     // It listens for as long as the page is there.
     std::mem::forget(handle);
+}
+
+/// Whether a key is the input method's, while it composes a character. Safari's Enter that ends that
+/// says so by its number alone.
+pub(super) fn composes(event: &KeyboardEvent) -> bool {
+    event.is_composing() || event.key_code() == 229
 }
 
 fn finding_key(link: Link, key: &str) -> Option<Act> {

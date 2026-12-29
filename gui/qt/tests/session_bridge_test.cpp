@@ -1337,7 +1337,7 @@ private slots:
         QTRY_COMPARE(opens.size(), std::size_t(1));
         // What the bridge had sent by review's answer that moved the selection.
         std::optional<QStringList> answered;
-        connect(&o.bridge, &SessionBridge::selectionMoved, &o.bridge, [&o, &answered, from] {
+        connect(&o.bridge, &SessionBridge::detailsMoved, &o.bridge, [&o, &answered, from] {
             if (!answered) {
                 answered = o.bridge.sent.mid(from);
             }
@@ -3052,11 +3052,11 @@ private slots:
         }
     }
 
-    // Another entry selected is said, a row or a member of one; a row expanded where it is, still
-    // the entry selected, is not.
-    void anotherEntrySelectedIsSaidAndAnExpandedRowIsNot() {
+    // Another finding shown is said, a row's or a member's; a row expanded where it is, still the
+    // entry selected, is not, nor is a move from a row to its first member, whose finding it shows.
+    void anotherFindingShownIsSaidAndTheSameOneIsNot() {
         Opened o({media()});
-        QSignalSpy moved(&o.bridge, &SessionBridge::selectionMoved);
+        QSignalSpy moved(&o.bridge, &SessionBridge::detailsMoved);
         o.bridge.start();
         QTRY_COMPARE(o.bridge.findings()->rowCount(), 2);
         QTRY_COMPARE(o.bridge.selected(), 0);
@@ -3069,10 +3069,10 @@ private slots:
         QCOMPARE(moved.count(), 2);
         o.bridge.move(1);
         QTRY_COMPARE(o.bridge.selected(), 2);
-        QCOMPARE(moved.count(), 3);
+        QCOMPARE(moved.count(), 2);
         o.bridge.move(1);
         QTRY_COMPARE(o.bridge.selected(), 3);
-        QCOMPARE(moved.count(), 4);
+        QCOMPARE(moved.count(), 3);
     }
 
     // Each filter from the sidebar's list, by its row; the next steps through them in the list's
@@ -3196,7 +3196,7 @@ private slots:
         QSignalSpy rows(o.bridge.findings(), &QAbstractItemModel::dataChanged);
         QSignalSpy detail(o.bridge.detail(), &DetailView::changed);
         QSignalSpy sample(o.bridge.sample(), &DetailView::changed);
-        QSignalSpy moved(&o.bridge, &SessionBridge::selectionMoved);
+        QSignalSpy moved(&o.bridge, &SessionBridge::detailsMoved);
         o.bridge.recolour();
         QCOMPARE(rows.count(), 1);
         QCOMPARE(detail.count(), 1);

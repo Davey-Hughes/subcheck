@@ -27,6 +27,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <variant>
 #include <vector>
 
 class SessionBridge : public QObject {
@@ -397,8 +398,12 @@ signals:
     void eventArrived(const subcheck_ffi::Event &event);
     void summaryChanged();
     void lineBreakActionsChanged();
-    // Another entry of the list is selected, rather than the selected one refreshed in place.
-    void selectionMoved();
+    // The details have come to show something else (`detailsOf`), and go to their top. A finding is
+    // the same one refreshed or checked again, and as the selection goes from a row to the member
+    // whose finding it shows; a filter or an earlier episode's finding can change which one that
+    // is. One that comes to show while a wording is being written, whose field is to stay in view,
+    // is said once the edit ends.
+    void detailsMoved();
     // An edit opened: review's change has one, and the change before had none. Not at a change
     // whose edit's entry has another key, as a re-check gives it when it renames the entry: that is
     // the same edit, whose typed words must stay.
@@ -526,6 +531,8 @@ private:
     std::string activeEpisodePath() const;
     // Marks in the sidebar the episode the details panel shows.
     void markEpisode();
+    // Says detailsMoved when it is due, after the summaryChanged that brings what they show.
+    void settleDetails();
     // Updates cached question words and `currentQuestionId`; returns true when properties changed.
     bool updateQuestion(const subcheck_ffi::Question *question, bool forceNewId);
     const subcheck_ffi::EntryView *menuEntry() const;
@@ -627,6 +634,11 @@ private:
     // and the Open clears it, as review's next change is not to be waited on to say it has come.
     bool openFollows = false;
     std::optional<subcheck_ffi::EntryKey> selectedEntry;
+    // What the details were last said to show (detailsMoved): the finding of a number
+    // (`Summary.finding`), or the log alone of the episode at a path, whatever finding is behind
+    // it.
+    using DetailsOf = std::variant<uint64_t, std::string>;
+    DetailsOf detailsOf;
     // The greyed episode's view that shows, until it ends, as showingEpisode says.
     std::optional<QuietView> quiet;
     // Previous episode held across `SelectFile` while awaiting `ShowFileFindings` at

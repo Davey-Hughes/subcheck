@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -180,6 +180,13 @@ pub struct Summary {
     /// [`Event::Answered`] when nothing else a UI shows changed. A UI that counts what it sends
     /// knows which event answers which action.
     pub answered: u64,
+    /// A higher number each time the detail comes to show another finding, or none, and as it is
+    /// while it shows the same ([`Review::still_shows`]): a UI's details go to their top as it
+    /// changes. No two sessions of a process give one number to a finding, so that a UI which goes
+    /// on from one to the next sees it change there too. Neither the selected entry's key nor the
+    /// detail's words can tell: a re-check names the same finding anew, a filter changes which of a
+    /// row's is shown, and two members of a row can read alike.
+    pub finding: u64,
 }
 
 /// An edit under way, for a UI's editor ([`Review::editing`]).
@@ -389,6 +396,7 @@ fn summary(
     answered: u64,
     open_follows: bool,
     saving: bool,
+    finding: u64,
 ) -> Summary {
     let (pending, accepted, rejected) = m.counts();
     let (_, apply_files, apply_already) = m.apply_counts();
@@ -429,6 +437,7 @@ fn summary(
         view_paths: m.view_paths(),
         last_find: m.last_find,
         answered,
+        finding,
     }
 }
 
@@ -452,6 +461,9 @@ fn splice<T: PartialEq + Clone>(old: &[T], new: &[T]) -> Option<Splice<T>> {
     })
 }
 
+/// The last number a finding that came to be shown was given ([`Summary::finding`]).
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+
 /// What the UI has been told, to work out what to tell it next; and the show folders as the store
 /// last gave them, which each change says with the view's own marked open.
 #[derive(Default)]
@@ -461,6 +473,9 @@ struct Sent {
     /// `None` until the first event.
     summary: Option<Summary>,
     detail: Option<Detail>,
+    /// The ID of the finding `detail` is of, and the number that says so ([`Summary::finding`]).
+    shows: Option<u64>,
+    finding: u64,
     logs: Option<FileLogs>,
     folders: Vec<FolderView>,
     shelf: Vec<ShowFolder>,
@@ -497,6 +512,10 @@ impl Sent {
     fn change(&mut self, m: &Review) -> Option<Event> {
         let rows = entry_views(m);
         let files = file_views(m);
+        if !m.still_shows(self.shows) {
+            self.finding = SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        self.shows = m.focus().map(|i| m.finding(i).id);
         let summary = summary(
             m,
             rows.len(),
@@ -504,6 +523,7 @@ impl Sent {
             self.answered,
             self.open_follows,
             self.saving,
+            self.finding,
         );
         let detail = m.detail();
         let logs = file_logs(m);
@@ -1379,6 +1399,129 @@ mod tests {
         sent
     }
 
+    /// Whether the details still show the finding they did once `change` is done to `m`, by what a
+    /// UI is told.
+    fn stays(m: &mut Review, change: impl FnOnce(&mut Review)) -> bool {
+        let mut sent = told(m);
+        let was = sent.finding;
+        change(m);
+        sent.change(m);
+        sent.finding == was
+    }
+
+    fn select(key: EntryKey) -> impl FnOnce(&mut Review) {
+        move |m| {
+            act(m, Action::Select(key));
+        }
+    }
+
+    /// Of each move in the timing row of findings 11, 12 and 13, a fix for each episode, whether
+    /// the finding stays.
+    #[test]
+    fn a_timing_row_shows_its_first_members_finding_and_another_members_is_another() {
+        let mut m = with_timing();
+        let row = EntryKey::Row(vec![11, 12, 13]);
+        let at = m.resolve(&row).unwrap();
+        m.expanded.insert(at.row());
+        act(&mut m, Action::Select(row.clone()));
+        let mut moves = |to: [EntryKey; 6]| to.map(|key| stays(&mut m, select(key)));
+        let member = EntryKey::Member;
+        assert_eq!(
+            moves([
+                member(11),
+                row.clone(),
+                member(12),
+                row.clone(),
+                member(13),
+                member(12),
+            ]),
+            [true, true, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn a_row_shows_the_finding_of_the_first_member_that_the_filter_does() {
+        let mut m = with_timing();
+        let row = EntryKey::Row(vec![11, 12, 13]);
+        let at = m.resolve(&row).unwrap();
+        m.expanded.insert(at.row());
+        decide_as(&mut m, &[11], State::Accepted, None);
+        act(&mut m, Action::Select(row.clone()));
+        let filter = |filter| {
+            move |m: &mut Review| {
+                act(m, Action::SetFilter(filter));
+            }
+        };
+        // The row's key is the same with the filter and without.
+        assert!(!stays(&mut m, filter(Filter::Only(State::Pending))));
+        assert_eq!(m.selected_key(), Some(row.clone()));
+        assert!(stays(&mut m, select(EntryKey::Member(12))));
+        assert!(stays(&mut m, select(row.clone())));
+        assert!(!stays(&mut m, select(EntryKey::Member(13))));
+        assert!(!stays(&mut m, select(row)));
+        assert!(!stays(&mut m, filter(Filter::All)));
+    }
+
+    #[test]
+    fn a_finding_that_joins_a_row_at_its_front_is_the_one_shown_and_one_after_it_is_not() {
+        for (joins, same) in [(1, false), (3, true)] {
+            let mut run = tests_support::run();
+            let whole = run.clone();
+            run.findings
+                .retain(|f| f.file != tests_support::path(joins));
+            let mut m = Review::new(run, HashMap::new());
+            m.selected = m
+                .entries()
+                .iter()
+                .position(|&e| m.finding(m.targets(e)[0]).original == TYPO)
+                .unwrap();
+            let theirs = whole.findings.into_iter();
+            let theirs = theirs.filter(|f| f.file == tests_support::path(joins));
+            let view = tests_support::read_back(&m, joins, theirs.collect());
+            let joined = stays(&mut m, |m| {
+                m.refresh(&tests_support::path(joins), view);
+            });
+            assert_eq!(m.selected_key(), Some(EntryKey::Row(vec![1, 2, 4])));
+            assert_eq!(joined, same, "E0{joins}");
+        }
+    }
+
+    #[test]
+    fn a_finding_checked_again_is_the_same_and_the_one_selected_as_it_goes_is_not() {
+        let mut m = sample();
+        let (lyric, snacks) = (m.finding(1).clone(), m.finding(2).clone());
+        let check = |ids: [Option<u64>; 2]| {
+            let findings = [&lyric, &snacks].into_iter().zip(ids);
+            let findings = findings.filter_map(|(f, id)| {
+                Some(Finding {
+                    id: id?,
+                    ..f.clone()
+                })
+            });
+            let view = Run {
+                files: vec![tests_support::file(2)],
+                findings: findings.collect(),
+                ..Run::default()
+            };
+            |m: &mut Review| {
+                m.refresh(&tests_support::path(2), view);
+            }
+        };
+        act(&mut m, Action::Select(EntryKey::Row(vec![3])));
+        assert!(stays(&mut m, check([Some(6), Some(7)])));
+        assert!(stays(&mut m, check([Some(8), Some(9)])));
+        assert_eq!(m.selected_key(), Some(EntryKey::Row(vec![9])));
+        assert!(!stays(&mut m, check([Some(10), None])));
+        assert_eq!(m.selected_key(), Some(EntryKey::Row(vec![1, 10, 4])));
+        assert!(stays(&mut m, check([None, None])), "E01's stays the first");
+    }
+
+    #[test]
+    fn a_view_opened_after_another_gives_its_finding_another_number() {
+        let m = sample();
+        assert_ne!(told(&m).finding, told(&m).finding);
+    }
+
     #[test]
     fn the_first_event_is_a_splice_from_an_empty_list() {
         let m = sample();
@@ -1413,6 +1556,7 @@ mod tests {
                 view_paths: Vec::new(),
                 last_find: None,
                 answered: 0,
+                finding: summary.finding,
                 stamping: false,
                 open_follows: false,
                 saving: false,
@@ -5568,6 +5712,60 @@ mod tests {
         s.send(Action::Quit);
         let events = to_the_end(&s);
         assert_eq!(end_of(&events).0, None);
+    }
+
+    #[test]
+    fn a_change_says_when_the_detail_shows_another_finding_and_not_as_it_is_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (show, file) = copy_fixture_to(dir.path(), "Show", "E01.mkv");
+        let config = write_fake_llm_config(dir.path());
+        let mut store = Store::open_at(&dir.path().join("subcheck.db")).unwrap();
+        pre_scan_show(&show, &config, &mut store);
+        let state = dir.path().join("state");
+        let s = Arc::new(Session::start_with(
+            move || opened(store, state, &[], false),
+            move |runner| runner.with_settings_at(config),
+        ));
+        let mut shown: Vec<EntryView> = Vec::new();
+        let mut follow = || {
+            loop {
+                match next(&s) {
+                    Some(Event::Changed { rows, summary, .. }) => {
+                        if let Some(rows) = rows {
+                            shown.splice(rows.at..rows.at + rows.removed, rows.inserted);
+                        }
+                        let keys: Vec<EntryKey> = shown.iter().map(|e| e.key.clone()).collect();
+                        return (keys, summary);
+                    }
+                    Some(Event::Answered { .. }) => {}
+                    other => panic!("expected a change: {other:?}"),
+                }
+            }
+        };
+        let (first, opened) = follow();
+        s.send(Action::RecheckFile(file.to_string_lossy().into_owned()));
+        while follow().1.question.is_none() {}
+        s.send(Action::Answer(true));
+        let below = loop {
+            let (keys, summary) = follow();
+            assert_eq!(
+                (summary.selected, summary.finding),
+                (Some(0), opened.finding)
+            );
+            if keys[0] != first[0] && !summary.busy {
+                break keys[1].clone();
+            }
+        };
+        s.send(Action::Select(below));
+        let summary = loop {
+            let (_, summary) = follow();
+            if summary.selected == Some(1) {
+                break summary;
+            }
+        };
+        assert!(summary.finding > opened.finding);
+        s.send(Action::Quit);
+        to_the_end(&s);
     }
 
     #[test]

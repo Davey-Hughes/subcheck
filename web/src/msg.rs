@@ -352,6 +352,8 @@ pub struct Summary {
     pub question: Option<String>,
     /// The wording an edit under way starts from, and what it is of.
     pub edit: Option<(Key, String)>,
+    /// Another number for another finding shown (core's `Summary::finding`).
+    pub finding: u64,
 }
 
 impl Summary {

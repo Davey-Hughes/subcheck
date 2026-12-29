@@ -1322,9 +1322,7 @@ void SessionBridge::changed(const Event::kChanged &change) {
     if (menuKey) {
         emit rowMenuChanged();
     }
-    if (moved) {
-        emit selectionMoved();
-    }
+    settleDetails();
     if (summary.edit && !wasEditing) {
         emit editOpened();
     }
@@ -1362,6 +1360,7 @@ void SessionBridge::answered(uint64_t count) {
     if (view.changed || clearedHeld) {
         markEpisode();
         emit summaryChanged();
+        settleDetails();
         if (view.shown) {
             emit episodeShown();
         }
@@ -1377,6 +1376,15 @@ void SessionBridge::answered(uint64_t count) {
         emit editAnswered();
     }
     settleMenuAction(asking);
+}
+
+void SessionBridge::settleDetails() {
+    const DetailsOf now = showsQuietEpisode() ? DetailsOf{quiet->path} : DetailsOf{summary.finding};
+    if (now == detailsOf || (editing() && !showsQuietEpisode())) {
+        return;
+    }
+    detailsOf = now;
+    emit detailsMoved();
 }
 
 bool SessionBridge::answersEdit() {

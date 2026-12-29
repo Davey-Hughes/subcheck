@@ -210,10 +210,11 @@ A finding that several episodes share is one row; ▸ at its left, or Enter, ope
 and the row or one of them is decided as in [Review](#review). The details have the selected finding:
 the line in the subtitles now, over the line with the fix, then why, the lines around it, and its
 file and track under Technical details. Edit Wording…, or a click on the fix, writes a wording of
-your own, which Enter accepts and Esc leaves; until then the sidebar, the list and the Find box wait.
-Back to Undecided takes a decision back, and Undo the last thing decided. Under a finding of the
-episode you last clicked, or of the review's first until you click one, is what the check said of that
-episode, with Check Episode Again…, which asks first.
+your own, which Enter accepts and Esc leaves; until then the sidebar, the list and the Find box wait,
+and with words of yours in it the browser asks before a reload or a closed tab drops them. Back to
+Undecided takes a decision back, and Undo the last thing decided. Under a finding of the episode you
+last clicked, or of the review's first until you click one, is what the check said of that episode,
+with Check Episode Again…, which asks first.
 
 In a window of 960 pixels or less the sidebar is folded away, and the Sidebar button opens it over the
 list; in one of 768 or less, as on a phone or a small tablet held upright, the details are under the
