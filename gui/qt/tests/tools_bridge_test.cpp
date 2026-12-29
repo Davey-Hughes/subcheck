@@ -823,7 +823,7 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return !cancelBridge.running(); }, 10000));
         QVERIFY(!cancelBridge.cancelling());
         QVERIFY(cancelBridge.doneCount() < 100);
-        QVERIFY(cancelBridge.statusText().startsWith("Cancelled after"));
+        QVERIFY(cancelBridge.statusText().startsWith("Canceled after"));
     }
 
     // closeRun() and ~TimingReportBridge() unblock and return promptly during an active ToolRun
@@ -1519,7 +1519,7 @@ private slots:
         QVERIFY2(cancelTimer.elapsed() < 1000,
                  qPrintable(QStringLiteral("Retime cancel took %1 ms").arg(cancelTimer.elapsed())));
         QVERIFY(!bridge.cancelling());
-        QVERIFY(bridge.statusText().startsWith("Cancelled"));
+        QVERIFY(bridge.statusText().startsWith("Canceled"));
         QVERIFY2(!QDir(tempWavDir).exists(),
                  qPrintable(QStringLiteral("temp WAV dir left behind: %1").arg(tempWavDir)));
 
@@ -1989,7 +1989,7 @@ private slots:
         QCOMPARE(bridge.cancelling(), false);
         QCOMPARE(bridge.completed(), false);
         QCOMPARE(bridge.statusIsError(), false);
-        QCOMPARE(bridge.statusMessage(), "Download cancelled.");
+        QCOMPARE(bridge.statusMessage(), "Download canceled.");
         QCOMPARE(bridge.snippet(), "");
 
         // 3. Error paths: Finished error, throwing nextEvent, throwing startRun, throwing defaults,

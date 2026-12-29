@@ -30,7 +30,7 @@ struct StatusBarView: View {
                         .controlSize(.small)
                         .accessibilityLabel(bridge.jobText.isEmpty ? "Job progress" : bridge.jobText)
 
-                    Button(bridge.jobCancelling ? "Cancelling…" : "Cancel Job") {
+                    Button(bridge.jobCancelling ? "Canceling…" : "Cancel Job") {
                         bridge.cancelJob()
                     }
                     .controlSize(.small)

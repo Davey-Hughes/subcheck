@@ -255,7 +255,7 @@ fn Colours(draft: RwSignal<Settings>) -> impl IntoView {
     let picked = Memo::new(move |_| draft.with(|d| d.palette));
     view! {
         <fieldset>
-            <legend>"Colours"</legend>
+            <legend>"Colors"</legend>
             <label>
                 "Palette"
                 <select on:change=move |event| {
@@ -387,7 +387,7 @@ fn RecordsBox() -> impl IntoView {
             </p>
             <Show when=wording>
                 <p class="warning">
-                    "You can import once you have accepted or cancelled the wording you are writing."
+                    "You can import once you have accepted or canceled the wording you are writing."
                 </p>
             </Show>
             <Show when=busy>

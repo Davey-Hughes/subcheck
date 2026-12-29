@@ -116,7 +116,7 @@ test("every palette keeps its words readable", async ({ page }) => {
     "Deuteranomaly/deuteranopia",
     "Protanomaly/protanopia",
     "Tritanomaly/tritanopia",
-    "Little or no colour vision",
+    "Little or no color vision",
   ]);
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
@@ -1407,7 +1407,7 @@ test("a check cancelled as it starts, by a server slow to answer, says so", asyn
   await page.keyboard.press("c");
   await expect(said(page)).toHaveText("A check is still running");
   await button(page, "Cancel").click();
-  await expect(said(page)).toHaveText("Check cancelled.");
+  await expect(said(page)).toHaveText("Check canceled.");
 
   // The answer that comes after all starts nothing.
   go();

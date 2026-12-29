@@ -1082,7 +1082,7 @@ fn read_row(
             .ok_or_else(|| hand("a letter's \\pos does not parse"))?;
         let c = letter_of(e).ok_or_else(|| hand("karaoke not one letter per event"))?;
         if !centred(&payload[at..], track.kind, align) {
-            return Err(hand("karaoke letters not centred on their \\pos"));
+            return Err(hand("karaoke letters not centered on their \\pos"));
         }
         let placed = ["clip(", "iclip(", "org(", "move("];
         if text::tags(&payload[at..], track.kind)
@@ -2474,7 +2474,7 @@ mod tests {
 
     #[test]
     fn karaoke_letters_not_centred_on_their_pos_are_left_for_a_hand_fix() {
-        let not_centred = hand("karaoke letters not centred on their \\pos");
+        let not_centred = hand("karaoke letters not centered on their \\pos");
         // Each letter's \pos is its left edge: their spacing is not the half-widths it is read as.
         let left = retagged(row(5000, 0, "OP", "", "go trough"), r"\an5", r"\an7");
         let p = plan_one(&[track(0, &left)], "OP", "go trough", "go through", true);

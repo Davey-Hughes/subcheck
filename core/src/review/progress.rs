@@ -508,7 +508,7 @@ impl Applying {
         match &self.ended {
             None => {
                 let head = if self.cancelling {
-                    format!("cancelling {} {}/{}", self.noun(), self.done, self.queued)
+                    format!("canceling {} {}/{}", self.noun(), self.done, self.queued)
                 } else {
                     format!("{} {}/{}", self.verb(), self.done, self.queued)
                 };
@@ -521,11 +521,7 @@ impl Applying {
             }
             Some(JobEnd::Done(s)) => apply::summary_line(s, made),
             Some(JobEnd::Cancelled(s)) => {
-                format!(
-                    "{} cancelled: {}",
-                    self.noun(),
-                    apply::summary_line(s, made)
-                )
+                format!("{} canceled: {}", self.noun(), apply::summary_line(s, made))
             }
             Some(JobEnd::Failed(e)) => format!("apply failed: {e}"),
         }
@@ -1211,7 +1207,7 @@ impl Progress {
             JobEnd::Done(s) => apply::summary_line(s, made),
             JobEnd::Cancelled(s) => {
                 format!(
-                    "{} cancelled: {}",
+                    "{} canceled: {}",
                     apply_noun(*kind),
                     apply::summary_line(s, made)
                 )
@@ -1431,7 +1427,7 @@ impl Progress {
         match &self.scan {
             Scan::Preparing { .. } => {
                 let verb = if self.scan_cancelling {
-                    "cancelling scan"
+                    "canceling scan"
                 } else {
                     "scanning"
                 };
@@ -1439,7 +1435,7 @@ impl Progress {
             }
             Scan::Running => {
                 let verb = if self.scan_cancelling {
-                    "cancelling scan"
+                    "canceling scan"
                 } else {
                     "scanning"
                 };
@@ -1449,7 +1445,7 @@ impl Progress {
         }
         if let Some(prep) = &self.apply_preparing {
             let verb = if prep.cancelling {
-                format!("cancelling {}", apply_noun(prep.kind))
+                format!("canceling {}", apply_noun(prep.kind))
             } else {
                 apply_verb(prep.kind).to_string()
             };
@@ -1458,7 +1454,7 @@ impl Progress {
         let a = self.apply.as_ref().filter(|a| a.ended.is_none())?;
         if a.cancelling {
             Some(format!(
-                "cancelling {} {}/{} {spinner}",
+                "canceling {} {}/{} {spinner}",
                 a.noun(),
                 a.done,
                 a.queued
@@ -1482,7 +1478,7 @@ impl Progress {
     pub fn line(&self) -> Option<String> {
         if let Some(prep) = &self.apply_preparing {
             return Some(if prep.cancelling {
-                format!("cancelling {}…", apply_noun(prep.kind))
+                format!("canceling {}…", apply_noun(prep.kind))
             } else {
                 format!("starting {}…", apply_noun(prep.kind))
             });
@@ -1493,7 +1489,7 @@ impl Progress {
         match &self.scan {
             Scan::None => None,
             Scan::Preparing { stage } => Some(if self.scan_cancelling {
-                "cancelling scan…".into()
+                "canceling scan…".into()
             } else {
                 match stage {
                     PrepareStage::Starting => "starting scan…".into(),
@@ -1503,7 +1499,7 @@ impl Progress {
             }),
             Scan::Running => {
                 let head = if self.scan_cancelling {
-                    format!("cancelling scan {}/{}", self.done, self.queued)
+                    format!("canceling scan {}/{}", self.done, self.queued)
                 } else if let Some(wait) = &self.waiting {
                     wait.line().to_string()
                 } else {
@@ -1518,7 +1514,7 @@ impl Progress {
             }
             Scan::Ended(JobEnd::Done(s)) => scan::summary_lines(s, self.adding).into_iter().next(),
             Scan::Ended(JobEnd::Cancelled(s)) => Some(format!(
-                "scan cancelled: {}/{} checked, {} failed; {}",
+                "scan canceled: {}/{} checked, {} failed; {}",
                 s.checked,
                 s.files,
                 s.failed,
@@ -1572,7 +1568,7 @@ impl Progress {
             Scan::Ended(JobEnd::Done(s)) => lines.extend(scan::summary_lines(s, self.adding)),
             Scan::Ended(JobEnd::Cancelled(s)) => {
                 lines.push(format!(
-                    "{scan} cancelled at {}/{} files, {} failed; {}",
+                    "{scan} canceled at {}/{} files, {} failed; {}",
                     s.checked + s.failed,
                     s.files,
                     s.failed,
@@ -2062,7 +2058,7 @@ mod tests {
         assert_eq!(
             p.outro(),
             [
-                "the scan: cancelled at 0/2 files, 0 failed; 0 findings",
+                "the scan: canceled at 0/2 files, 0 failed; 0 findings",
                 again
             ]
         );
@@ -2070,10 +2066,7 @@ mod tests {
         p.scan_ended(JobEnd::Cancelled(summary.clone()));
         assert_eq!(
             p.outro(),
-            [
-                "run r: cancelled at 0/2 files, 0 failed; 0 findings",
-                finish
-            ]
+            ["run r: canceled at 0/2 files, 0 failed; 0 findings", finish]
         );
 
         // Failed, the run deleted, and kept.
@@ -2117,7 +2110,7 @@ mod tests {
         assert_eq!(
             p.outro(),
             [
-                "the scan: cancelled at 0/2 files, 0 failed; 0 findings",
+                "the scan: canceled at 0/2 files, 0 failed; 0 findings",
                 again,
                 "run r2: stopped at 0/0 files, 0 failed; 0 findings",
                 "Finish it with: subcheck scan --run r2 --force /m/E01.mkv",
@@ -2164,7 +2157,7 @@ mod tests {
         assert_eq!(
             p.outro(),
             [
-                "the scan: cancelled at 0/2 files, 0 failed; 0 findings",
+                "the scan: canceled at 0/2 files, 0 failed; 0 findings",
                 "warning: the database stayed busy: what 1 LLM call used is not recorded",
                 again
             ]
@@ -3239,8 +3232,8 @@ mod tests {
             ..scan::Summary::default()
         };
         p.scan_ended(super::super::jobs::JobEnd::Cancelled(scan_summary));
-        assert!(p.line().unwrap().contains("cancelled"));
-        assert!(p.outro().iter().any(|l| l.contains("cancelled")));
+        assert!(p.line().unwrap().contains("canceled"));
+        assert!(p.outro().iter().any(|l| l.contains("canceled")));
         assert!(p.outro().iter().any(|l| l.contains("Finish it with:")));
         assert!(!p.earlier_failed);
 
@@ -3252,12 +3245,8 @@ mod tests {
         };
         p.apply_ended(super::super::jobs::JobEnd::Cancelled(apply_summary));
         assert!(!p.apply_failed());
-        assert!(p.line().unwrap().contains("cancelled"));
-        assert!(
-            p.apply_outro(&short)
-                .iter()
-                .any(|l| l.contains("cancelled"))
-        );
+        assert!(p.line().unwrap().contains("canceled"));
+        assert!(p.apply_outro(&short).iter().any(|l| l.contains("canceled")));
     }
 
     fn applied_three_files() -> Progress {
@@ -3485,8 +3474,8 @@ mod tests {
                 cancelling: true,
             })
         );
-        assert_eq!(p.line().as_deref(), Some("cancelling scan…"));
-        assert_eq!(p.title('⠋').as_deref(), Some("cancelling scan ⠋"));
+        assert_eq!(p.line().as_deref(), Some("canceling scan…"));
+        assert_eq!(p.title('⠋').as_deref(), Some("canceling scan ⠋"));
         assert!(!p.request_cancel());
 
         p.finish_preparing_without_scan();

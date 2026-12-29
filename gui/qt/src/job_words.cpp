@@ -389,7 +389,7 @@ QString jobSummary(const Job &job) {
         Overloaded{
             [](const Job::kPreparingScan &p) {
                 if (p.cancelling) {
-                    return QStringLiteral("Cancelling check…");
+                    return QStringLiteral("Canceling check…");
                 }
                 return std::visit(
                     Overloaded{
@@ -404,15 +404,15 @@ QString jobSummary(const Job &job) {
                     p.stage.get_variant());
             },
             [](const Job::kPreparingApply &p) {
-                return p.cancelling ? QStringLiteral("Cancelling…")
+                return p.cancelling ? QStringLiteral("Canceling…")
                                     : QStringLiteral("Loading folder…");
             },
             [](const Job::kScanning &s) {
                 if (s.cancelling) {
-                    return s.queued > 1 ? QStringLiteral("Cancelling check… · %1/%2")
+                    return s.queued > 1 ? QStringLiteral("Canceling check… · %1/%2")
                                               .arg(s.done)
                                               .arg(s.queued)
-                                        : QStringLiteral("Cancelling check…");
+                                        : QStringLiteral("Canceling check…");
                 }
                 QStringList active;
                 for (const UnderWay &u : s.under_way) {
@@ -455,7 +455,7 @@ QString jobSummary(const Job &job) {
                 return parts.join(QStringLiteral(" · "));
             },
             [](const Job::kScanCancelled &c) {
-                QStringList parts{QStringLiteral("Check cancelled")};
+                QStringList parts{QStringLiteral("Check canceled")};
                 if (c.summary.checked > 0) {
                     parts << QStringLiteral("Checked %1").arg(episodes(c.summary.checked));
                     parts << findings(c.summary.findings);
@@ -471,11 +471,11 @@ QString jobSummary(const Job &job) {
             [](const Job::kApplying &a) {
                 if (a.cancelling) {
                     const QString noun = applyLowerNoun(a.kind);
-                    return a.queued > 0 ? QStringLiteral("Cancelling %1… · %2/%3")
+                    return a.queued > 0 ? QStringLiteral("Canceling %1… · %2/%3")
                                               .arg(noun)
                                               .arg(a.done)
                                               .arg(a.queued)
-                                        : QStringLiteral("Cancelling %1…").arg(noun);
+                                        : QStringLiteral("Canceling %1…").arg(noun);
                 }
                 const QString verb = applyVerb(a.kind);
                 QStringList parts;
@@ -513,7 +513,7 @@ QString jobSummary(const Job &job) {
                 return parts.join(QStringLiteral(" · "));
             },
             [](const Job::kApplyCancelled &c) {
-                QStringList parts{QStringLiteral("%1 cancelled").arg(applyTitleNoun(c.kind))};
+                QStringList parts{QStringLiteral("%1 canceled").arg(applyTitleNoun(c.kind))};
                 appendApplyCancelledProgress(parts, c.kind, c.summary);
                 appendApplyOutcomes(parts, c.summary);
                 return parts.join(QStringLiteral(" · "));

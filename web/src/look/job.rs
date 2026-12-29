@@ -16,7 +16,7 @@ pub fn job(job: &Job, waiting: Option<&Wait>) -> Option<String> {
     let parts = match job {
         Job::PreparingScan {
             cancelling: true, ..
-        } => vec!["Cancelling check…".into()],
+        } => vec!["Canceling check…".into()],
         Job::PreparingScan { stage, .. } => vec![match stage {
             PrepareStage::Starting => "Starting check…".into(),
             PrepareStage::ScanningFolders => "Scanning folders…".into(),
@@ -28,7 +28,7 @@ pub fn job(job: &Job, waiting: Option<&Wait>) -> Option<String> {
             queued,
             ..
         } => {
-            let mut parts = vec!["Cancelling check…".into()];
+            let mut parts = vec!["Canceling check…".into()];
             parts.extend((*queued > 1).then(|| format!("{done}/{queued}")));
             parts
         }
@@ -73,7 +73,7 @@ pub fn job(job: &Job, waiting: Option<&Wait>) -> Option<String> {
             }
             JobEnd::Done(s) => scanned(s),
             JobEnd::Cancelled(s) => {
-                let mut parts = vec!["Check cancelled".into()];
+                let mut parts = vec!["Check canceled".into()];
                 if s.checked > 0 {
                     parts.extend(scanned(s));
                 } else {
@@ -214,8 +214,8 @@ mod tests {
             ),
             "Checking 1/4 · E02 (asking 1/2), E03 (reading) · 2 findings · 1 failed"
         );
-        assert_eq!(said(0, 1, 0, 0, &[], true), "Cancelling check…");
-        assert_eq!(said(1, 4, 0, 2, &[], true), "Cancelling check… · 1/4");
+        assert_eq!(said(0, 1, 0, 0, &[], true), "Canceling check…");
+        assert_eq!(said(1, 4, 0, 2, &[], true), "Canceling check… · 1/4");
         let preparing =
             |stage, cancelling| job(&Job::PreparingScan { stage, cancelling }, None).unwrap();
         let waiting = || PrepareStage::Waiting(Wait::Loading("loading fake".into()));
@@ -225,7 +225,7 @@ mod tests {
             "Scanning folders…"
         );
         assert_eq!(preparing(waiting(), false), "loading fake");
-        assert_eq!(preparing(waiting(), true), "Cancelling check…");
+        assert_eq!(preparing(waiting(), true), "Canceling check…");
     }
 
     #[test]
@@ -249,11 +249,11 @@ mod tests {
             ),
             (JobEnd::Done(of(0, 0, 0)), "Check finished · 0 episodes"),
             (JobEnd::Done(of(0, 0, 2)), "Check finished · 2 failed"),
-            (JobEnd::Cancelled(of(0, 0, 0)), "Check cancelled"),
-            (JobEnd::Cancelled(of(0, 0, 1)), "Check cancelled · 1 failed"),
+            (JobEnd::Cancelled(of(0, 0, 0)), "Check canceled"),
+            (JobEnd::Cancelled(of(0, 0, 1)), "Check canceled · 1 failed"),
             (
                 JobEnd::Cancelled(of(1, 2, 1)),
-                "Check cancelled · Checked 1 episode · 2 findings · 1 failed",
+                "Check canceled · Checked 1 episode · 2 findings · 1 failed",
             ),
             (JobEnd::Failed("no key".into()), "Check failed: no key"),
         ] {

@@ -10531,7 +10531,7 @@ mod tests {
         assert_eq!(
             m.outro(),
             [
-                "the scan: cancelled at 0/0 files, 0 failed; 0 findings",
+                "the scan: canceled at 0/0 files, 0 failed; 0 findings",
                 "Start it again with: subcheck scan --llm 'claude' --lang 'eng' --no-asr '/m/Show'",
             ]
         );
@@ -10542,7 +10542,7 @@ mod tests {
         assert_eq!(
             m.outro(),
             [
-                "run r-new: cancelled at 0/0 files, 0 failed; 0 findings",
+                "run r-new: canceled at 0/0 files, 0 failed; 0 findings",
                 "Finish it with: subcheck scan --run r-new /m/Show",
             ]
         );

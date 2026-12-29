@@ -209,7 +209,7 @@ struct AsrModelsSheet: View {
             Spacer(minLength: 0)
 
             if asrBridge.running {
-                Button(asrBridge.cancelling ? "Cancelling…" : "Cancel Download") {
+                Button(asrBridge.cancelling ? "Canceling…" : "Cancel Download") {
                     asrBridge.cancel()
                 }
                 .disabled(asrBridge.cancelling)

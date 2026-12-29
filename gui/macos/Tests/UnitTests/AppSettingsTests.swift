@@ -49,7 +49,7 @@ final class AppSettingsTests: XCTestCase {
                 "Deuteranomaly/deuteranopia",
                 "Protanomaly/protanopia",
                 "Tritanomaly/tritanopia",
-                "Little or no colour vision",
+                "Little or no color vision",
             ]
         )
         XCTAssertEqual(PaletteID(key: "sepia"), .default)

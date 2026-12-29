@@ -189,8 +189,8 @@ QString statusWords(const Status &status) {
                 }
                 return QStringLiteral("All %1 files are already checked.").arg(count);
             },
-            [](const Status::kScanCancelled &) { return QStringLiteral("Check cancelled."); },
-            [](const Status::kApplyCancelled &) { return QStringLiteral("Apply cancelled."); },
+            [](const Status::kScanCancelled &) { return QStringLiteral("Check canceled."); },
+            [](const Status::kApplyCancelled &) { return QStringLiteral("Apply canceled."); },
             [](const Status::kOpening &o) {
                 const QString words =
                     QStringLiteral("Opening %1 at %2").arg(text(o.label), exactClock(o.at_ms));

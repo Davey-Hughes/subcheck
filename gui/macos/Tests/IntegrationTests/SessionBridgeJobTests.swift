@@ -204,7 +204,7 @@ final class SessionBridgeJobTests: IsolatedBridgeTestCase {
         bridge.apply(.changed(rows: nil, summary: synth, detail: nil, files: nil, logs: nil, folders: nil))
         XCTAssertEqual(bridge.jobProgress, .determinate(0.4))
         XCTAssertTrue(bridge.jobCancelling)
-        XCTAssertTrue(bridge.toolbarSubtitle.hasPrefix("Cancelling check…"), bridge.toolbarSubtitle)
+        XCTAssertTrue(bridge.toolbarSubtitle.hasPrefix("Canceling check…"), bridge.toolbarSubtitle)
         XCTAssertFalse(bridge.canRecheck)
 
         synth.job = .applying(
@@ -350,7 +350,7 @@ final class SessionBridgeJobTests: IsolatedBridgeTestCase {
         // cancelling state can be over before a poll sees it: made-up summaries test what it shows.
         bridge.cancelJob()
         try await waitUntil("scan finished", timeout: .seconds(15)) { !bridge.jobRunning }
-        XCTAssertTrue(bridge.toolbarSubtitle.hasPrefix("Check cancelled"), bridge.toolbarSubtitle)
+        XCTAssertTrue(bridge.toolbarSubtitle.hasPrefix("Check canceled"), bridge.toolbarSubtitle)
         FileManager.default.createFile(atPath: gateFile.path, contents: nil)
 
         // Now verify Question.Quit confirmation -> Interrupt -> outro + counts via synthetic job state while core is idle

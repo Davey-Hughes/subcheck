@@ -26,7 +26,7 @@ public enum PaletteID: String, CaseIterable, Codable, Sendable {
         case .tritan:
             "Tritanomaly/tritanopia"
         case .monochrome:
-            "Little or no colour vision"
+            "Little or no color vision"
         }
     }
 }

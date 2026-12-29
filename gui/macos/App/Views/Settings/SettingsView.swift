@@ -66,7 +66,7 @@ struct SettingsView: View {
 
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Colours")
+                Text("Colors")
                     .font(sectionFont)
 
                 HStack(alignment: .top, spacing: 12) {

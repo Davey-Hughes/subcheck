@@ -583,7 +583,7 @@ test("a row says its state without its colour", async ({ page }, info) => {
   // For who sees no colours the two states' own differ in lightness, by a contrast of 1.5 to 1. Only
   // in that palette: in the others hue tells them apart, and in all of them the mark and the word do.
   await button(page, "Settings").click();
-  await page.getByLabel("Palette").selectOption("Little or no colour vision");
+  await page.getByLabel("Palette").selectOption("Little or no color vision");
   await button(page, "Save").click();
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });

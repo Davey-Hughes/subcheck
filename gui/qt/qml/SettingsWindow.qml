@@ -134,7 +134,7 @@ ApplicationWindow {
             rowSpacing: 8
 
             Label {
-                text: qsTr("Colours")
+                text: qsTr("Colors")
                 font.bold: true
                 font.pointSize: settingsWindow.font.pointSize + 2
                 Layout.columnSpan: 2

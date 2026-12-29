@@ -1524,7 +1524,7 @@ ApplicationWindow {
 
                 objectName: "cancelJobButton"
                 visible: window.bridge.jobRunning
-                text: window.bridge.jobCancelling ? qsTr("Cancelling…") : qsTr("Cancel Job")
+                text: window.bridge.jobCancelling ? qsTr("Canceling…") : qsTr("Cancel Job")
                 enabled: window.keysToReview && !window.bridge.jobCancelling
                 focusPolicy: Qt.NoFocus
                 Layout.rightMargin: 8

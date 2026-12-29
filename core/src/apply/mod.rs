@@ -713,7 +713,7 @@ pub fn preview_layout(run: &Run, finding: &Finding) -> Result<AssLayout, String>
 
 const SOURCE_CHANGED: &str = "the source changed; make a fresh line-break preview";
 /// Why a file failed that was being remuxed or checked when the run was cancelled.
-pub const CANCELLED: &str = "cancelled: the file is as it was";
+pub const CANCELLED: &str = "canceled: the file is as it was";
 const TIMING_AFTER_TEXT: &str = "recheck timing after text fixes";
 
 /// Only compared within an operation. The recorded scan stamp and the approval's event match

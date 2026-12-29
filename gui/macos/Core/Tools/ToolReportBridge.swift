@@ -229,7 +229,7 @@ open class ToolReportBridge {
             return
         }
         cancelling = true
-        setStatusText("Cancelling…")
+        setStatusText("Canceling…")
         activeRun.cancel()
     }
 
@@ -433,9 +433,9 @@ open class ToolReportBridge {
 
         if cancelled {
             if totalCount > 0 {
-                setStatusText("Cancelled after \(doneCount) of \(Self.fileCountWords(totalCount))")
+                setStatusText("Canceled after \(doneCount) of \(Self.fileCountWords(totalCount))")
             } else {
-                setStatusText("Cancelled")
+                setStatusText("Canceled")
             }
             return
         }

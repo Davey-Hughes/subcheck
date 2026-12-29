@@ -688,7 +688,7 @@ private struct ReportShellRootView: View {
     @ViewBuilder
     private func runCancelButton(baseFont: Font, blockedMessage: String) -> some View {
         if bridge.running {
-            Button(bridge.cancelling ? "Cancelling…" : "Cancel") {
+            Button(bridge.cancelling ? "Canceling…" : "Cancel") {
                 bridge.cancel()
             }
             .font(baseFont)

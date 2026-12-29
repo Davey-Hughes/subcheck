@@ -2038,7 +2038,7 @@ fn run_until(
             // The pipe threads finish on their own once the group is gone; not joined, in case
             // something left the group and still holds a pipe.
             let message = if cancelled {
-                format!("{program} was cancelled")
+                format!("{program} was canceled")
             } else {
                 format!(
                     "{program} timed out after {}s{}",
@@ -3938,7 +3938,7 @@ mod tests {
         let argv = Backend::shell(&cmd).command_line();
         let (ended, took) = run_cancelled(&argv, TIMEOUT);
         let failed = ended.unwrap_err();
-        assert_eq!(failed.message, "sh was cancelled");
+        assert_eq!(failed.message, "sh was canceled");
         // It started, so it may have cost; what it printed is not a reply.
         assert!(failed.started);
         assert_eq!((failed.stdout.as_str(), failed.code), ("", None));
@@ -3967,7 +3967,7 @@ mod tests {
         // A call cancelled before it starts is killed at its first look.
         let cancel = AtomicBool::new(true);
         let a = Backend::shell("sleep 60").call_until("", TIMEOUT, None, &|_| {}, &cancel);
-        assert_eq!(a.reply, Err("sh was cancelled".into()));
+        assert_eq!(a.reply, Err("sh was canceled".into()));
         assert_eq!((a.used, a.fault), (Used::Untracked, None));
     }
 

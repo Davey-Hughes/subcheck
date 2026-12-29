@@ -70,8 +70,8 @@ pub fn words(status: &Status) -> String {
         Status::ScanNothing { files: 0, .. } => "no MKV files found".into(),
         Status::ScanNothing { files: 1, .. } => "all 1 file is already checked".into(),
         Status::ScanNothing { files, .. } => format!("all {files} files are already checked"),
-        Status::ScanCancelled => "scan cancelled".into(),
-        Status::ApplyCancelled => "apply cancelled".into(),
+        Status::ScanCancelled => "scan canceled".into(),
+        Status::ApplyCancelled => "apply canceled".into(),
         Status::Opening { label, at_ms, play } => {
             let then = if *play { ", will play" } else { "" };
             format!("opening {label} at {}{then}", timestamp_ms(*at_ms))
@@ -397,8 +397,8 @@ mod tests {
                 },
                 "all 5 files are already checked",
             ),
-            (Status::ScanCancelled, "scan cancelled"),
-            (Status::ApplyCancelled, "apply cancelled"),
+            (Status::ScanCancelled, "scan canceled"),
+            (Status::ApplyCancelled, "apply canceled"),
             (
                 Status::Opening {
                     label: label("E14"),

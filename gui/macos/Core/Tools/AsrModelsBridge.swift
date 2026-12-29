@@ -166,7 +166,7 @@ public final class AsrModelsBridge {
     public func cancel() {
         guard running, let activeRun, !cancelling else { return }
         cancelling = true
-        statusMessage = "Cancelling…"
+        statusMessage = "Canceling…"
         statusIsError = false
         activeRun.cancel()
     }
@@ -353,7 +353,7 @@ public final class AsrModelsBridge {
         if cancelled {
             completed = false
             self.snippet = ""
-            statusMessage = "Download cancelled."
+            statusMessage = "Download canceled."
             statusIsError = false
         } else if let error {
             completed = false

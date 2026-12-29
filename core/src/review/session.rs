@@ -5899,7 +5899,7 @@ mod tests {
         assert_eq!(
             end_of(&events).1,
             [
-                "the scan: cancelled at 0/1 files, 0 failed; 0 findings".to_string(),
+                "the scan: canceled at 0/1 files, 0 failed; 0 findings".to_string(),
                 format!(
                     "Start it again with: subcheck scan --llm 'slow' --lang 'eng' --no-asr '{}'",
                     show.display()

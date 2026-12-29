@@ -66,7 +66,7 @@ public enum JobWords {
         switch job {
         case let .preparingScan(stage, cancelling):
             if cancelling {
-                return "Cancelling check…"
+                return "Canceling check…"
             }
             switch stage {
             case .starting:
@@ -78,11 +78,11 @@ public enum JobWords {
             }
 
         case let .preparingApply(_, cancelling):
-            return cancelling ? "Cancelling…" : "Loading folder…"
+            return cancelling ? "Canceling…" : "Loading folder…"
 
         case let .scanning(_, _, done, queued, failed, findings, underWay, _, cancelling):
             if cancelling {
-                return queued > 1 ? "Cancelling check… · \(done)/\(queued)" : "Cancelling check…"
+                return queued > 1 ? "Canceling check… · \(done)/\(queued)" : "Canceling check…"
             }
             let active = underWay.map { "\($0.file) (\(checkingWord($0.stage)))" }
             if queued == 0 && active.isEmpty && findings == 0 && failed == 0 {
@@ -119,7 +119,7 @@ public enum JobWords {
             return parts.joined(separator: " · ")
 
         case let .scanCancelled(_, summary):
-            var parts = ["Check cancelled"]
+            var parts = ["Check canceled"]
             if summary.checked > 0 {
                 parts.append("Checked \(episodesCount(summary.checked))")
                 parts.append(findingsCount(summary.findings))
@@ -135,7 +135,7 @@ public enum JobWords {
         case let .applying(kind, done, queued, at, soFar, cancelling):
             if cancelling {
                 let noun = applyLowerNoun(kind)
-                return queued > 0 ? "Cancelling \(noun)… · \(done)/\(queued)" : "Cancelling \(noun)…"
+                return queued > 0 ? "Canceling \(noun)… · \(done)/\(queued)" : "Canceling \(noun)…"
             }
             let verb = applyVerb(kind)
             var parts: [String] = []
@@ -166,7 +166,7 @@ public enum JobWords {
             return parts.joined(separator: " · ")
 
         case let .applyCancelled(kind, summary, _, _):
-            var parts = ["\(applyTitleNoun(kind)) cancelled"]
+            var parts = ["\(applyTitleNoun(kind)) canceled"]
             appendApplyCancelledProgress(&parts, kind: kind, summary: summary)
             appendApplyOutcomes(&parts, summary: summary)
             return parts.joined(separator: " · ")

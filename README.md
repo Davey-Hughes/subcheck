@@ -240,9 +240,9 @@ list. With larger text set in the browser, both come at a wider window.
 
 Tab goes through the page's buttons, as on any page.
 
-**Colours.** The page is light or dark as the browser asks for. Palette, under Colours in Settings, has
+**Colors.** The page is light or dark as the browser asks for. Palette, under Colors in Settings, has
 the Qt app's five: the default, and one each for deuteranomaly/deuteranopia, protanomaly/protanopia,
-tritanomaly/tritanopia, and little or no colour vision. A sample shows the one picked, and Save puts
+tritanomaly/tritanopia, and little or no color vision. A sample shows the one picked, and Save puts
 it on the page. A state has its mark and its word in all of them.
 
 **Two files with one name.** A page knows a file only by its path in the folder you opened, so the
@@ -364,7 +364,7 @@ rustfmt, clippy, the Rust tests, the site as it is hosted, and Playwright over t
 and Firefox against stand-in LLMs. It then runs Playwright once more over a site built to count which
 lines run, and fails when the tests reach too few of `web/`'s Rust or of its JavaScript. `web/` is a
 Cargo workspace of its own, so the commands above leave it alone, but the site is mostly `core/`: run
-the script when that changes too, and when the colour table in `gui/qt/src/words.cpp` does, which the
+the script when that changes too, and when the color table in `gui/qt/src/words.cpp` does, which the
 Rust tests compare the page's palettes with. It needs Trunk and `clang` (as
 [Hosting it](#hosting-it) says), llvm-tools, node, python3, mkvtoolnix and Playwright's browsers, and
 its header says how to get them and how to leave Firefox out.
@@ -401,7 +401,7 @@ takes the rest. There the video at its top is no taller than leaves room under i
 its control bar and Reject, Accept and Undo, the finding's two lines and the row under them, and
 never smaller than at the window's least size; the two lines are 6 pt larger than the details
 panel's size of text; and the row under them holds ‹ Previous, where the line is in the list
-(`2 of 6`, an open row's episodes counted) and Next ›, ‹ Previous greyed on the list's first line
+(`2 of 6`, an open row's episodes counted) and Next ›, ‹ Previous grayed on the list's first line
 and Next › on its last, and both while an edit is open; a double-click on Next › moves twice. The
 rest of the details is below that row. While a video is open, from O, Show in Video, a double-click
 on a row, or Play/Pause or Space with no video open, until Close Video (Shift+O), the video follows
@@ -416,8 +416,8 @@ of the decision or undo that moved it. A move onto a timing finding that has no 
 nothing, and the status line says nothing of it.
 Settings can leave the video where it is instead (below). Return opens and closes a row of several
 in both views. The switch keeps the selection, the filter, the Find box's words and the decisions.
-An episode the check found nothing in is greyed in the sidebar and says `No findings`. A click on
-one shows what its check said, alone under the video; the finding you were on stays greyed in the
+An episode the check found nothing in is grayed in the sidebar and says `No findings`. A click on
+one shows what its check said, alone under the video; the finding you were on stays grayed in the
 list, as the episode has none to go to, and Accept, Reject, Back to Undecided, Edit Wording…, Show
 in Video, Copy Subtitle Line and Show Each Episode wait until you move to a finding again, by a
 move, a click or Undo, and so does Play/Pause while no video is open, as it would open that finding;
@@ -428,8 +428,8 @@ Accept, Reject, Edit Wording… and Back to Undecided in the Finding menu and by
 too while no finding shows, as under a filter with no rows. View ▸ Episodes Without Findings Last
 lists those episodes after the rest, while N and P still go to the next and previous episode in
 review's order. File ▸ Settings… (Ctrl+, or ⌘, on macOS) opens a window of its own that chooses the
-window's colours, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
-tritanomaly/tritanopia, or little or no colour vision, with a sample; the size of the text of the
+window's colors, the default or a palette for deuteranomaly/deuteranopia, protanomaly/protanopia,
+tritanomaly/tritanopia, or little or no color vision, with a sample; the size of the text of the
 window, the findings list and the details panel, each the platform's until set; and, under Video,
 what switching rows does: Switches the video, as above, until set, or Leaves it; double-click a row
 to show it there. With the video left where it is, a move never switches it, and Play/Pause while
@@ -535,7 +535,7 @@ Fixes (Shift+D, ⇧D on macOS) starts that dry-run preview directly. Both wait w
 accepted, while an edit is open, or while another job is running. While a check, apply or preview
 job is running, the footer beside the status line shows a progress bar and a Cancel Job button;
 clicking Cancel Job or choosing File ▸ Cancel Job stops the job without closing the window
-(changing to `Cancelling…` until it ends, and keeping any answered files or swapped episodes).
+(changing to `Canceling…` until it ends, and keeping any answered files or swapped episodes).
 File ▸ Open Review… (Ctrl+O, ⌘O on macOS) opens a review picker listing the store's reviews with
 the open one pre-selected, and waits while an edit is open or a job is running. Quitting (Ctrl+Q,
 Ctrl+W, Q or closing the window) while a check, apply or preview job is running opens the Stop and
@@ -568,7 +568,7 @@ none, the box says `No match`. Its ‹ and › buttons do the same. Edit ▸ Fin
 gives the box the keys with its words selected; Esc gives them back to the window, keeping the
 words, and so does a press of the pointer anywhere in the window outside the box while no menu is
 open; a press that closes an open menu leaves the keys where that menu gives them back. The box is
-greyed while an edit is open. In the sidebar, the reviews' list scrolls to the open review and the
+grayed while an edit is open. In the sidebar, the reviews' list scrolls to the open review and the
 episodes' list keeps the marked episode in view, when the mark moves and when a new list comes in.
 
 The video's control bar holds Play/Pause, which shows what a click does (the triangle and the word
@@ -667,7 +667,7 @@ variable for these commands.
 The last command runs `gui/macos/build/Release/Subcheck.app` directly against the local `libmpv`
 cache and Homebrew libraries. `gui/macos/scripts/finish-bundle.sh` turns a copy of it into a
 self-contained [macOS app](#the-macos-app) with the CLI, `libmpv`, transitive Homebrew dylibs,
-MoltenVK, and licences inside, and `gui/macos/scripts/check-bundle.sh` verifies that app:
+MoltenVK, and licenses inside, and `gui/macos/scripts/check-bundle.sh` verifies that app:
 
 ```sh
 rm -rf ~/.cache/subcheck-macos-app
@@ -781,14 +781,14 @@ Vulkan ICD manifest under `Contents/Resources/vulkan/icd.d/`; and the transitive
 what passing them on asks for:
 
 - `manifest.tsv`, a line for each library in the app: its file, the project and version it is from,
-  its licence, where that version's source is (for `mpv`, the pinned tag, commit SHA, and patch
+  its license, where that version's source is (for `mpv`, the pinned tag, commit SHA, and patch
   SHA-256), and the Homebrew formula that built it (`mpv`, which is built from source, has none);
-- a directory for each of those projects, with its licence files (and `mpv/mpv-macvk-wid.patch`);
+- a directory for each of those projects, with its license files (and `mpv/mpv-macvk-wid.patch`);
 - `formulae/`, each of those formulae as Homebrew installed it, which says how the library was built
   from that source;
 - `subcheck/LICENSE`;
 - `rust-crates.txt`, each Rust crate the window and the CLI are built from but subcheck's own, with
-  its version, licence and repository and the licence files it ships, those of source it carries
+  its version, license and repository and the license files it ships, those of source it carries
   from another project among them: whisper.cpp's and ggml's MIT notice is under `whisper-rs-sys`.
 
 The app does not carry the programs subcheck runs, which it finds on `PATH` ([Install](#install)):
@@ -909,7 +909,7 @@ timing fix is accepted or rejected).
 
 Decided rows stay in the list: green when accepted, red when rejected, yellow when a group's
 episodes are all decided, differently. A row with anything still pending keeps the terminal's
-colour (its mark `±` when some episodes are decided). Review opens on the first row with anything
+color (its mark `±` when some episodes are decided). Review opens on the first row with anything
 pending, and after `a`, `r`, `e` or `x` moves to the next one below (under the accepted or rejected
 filter, to the next row).
 
@@ -1098,7 +1098,7 @@ connection or nothing answering, the call waits and is made again, up to four ti
 429, which outlasts a limit counted by the minute. The wait is up to 2 seconds and doubles each
 time, or the server's `Retry-After` when it gives a longer one in seconds; one of more than two
 minutes fails the chunk at once. `<llm>: HTTP 503, asking again in 4s` names the wait, and
-cancelling the scan ends it. Any other 4xx but a 401 ([Keys](#keys)) fails its chunk at the first
+canceling the scan ends it. Any other 4xx but a 401 ([Keys](#keys)) fails its chunk at the first
 call, since the same request would be refused the same way. An address that takes no connection
 within 30 seconds counts as nothing answering, whatever `timeout_minutes` is, and so does a host
 name that cannot be looked up.
@@ -1107,7 +1107,7 @@ An LLM that keeps failing the same way stops the scan. The summary of what was c
 any scan's end, then one error, and the exit status is 1: `the LLM looks to be down: 3 chunks in a
 row failed with: <the last one's error>; the scan stopped with 16 of its 21 files unread, which the
 next scan checks`. The files it had read are recorded as they ended, those that need only the timing
-or the ASR check are still checked, and the rest are left as a cancelled scan leaves them. What is
+or the ASR check are still checked, and the rest are left as a canceled scan leaves them. What is
 counted depends on the failure. One that is waited for (a busy server, a lost connection, nothing
 answering), or a 504 or 524, is counted by the chunk: three in a row, each failed after its tries,
 or at once for a `Retry-After` over two minutes, stop the scan. One that fails a chunk at once (any
@@ -1121,7 +1121,7 @@ answered after the chunk was first turned away, and the scan does not stop while
 that was made before the first of the failures in a row. A reply that cannot be read, a command that
 exits with an error and a call out of time are their chunk's own failure, and never stop a scan.
 
-Cancelling a scan or a check ends the calls it has under way, without waiting for their answers: a
+Canceling a scan or a check ends the calls it has under way, without waiting for their answers: a
 command is killed with everything it started, and the connection to a server is closed. A server that
 looks for that stops generating; one that does not finishes the answer, and a paid one may bill for
 it either way.
@@ -1388,7 +1388,7 @@ Two of the planted typos, `befor` and `trough`, are the examples the scan's prom
 model is shown those two. Four are a missing apostrophe alone (`Thats`, `dont`, `its`, `were`),
 which a model that takes the prompt's rule against reporting punctuation literally may skip, and
 a model that obeys its rule against reporting names may skip `Kurumya`, the bakery `Kurumiya`
-misspelt. A model samples at random, so its rows differ from one run to the next; name an LLM
+misspelled. A model samples at random, so its rows differ from one run to the next; name an LLM
 several times (`local local local`) to see by how much. An LLM's first row may run with the
 server's cache cold, where later rows find the same prompts cached, and may hold the load of a
 server that loads its model on the first call. So compare first rows only between servers that load
@@ -1731,7 +1731,7 @@ ASS/SSA tracks with no retimable dialogue are skipped with a note; `--lang` narr
 languages are inspected, `--ffmpeg` overrides `[asr].ffmpeg`, and `-v` lists each flagged cue with
 old and new times (`H:MM:SS.mmm` for SRT, `H:MM:SS.cc` for ASS/SSA) and its reason. When one audio
 track cannot be decoded or transcribed, the subtitle tracks that needed it are skipped with a note
-naming it and the file's other tracks are still analysed; the file fails only when none of its
+naming it and the file's other tracks are still analyzed; the file fails only when none of its
 audio went through.
 
 - **ASS/SSA dialogue isolation:** Drawings (`\p1`+), positioned or moving typesetting (`\pos`,
@@ -2036,9 +2036,9 @@ little free space, or a file name too long for the remux's (`.<name>.subcheck` i
 and most filesystems take 255), and fails such a file as apply would (in review, `D` marks its
 fixes `would fail`). Running apply again is safe: a fix already in its file is reported and left alone.
 
-Cancelling an apply (a GUI's Cancel Job) stops it between files, and also while a file is being
+Canceling an apply (a GUI's Cancel Job) stops it between files, and also while a file is being
 remuxed or checked: mkvmerge is ended, the remux removed, and that file is reported as failed with
-`cancelled: the file is as it was`. A swap that has begun is finished first. Quitting while an apply
+`canceled: the file is as it was`. A swap that has begun is finished first. Quitting while an apply
 runs (the terminal's quit question, a GUI's Stop and Quit) waits for no swap: mkvmerge is ended, the
 remux removed, and a file not yet swapped in is as it was. The next apply makes what is left.
 
@@ -2074,20 +2074,20 @@ new letter the midpoint of the two shears and keeps the original tags. Other edi
 letter by letter are left for a hand fix.
 
 `--karaoke` makes per-letter karaoke fixes too. Each changed letter keeps its event (tags,
-colours, animation), and a new one is a copy of the letter beside it. The row is then re-spaced
+colors, animation), and a new one is a copy of the letter beside it. The row is then re-spaced
 by each letter's width, measured from where the style's other rows put their letters, and stays
-anchored as the style aligns it: a centred row grows both ways. A letter the style never shows
-gets a typical width, and the output says so. Look at each one afterwards (`subcheck review`,
+anchored as the style aligns it: a centered row grows both ways. A letter the style never shows
+gets a typical width, and the output says so. Look at each one afterward (`subcheck review`,
 then `o`). It leaves for a hand fix a row whose letters are timed one by one (`\k` or `\t`
 times that differ from letter to letter; the same `\k` on every letter is fine), drawn at
-different sizes, or not centred on their `\pos`.
+different sizes, or not centered on their `\pos`.
 
 A file in a directory you cannot write to (a library share, say) can be remuxed elsewhere:
 `--tracks-only DIR` writes its fixed tracks to DIR and prints the mkvmerge command that remuxes
 it to `.<name>.mkv.subcheck` beside the original; `--check` then checks that remux against the
 original (with `--karaoke` too when the tracks were written with it; `--tracks-only` prints the
 command), which takes mkvmerge here too, to read the original's languages: a remux made by an
-mkvmerge that writes them another way fails the check. The swap is yours. Afterwards `subcheck
+mkvmerge that writes them another way fails the check. The swap is yours. Afterward `subcheck
 apply` finds the fixes in place and records them.
 
 ## License

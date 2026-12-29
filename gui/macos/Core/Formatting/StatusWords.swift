@@ -63,10 +63,10 @@ public enum StatusWords {
             return "All \(count) files are already checked."
 
         case .scanCancelled:
-            return "Check cancelled."
+            return "Check canceled."
 
         case .applyCancelled:
-            return "Apply cancelled."
+            return "Apply canceled."
 
         case let .opening(label, atMs, play):
             let base = "Opening \(label) at \(Words.exactClock(ms: atMs))"

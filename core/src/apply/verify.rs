@@ -1035,7 +1035,7 @@ fn spans(duration_ns: Option<u64>) -> Vec<i128> {
 }
 
 /// What [`digests`] fails with when it is cancelled.
-pub(super) const CANCELLED: &str = "the check was cancelled";
+pub(super) const CANCELLED: &str = "the check was canceled";
 
 /// Per track number: frame count, byte total and a hash of every frame in order. The whole file
 /// is read, which for a film takes minutes: `cancel` is looked at before each frame, and ends the

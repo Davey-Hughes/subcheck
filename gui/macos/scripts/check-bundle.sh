@@ -476,7 +476,7 @@ check_licenses() {
         fail licenses "a line in Contents/Resources/licenses/manifest.tsv names no project"
       elif [ -z "$(ls -A "$dir/$project" 2>/dev/null)" ]; then
         fail licenses "the manifest names $project, and Contents/Resources/licenses/$project/" \
-          "holds no licence file"
+          "holds no license file"
       fi
     done 3<"$work/projects"
 
@@ -514,11 +514,11 @@ check_licenses() {
     awk '
       /^=+$/ && length($0) == 78 { head = NR + 1; next }
       NR == head { crate = $0; next }
-      $0 == "The crate ships no licence file." && crate ~ /^[^ ]*-sys / { print crate }
+      $0 == "The crate ships no license file." && crate ~ /^[^ ]*-sys / { print crate }
     ' "$dir/rust-crates.txt" >"$work/bare-crates"
     while IFS= read -r crate <&3; do
-      fail licenses "rust-crates.txt has no licence text for $crate, a crate that links a library" \
-        "that is not Rust: the licence of the source it carries has to be in the app"
+      fail licenses "rust-crates.txt has no license text for $crate, a crate that links a library" \
+        "that is not Rust: the license of the source it carries has to be in the app"
     done 3<"$work/bare-crates"
   fi
   find "$contents" -type f -name 'libav*' >"$work/libav"

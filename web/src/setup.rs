@@ -123,7 +123,7 @@ impl Palette {
             Palette::Deuteran => "Deuteranomaly/deuteranopia",
             Palette::Protan => "Protanomaly/protanopia",
             Palette::Tritan => "Tritanomaly/tritanopia",
-            Palette::Monochrome => "Little or no colour vision",
+            Palette::Monochrome => "Little or no color vision",
         }
     }
 }

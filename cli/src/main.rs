@@ -80,7 +80,7 @@ enum Command {
         #[arg(value_name = "RUN | PATHS")]
         run: Vec<String>,
         /// Fix per-letter karaoke too when the screen applies (A, D): change the row's letters and
-        /// re-space it, as `apply --karaoke` does. Look at each one afterwards (o).
+        /// re-space it, as `apply --karaoke` does. Look at each one afterward (o).
         #[arg(long)]
         karaoke: bool,
     },
@@ -290,7 +290,7 @@ struct ScanArgs {
     #[arg(long)]
     no_tui: bool,
     /// Fix per-letter karaoke too when the screen applies (A, D): change the row's letters and
-    /// re-space it, as `apply --karaoke` does. Look at each one afterwards (o).
+    /// re-space it, as `apply --karaoke` does. Look at each one afterward (o).
     #[arg(long)]
     karaoke: bool,
 }
@@ -320,7 +320,7 @@ struct ApplyArgs {
     #[arg(long)]
     check: bool,
     /// Fix per-letter karaoke too: change the row's letters and re-space it by each letter's
-    /// width, measured from the style's other rows. Look at each one afterwards (review, o).
+    /// width, measured from the style's other rows. Look at each one afterward (review, o).
     #[arg(long)]
     karaoke: bool,
     /// The mkvmerge program.

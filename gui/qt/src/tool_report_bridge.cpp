@@ -233,7 +233,7 @@ void ToolReportBridge::cancel() {
     }
     cancelling_ = true;
     emit cancellingChanged();
-    setStatusText(QStringLiteral("Cancelling…"));
+    setStatusText(QStringLiteral("Canceling…"));
     try {
         run_->cancel();
     } catch (const std::exception &) {
@@ -480,11 +480,11 @@ void ToolReportBridge::handleFinished(const ToolEvent::kFinished &finished) {
 
     if (finished.cancelled) {
         if (totalCount_ > 0) {
-            setStatusText(QStringLiteral("Cancelled after %1 of %2")
+            setStatusText(QStringLiteral("Canceled after %1 of %2")
                               .arg(doneCount_)
                               .arg(fileCountWords(totalCount_)));
         } else {
-            setStatusText(QStringLiteral("Cancelled"));
+            setStatusText(QStringLiteral("Canceled"));
         }
         return;
     }

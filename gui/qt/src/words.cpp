@@ -128,7 +128,7 @@ QString coloursLabel(Colours colours) {
     case Colours::Tritan:
         return QStringLiteral("Tritanomaly/tritanopia");
     case Colours::Monochrome:
-        return QStringLiteral("Little or no colour vision");
+        return QStringLiteral("Little or no color vision");
     }
     return QStringLiteral("Default");
 }

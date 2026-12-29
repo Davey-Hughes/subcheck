@@ -10,7 +10,7 @@
 # It writes:
 #   manifest.tsv      a line that names the columns, then one for each Mach-O file in Contents/ but
 #                     the two executables in Contents/MacOS, which are subcheck's own:
-#                     file<TAB>project<TAB>version<TAB>licence<TAB>source<TAB>formula, being its
+#                     file<TAB>project<TAB>version<TAB>license<TAB>source<TAB>formula, being its
 #                     path from Contents/, the Homebrew formula it is from or mpv, that project's
 #                     version as bundled, its licence, where the source of that version is, and the
 #                     formula that built it, which source-built libmpv has none of.
@@ -342,7 +342,7 @@ awk -F "$unit" -v OFS="$unit" -v problems="$work/problems" '
     if (s == "") lacks = lacks ", a source"
     l = $4
     if (l == "" && same) l = licence[f]
-    if (l == "") lacks = lacks ", a licence"
+    if (l == "") lacks = lacks ", a license"
     p = $6 != "" ? $6 : path[f]
     formula = $7
     if ($5 != "" && p != "") formula = (formula == "" ? "" : formula " (") link($5, p) \
@@ -375,7 +375,7 @@ while IFS="$tab" read -r formula version <&3; do
     bare="$bare $formula"
   fi
 done 3<"$work/formulae"
-[ -z "$bare" ] || die "neither the keg nor gui/macos/licenses/ has the licence files of:$bare;" \
+[ -z "$bare" ] || die "neither the keg nor gui/macos/licenses/ has the license files of:$bare;" \
   "add them there, from each one's source at the version bundled"
 
 if awk -F '\t' '$2 == "mpv" { found = 1 } END { exit !found }' "$work/files"; then
@@ -390,7 +390,7 @@ mkdir "$out/subcheck"
 cp "$repo/LICENSE" "$out/subcheck/LICENSE"
 
 {
-  printf 'file\tproject\tversion\tlicence\tsource\tformula\n'
+  printf 'file\tproject\tversion\tlicense\tsource\tformula\n'
   awk -F '\t' -v OFS='\t' -v unit="$unit" -v licence="$mpv_licence" -v source="$mpv_source" '
     FILENAME == ARGV[1] { split($0, f, unit); said[f[1]] = f[3] "\t" f[4] "\t" f[5]; next }
     $2 == "mpv" { print $1, $2, $3, licence, source, ""; next }
@@ -440,13 +440,13 @@ awk -F '\t' -v OFS="$unit" -v unknown="$work/unknown" '
 rule='=============================================================================='
 {
   echo "The Rust crates that Contents/MacOS/subcheck and Contents/MacOS/subcheck-macos are built from,"
-  echo "but subcheck's own, each with its version, licence and repository, and the text of each"
-  echo "licence file it ships."
+  echo "but subcheck's own, each with its version, license and repository, and the text of each"
+  echo "license file it ships."
   while IFS="$unit" read -r name version licence repository dir <&3; do
-    printf '\n%s\n%s %s\nLicence: %s\n' "$rule" "$name" "$version" "$licence"
+    printf '\n%s\n%s %s\nLicense: %s\n' "$rule" "$name" "$version" "$licence"
     [ -z "$repository" ] || printf 'Repository: %s\n' "$repository"
     crate_licence_files "$dir" >"$work/texts"
-    [ -s "$work/texts" ] || printf '\nThe crate ships no licence file.\n'
+    [ -s "$work/texts" ] || printf '\nThe crate ships no license file.\n'
     while IFS= read -r t <&4; do
       printf '\n---- %s ----\n\n' "${t#"$dir"/}"
       cat "$t"
@@ -454,10 +454,10 @@ rule='==========================================================================
   done 3<"$work/rust"
 } >"$out/rust-crates.txt"
 
-echo "licenses.sh: the kegs say each formula's source, licence and formula, but for these, which" \
+echo "licenses.sh: the kegs say each formula's source, license and formula, but for these, which" \
   "brew info gave:$(awk '{ printf " %s", $1 }' "$work/ask")$([ -s "$work/ask" ] || echo ' none');" \
   "$(awk -F "$unit" '$5 != ""' "$work/kegs-say" | wc -l | tr -d ' ') receipts name the" \
   "homebrew-core commit"
-echo "licenses.sh: Contents/Resources/licenses/ has the licences of $(wc -l <"$work/files" |
+echo "licenses.sh: Contents/Resources/licenses/ has the licenses of $(wc -l <"$work/files" |
   tr -d ' ') libraries from $(cut -f2 "$work/files" | sort -u | wc -l | tr -d ' ') projects, and" \
   "of $(wc -l <"$work/rust" | tr -d ' ') Rust crates"

@@ -443,7 +443,7 @@ final class AsrModelsBridgeTests: XCTestCase {
         bridge.cancel()
         bridge.cancel()
         XCTAssertTrue(bridge.cancelling)
-        XCTAssertEqual(bridge.statusMessage, "Cancelling…")
+        XCTAssertEqual(bridge.statusMessage, "Canceling…")
         XCTAssertFalse(bridge.statusIsError)
         XCTAssertEqual(run.cancelCount, 1)
 
@@ -451,11 +451,11 @@ final class AsrModelsBridgeTests: XCTestCase {
         run.push(.progress(modelIndex: 0, totalModels: 2, filename: "w.bin", downloaded: 500, total: 1000))
         try await waitUntil("mid-cancel progress") { abs(bridge.progressValue - 0.25) < 1e-9 }
         XCTAssertFalse(bridge.progressIndeterminate)
-        XCTAssertEqual(bridge.statusMessage, "Cancelling…")
+        XCTAssertEqual(bridge.statusMessage, "Canceling…")
 
         run.push(.modelDone(modelIndex: 0, totalModels: 2, filename: "w.bin", upToDate: false, bytes: 1000))
         try await waitUntil("mid-cancel modelDone") { abs(bridge.progressValue - 0.5) < 1e-9 }
-        XCTAssertEqual(bridge.statusMessage, "Cancelling…")
+        XCTAssertEqual(bridge.statusMessage, "Canceling…")
 
         run.push(.finished(
             cancelled: true,
@@ -471,7 +471,7 @@ final class AsrModelsBridgeTests: XCTestCase {
         XCTAssertFalse(bridge.cancelling)
         XCTAssertFalse(bridge.completed)
         XCTAssertFalse(bridge.progressIndeterminate)
-        XCTAssertEqual(bridge.statusMessage, "Download cancelled.")
+        XCTAssertEqual(bridge.statusMessage, "Download canceled.")
         XCTAssertFalse(bridge.statusIsError)
         XCTAssertEqual(bridge.snippet, "")
         XCTAssertEqual(bridge.configPath, "/tmp/updated.toml")

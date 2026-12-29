@@ -3994,7 +3994,7 @@ private slots:
         QCOMPARE(s.bridge.jobProgressValue(), 0.0);
         QVERIFY(s.bridge.canRecheck());
         QVERIFY(s.bridge.rowMenuCanRecheck());
-        QVERIFY(s.bridge.toolbarSubtitle().startsWith("Check cancelled"));
+        QVERIFY(s.bridge.toolbarSubtitle().startsWith("Check canceled"));
 
         // Single-episode apply (queued: 1, done: 0) -> indeterminate.
         QVERIFY(!s.bridge.jobMutatingApply());
@@ -4044,7 +4044,7 @@ private slots:
         QCOMPARE(s.bridge.jobProgressValue(), 0.0);
         QVERIFY(s.bridge.canRecheck());
         QVERIFY(s.bridge.rowMenuCanRecheck());
-        QVERIFY(s.bridge.toolbarSubtitle().startsWith("Preview cancelled"));
+        QVERIFY(s.bridge.toolbarSubtitle().startsWith("Preview canceled"));
 
         // spentLines reflects summary.spent.
         QCOMPARE(s.bridge.spentLines(), QStringList{});
@@ -4228,7 +4228,7 @@ private slots:
         QVERIFY(s.bridge.jobPreparing());
         QVERIFY(s.bridge.jobCancelling());
         QVERIFY(s.bridge.jobProgressIndeterminate());
-        QCOMPARE(s.bridge.toolbarSubtitle(), "Cancelling check…");
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Canceling check…");
 
         next.job =
             Job(Job::kScanning{"r1", false, 0, 2, 0, 0, {}, Spent{0, 0, 0, 0, 0, 0.0}, false});
@@ -4381,7 +4381,7 @@ private slots:
         next.job = Job(Job::kPreparingApply{ApplyKind::kTracksOnly, true});
         QVERIFY(applySummary(next));
         QVERIFY(s.bridge.jobCancelling());
-        QCOMPARE(s.bridge.toolbarSubtitle(), "Cancelling…");
+        QCOMPARE(s.bridge.toolbarSubtitle(), "Canceling…");
 
         // ApplyDone with commands populates applyCommands and applyCheckHint.
         next.busy = false;

@@ -3026,7 +3026,7 @@ mod tests {
         });
         let took = began.elapsed();
         assert!(took < Duration::from_secs(5), "{took:?}");
-        assert_eq!(a.reply, Err(format!("{}: io: cancelled", fake.url)));
+        assert_eq!(a.reply, Err(format!("{}: io: canceled", fake.url)));
         // The request went and the server goes on with it; it says nothing of the server.
         assert_eq!((a.used, a.too_big, a.fault), (Used::Unreported, None, None));
         assert_eq!(fake.completions().len(), 1);
@@ -3060,7 +3060,7 @@ mod tests {
             let _ = closed.send(());
         });
         let a = backend(&url, "").call_until("P", TIMEOUT, None, &|_| {}, &cancel);
-        assert_eq!(a.reply, Err(format!("{url}: io: cancelled")));
+        assert_eq!(a.reply, Err(format!("{url}: io: canceled")));
         assert_eq!(a.used, Used::Unreported);
         assert!(
             seen.recv_timeout(Duration::from_secs(10)).is_ok(),

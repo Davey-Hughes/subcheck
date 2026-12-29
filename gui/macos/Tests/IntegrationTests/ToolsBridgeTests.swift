@@ -313,7 +313,7 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         try await waitUntil("cancel finished", timeout: .seconds(10)) { !cancelBridge.running }
         XCTAssertFalse(cancelBridge.cancelling)
         XCTAssertLessThan(cancelBridge.doneCount, 150)
-        XCTAssertTrue(cancelBridge.statusText.hasPrefix("Cancelled after"))
+        XCTAssertTrue(cancelBridge.statusText.hasPrefix("Canceled after"))
 
         // 4. closeTool() returns promptly (< 500ms) while active.
         var activeBridge: TimingReportBridge? = TimingReportBridge()
@@ -614,7 +614,7 @@ final class ToolsBridgeTests: IsolatedBridgeTestCase {
         try await waitUntil("retime cancel finished", timeout: .seconds(5)) { !bridge.running }
         XCTAssertLessThan(ContinuousClock.now - cancelStart, .seconds(1))
         XCTAssertFalse(bridge.cancelling)
-        XCTAssertTrue(bridge.statusText.hasPrefix("Cancelled"))
+        XCTAssertTrue(bridge.statusText.hasPrefix("Canceled"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempWavDir))
 
         // 3. Full RetimeReportBridge run with real ffmpeg + mkvmerge fixtures.

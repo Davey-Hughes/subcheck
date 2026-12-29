@@ -17536,7 +17536,7 @@ Window {
         busy.job = subcheck_ffi::Job(
             subcheck_ffi::Job::kScanning{"r1", false, 1, 4, 0, 2, {}, emptySpent, true});
         standIn.emitChanged(busy);
-        QTRY_COMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Cancelling…"));
+        QTRY_COMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Canceling…"));
         QVERIFY(!cancelJobButton->isEnabled());
         QVERIFY(!cancelAction->property("enabled").toBool());
         QVERIFY(!recheckAction->property("enabled").toBool());
@@ -17598,7 +17598,7 @@ Window {
                                              "E02", subcheck_ffi::ApplyStage::kPlan}),
                                          subcheck_ffi::ApplySummary{}, true});
         standIn.emitChanged(busy);
-        QTRY_COMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Cancelling…"));
+        QTRY_COMPARE(cancelJobButton->property("text").toString(), QStringLiteral("Canceling…"));
         QVERIFY(!cancelJobButton->isEnabled());
         QVERIFY(!cancelAction->property("enabled").toBool());
         QVERIFY(!recheckAction->property("enabled").toBool());
@@ -20726,7 +20726,7 @@ Window {
         timingWin->close();
         QTRY_VERIFY(!timingWin->isVisible());
         QTRY_VERIFY(!timingBridge->property("running").toBool());
-        QVERIFY(timingBridge->property("statusText").toString().startsWith("Cancelled") ||
+        QVERIFY(timingBridge->property("statusText").toString().startsWith("Canceled") ||
                 timingBridge->property("doneCount").toInt() < manyTargets.size());
         QVERIFY(audioWin->isVisible() && retimeWin->isVisible());
         QVERIFY(retimeBridge->property("running").toBool());

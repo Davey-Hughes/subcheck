@@ -146,7 +146,7 @@ test("a cancelled scan ends, its calls with it", async ({ page }, info) => {
   await expect.poll(() => llm.chats).toBe(1);
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("button", { name: "Scan" })).toBeVisible();
-  await expect(page.getByRole("banner")).toContainText("Check cancelled");
+  await expect(page.getByRole("banner")).toContainText("Check canceled");
 });
 
 test("a busy server is waited for and asked again", async ({ page }, info) => {

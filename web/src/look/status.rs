@@ -73,7 +73,7 @@ pub fn status(status: &Status) -> String {
             1 => "All 1 file is already checked.".into(),
             all => format!("All {all} files are already checked."),
         },
-        Status::ScanCancelled => "Check cancelled.".into(),
+        Status::ScanCancelled => "Check canceled.".into(),
         Status::Failed { what, error } => failed(what, error).unwrap_or_else(|| words(status)),
         Status::Warned { first, more: 0 } => first.clone(),
         Status::Warned { first, more } => format!("{first} (and {more} more)"),
@@ -252,7 +252,7 @@ mod tests {
             (nothing(0, 0), "No MKV files found."),
             (nothing(1, 1), "All 1 file is already checked."),
             (nothing(5, 5), "All 5 files are already checked."),
-            (Status::ScanCancelled, "Check cancelled."),
+            (Status::ScanCancelled, "Check canceled."),
             (warned(0), "warning: /m/lost: skipped"),
             (warned(3), "warning: /m/lost: skipped (and 3 more)"),
         ] {

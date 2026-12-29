@@ -362,7 +362,7 @@ Dialog {
 
             objectName: "asrModelsClose"
             text: asrModelsBridge.running
-                  ? (asrModelsBridge.cancelling ? qsTr("Cancelling…") : qsTr("Cancel Download"))
+                  ? (asrModelsBridge.cancelling ? qsTr("Canceling…") : qsTr("Cancel Download"))
                   : qsTr("Close")
             enabled: !asrModelsBridge.cancelling
             Layout.bottomMargin: 8

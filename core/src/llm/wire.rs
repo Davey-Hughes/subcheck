@@ -209,7 +209,7 @@ mod blocking {
                     Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Acquire) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         agent.shutdown();
-                        let cancelled = io::Error::new(ErrorKind::Interrupted, "cancelled");
+                        let cancelled = io::Error::new(ErrorKind::Interrupted, "canceled");
                         break Err(cancelled.into());
                     }
                     // The thread ended without a word, which only a panic in the request does.

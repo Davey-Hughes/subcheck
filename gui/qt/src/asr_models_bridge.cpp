@@ -241,7 +241,7 @@ void AsrModelsBridge::cancel() {
         return;
     }
     cancelling_ = true;
-    statusMessage_ = QStringLiteral("Cancelling…");
+    statusMessage_ = QStringLiteral("Canceling…");
     statusIsError_ = false;
     emit cancellingChanged();
     emit statusChanged();
@@ -443,7 +443,7 @@ void AsrModelsBridge::handleFinished(const AsrModelsEvent::kFinished &finished) 
     if (finished.cancelled) {
         completed_ = false;
         snippet_.clear();
-        statusMessage_ = QStringLiteral("Download cancelled.");
+        statusMessage_ = QStringLiteral("Download canceled.");
         statusIsError_ = false;
     } else if (finished.error) {
         completed_ = false;

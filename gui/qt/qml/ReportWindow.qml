@@ -286,7 +286,7 @@ ApplicationWindow {
 
                         objectName: "reportRunButton"
                         text: win.running
-                              ? (win.cancelling ? qsTr("Cancelling…") : qsTr("Cancel"))
+                              ? (win.cancelling ? qsTr("Canceling…") : qsTr("Cancel"))
                               : qsTr("Run")
                         highlighted: !win.running
                         enabled: win.running

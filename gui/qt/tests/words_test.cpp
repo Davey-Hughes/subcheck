@@ -73,7 +73,7 @@ private slots:
         const QStringList keys = {"default", "deuteran", "protan", "tritan", "monochrome"};
         const QStringList labels = {"Default", "Deuteranomaly/deuteranopia",
                                     "Protanomaly/protanopia", "Tritanomaly/tritanopia",
-                                    "Little or no colour vision"};
+                                    "Little or no color vision"};
         for (size_t i = 0; i < everyColours.size(); ++i) {
             const auto at = static_cast<qsizetype>(i);
             QCOMPARE(coloursKey(everyColours[i]), keys[at]);

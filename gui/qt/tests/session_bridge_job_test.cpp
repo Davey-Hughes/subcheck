@@ -266,7 +266,7 @@ private slots:
         o.bridge->cancelJob();
         QTRY_VERIFY(o.bridge->jobCancelling());
         QVERIFY(summaryChanged.count() >= 1);
-        QVERIFY2(o.bridge->toolbarSubtitle().startsWith("Cancelling preview…"),
+        QVERIFY2(o.bridge->toolbarSubtitle().startsWith("Canceling preview…"),
                  qPrintable(o.bridge->toolbarSubtitle()));
         QVERIFY(!o.bridge->canRecheck());
         QVERIFY(o.bridge->jobRunning());

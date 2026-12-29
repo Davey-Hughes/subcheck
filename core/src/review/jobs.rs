@@ -113,7 +113,7 @@ impl Wire for OnPage {
     ) -> Result<Response, NoAnswer> {
         // It may have cost what it would have: the service can have taken it.
         let cancelled = NoAnswer {
-            why: format!("{}: cancelled", request.shown()),
+            why: format!("{}: canceled", request.shown()),
             untracked: false,
             fault: None,
         };
