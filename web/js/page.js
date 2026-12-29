@@ -254,7 +254,7 @@ export function isTyping() {
   const at = document.activeElement;
   return (
     document.querySelector("dialog[open]") !== null ||
-    (at !== null && /^(INPUT|TEXTAREA|SELECT)$/.test(at.tagName))
+    (at !== null && /^(INPUT|TEXTAREA)$/.test(at.tagName))
   );
 }
 
@@ -275,11 +275,59 @@ export function focus(id) {
   document.getElementById(id)?.focus();
 }
 
-// Gives the focus to the entry of the menu `id` that `key` goes to: the first or the last, or the one
-// after or before that which has it.
+// The same, with nothing scrolled to it.
+export function focusInPlace(id) {
+  document.getElementById(id)?.focus({ preventScroll: true });
+}
+
+// The same, with its box scrolled to it only where none of it is in sight: the focus would be lost there.
+export function focusInSight(id) {
+  focusInPlace(id);
+  const it = document.getElementById(id);
+  if (!it) return;
+  const at = it.getBoundingClientRect();
+  const around = it.closest("dialog")?.getBoundingClientRect();
+  if (around && (at.bottom <= around.top || at.top >= around.bottom)) it.scrollIntoView({ block: "nearest" });
+}
+
+// Gives the focus to the field `id` over the list `list`: as the list `opens`, unless the field has it;
+// once it is open, only from one of its entries, and with nothing scrolled, or the list would move under
+// the mouse. Given to a field that has it, it would bring back a phone's keyboard that was put away.
+export function focusField(id, list, opens) {
+  const field = document.getElementById(id);
+  const at = document.activeElement;
+  const takes = opens ? at !== field : document.getElementById(list).contains(at);
+  if (takes) field.focus({ preventScroll: !opens });
+}
+
+// Gives the focus to the entry of the dropdown `id` that `key` goes to: the first or the last, or the one
+// after or before that which has it; for a letter, the next that starts with it, if one does.
 export function focusEntry(id, key) {
-  const entries = [...document.querySelectorAll(`#${id} [role="menuitem"]`)];
-  const at = entries.indexOf(document.activeElement);
+  const entries = [...document.querySelectorAll(`#${id} .pick`)];
+  const held = entries.indexOf(document.activeElement);
+  // A key can come before a list that has just opened has the focus.
+  const isChosen = (entry) => entry.getAttribute("aria-selected") === "true";
+  const at = held < 0 ? entries.findIndex(isChosen) : held;
+  const after = [...entries.slice(at + 1), ...entries.slice(0, at + 1)];
+  const starts = (entry) => entry.textContent.toLowerCase().startsWith(key.toLowerCase());
   const to = { Home: 0, End: -1, ArrowDown: at + 1, ArrowUp: Math.max(at, 0) - 1 }[key];
-  entries.at(to % entries.length)?.focus();
+  const next = to === undefined ? after.find(starts) : entries.at(to % entries.length);
+  next?.focus();
+}
+
+// Scrolls the box to the list `id` that has just opened in it, by the least that shows it: by nothing
+// where it is in sight. The group the list is in shows what an entry does, so that is to be too.
+export function showList(id) {
+  const list = document.getElementById(id);
+  // Its box can be gone by now.
+  if (!list) return;
+  list.closest("fieldset")?.scrollIntoView({ block: "nearest" });
+  list.scrollIntoView({ block: "nearest" });
+}
+
+// Gives the focus to the entry of the list `id` that is chosen, unless a key pressed since it opened has
+// gone to one already.
+export function focusChosen(id) {
+  const list = document.getElementById(id);
+  if (!list?.contains(document.activeElement)) list?.querySelector('[aria-selected="true"]')?.focus();
 }

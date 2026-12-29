@@ -6,11 +6,14 @@ import { expect, type Locator, type Page } from "@playwright/test";
 import {
   choose,
   contrast,
+  dropdown,
   episode,
   FakeServer,
   fixture,
   folder,
+  listOf,
   open,
+  pick,
   review,
   rows,
   scanned,
@@ -39,13 +42,21 @@ test.afterEach(() => llm.stop());
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const details = (page: Page) => page.getByRole("region", { name: "Selected" });
 const wording = (page: Page) => page.getByRole("textbox", { name: "Your wording" });
-const palette = (page: Page) => page.getByLabel("Palette");
+const palette = (page: Page) => dropdown(page, "Palette");
 const sample = (page: Page) => page.getByRole("group", { name: "Sample" });
 
 /** How wide the page is, with what is out of sight beside it. */
 const width = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth);
 
-const keys = ["default", "deuteran", "protan", "tritan", "monochrome"];
+/** The palettes' names in the style sheet, and what Settings calls them. */
+const palettes = {
+  default: "Default",
+  deuteran: "Deuteranomaly/deuteranopia",
+  protan: "Protanomaly/protanopia",
+  tritan: "Tritanomaly/tritanopia",
+  monochrome: "Little or no color vision",
+};
+const keys = Object.keys(palettes);
 
 /** What a rejected finding is drawn in, by palette, on a light page. */
 const rejected = { default: "rgb(198, 40, 40)", protan: "rgb(143, 99, 0)" };
@@ -61,7 +72,7 @@ test("a palette is tried in the sample, saved, and there after a reload", async 
 
   await button(page, "Settings").click();
   await expect(tried).toHaveCSS("color", rejected.default);
-  await palette(page).selectOption("Protanomaly/protanopia");
+  await pick(page, "Palette", "Protanomaly/protanopia");
   await expect(tried).toHaveCSS("color", rejected.protan);
   await expect(sign).toHaveCSS("color", rejected.default);
 
@@ -69,24 +80,24 @@ test("a palette is tried in the sample, saved, and there after a reload", async 
   await button(page, "Close").click();
   await expect(sign).toHaveCSS("color", rejected.default);
   await button(page, "Settings").click();
-  await expect(palette(page)).toHaveValue("default");
+  await expect(palette(page)).toHaveAccessibleName("Palette Default");
   await expect(tried).toHaveCSS("color", rejected.default);
 
-  await palette(page).selectOption("Protanomaly/protanopia");
+  await pick(page, "Palette", "Protanomaly/protanopia");
   await button(page, "Save").click();
   await expect(sign).toHaveCSS("color", rejected.protan);
 
   await page.reload();
   await expect(sign).toHaveCSS("color", rejected.protan);
   await button(page, "Settings").click();
-  await expect(palette(page)).toHaveValue("protan");
+  await expect(palette(page)).toHaveAccessibleName("Palette Protanomaly/protanopia");
   await expect(tried).toHaveCSS("color", rejected.protan);
 });
 
 test("an erase takes the palette with the other settings", async ({ page }) => {
   const root = page.locator("html");
   await button(page, "Settings").click();
-  await palette(page).selectOption("Tritanomaly/tritanopia");
+  await pick(page, "Palette", "Tritanomaly/tritanopia");
   await button(page, "Save").click();
   await expect(root).toHaveAttribute("data-palette", "tritan");
   await button(page, "Records").click();
@@ -103,7 +114,7 @@ test("a palette the page does not know is the default one, and the key stays", a
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-palette", "default");
   await button(page, "Settings").click();
-  await expect(palette(page)).toHaveValue("default");
+  await expect(palette(page)).toHaveAccessibleName("Palette Default");
   await expect(page.getByLabel("API key")).toHaveValue("sk-made-up");
 });
 
@@ -111,17 +122,13 @@ test("every palette keeps its words readable", async ({ page }) => {
   // The Qt app's own colours fall short here, and the page keeps to them.
   const least: Record<string, number> = { "monochrome dark have": 4 };
   await button(page, "Settings").click();
-  await expect(palette(page).getByRole("option")).toHaveText([
-    "Default",
-    "Deuteranomaly/deuteranopia",
-    "Protanomaly/protanopia",
-    "Tritanomaly/tritanopia",
-    "Little or no color vision",
-  ]);
+  await palette(page).click();
+  await expect(listOf(page, "Palette").getByRole("option")).toHaveText(Object.values(palettes));
+  await page.keyboard.press("Escape");
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
-    for (const key of keys) {
-      await palette(page).selectOption(key);
+    for (const [key, name] of Object.entries(palettes)) {
+      await pick(page, "Palette", name);
       await expect(sample(page)).toHaveAttribute("data-palette", key);
       // The states, and the words taken out and put in, each on its tint.
       const words = ["● To review", "✓ Accepted", "✕ Rejected", "◐ Mixed", "of", "have"];
@@ -345,6 +352,8 @@ test("the details' words can be read in every palette", async ({ page }, info) =
   ]) {
     await rows(page).first().click();
     await page.keyboard.press(press);
+    // The answer draws the row anew, and a click that it comes in the middle of is lost.
+    await expect(rows(page).first()).toContainText(state);
     await rows(page).first().click();
     await readable(page, [[panel.getByText(state), () => undefined]]);
   }
@@ -1432,7 +1441,7 @@ test("the foot has the first of a check's warnings, and how many more there are"
     return answer({ choices: [{ message, finish_reason: "stop" }] });
   });
   await button(page, "Settings").click();
-  await page.getByLabel("LLM").selectOption("Another server");
+  await pick(page, "LLM", "Another server");
   await page.getByLabel("Address").fill(address);
   await page.getByLabel("API key").fill("invented-key");
   await button(page, "Save").click();

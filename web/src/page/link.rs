@@ -570,8 +570,18 @@ pub mod js {
         #[wasm_bindgen(js_name = showMarked)]
         pub fn show_marked(id: &str);
         pub fn focus(id: &str);
+        #[wasm_bindgen(js_name = focusInPlace)]
+        pub fn focus_in_place(id: &str);
+        #[wasm_bindgen(js_name = focusInSight)]
+        pub fn focus_in_sight(id: &str);
+        #[wasm_bindgen(js_name = focusField)]
+        pub fn focus_field(id: &str, list: &str, opens: bool);
         #[wasm_bindgen(js_name = focusEntry)]
-        pub fn focus_entry(menu: &str, key: &str);
+        pub fn focus_entry(list: &str, key: &str);
+        #[wasm_bindgen(js_name = showList)]
+        pub fn show_list(id: &str);
+        #[wasm_bindgen(js_name = focusChosen)]
+        pub fn focus_chosen(id: &str);
     }
 
     /// The names of the folders opened before.

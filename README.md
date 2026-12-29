@@ -236,14 +236,20 @@ list. With larger text set in the browser, both come at a wider window.
 | `/` | to the Find box, where Enter finds the next and Shift+Enter the one before |
 | `c` | check the episode again |
 | `y` `n` | yes, no to a question |
-| Esc | no to a question; leave a wording, the Find box, the sidebar or a menu |
+| Esc | no to a question; leave a wording, the Find box, the sidebar, a menu, a list or a box |
 
 Tab goes through the page's buttons, as on any page.
 
+**Boxes.** Settings, Records and the others that open over the page close by ×, by Esc or by a click
+beside them. Two stay on such a click: Settings while a change in it is not saved, and the question
+whether to replace your decisions. × and Esc close Settings without the change. A list open in Settings
+closes first, alone.
+
 **Colors.** The page is light or dark as the browser asks for. Palette, under Colors in Settings, has
 the Qt app's five: the default, and one each for deuteranomaly/deuteranopia, protanomaly/protanopia,
-tritanomaly/tritanopia, and little or no color vision. A sample shows the one picked, and Save puts
-it on the page. A state has its mark and its word in all of them.
+tritanomaly/tritanopia, and little or no color vision. The sample under it shows the one picked, or in
+the open list the one that the mouse or the arrow keys are on, and Save puts the one picked on the
+page. A state has its mark and its word in all of them.
 
 **Two files with one name.** A page knows a file only by its path in the folder you opened, so the
 `Season 1/E01.mkv` of two shows look like one file. When a scan would replace decisions made on a
@@ -273,8 +279,9 @@ the effort the model has by default. An organization with a zero data retention 
 use Claude here, whichever the model: the API refuses its calls from web pages. It needs the
 `subcheck` command, or another service. When one of Claude's safety checks turns a call down, the
 API has another Claude model answer it (Haiku has no such stand-in). OpenAI and OpenRouter work with
-a key of theirs. Any other server has to speak OpenAI's chat completions and allow requests from web
-pages (CORS):
+a key of theirs. List Its Models asks the service what it has. Model then offers those that hold what
+you type, or all of them on a click or ↓, and takes any other name too. Any other server has to speak
+OpenAI's chat completions and allow requests from web pages (CORS):
 
 - Ollama allows them from the sites in `OLLAMA_ORIGINS`: start it as
   `OLLAMA_ORIGINS=https://subcheck.example.com ollama serve`.

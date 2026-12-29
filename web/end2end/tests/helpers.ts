@@ -78,6 +78,7 @@ export class FakeServer {
   broken = false;
   /** Whether it corrects the typos, or finds nothing wrong. */
   corrects = true;
+  models = ["fake"];
   private constructor(private readonly server: Server) {}
 
   static async start(): Promise<FakeServer> {
@@ -94,7 +95,7 @@ export class FakeServer {
         response
           .writeHead(200, { ...allow, "content-type": "application/json" })
           .end(JSON.stringify(json));
-      if (request.url === "/v1/models") return answer({ data: [{ id: "fake" }] });
+      if (request.url === "/v1/models") return answer({ data: fake.models.map((id) => ({ id })) });
       if (request.url !== "/v1/chat/completions") {
         return void response.writeHead(404, allow).end();
       }
@@ -130,10 +131,25 @@ export class FakeServer {
   }
 }
 
+/** The button of the dropdown `label`, whose name goes on with what is chosen. */
+export const dropdown = (page: Page, label: string) =>
+  page.getByRole("button", { name: new RegExp(`^${label} `) });
+
+/** The list of the dropdown `label`, while it is open. */
+export const listOf = (page: Page, label: string) =>
+  page.getByRole("listbox", { name: label, exact: true });
+
+/** Picks `option` in the dropdown `label`. */
+export async function pick(page: Page, label: string, option: string) {
+  await dropdown(page, label).click();
+  await listOf(page, label).getByRole("option", { name: option, exact: true }).click();
+  await expect(dropdown(page, label)).toHaveAccessibleName(`${label} ${option}`);
+}
+
 /** Has the page use the server at `url`. */
 export async function useServer(page: Page, url: string) {
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByLabel("LLM").selectOption("Another server");
+  await pick(page, "LLM", "Another server");
   await page.getByLabel("Address").fill(url);
   await page.getByRole("button", { name: "Save" }).click();
 }

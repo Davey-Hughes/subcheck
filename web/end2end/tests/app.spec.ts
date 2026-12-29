@@ -11,7 +11,9 @@ import {
   fakeLlm,
   fixture,
   folder,
+  listOf,
   open,
+  pick,
   program,
   reply,
   rows,
@@ -218,7 +220,7 @@ for (const [name, address, key] of [
       await route.fulfill({ response: await route.fetch({ url }) });
     });
     await page.getByRole("button", { name: "Settings" }).click();
-    await page.getByLabel("LLM").selectOption(name);
+    await pick(page, "LLM", name);
     await page.getByLabel("API key").fill(key);
     await page.getByRole("button", { name: "List Its Models" }).click();
     await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
@@ -249,7 +251,7 @@ test("Ollama is asked by its own API", async ({ page, context }, info) => {
     await answer({ model, message: { role: "assistant", content }, done: true, done_reason: "stop", ...counts });
   });
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByLabel("LLM").selectOption("Ollama on this computer");
+  await pick(page, "LLM", "Ollama on this computer");
   await expect(page.getByLabel("API key")).toHaveCount(0);
   await page.getByRole("button", { name: "List Its Models" }).click();
   await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
@@ -351,11 +353,12 @@ test("a picked folder is offered again on the next visit", async ({ page, browse
 
 test("lists a server's models", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByLabel("LLM").selectOption("Another server");
+  await pick(page, "LLM", "Another server");
   await page.getByLabel("Address").fill(llm.url);
   await page.getByRole("button", { name: "List Its Models" }).click();
   await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
-  await expect(page.locator("#models option")).toHaveAttribute("value", "fake");
+  await page.getByLabel("Model", { exact: true }).click();
+  await expect(listOf(page, "Models").getByRole("option")).toHaveText(["fake"]);
 });
 
 test("the episodes are gone through and checked again by the keys", async ({ page }, info) => {
@@ -418,6 +421,7 @@ test("the keys go through the filters, and are listed", async ({ page }, info) =
   const box = page.getByRole("dialog", { name: "Keyboard Shortcuts" });
   await expect(box).toContainText("back to undecided");
   await expect(box).toContainText("all, to review, accepted, rejected");
+  await expect(box).toContainText("a menu, a list or a box");
   await expect(box).not.toContainText("pending");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);

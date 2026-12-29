@@ -23,7 +23,7 @@ pub(super) fn KeysBox() -> impl IntoView {
         ("y n", "yes, no to a question"),
         (
             "Esc",
-            "no to a question; leave a wording, the Find box, the sidebar or a menu",
+            "no to a question; leave a wording, the Find box, the sidebar, a menu, a list or a box",
         ),
         ("?", "keyboard shortcuts"),
     ];

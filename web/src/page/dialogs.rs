@@ -6,7 +6,9 @@ mod settings;
 mod shortcuts;
 
 use leptos::prelude::*;
+use web_sys::MouseEvent;
 
+use super::dropdown::OpenList;
 use super::link::{Asked, Link};
 use crate::msg::Imported;
 use fixed::FixedBox;
@@ -41,16 +43,32 @@ pub fn Dialogs() -> impl IntoView {
     }
 }
 
-/// A box over the page, closed by its button or Esc. `about` has the IDs of what is read out with its
-/// title when it opens: the focus goes past them, to a button.
+/// A box over the page, closed by its button, Esc or a click beside it; by that last only while
+/// `lets_go` says so. `about` has the IDs of what is read out with its title when it opens: the focus
+/// goes past them, to a button.
 #[component]
 fn Frame(
     title: &'static str,
     #[prop(optional)] about: Option<&'static str>,
+    #[prop(default = true.into(), into)] lets_go: Signal<bool>,
     children: Children,
 ) -> impl IntoView {
     let link = expect_context::<Link>();
     let node = NodeRef::<leptos::html::Dialog>::new();
+    // What is beside the box is its backdrop, whose events are the box's own, as those of the room at
+    // its edges are.
+    let is_beside = move |event: &MouseEvent| {
+        node.get_untracked().is_some_and(|node| {
+            let at = node.get_bounding_client_rect();
+            let (x, y) = (f64::from(event.client_x()), f64::from(event.client_y()));
+            x < at.left() || x >= at.right() || y < at.top() || y >= at.bottom()
+        })
+    };
+    // The last press was beside the box. A sweep over a field's text can end there, and its click with
+    // it.
+    let pressed = StoredValue::new(false);
+    let list = OpenList::new();
+    provide_context(list);
     Effect::new(move |_| {
         if let Some(node) = node.get() {
             // It fails only for a box that is open already.
@@ -63,6 +81,17 @@ fn Frame(
             aria-label=title
             aria-describedby=about
             on:close=move |_| link.dialog.set(None)
+            // One that closes a list closes that alone, wherever it is.
+            on:mousedown=move |event| {
+                pressed.set_value(!list.left_by(event.target()) && is_beside(&event));
+            }
+            on:click=move |event| {
+                // A key's click is a button's, and need not have the place of one.
+                let on_box = event.target() == event.current_target();
+                if on_box && pressed.get_value() && is_beside(&event) && lets_go.get_untracked() {
+                    link.dialog.set(None);
+                }
+            }
         >
             <h2>{title}</h2>
             <button

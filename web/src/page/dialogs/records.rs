@@ -82,7 +82,7 @@ pub(super) fn RecordsBox() -> impl IntoView {
                 when=move || sure.get()
                 fallback=move || view! {
                     <button
-                        class="no"
+                        class="no erase"
                         disabled=move || !ready() || busy()
                         on:click=move |_| sure.set(true)
                     >
@@ -95,7 +95,7 @@ pub(super) fn RecordsBox() -> impl IntoView {
                      browser. Your videos are not touched."
                 </p>
                 <button
-                    class="no"
+                    class="no erase"
                     disabled=move || !ready() || busy()
                     on:click=move |_| {
                         link.erase();
@@ -127,7 +127,7 @@ pub(super) fn ReplaceBox(asked: Asked) -> impl IntoView {
     let leave = others > 0;
     link.saved.set(None);
     view! {
-        <Frame title="Replace your decisions?" about="stakes-why stakes">
+        <Frame title="Replace your decisions?" about="stakes-why stakes" lets_go=false>
             <p id="stakes-why">
                 {if import {
                     "The file you chose has other findings for videos you scanned here. Importing \

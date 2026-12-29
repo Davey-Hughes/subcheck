@@ -5,6 +5,7 @@ use subcheck_core::llm::JOBS;
 
 use super::Frame;
 use crate::msg::{Llm, Palette, Service, Settings};
+use crate::page::dropdown::{Dropdown, Suggestions};
 use crate::page::link::Link;
 use crate::setup::CLAUDE_MODEL;
 
@@ -12,7 +13,10 @@ use crate::setup::CLAUDE_MODEL;
 #[allow(clippy::too_many_lines)] // one field after another
 pub(super) fn SettingsBox() -> impl IntoView {
     let link = expect_context::<Link>();
-    let draft: RwSignal<Settings> = RwSignal::new(link.settings.get_untracked());
+    let start = StoredValue::new(link.settings.get_untracked());
+    let draft: RwSignal<Settings> = RwSignal::new(start.get_value());
+    // A key just pasted is not to go with a stray click.
+    let unchanged = Signal::derive(move || draft.with(|draft| start.with_value(|s| s == draft)));
     let chosen = Memo::new(move |_| draft.with(|d| d.chosen));
     let access = move |of: fn(&crate::msg::Access) -> &String| {
         draft.with(|d| of(d.services.get(d.chosen)).clone())
@@ -48,12 +52,7 @@ pub(super) fn SettingsBox() -> impl IntoView {
         })
     };
     let about = move || match chosen.get() {
-        Llm::Claude => {
-            "A key from platform.claude.com. An organization with a zero data retention \
-             arrangement cannot use Claude here, whichever the model: the API refuses its calls \
-             from a web page. It needs the subcheck command, or another service. If a safety \
-             check turns lines down by mistake, another Claude model answers for them."
-        }
+        Llm::Claude => "A key from platform.claude.com.",
         Llm::OpenAi => "A key from platform.openai.com.",
         Llm::OpenRouter => "A key from openrouter.ai.",
         Llm::Ollama => {
@@ -66,29 +65,19 @@ pub(super) fn SettingsBox() -> impl IntoView {
         }
     };
     view! {
-        <Frame title="Settings">
+        <Frame title="Settings" lets_go=unchanged>
             <form on:submit=move |event| {
                 event.prevent_default();
                 link.settle(draft.get_untracked());
                 link.dialog.set(None);
             }>
-                <label>
-                    "LLM"
-                    <select on:change=move |event| {
-                        let at: usize = event_target_value(&event).parse().unwrap_or(0);
-                        draft.update(|d| d.chosen = Llm::ALL[at]);
-                    }>
-                        {Llm::ALL
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, llm)| view! {
-                                <option value=i.to_string() selected=move || chosen.get() == llm>
-                                    {llm.words()}
-                                </option>
-                            })
-                            .collect_view()}
-                    </select>
-                </label>
+                <Dropdown
+                    id="llm"
+                    words="LLM"
+                    entries=Llm::ALL.map(|llm| (llm, llm.words())).to_vec()
+                    chosen
+                    choose=move |llm| draft.update(|d| d.chosen = llm)
+                />
                 <Show when=move || chosen.get() == Llm::Other>
                     <label>
                         "Address"
@@ -122,21 +111,15 @@ pub(super) fn SettingsBox() -> impl IntoView {
                         </p>
                     </Show>
                 </Show>
-                <label>
-                    "Model"
-                    <input
-                        name="model"
-                        list="models"
-                        autocomplete="off"
-                        prop:value=move || access(|a| &a.model)
-                        on:input=move |e| set(|a, v| a.model = v, event_target_value(&e))
-                    />
-                    <datalist id="models">
-                        <For each=listed key=Clone::clone let:name>
-                            <option value=name></option>
-                        </For>
-                    </datalist>
-                </label>
+                <p class="about">{about}</p>
+                <Suggestions
+                    id="model"
+                    words="Model"
+                    list_words="Models"
+                    names=Signal::derive(listed)
+                    value=Signal::derive(move || access(|a| &a.model))
+                    put=move |text| set(|a, v| a.model = v, text)
+                />
                 <button
                     type="button"
                     disabled=move || !link.ready.get()
@@ -148,7 +131,9 @@ pub(super) fn SettingsBox() -> impl IntoView {
                     "List Its Models"
                 </button>
                 <p role="status">{said}</p>
-                <p class="about">{about}</p>
+                // Over the fields for a scan: the whole group is then in sight as the box opens, in all but
+                // a low window, and the list of palettes leaves the box as it is.
+                <Colors draft/>
                 <label>
                     "Subtitle languages, as three-letter codes"
                     <input
@@ -171,12 +156,20 @@ pub(super) fn SettingsBox() -> impl IntoView {
                         of=|d| &mut d.lines
                     />
                 </Show>
+                // Not with the note on the key: over Colors, it would push the sample out of a low window.
+                <Show when=move || chosen.get() == Llm::Claude>
+                    <p class="about">
+                        "An organization with a zero data retention arrangement cannot use Claude here, \
+                         whichever the model: the API refuses its calls from a web page. It needs the \
+                         subcheck command, or another service. If a safety check turns lines down by \
+                         mistake, another Claude model answers for them."
+                    </p>
+                </Show>
                 <p class="about">
                     "The key is kept in this browser and sent to that LLM alone. Anyone who can \
                      use this browser can use it: give it a spending limit, and on a shared \
                      computer erase it when you are done."
                 </p>
-                <Colors draft/>
                 <button class="main" type="submit" disabled=move || fault().is_some()>
                     "Save"
                 </button>
@@ -185,34 +178,29 @@ pub(super) fn SettingsBox() -> impl IntoView {
     }
 }
 
-/// The palette, and a sample of the one picked: the page itself changes once it is saved.
+/// The palette, over a sample of the one that the open list has marked, else of the one picked: the
+/// page itself changes once it is saved. The list opens away from the sample, which it would cover.
 #[component]
 fn Colors(draft: RwSignal<Settings>) -> impl IntoView {
     let picked = Memo::new(move |_| draft.with(|d| d.palette));
+    let marked = RwSignal::new(None);
     view! {
         <fieldset>
             <legend>"Colors"</legend>
-            <label>
-                "Palette"
-                <select on:change=move |event| {
-                    let palette = Palette::from(event_target_value(&event));
-                    draft.update(|d| d.palette = palette);
-                }>
-                    {Palette::ALL
-                        .into_iter()
-                        .map(|palette| view! {
-                            <option value=palette.key() selected=move || picked.get() == palette>
-                                {palette.label()}
-                            </option>
-                        })
-                        .collect_view()}
-                </select>
-            </label>
+            <Dropdown
+                id="palette"
+                words="Palette"
+                entries=Palette::ALL.map(|palette| (palette, palette.label())).to_vec()
+                chosen=picked
+                choose=move |palette| draft.update(|d| d.palette = palette)
+                marked
+                upward=true
+            />
             <div
                 class="sample"
                 role="group"
                 aria-label="Sample"
-                data-palette=move || picked.get().key()
+                data-palette=move || marked.get().unwrap_or_else(|| picked.get()).key()
             >
                 <div class="was">
                     <p class="label">"− In the subtitles now"</p>

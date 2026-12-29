@@ -61,7 +61,6 @@ small,
 
 button,
 input,
-select,
 textarea {
   font: inherit;
   color: inherit;
@@ -159,9 +158,32 @@ header {
   }
 }
 
-// What a dropdown of the page's own offers. The one that Enter takes is marked, whether the mouse or
-// a key went there, and has the focus. A browser marks those of a `select` itself.
-.pick:focus {
+// What a dropdown of the page's own offers.
+.picks {
+  overflow: auto;
+  padding: 0.25rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  box-shadow: 0 0.3rem 1rem rgb(0 0 0 / 30%);
+
+  // Under a mouse at rest too, where the mark can be another's.
+  button.pick {
+    display: block;
+    width: 100%;
+    overflow: hidden;
+    border-color: transparent;
+    text-align: left;
+    text-overflow: ellipsis;
+    // A key that goes to it brings the list's own edge in sight too.
+    scroll-margin-block: 0.25rem;
+  }
+}
+
+// The one that Enter takes is marked, whether the mouse or a key went there. It has the focus, but for
+// one under a field, which keeps it.
+.pick:focus,
+.pick.marked {
   background: var(--accent);
   color: var(--on-accent);
   // Drawn where the system's own colors take the place of the page's, and the mark's with them.
@@ -185,19 +207,6 @@ header {
   // There is this much right of its button, however long the names are: see the header's h1.
   max-width: min(26rem, calc(100vw - 28rem));
   max-height: 70vh;
-  overflow: auto;
-  padding: 0.25rem;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--raised);
-  box-shadow: 0 0.3rem 1rem rgb(0 0 0 / 30%);
-
-  button {
-    display: block;
-    width: 100%;
-    border-color: transparent;
-    text-align: left;
-  }
 }
 
 // Seen while files are dragged over the page, and no part of what they are dragged over.
@@ -727,9 +736,40 @@ dialog {
     }
   }
 
-  label {
+  label,
+  .field {
     display: grid;
     gap: 0.25rem;
+  }
+
+  .dropdown {
+    position: relative;
+
+    > button {
+      display: flex;
+      justify-content: space-between;
+      width: 100%;
+    }
+  }
+
+  // The list, with a gap to its button or field. No part of the list, a press in the gap is one beside it.
+  .under {
+    position: absolute;
+    inset: 100% 0 auto;
+    z-index: 3;
+    padding-block: 0.25rem;
+    pointer-events: none;
+
+    // Past the end of the box a list would make it longer to scroll, and past its start it does not.
+    &.upward {
+      inset: auto 0 100%;
+    }
+  }
+
+  .picks {
+    // All five palettes in a window 600 pixels high, with the sample under them.
+    max-height: min(16rem, 40vh);
+    pointer-events: auto;
   }
 
   fieldset {
@@ -772,6 +812,11 @@ dialog {
 
   .choice {
     margin-top: 1.1rem;
+  }
+
+  // Apart from the others, which lose nothing.
+  .erase {
+    margin-block: 1.1rem;
   }
 
   .long {

@@ -134,6 +134,7 @@ pub fn OpenButton() -> impl IntoView {
             </button>
             <div
                 id=MENU
+                class="picks"
                 role="menu"
                 aria-labelledby=BUTTON
                 hidden=move || !menu.0.get()

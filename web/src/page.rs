@@ -6,6 +6,7 @@
 mod bar;
 mod details;
 mod dialogs;
+mod dropdown;
 mod findings;
 mod foot;
 mod keys;

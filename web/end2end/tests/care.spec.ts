@@ -16,6 +16,7 @@ import {
   folder,
   open,
   opener,
+  pick,
   program,
   review,
   rows,
@@ -583,7 +584,7 @@ test("a row says its state without its colour", async ({ page }, info) => {
   // For who sees no colours the two states' own differ in lightness, by a contrast of 1.5 to 1. Only
   // in that palette: in the others hue tells them apart, and in all of them the mark and the word do.
   await button(page, "Settings").click();
-  await page.getByLabel("Palette").selectOption("Little or no color vision");
+  await pick(page, "Palette", "Little or no color vision");
   await button(page, "Save").click();
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
@@ -1197,7 +1198,7 @@ test("storage that works is used, whatever becomes of the file that tried it", a
 
 test("a key that no request can carry is not saved, and does not start a scan", async ({ page }, info) => {
   await button(page, "Settings").click();
-  await page.getByLabel("LLM").selectOption("Claude");
+  await pick(page, "LLM", "Claude");
   const [key, save] = [page.locator("input[name=key]"), button(page, "Save")];
   const why = page.getByRole("dialog").getByRole("alert");
   for (const wrong of ["sk-made up", "sk-madé-up"]) {
