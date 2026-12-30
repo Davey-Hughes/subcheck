@@ -6,7 +6,6 @@
 #include "words.h"
 
 #include <QClipboard>
-#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -57,13 +56,6 @@ bool sameQuestionWords(const QuestionWords &a, const QuestionWords &b) {
     return std::tie(a.kind, a.title, a.heading, a.body, a.acceptLabel, a.cancelLabel,
                     a.canPreview) ==
            std::tie(b.kind, b.title, b.heading, b.body, b.acceptLabel, b.cancelLabel, b.canPreview);
-}
-
-// What is left until `at`, in whole ms since the Unix epoch, on the clock review reads: none once
-// it has passed, and at most what a timer can wait, as a clock set back can put `at` far off.
-int msUntil(int64_t at) {
-    const qint64 left = at - QDateTime::currentMSecsSinceEpoch();
-    return static_cast<int>(std::clamp<qint64>(left, 0, std::numeric_limits<int>::max()));
 }
 
 // The Settings window's sample: a word taken out and a longer one put in, as a typo's fix is.
@@ -1611,9 +1603,15 @@ void SessionBridge::nameVideo(const QString &name) {
     }
 }
 
+int SessionBridge::msUntil(int64_t at, std::chrono::system_clock::time_point now) {
+    const int64_t nowMs =
+        std::chrono::floor<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    return static_cast<int>(std::clamp<int64_t>(at - nowMs, 0, std::numeric_limits<int>::max()));
+}
+
 void SessionBridge::setWake() {
     if (summary.wake_ms && summary.wake_ms != wokeFor) {
-        wake.start(msUntil(*summary.wake_ms));
+        wake.start(msUntil(*summary.wake_ms, std::chrono::system_clock::now()));
     } else {
         wake.stop();
     }
@@ -1623,7 +1621,7 @@ void SessionBridge::wakeReview() {
     if (!summary.wake_ms || quitting || showsQuietEpisode()) {
         return;
     }
-    if (const int left = msUntil(*summary.wake_ms); left > 0) {
+    if (const int left = msUntil(*summary.wake_ms, std::chrono::system_clock::now()); left > 0) {
         wake.start(left);
         return;
     }

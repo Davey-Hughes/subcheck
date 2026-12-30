@@ -393,6 +393,12 @@ public:
     // native macOS symbols.
     Q_INVOKABLE QString nativeShortcut(const QString &sequence) const;
 
+    // What a timer waits from `now`, on the clock review reads, until `at`, in whole ms since the
+    // Unix epoch: none once `at` has passed, and at most what a timer can wait, as a clock set back
+    // can put `at` far off. Part of a ms left counts as a whole one: review takes a Wake that comes
+    // before its time as nothing, and none goes again for that time (wokeFor). Public for its test.
+    static int msUntil(int64_t at, std::chrono::system_clock::time_point now);
+
 signals:
     // An event the pump read, for the GUI thread.
     void eventArrived(const subcheck_ffi::Event &event);

@@ -24,6 +24,7 @@
 
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -1212,6 +1213,31 @@ private slots:
         o.bridge.setFollowing(true);
         QCOMPARE(o.bridge.sent, (QStringList{"SetFollowing off", "SetFollowing on"}));
         QCOMPARE(following.count(), 2);
+    }
+
+    // The wait for review's wake ends at its time or after it, never in the part of a ms before it,
+    // where review would take the Wake as nothing.
+    void theWaitForAWakeNeverEndsBeforeItsTime_data() {
+        QTest::addColumn<qint64>("usToGo");
+        QTest::addColumn<int>("wait");
+        constexpr qint64 hour = 3'600'000'000;
+        QTest::newRow("a ms and a half to go") << qint64(1500) << 2;
+        QTest::newRow("a ms to go") << qint64(1000) << 1;
+        QTest::newRow("over half a ms to go") << qint64(700) << 1;
+        QTest::newRow("under half a ms to go") << qint64(300) << 1;
+        QTest::newRow("a microsecond to go") << qint64(1) << 1;
+        QTest::newRow("due") << qint64(0) << 0;
+        QTest::newRow("a microsecond past") << qint64(-1) << 0;
+        QTest::newRow("an hour past") << -hour << 0;
+        QTest::newRow("further off than a timer waits")
+            << 1000 * hour << std::numeric_limits<int>::max();
+    }
+    void theWaitForAWakeNeverEndsBeforeItsTime() {
+        QFETCH(const qint64, usToGo);
+        QFETCH(const int, wait);
+        const std::chrono::milliseconds due(1'764'950'400'250);
+        const std::chrono::system_clock::time_point now(due - std::chrono::microseconds(usToGo));
+        QCOMPARE(SessionBridge::msUntil(due.count(), now), wait);
     }
 
     // Review's wake goes out at the time its change asks for, on the clock review reads: not before
