@@ -176,6 +176,13 @@ public final class SessionBridge {
         let logs: FileLogs
     }
 
+    private enum DetailsOf: Equatable {
+        // The finding of this number (`Summary.finding`), its episode's log under it.
+        case finding(UInt64)
+        // The log alone of the episode at this path, whatever finding is behind it.
+        case log(path: String)
+    }
+
     // A row menu's action, parked until review has answered the Select sent ahead of it (`at`).
     private struct PendingRowAction {
         let at: UInt64
@@ -230,6 +237,12 @@ public final class SessionBridge {
     public private(set) var questionId: Int = 0
     public private(set) var videoLabel: String = ""
     public private(set) var following: Bool
+    /// Goes up each time the details come to show something else, and go to their top: another
+    /// finding, or an episode's log in a finding's place or the finding back in the log's. The same
+    /// finding checked again, joined in its row by another episode's, or shown for its row and then
+    /// for its member, leaves it. A finding that comes to show while a wording is being written,
+    /// whose field is to stay in view, is counted once the edit ends.
+    public private(set) var detailsMoves = 0
     public var findNoMatch: Bool = false
 
     @ObservationIgnored private let selector: [String]
@@ -252,6 +265,7 @@ public final class SessionBridge {
     private var summary: Summary = emptySummary
     private var logs: FileLogs?
     private var selectedEntry: EntryKey?
+    @ObservationIgnored private var detailsOf: DetailsOf?
     private var quiet: QuietView?
     private var heldEpisode: HeldEpisode?
     private var episodeSwitchUntil: UInt64?
@@ -419,6 +433,12 @@ public final class SessionBridge {
 
     public var selected: Int? {
         summary.selected.map(Int.init)
+    }
+
+    /// The number of the finding the details are of (`Summary.finding`), also while an episode's log
+    /// is in its place.
+    public var shownFinding: UInt64 {
+        summary.finding
     }
 
     public var editing: Bool {
@@ -1111,6 +1131,7 @@ public final class SessionBridge {
         }
         detail.setApplyingMutating(jobMutatingApply)
         syncDetailEpisodeAndLogs()
+        settleDetails()
         markEpisode()
         setWake()
         settleRowAction()
@@ -1131,6 +1152,7 @@ public final class SessionBridge {
         let settled = settleView(moved: false, asking: asking)
         if settled.changed || clearedHeld {
             syncDetailEpisodeAndLogs()
+            settleDetails()
             markEpisode()
             if settled.changed {
                 setWake()
@@ -1242,6 +1264,18 @@ public final class SessionBridge {
             logs
         }
         detail.apply(detail: nil, logs: LogsNow(logs: gatedLogs))
+    }
+
+    private func settleDetails() {
+        let quietPath = showsQuietEpisode() ? quiet?.path : nil
+        if quietPath == nil, editing {
+            return
+        }
+        let now = quietPath.map(DetailsOf.log) ?? .finding(summary.finding)
+        if now != detailsOf {
+            detailsOf = now
+            detailsMoves += 1
+        }
     }
 
     private func activeEpisodePath() -> String {

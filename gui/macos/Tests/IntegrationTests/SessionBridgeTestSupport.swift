@@ -333,13 +333,15 @@ func makeTestSummary(
     videoRow: UInt64? = nil,
     held: Bool = false,
     wakeMs: Int64? = nil,
+    edit: Editing? = nil,
     question: Question? = nil,
     job: Job? = nil,
     fileSelected: UInt64? = nil,
     spent: Spent = Spent(calls: 0, unreported: 0, inputTokens: 0, outputTokens: 0, priced: 0, costUsd: 0),
     ofPaths: Bool = false,
     viewPaths: [String] = [],
-    answered: UInt64 = 0
+    answered: UInt64 = 0,
+    finding: UInt64 = 0
 ) -> Summary {
     Summary(
         hasReview: hasReview,
@@ -361,7 +363,7 @@ func makeTestSummary(
         wakeMs: wakeMs,
         filter: .all,
         pane: .findings,
-        edit: nil,
+        edit: edit,
         canPreviewLineBreak: false,
         lineBreakPreview: nil,
         question: question,
@@ -371,7 +373,8 @@ func makeTestSummary(
         ofPaths: ofPaths,
         viewPaths: viewPaths,
         lastFind: nil,
-        answered: answered
+        answered: answered,
+        finding: finding
     )
 }
 

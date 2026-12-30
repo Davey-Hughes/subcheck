@@ -670,4 +670,239 @@ final class DetailsPanelTests: IsolatedBridgeTestCase {
         try await waitUntil("quit finished") { exitStatus != nil }
         XCTAssertEqual(exitStatus, 0)
     }
+
+    // Scrolled down, the details stay there while they show the same finding: checked again, which
+    // gives it another ID, and from its row to the member it is of. Another finding opens at its
+    // top, and so does an episode's log in a finding's place, and the finding as it comes back.
+    func testDetailsStayScrolledForTheSameFindingAndOpenAnotherAtItsTop() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.cleanDir, seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        let window = showLowDetails(bridge: bridge)
+        bridge.start()
+        try await waitUntil("findings loaded") { bridge.findings.rows.count == 2 && bridge.canEdit }
+        XCTAssertEqual(bridge.selected, 0)
+
+        try await scrollDetailsDown(in: window)
+        let unchecked = bridge.findings.key(at: 0)
+        bridge.recheckPath("\(seeded.mediaDir)/typos - E01.mkv")
+        try await waitUntil("recheck asked") { bridge.activeQuestion?.kind == .recheck }
+        bridge.answerQuestion(true)
+        try await waitUntil("recheck done", timeout: .seconds(15)) {
+            bridge.activeQuestion == nil && !bridge.jobRunning && bridge.findings.key(at: 0) != unchecked
+        }
+        XCTAssertEqual(bridge.selected, 0)
+        try await assertDetailsStayDown(in: window, "checked again")
+
+        bridge.toggle()
+        try await waitUntil("expanded") { bridge.findings.rows.count == 4 }
+        bridge.move(by: 1)
+        try await waitUntil("on the first member") { bridge.selected == 1 }
+        try await assertDetailsStayDown(in: window, "from the row to its first member")
+
+        bridge.move(by: 1)
+        try await waitUntil("on the second member") { bridge.selected == 2 }
+        try await waitUntil("another member's finding at its top") { self.detailsAtTop(in: window) }
+
+        try await scrollDetailsDown(in: window)
+        bridge.selectEpisode(path: "\(seeded.cleanDir)/typos.mkv")
+        try await waitUntil("log alone") { bridge.showingEpisode }
+        try await waitUntil("log at its top") { (self.detailsOffset(in: window) ?? .infinity) < Self.scrolledDown }
+        bridge.select(index: 2)
+        try await waitUntil("back from the log") { !bridge.showingEpisode }
+        try await waitUntil("the finding at its top again") { self.detailsAtTop(in: window) }
+
+        bridge.quit()
+        try await waitUntil("quit finished") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
+
+    // Where the fix was clicked is where the cursor goes, if the edit that opens is of the finding
+    // clicked, whatever names it by then; in another finding's wording it goes to the end.
+    func testAClicksCursorStaysWithTheFindingClicked() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        let window = showLowDetails(bridge: bridge)
+        bridge.start()
+        try await waitUntil("findings loaded") { bridge.findings.rows.count == 2 && bridge.canEdit }
+
+        // Review answers nothing from here on: the events below stand in for its answers.
+        var asked: [String] = []
+        bridge.actionInterceptor = { action in
+            asked.append(formatAction(action))
+            return false
+        }
+        var row = bridge.findings.rows[0].entry
+        let wording = row.wording
+        var summary = makeTestSummary(
+            hasReview: true,
+            title: "media",
+            selected: 0,
+            pending: 4,
+            ofPaths: true,
+            viewPaths: [seeded.mediaDir],
+            answered: bridge.asked,
+            finding: 1_000_000
+        )
+        func answer() {
+            bridge.apply(
+                .changed(
+                    rows: Splice(at: 0, removed: 1, inserted: [row]),
+                    summary: summary,
+                    detail: nil,
+                    files: nil,
+                    logs: nil,
+                    folders: nil
+                )
+            )
+        }
+        func clickBeforeTheFixsFirstCharacter() async throws {
+            try await waitUntil("fix can be clicked") {
+                window.contentView.flatMap { self.firstSubview(RewordClickNSView.self, in: $0) }?.onLeftClick != nil
+            }
+            let fix = try XCTUnwrap(firstSubview(RewordClickNSView.self, in: try XCTUnwrap(window.contentView)))
+            asked.removeAll()
+            fix.onLeftClick?(.zero, 1)
+            XCTAssertEqual(asked, ["Edit"])
+        }
+        func cursorOnceOpen(_ what: String) async throws -> NSRange {
+            try await waitUntil(what) { (window.firstResponder as? NSTextView)?.string == wording }
+            try await settle(window)
+            return try XCTUnwrap(window.firstResponder as? NSTextView).selectedRange()
+        }
+        answer()
+        try await settle(window)
+
+        try await clickBeforeTheFixsFirstCharacter()
+        row.key = .row([900, 901])
+        summary.edit = Editing(entry: row.key, wording: wording)
+        answer()
+        let same = try await cursorOnceOpen("edit of the finding clicked")
+        XCTAssertEqual(same, NSRange(location: 0, length: 0))
+        summary.edit = nil
+        answer()
+        try await waitUntil("edit ended") { !(window.firstResponder is NSTextView) }
+
+        try await clickBeforeTheFixsFirstCharacter()
+        summary.finding += 1
+        summary.edit = Editing(entry: row.key, wording: wording)
+        answer()
+        let other = try await cursorOnceOpen("edit of another finding")
+        XCTAssertEqual(other, NSRange(location: wording.utf16.count, length: 0))
+
+        bridge.actionInterceptor = nil
+        bridge.quit()
+        try await waitUntil("quit finished") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
+
+    private static let scrolledDown: CGFloat = 60
+
+    // The video is out and the text large, so that the details are taller than their room in any font.
+    private func showLowDetails(bridge: SessionBridge) -> NSWindow {
+        settings.detailTextSize = 24
+        let state = MainWindowState()
+        state.isVideoOut = true
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 520, height: 260),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let controller = NSHostingController(
+            rootView: DetailsPanelView(
+                bridge: bridge,
+                settings: settings,
+                metalVideoView: MetalVideoView(frame: .zero),
+                state: state,
+                onPopOut: {},
+                onOpenEditWording: { bridge.edit() }
+            )
+        )
+        controller.sizingOptions = []
+        window.contentViewController = controller
+        window.setContentSize(NSSize(width: 520, height: 260))
+        createdWindows.append(window)
+        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    private func detailsScroll(in window: NSWindow) -> NSScrollView? {
+        window.contentView.flatMap { firstSubview(NSScrollView.self, in: $0) }
+    }
+
+    private func detailsOffset(in window: NSWindow) -> CGFloat? {
+        detailsScroll(in: window)?.contentView.bounds.minY
+    }
+
+    private func detailsAtTop(in window: NSWindow) -> Bool {
+        (detailsOffset(in: window) ?? .infinity) <= DetailsPanelMetrics.scrollTopPadding
+    }
+
+    private func scrollDetailsDown(in window: NSWindow) async throws {
+        try await waitUntil("details taller than their room") {
+            guard let scroll = self.detailsScroll(in: window), let content = scroll.documentView else {
+                return false
+            }
+            return content.frame.height - scroll.contentView.bounds.height > Self.scrolledDown
+        }
+        let scroll = try XCTUnwrap(detailsScroll(in: window))
+        // SwiftUI is a frame or so at a `scrollTo`, and one still under way takes the place of this.
+        for _ in 0..<10 {
+            try await settle(window)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: Self.scrolledDown))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            try await settle(window)
+            if detailsOffset(in: window) == Self.scrolledDown {
+                return
+            }
+        }
+        XCTFail("the details do not stay scrolled down")
+    }
+
+    private func assertDetailsStayDown(
+        in window: NSWindow,
+        _ what: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        try await settle(window)
+        XCTAssertEqual(detailsOffset(in: window), Self.scrolledDown, what, file: file, line: line)
+    }
+
+    // Long enough for SwiftUI to draw what the bridge last said, and to scroll for it.
+    private func settle(_ window: NSWindow) async throws {
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+    }
+
+    private func firstSubview<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T {
+            return match
+        }
+        for subview in view.subviews {
+            if let match = firstSubview(type, in: subview) {
+                return match
+            }
+        }
+        return nil
+    }
 }

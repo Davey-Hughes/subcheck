@@ -722,6 +722,109 @@ final class SessionBridgeTests: IsolatedBridgeTestCase {
         }
     }
 
+    // The details move, to their top, as what they show changes, whatever names it in the list.
+    func testDetailsMoveAsTheyComeToShowSomethingElse() async throws {
+        let seeded = try await seedGroupedMediaAndClean(copies: 2)
+        let cleanFile = "\(seeded.cleanDir)/typos.mkv"
+        var exitStatus: Int32?
+        let bridge = SessionBridge(
+            selector: [seeded.cleanDir, seeded.mediaDir],
+            player: PlayerPort(onReport: { _ in }),
+            settings: settings,
+            quitWait: .seconds(1),
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onFinished: { exitStatus = $0 }
+        )
+        XCTAssertEqual(bridge.detailsMoves, 0)
+        bridge.start()
+        try await waitUntil("findings loaded") { bridge.findings.rows.count == 2 }
+        XCTAssertEqual(bridge.detailsMoves, 1)
+
+        // A row expanded, and its first member, whose finding it shows; then another member.
+        bridge.toggle()
+        try await waitUntil("expanded") { bridge.findings.rows.count == 4 }
+        bridge.move(by: 1)
+        try await waitUntil("on the first member") { bridge.selected == 1 }
+        XCTAssertEqual(bridge.detailsMoves, 1)
+        bridge.move(by: 1)
+        try await waitUntil("on the second member") { bridge.selected == 2 }
+        XCTAssertEqual(bridge.detailsMoves, 2)
+        bridge.move(by: 1)
+        try await waitUntil("on another row") { bridge.selected == 3 }
+        XCTAssertEqual(bridge.detailsMoves, 3)
+
+        // Review answers nothing from here on: the events below stand in for its answers.
+        bridge.actionInterceptor = { _ in false }
+        let cleanIndex = UInt64(
+            try XCTUnwrap(bridge.sidebar.episodes.first { $0.path == cleanFile }).sourceIndex
+        )
+        var row = bridge.findings.rows[3].entry
+        var summary = makeTestSummary(
+            hasReview: true,
+            title: "media",
+            selected: 3,
+            pending: 4,
+            ofPaths: true,
+            viewPaths: [seeded.cleanDir, seeded.mediaDir],
+            answered: bridge.asked,
+            finding: bridge.shownFinding
+        )
+        func moves(_ change: () -> Void) -> Int {
+            let before = bridge.detailsMoves
+            change()
+            bridge.apply(
+                .changed(
+                    rows: Splice(at: 3, removed: 1, inserted: [row]),
+                    summary: summary,
+                    detail: nil,
+                    files: nil,
+                    logs: nil,
+                    folders: nil
+                )
+            )
+            return bridge.detailsMoves - before
+        }
+
+        XCTAssertEqual(moves { row.key = .row([900, 901, 902]) }, 0, "another episode's joins the row")
+        XCTAssertEqual(moves { row.key = .row([903, 901, 902]) }, 0, "checked again")
+        XCTAssertEqual(moves { summary.finding += 1 }, 1, "another finding under the same key")
+
+        // A wording is not scrolled away from: the finding that came meanwhile moves the details
+        // once it is done, and one wording after another of the same finding never does.
+        XCTAssertEqual(moves { summary.edit = Editing(entry: row.key, wording: "a wording") }, 0, "edit")
+        XCTAssertEqual(moves { summary.edit = nil }, 0, "edit of the same finding ended")
+        XCTAssertEqual(moves { summary.edit = Editing(entry: row.key, wording: "a wording") }, 0, "edit again")
+        XCTAssertEqual(moves { summary.finding += 1 }, 0, "another finding during the edit")
+        XCTAssertEqual(moves { summary.edit = nil }, 1, "that edit ended")
+
+        // A log takes the finding's place, keeps it whatever comes to be behind it, and gives it
+        // back, by review's answer alone and by a change.
+        func click() {
+            bridge.selectEpisode(path: cleanFile)
+            summary.fileSelected = cleanIndex
+            summary.answered = bridge.asked
+        }
+        XCTAssertEqual(moves(click), 1, "log")
+        XCTAssertTrue(bridge.showingEpisode)
+        XCTAssertEqual(moves { summary.finding += 1 }, 0, "another finding behind the log")
+        let shown = bridge.detailsMoves
+        bridge.select(index: 3)
+        XCTAssertTrue(bridge.showingEpisode)
+        XCTAssertEqual(bridge.detailsMoves, shown)
+        bridge.apply(.answered(answered: bridge.asked))
+        XCTAssertFalse(bridge.showingEpisode)
+        XCTAssertEqual(bridge.detailsMoves, shown + 1)
+        XCTAssertEqual(moves(click), 1, "log again")
+        XCTAssertEqual(moves { summary.fileSelected = nil }, 1, "back by a change")
+        XCTAssertFalse(bridge.showingEpisode)
+
+        bridge.actionInterceptor = nil
+        bridge.quit()
+        try await waitUntil("quit finished") { exitStatus != nil }
+        XCTAssertEqual(exitStatus, 0)
+    }
+
     private struct EpisodeSwitchStart {
         let e01Path: String
         let e02Path: String

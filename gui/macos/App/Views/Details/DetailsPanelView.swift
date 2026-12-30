@@ -230,6 +230,13 @@ struct DetailsPanelMetrics: Equatable, Sendable {
     }
 }
 
+/// Where a click on the fix asked for the edit's cursor, and the finding the click was on
+/// (`SessionBridge.shownFinding`).
+private struct ClickedCursor {
+    let finding: UInt64
+    let at: Int
+}
+
 /// Complete finding details panel: video slot, pinned decision/control bar, scrollable detail sections, and episode log.
 struct DetailsPanelView: View {
     let bridge: SessionBridge
@@ -242,7 +249,10 @@ struct DetailsPanelView: View {
     @SwiftUI.State private var panelSize: CGSize = .zero
     @SwiftUI.State private var showTechnical = false
     @SwiftUI.State private var draftWording = ""
-    @SwiftUI.State private var pendingCursorAt = -1
+    // Kept until an edit opens, ends, or is asked for otherwise. Only the clicked finding's edit takes
+    // it: review can come to show another before it answers the click, even in the change that opens
+    // the edit, and a new check of the same one gives it another key.
+    @SwiftUI.State private var clickedCursor: ClickedCursor?
     @SwiftUI.State private var focusTargetCursorAt = 0
     @SwiftUI.State private var focusRequestID = 0
     @SwiftUI.State private var editAnsweredToken = 0
@@ -262,13 +272,6 @@ struct DetailsPanelView: View {
 
     private var editingInBlock: Bool {
         bridge.editing && !bridge.showingEpisode
-    }
-
-    private var selectedKey: EntryKey? {
-        guard let selected = bridge.selected else {
-            return nil
-        }
-        return bridge.findings.key(at: selected)
     }
 
     var body: some View {
@@ -315,9 +318,13 @@ struct DetailsPanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onChange(of: selectedKey) { _, _ in
-                    pendingCursorAt = -1
-                    scrollProxy.scrollTo("findingTop", anchor: .top)
+                .onChange(of: bridge.detailsMoves) { _, _ in
+                    // SwiftUI promises no order among the handlers of one update, so this goes
+                    // where the episode's below do.
+                    scrollProxy.scrollTo(
+                        bridge.showingEpisode ? "episodeLogSection" : "findingTop",
+                        anchor: .top
+                    )
                 }
                 .onChange(of: bridge.showingEpisode) { _, showingEpisode in
                     if showingEpisode {
@@ -341,9 +348,9 @@ struct DetailsPanelView: View {
                 .onChange(of: bridge.editing) { _, editing in
                     if editing {
                         draftWording = bridge.editText
-                        let target = pendingCursorAt >= 0 ? pendingCursorAt : bridge.editText.utf16.count
-                        pendingCursorAt = -1
-                        focusTargetCursorAt = target
+                        let clicked = clickedCursor.flatMap { $0.finding == bridge.shownFinding ? $0.at : nil }
+                        clickedCursor = nil
+                        focusTargetCursorAt = clicked ?? bridge.editText.utf16.count
                         focusRequestID += 1
                         if !bridge.showingEpisode {
                             DispatchQueue.main.async {
@@ -351,12 +358,12 @@ struct DetailsPanelView: View {
                             }
                         }
                     } else {
-                        pendingCursorAt = -1
+                        clickedCursor = nil
                         editAnsweredToken += 1
                     }
                 }
                 .onChange(of: state.externalEditRequestCount) { _, _ in
-                    pendingCursorAt = -1
+                    clickedCursor = nil
                 }
                 .onChange(of: state.acceptEditRequestCount) { _, _ in
                     guard editingInBlock else {
@@ -518,6 +525,7 @@ struct DetailsPanelView: View {
         let windowFont = FindingRowFormatting.font(size: settings.windowTextSize)
         let lineStep: Double = isOneByOne ? 6 : 2
         let selectedRow = bridge.selected.flatMap { bridge.findings.row(at: $0) }
+        let finding = bridge.shownFinding
 
         VStack(alignment: .leading, spacing: 2) {
             kindRow(detail: detail, bodyFont: bodyFont, palette: palette)
@@ -553,7 +561,7 @@ struct DetailsPanelView: View {
                 focusRequestID: focusRequestID,
                 editAnsweredToken: editAnsweredToken,
                 onRewordAsked: { charIndex in
-                    pendingCursorAt = charIndex
+                    clickedCursor = charIndex >= 0 ? ClickedCursor(finding: finding, at: charIndex) : nil
                     bridge.edit()
                 },
                 onSaveEdit: { wording in
