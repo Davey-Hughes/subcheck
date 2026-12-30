@@ -1033,6 +1033,62 @@ test("the list of models outlasts a turn to another window", async ({ page }) =>
   }
 });
 
+// A box that can be scrolled takes the focus from a press on its words, and one that cannot does not.
+for (const height of [600, 1300]) {
+  test(`Model's list keeps its keys through a press on its label in a window ${height} high`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height });
+    await settings(page);
+    const { scrollHeight, height: shown } = await lies(page);
+    expect(scrollHeight > shown).toBe(height === 600);
+    await page.evaluate(() => {
+      const state = Object.assign(window, { menus: [] as boolean[] });
+      // At the window, once all of the page has had its say.
+      window.addEventListener("contextmenu", (event) => state.menus.push(event.defaultPrevented));
+    });
+    const menus = () => page.evaluate(() => (window as { menus?: boolean[] }).menus);
+    const words = page.locator("#model label");
+    for (const button of ["right", "left"] as const) {
+      for (const hovers of [false, true]) {
+        await model(page).click();
+        await expect(offered(page)).toHaveCount(3);
+        // Its words, over the field.
+        await words.click({ button, position: { x: 8, y: 8 } });
+        await settle(page);
+        await expect(offered(page)).toHaveCount(3);
+        if (hovers) {
+          await offered(page).first().hover();
+          await isMarked(page, "claude-opus-5-6");
+        }
+        await page.keyboard.press("ArrowDown");
+        await isMarked(page, hovers ? "claude-sonnet-5-6" : "claude-opus-5-6");
+        await page.keyboard.press("Escape");
+        await expect(listOf(page, "Models")).toHaveCount(0);
+        await settle(page);
+        await expect(box(page, "Settings")).toBeVisible();
+        await expect(model(page)).toBeFocused();
+      }
+    }
+    // The browser's own menu opened all the same.
+    expect(await menus()).toEqual([false, false]);
+  });
+
+  test(`a press on a dropdown's label closes its list alone in a window ${height} high`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height });
+    await settings(page);
+    // Palette's own lies under its list.
+    for (const button of ["right", "left"] as const) {
+      await dropdown(page, "LLM").click();
+      await expect(option(page, "LLM", "Claude")).toBeFocused();
+      await page.locator("#llm-label").click({ button });
+      await expect(listOf(page, "LLM")).toHaveCount(0);
+      await expect(box(page, "Settings")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await settings(page);
+    }
+  });
+}
+
 test("a mouse on a model leaves the box where it is scrolled", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 300 });
   await manyModels(page);

@@ -15,14 +15,21 @@ async function keepCounts(page: Page) {
   if (!counts || !page.url().startsWith(base.info().project.use.baseURL!)) return;
   // The Rust's counts cover only what is compiled to WebAssembly, so the JavaScript has counters of
   // its own (js-coverage.mjs).
-  const take = (name: string) =>
-    `import("/${name}.js").then((m) => [m.coverage().toBase64(), JSON.stringify(globalThis.__coverage__)])`;
-  const taken = [page.evaluate<[string, string]>(take("page"))];
-  for (const worker of page.workers()) taken.push(worker.evaluate<[string, string]>(take("worker")));
-  for (const [rust, js] of await Promise.all(taken)) {
+  const take = async (from: { evaluate<R>(script: string): Promise<R> }, name: string) => {
+    const module = `import("/${name}.js")`;
+    // A test can end before the WebAssembly is there, which has the counts. `default` gives what the
+    // start script began, and begins nothing beside it.
+    const ready = () => from.evaluate<boolean>(`${module}.then((m) => m.default()).then(() => true)`);
+    await expect.poll(ready, `the ${name}'s WebAssembly is ready, for its counts`).toBe(true);
+    const [rust, js] = await from.evaluate<[string, string]>(
+      `${module}.then((m) => [m.coverage().toBase64(), JSON.stringify(globalThis.__coverage__)])`,
+    );
     writeFileSync(join(counts, `${randomUUID()}.profraw`), Buffer.from(rust, "base64"));
     writeFileSync(join(counts, `${randomUUID()}.json`), js);
-  }
+  };
+  // The page first, which starts the worker.
+  await take(page, "page");
+  await Promise.all(page.workers().map((worker) => take(worker, "worker")));
 }
 
 export const test = base.extend({

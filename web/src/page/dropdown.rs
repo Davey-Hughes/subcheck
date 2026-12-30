@@ -292,7 +292,12 @@ pub fn Suggestions(
             on:keydown=on_key
             on:focusout=move |left| open_list.left_for(id, &left)
         >
-            <label>
+            // A press on its words would take the focus from the field, whose keys are the open list's.
+            <label on:mousedown=move |press| {
+                if shown.get_untracked() && press.target() == press.current_target() {
+                    press.prevent_default();
+                }
+            }>
                 {words}
                 <input
                     id=field
