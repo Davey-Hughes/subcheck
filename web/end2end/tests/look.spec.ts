@@ -11,9 +11,13 @@ import {
   FakeServer,
   fixture,
   folder,
+  import_,
+  leastOnTint,
   listOf,
   open,
+  palettes,
   pick,
+  readable,
   review,
   rows,
   scanned,
@@ -47,16 +51,6 @@ const sample = (page: Page) => page.getByRole("group", { name: "Sample" });
 
 /** How wide the page is, with what is out of sight beside it. */
 const width = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth);
-
-/** The palettes' names in the style sheet, and what Settings calls them. */
-const palettes = {
-  default: "Default",
-  deuteran: "Deuteranomaly/deuteranopia",
-  protan: "Protanomaly/protanopia",
-  tritan: "Tritanomaly/tritanopia",
-  monochrome: "Little or no color vision",
-};
-const keys = Object.keys(palettes);
 
 /** What a rejected finding is drawn in, by palette, on a light page. */
 const rejected = { default: "rgb(198, 40, 40)", protan: "rgb(143, 99, 0)" };
@@ -140,11 +134,6 @@ test("every palette keeps its words readable", async ({ page }) => {
     }
   }
 });
-
-async function import_(page: Page, records: string) {
-  await button(page, "Records").click();
-  await page.locator("#import").setInputFiles(records);
-}
 
 test("a typo row shows its place, its change and its state", async ({ page }, info) => {
   await useServer(page, llm.url);
@@ -261,32 +250,7 @@ test("a change far into its line is in sight on a narrow page", async ({ page },
   expect(shown!.height).toBeLessThan(30);
 });
 
-/** What each of `parts` has at the least in every palette, light and dark: 4.5, or its own floor. */
-async function readable(page: Page, parts: [Locator, (at: string) => number | undefined][]) {
-  for (const colorScheme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme });
-    for (const key of keys) {
-      await page.locator("html").evaluate((root, to) => root.setAttribute("data-palette", to), key);
-      const at = `${key} ${colorScheme}`;
-      for (const [part, floor] of parts) {
-        expect(await contrast(part), `${at} ${part}`).toBeGreaterThanOrEqual(floor(at) ?? 4.5);
-      }
-    }
-  }
-}
-
 test("a selected row's words, and a rejected one's, can be read in every palette", async ({ page }, info) => {
-  // Of a selected row's states, by palette. Some of the Qt app's own colours fall short of 4.5 on
-  // the row's tint, and the page keeps to them.
-  const least: Record<string, { review?: number; accepted?: number; rejected?: number; mixed?: number }> = {
-    "default light": { accepted: 3.8, rejected: 4.2, mixed: 3.7 },
-    "deuteran light": { accepted: 3.9, rejected: 4, mixed: 4.1 },
-    "protan light": { accepted: 4, rejected: 4, mixed: 4 },
-    "tritan light": { accepted: 4.1, rejected: 4, mixed: 4 },
-    "monochrome light": { rejected: 4.1, mixed: 3.8 },
-    "tritan dark": { rejected: 4.4, mixed: 3.9 },
-    "monochrome dark": { mixed: 4.4 },
-  };
   await twoOfEach(page, info.outputPath());
   const mixed = rows(page).nth(0);
   const accepted = rows(page).nth(1);
@@ -307,10 +271,10 @@ test("a selected row's words, and a rejected one's, can be read in every palette
     await row.click();
     await expect(row).toHaveAttribute("aria-selected", "true");
     await readable(page, [
-      [row.getByText(words), (at) => least[at]?.[state]],
+      [row.getByText(words), (at) => leastOnTint[at]?.[state]],
       // The words taken out are in a rejection's colour, and those put in in an acceptance's.
-      [row.locator("s"), (at) => least[at]?.rejected],
-      [row.locator("b"), (at) => least[at]?.accepted],
+      [row.locator("s"), (at) => leastOnTint[at]?.rejected],
+      [row.locator("b"), (at) => leastOnTint[at]?.accepted],
       [row.locator(".where"), () => undefined],
       [row.locator(".badge"), () => undefined],
     ]);
@@ -1317,7 +1281,8 @@ test("the folded sidebar closes as the focus leaves it", async ({ page }, info) 
   await page.keyboard.press("Tab");
   await expect(sidebar).toBeHidden();
   await expect(opener).toHaveAttribute("aria-expanded", "false");
-  await expect(page.getByRole("listbox", { name: "Findings" })).toBeFocused();
+  // The first in what comes after it, over the list.
+  await expect(button(page, "Rows")).toBeFocused();
 
   await opener.click();
   await expect(sidebar).toBeFocused();

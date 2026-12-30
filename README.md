@@ -216,6 +216,11 @@ Undecided takes a decision back, and Undo the last thing decided. Under a findin
 last clicked, or of the review's first until you click one, is what the check said of that episode,
 with Check Episode Again…, which asks first.
 
+Rows, at the right of the list's heading, chooses how each finding is drawn, in the Qt app's three
+styles ([Development](#development) says what is in each): Compact, on one line; Two Lines, until you
+choose; and Rich, which adds why it was found and a dark tile with its line. The browser keeps the
+choice.
+
 In a window of 960 pixels or less the sidebar is folded away, and the Sidebar button opens it over the
 list; in one of 768 or less, as on a phone or a small tablet held upright, the details are under the
 list. With larger text set in the browser, both come at a wider window.
@@ -250,7 +255,8 @@ closes first, alone.
 the Qt app's five: the default, and one each for deuteranomaly/deuteranopia, protanomaly/protanopia,
 tritanomaly/tritanopia, and little or no color vision. The sample under it shows the one picked, or in
 the open list the one that the mouse or the arrow keys are on, and Save puts the one picked on the
-page. A state has its mark and its word in all of them.
+page. A state has its mark and its word in all of them, but in Compact rows its mark alone, with the word
+when the mouse is on it.
 
 **Two files with one name.** A page knows a file only by its path in the folder you opened, so the
 `Season 1/E01.mkv` of two shows look like one file. When a scan would replace decisions made on a
@@ -269,11 +275,11 @@ together: open and scan one, then the other. Chrome, Edge and others made of Chr
 
 **What goes where.** The subtitle lines go from the browser straight to the LLM's service, with the
 key. The records are kept in the browser's private storage for the page, and the settings, the key
-among them, in its `localStorage`. Records ▸ Erase Everything clears all of it, and names what the
-browser would not let go of. Anyone who can use the browser can use the key, so give it a spending
-limit. A browser can clear a site's storage: Safari does after seven days of use without a click or a
-key in the page, others when the disk is full. Export the records to keep them for certain. A private
-window may keep nothing, and the page then says so.
+among them, and the style of the rows in its `localStorage`. Records ▸ Erase Everything clears all of
+it, and names what the browser would not let go of. Anyone who can use the browser can use the key, so
+give it a spending limit. A browser can clear a site's storage: Safari does after seven days of use
+without a click or a key in the page, others when the disk is full. Export the records to keep them for
+certain. A private window may keep nothing, and the page then says so.
 
 **LLMs.** Claude is called by its own API, with `claude-opus-5-6` unless you choose another model, at
 the effort the model has by default. An organization with a zero data retention arrangement cannot

@@ -409,7 +409,13 @@ pub struct Row {
     pub several: Option<String>,
     /// Its episode, and where in it.
     pub place: String,
+    /// The same, for a row with one line for all it says.
+    pub short_place: String,
     pub line: RowLine,
+    /// The whole of its line as it is.
+    pub original: Changed,
+    /// Why it was found, empty where nothing says.
+    pub reason: String,
     /// The whole of its line, in words alone.
     pub heard: String,
     /// What apply did or would do with it.

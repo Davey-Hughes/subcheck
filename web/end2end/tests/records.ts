@@ -48,7 +48,12 @@ export function timingRecords(info: TestInfo): string {
   return scannedRecords(info, "timing", { "E01.mkv": "timing.mkv" });
 }
 
-/** The same of two episodes, the second's "Dialogue a frame late" being two frames late. */
+/** Records with typos.mkv's two typos in each of two episodes: two rows, each of 2 places. */
+export function repeatedTypoRecords(info: TestInfo): string {
+  return scannedRecords(info, "repeated", { "E01.mkv": "typos.mkv", "E02.mkv": "typos.mkv" });
+}
+
+/** The two of timing.mkv in two episodes, the second's "Dialogue a frame late" being two frames late. */
 export function unlikeTimingRecords(info: TestInfo): string {
   const records = scannedRecords(info, "unlike", { "E01.mkv": "timing.mkv", "E02.mkv": "timing.mkv" });
   change(
@@ -74,6 +79,32 @@ late = timing["stretches"][0]
 timing["stretches"] = [{**late, "frames": 0, "to_ms": 120000}, {**late, "from_ms": 120000}]
 timing["unshifted"] = [late["last"]]
 db.execute(f"UPDATE findings SET timing = ? WHERE {where}", [json.dumps(timing)])`,
+  );
+  return records;
+}
+
+/** The two of timing.mkv, with "Dialogue a frame late" being called `name`. */
+export function namedTrackRecords(info: TestInfo, name: string): string {
+  const records = scannedRecords(info, "named", { "E01.mkv": "timing.mkv" });
+  change(
+    records,
+    `db.execute("UPDATE checks SET tracks = replace(tracks, 'Dialogue a frame late', ?)", given)`,
+    name,
+  );
+  return records;
+}
+
+/** Records with `count` typos of one file, each in a row of its own. */
+export function manyRecords(info: TestInfo, count: number): string {
+  const records = scannedRecords(info, "many", { "E01.mkv": "typos.mkv" });
+  change(
+    records,
+    `for n in range(int(given[0])):
+    db.execute("""INSERT INTO findings("check", path, style, original, suggestion, reason, source, occurrences, "before", "after")
+  SELECT "check", path, style, ?, ?, reason, source, occurrences, "before", "after"
+  FROM findings WHERE id = 1""", [f"Line {n} was befor it.", f"Line {n} was before it."])
+db.execute("DELETE FROM findings WHERE id <= 2")`,
+    String(count),
   );
   return records;
 }
@@ -170,6 +201,13 @@ db.execute("UPDATE findings SET original = ?, suggestion = ?", given)`,
     line,
     corrected,
   );
+  return records;
+}
+
+/** Records with typos.mkv's two typos, the first with no reason. */
+export function unreasonedRecords(info: TestInfo): string {
+  const records = scannedRecords(info, "unreasoned", { "E01.mkv": "typos.mkv" });
+  change(records, `db.execute("UPDATE findings SET reason = '' WHERE id = 1")`);
   return records;
 }
 

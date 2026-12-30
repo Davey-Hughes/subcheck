@@ -18,6 +18,10 @@ const NAMES: [&str; 8] = [
 
 const ALL: usize = Palette::ALL.len() * 2 * NAMES.len();
 
+/// What the words taken out are in on a Rich row's tile, which is dark on a light page too. The Qt app
+/// has no column for it, since it is its dark `old`.
+const IN_TILE: &str = "old-in-tile";
+
 /// A colour of the page: its palette's key, whether it is for a dark page, its name and value.
 type Colour = (String, bool, String, String);
 
@@ -62,7 +66,8 @@ fn web() -> Vec<Colour> {
 
 #[test]
 fn the_palettes_are_the_qt_apps() {
-    let (qt, web) = (qt(), web());
+    let (qt, mut web) = (qt(), web());
+    web.retain(|(_, _, name, _)| name != IN_TILE);
     assert_eq!(qt.len(), ALL, "in words.cpp");
     assert_eq!(web.len(), ALL, "in _palettes.scss");
     let mut qt = qt.into_iter();
@@ -78,5 +83,23 @@ fn the_palettes_are_the_qt_apps() {
                 assert!(web.contains(&colour), "_palettes.scss has no {colour:?}");
             }
         }
+    }
+}
+
+#[test]
+fn a_tile_has_its_palettes_dark_colour_for_what_is_taken_out() {
+    let web = web();
+    let named = |name| web.iter().filter(move |(_, _, of, _)| of == name);
+    assert_eq!(named(IN_TILE).count(), Palette::ALL.len());
+    for palette in Palette::ALL {
+        let of = |name, is_dark| {
+            let mut all =
+                named(name).filter(|(of, dark, ..)| of == palette.key() && *dark == is_dark);
+            let (.., value) = all
+                .next()
+                .unwrap_or_else(|| panic!("{palette:?} has no {name}"));
+            value
+        };
+        assert_eq!(of(IN_TILE, false), of("old", true), "{palette:?}");
     }
 }

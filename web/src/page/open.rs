@@ -4,68 +4,16 @@ use js_sys::Promise;
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::{DragEvent, EventTarget, HtmlElement, KeyboardEvent};
+use web_sys::{DragEvent, EventTarget};
 
 use super::link::{Link, js};
-use super::sidebar::is_in;
+use super::menu::{Entry, Menu, OpenMenu};
 
-/// The button's element, and its menu's.
-const BUTTON: &str = "open-button";
-const MENU: &str = "open-menu";
-
-/// Whether the menu is open, which lies over the sidebar and the list.
-#[derive(Clone, Copy)]
-pub struct OpenMenu(RwSignal<bool>);
-
-impl OpenMenu {
-    pub fn new() -> OpenMenu {
-        OpenMenu(RwSignal::new(false))
-    }
-
-    /// Opens it, with the focus on its first entry.
-    fn open(self) {
-        self.0.set(true);
-        // An element that is not shown yet takes no focus.
-        request_animation_frame(|| js::focus_entry(MENU, "Home"));
-    }
-
-    pub fn is_open(self) -> bool {
-        self.0.get_untracked()
-    }
-
-    /// Closes it, and gives the focus back to its button.
-    pub fn close(self) {
-        js::focus(BUTTON);
-        self.leave();
-    }
-
-    /// Closes it, with the focus left where it is or goes.
-    fn leave(self) {
-        if self.is_open() {
-            self.0.set(false);
-        }
-    }
-
-    /// Closes it as a press goes beside it, for as long as its button is there.
-    fn watch(self) {
-        let press = window_event_listener(leptos::ev::mousedown, move |press| {
-            if !is_of_it(press.target()) {
-                self.leave();
-            }
-        });
-        on_cleanup(move || press.remove());
-    }
-}
-
-/// Whether `at` is in the menu, or is its button, which closes it itself.
-fn is_of_it(at: Option<EventTarget>) -> bool {
-    is_in(at, "#open-menu, #open-button")
-}
-
-/// Whether nothing can be opened now. Another file would take the place of the one a scan is to read
-/// next, or of the one whose wording is being written.
-fn off(link: Link) -> bool {
-    !link.ready.get() || link.why_off().is_some()
+/// Why nothing can be opened now, if nothing can. Another file would take the place of the one a scan is
+/// to read next, or of the one whose wording is being written. Of a worker that is not ready there is
+/// nothing to say here: it starts, or the page says that it has stopped.
+fn off(link: Link) -> Option<&'static str> {
+    link.why_off().or((!link.ready.get()).then_some(""))
 }
 
 /// Opens what was `found`, if anything was asked for, or says why it could not be read.
@@ -82,68 +30,11 @@ fn take(link: Link, found: Result<JsValue, JsValue>) {
 #[component]
 pub fn OpenButton() -> impl IntoView {
     let link = expect_context::<Link>();
-    let menu = expect_context::<OpenMenu>();
-    Effect::new(move |_| {
-        if off(link) {
-            menu.leave();
-        }
-    });
-    menu.watch();
-    let on_key = move |event: KeyboardEvent| {
-        if event.ctrl_key() || event.meta_key() || event.alt_key() {
-            return;
-        }
-        let key = event.key();
-        match key.as_str() {
-            "ArrowDown" if !menu.is_open() => menu.open(),
-            "ArrowDown" | "ArrowUp" | "Home" | "End" if menu.is_open() => {
-                js::focus_entry(MENU, &key);
-            }
-            // Firefox's own find box, which would take the keys from the menu.
-            "/" | "'" if menu.is_open() => {}
-            // From the button it goes on to what is next in the header.
-            "Tab" if menu.is_open() => return menu.close(),
-            _ => return,
-        }
-        event.prevent_default();
-    };
+    let off = Signal::derive(move || off(link));
     view! {
-        <div
-            class="opener"
-            on:keydown=on_key
-            // Left open, it would lie over what has the focus. That goes nowhere as the person turns to
-            // another window, and comes back.
-            on:focusout=move |left| {
-                let to = left.related_target();
-                if to.is_some() && !is_of_it(to) {
-                    menu.leave();
-                }
-            }
-        >
-            <button
-                id=BUTTON
-                aria-haspopup="menu"
-                aria-controls=MENU
-                aria-expanded=move || menu.0.get().to_string()
-                disabled=move || off(link)
-                title=move || link.why_off()
-                on:click=move |_| if menu.is_open() { menu.close() } else { menu.open() }
-            >
-                "Open… "
-                <span aria-hidden="true">"▾"</span>
-            </button>
-            <div
-                id=MENU
-                class="picks"
-                role="menu"
-                aria-labelledby=BUTTON
-                hidden=move || !menu.0.get()
-                // One between the entries would take the focus out, and leave the menu open without it.
-                on:mousedown=|press| press.prevent_default()
-            >
-                <Entries/>
-            </div>
-        </div>
+        <Menu id="open" words="Open…" off>
+            <Entries/>
+        </Menu>
     }
 }
 
@@ -176,10 +67,10 @@ fn Entries() -> impl IntoView {
         spawn_local(async move { take(link, js::reopen_folder(&name).await) });
     };
     view! {
-        <Entry words="Folder…" choose=pick_folder/>
-        <Entry words="Files…" choose=move || press(files)/>
+        <Entry words="Folder…" choose=move |_| pick_folder()/>
+        <Entry words="Files…" choose=move |_| press(files)/>
         <For each=move || link.remembered.get() key=Clone::clone let:name>
-            <Entry words=format!("Open {name} Again") choose=move || reopen(name.clone())/>
+            <Entry words=format!("Open {name} Again") choose=move |_| reopen(name.clone())/>
         </For>
         <input
             node_ref=folder
@@ -200,35 +91,6 @@ fn Entries() -> impl IntoView {
             accept=".mkv"
             on:change=move |_| chosen(files)
         />
-    }
-}
-
-/// An entry of the menu, which closes that and does what `choose` does.
-#[component]
-fn Entry(#[prop(into)] words: String, choose: impl Fn() + 'static) -> impl IntoView {
-    let menu = expect_context::<OpenMenu>();
-    let title = words.clone();
-    view! {
-        <button
-            role="menuitem"
-            class="pick"
-            tabindex="-1"
-            // The keys go on from where the mouse is, and one entry alone is marked. An entry that comes
-            // under a mouse at rest, as the menu opens or scrolls, is entered too, but not moved over.
-            on:mousemove=move |event| {
-                // Failing leaves the focus where it is.
-                let _ = event_target::<HtmlElement>(&event).focus();
-            }
-            // A folder's name can be too long for the menu, which cuts it.
-            title=title
-            // From the click itself: a browser opens its box for nothing else.
-            on:click=move |_| {
-                menu.close();
-                choose();
-            }
-        >
-            {words}
-        </button>
     }
 }
 
@@ -284,8 +146,9 @@ pub fn Drops() -> impl IntoView {
     let pressed = window_event_listener(leptos::ev::keydown, move |_| gone());
     // They listen for as long as the page is there.
     std::mem::forget((enter, on, leave, drop, moved, pressed));
-    let shown =
-        move || over.with(Option::is_some) && !off(link) && link.dialog.with(Option::is_none);
+    let shown = move || {
+        over.with(Option::is_some) && off(link).is_none() && link.dialog.with(Option::is_none)
+    };
     view! {
         <Show when=shown>
             <div class="drop">

@@ -17,6 +17,53 @@ pub use status::status;
 /// How many characters of a line a row keeps before its change.
 const ROW_CONTEXT: usize = 24;
 
+/// How the list draws its rows: the Qt app's three styles, in the order its menu has them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RowStyle {
+    Compact,
+    #[default]
+    TwoLines,
+    Rich,
+}
+
+impl RowStyle {
+    pub const ALL: [RowStyle; 3] = [RowStyle::Compact, RowStyle::TwoLines, RowStyle::Rich];
+
+    /// Its name where the browser keeps it, which never changes.
+    pub fn key(self) -> &'static str {
+        match self {
+            RowStyle::Compact => "compact",
+            RowStyle::TwoLines => "two-lines",
+            RowStyle::Rich => "rich",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RowStyle::Compact => "Compact",
+            RowStyle::TwoLines => "Two Lines",
+            RowStyle::Rich => "Rich",
+        }
+    }
+
+    /// The style that goes by `key`, or the default for one that none has, as a later version's.
+    pub fn of_key(key: &str) -> RowStyle {
+        let named = RowStyle::ALL.into_iter().find(|style| style.key() == key);
+        named.unwrap_or_default()
+    }
+}
+
+/// What a Compact row says of its finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The fixes its members differ by, each with how many have it.
+    Fixes(String),
+    /// The line itself, in which nothing is marked.
+    Whole(String),
+    /// The words taken out and those put in. One of them can be empty.
+    Words { out: String, new: String },
+}
+
 /// `kindWord`: what a row's badge says.
 pub fn sort_word(sort: Sort) -> &'static str {
     match sort {
@@ -162,6 +209,36 @@ pub fn row_line(original: &Changed, wording: &Changed) -> RowLine {
         before: kept.into(),
         out: out.into(),
         new: new.into(),
+        after: after.into(),
+    }
+}
+
+/// `changeOf`: a Compact row's change. A line with nothing marked in it is itself: an arrow between nothing
+/// and nothing would say nothing.
+pub fn change(row: &Row) -> Change {
+    match &row.line {
+        RowLine::Fixes(fixes) => Change::Fixes(fixes.clone()),
+        RowLine::Words { out, new, .. } if out.is_empty() && new.is_empty() => {
+            Change::Whole(row.original.text.clone())
+        }
+        RowLine::Words { out, new, .. } => Change::Words {
+            out: out.clone(),
+            new: new.clone(),
+        },
+    }
+}
+
+/// `tileLineOf`: what a Rich row's tile says, which is the whole line as it is now.
+pub fn tile(row: &Row) -> RowLine {
+    if let RowLine::Fixes(_) = row.line {
+        return row.line.clone();
+    }
+    let (before, out, after) = row.original.cut();
+    RowLine::Words {
+        cut: false,
+        before: before.into(),
+        out: out.into(),
+        new: String::new(),
         after: after.into(),
     }
 }
@@ -450,9 +527,10 @@ pub fn heard(sort: Sort, original: &Changed, wording: &Changed) -> String {
     format!("{before}{change}{after}")
 }
 
-/// A row for who hears it.
-pub fn spoken(row: &Row) -> String {
+/// A row for who hears it, with what the list shows of it as `style`: why it was found is in Rich alone.
+pub fn spoken(row: &Row, style: RowStyle) -> String {
     let several = row.several.as_deref();
+    let reason = (style == RowStyle::Rich && !row.reason.is_empty()).then_some(&*row.reason);
     let note = row.note.as_deref().or(row.mark.as_deref());
     let (_, state) = state_look(row.state, row.mixed);
     [
@@ -460,6 +538,7 @@ pub fn spoken(row: &Row) -> String {
         several,
         Some(&row.place),
         Some(&row.heard),
+        reason,
         note,
         Some(state),
     ]
@@ -710,6 +789,87 @@ mod tests {
         assert_eq!(row_line(&same, &same), whole);
     }
 
+    /// A row of a finding whose `original` is to be `wording`.
+    fn row_of(original: Changed, wording: &Changed) -> Row {
+        Row {
+            key: Key::Row(vec![1]),
+            sort: Sort::Typo,
+            state: Some(State::Pending),
+            mixed: false,
+            member: false,
+            folds: false,
+            expanded: false,
+            several: None,
+            place: "E03 · 12:34".into(),
+            short_place: "E03 12:34".into(),
+            line: row_line(&original, wording),
+            original,
+            reason: String::new(),
+            heard: String::new(),
+            mark: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_change_is_the_words_it_takes_out_and_puts_in() {
+        let of =
+            |a: &str, x: &str, b: &str, y: &str| change(&row_of(changed(a, x), &changed(b, y)));
+        let words = |out: &str, new: &str| Change::Words {
+            out: out.into(),
+            new: new.into(),
+        };
+        let both = of("Go befor it", "befor", "Go before it", "before");
+        assert_eq!(both, words("befor", "before"));
+        let out = of("Go befor it", "befor ", "Go it", "");
+        assert_eq!(out, words("befor ", ""));
+        let new = of("Go it", "", "Go before it", "before ");
+        assert_eq!(new, words("", "before "));
+    }
+
+    #[test]
+    fn a_change_with_no_words_is_the_whole_line() {
+        let long = format!("{} it", "word ".repeat(30));
+        let none = change(&row_of(changed(&long, ""), &changed(&long, "")));
+        assert_eq!(none, Change::Whole(long));
+    }
+
+    #[test]
+    fn a_change_of_unlike_fixes_counts_them() {
+        let (wrong, fix) = ("1 frame late", "shift 1 frame earlier");
+        let mut row = row_of(changed(wrong, wrong), &changed(fix, fix));
+        let fixes = "1 frame late × 2 · 2 frames late × 1";
+        row.line = RowLine::Fixes(fixes.into());
+        assert_eq!(change(&row), Change::Fixes(fixes.into()));
+    }
+
+    #[test]
+    fn a_tile_has_the_whole_line_as_it_is() {
+        let start = "One two three four five six seven ";
+        let befor = changed(&format!("{start}befor it"), "befor");
+        let before = changed(&format!("{start}before it"), "before");
+        // Its start too, which the row beside it leaves off.
+        let whole = RowLine::Words {
+            cut: false,
+            before: start.into(),
+            out: "befor".into(),
+            new: String::new(),
+            after: " it".into(),
+        };
+        let mut row = row_of(befor, &before);
+        assert_eq!(tile(&row), whole);
+        row.line = RowLine::Fixes("1 frame late × 2 · 2 frames late × 1".into());
+        assert_eq!(tile(&row), row.line);
+    }
+
+    #[test]
+    fn a_row_style_is_found_by_its_key_and_else_is_two_lines() {
+        let keys = RowStyle::ALL.map(RowStyle::key);
+        assert_eq!(keys, ["compact", "two-lines", "rich"]);
+        assert_eq!(keys.map(RowStyle::of_key), RowStyle::ALL);
+        assert_eq!(RowStyle::of_key("sepia"), RowStyle::TwoLines);
+    }
+
     #[test]
     fn a_line_is_heard_whole_with_its_change_in_words() {
         let typo =
@@ -757,19 +917,32 @@ mod tests {
             expanded: false,
             several: Some("In 2 places".into()),
             place: "E03 · 12:34".into(),
+            short_place: "E03 12:34".into(),
+            original: Changed::default(),
+            reason: "before for befor".into(),
             line: RowLine::Fixes(String::new()),
             heard: "Go befor, now before it".into(),
             mark: Some("Applied 1".into()),
             note: None,
         };
         assert_eq!(
-            spoken(&row),
+            spoken(&row, RowStyle::TwoLines),
             "Typo, In 2 places, E03 · 12:34, Go befor, now before it, Applied 1, To review"
         );
         row.several = None;
         row.note = Some("Not open".into());
         assert_eq!(
-            spoken(&row),
+            spoken(&row, RowStyle::Compact),
+            "Typo, E03 · 12:34, Go befor, now before it, Not open, To review"
+        );
+        assert_eq!(
+            spoken(&row, RowStyle::Rich),
+            "Typo, E03 · 12:34, Go befor, now before it, before for befor, Not open, To review"
+        );
+        // One with no reason has no gap where it would be.
+        row.reason = String::new();
+        assert_eq!(
+            spoken(&row, RowStyle::Rich),
             "Typo, E03 · 12:34, Go befor, now before it, Not open, To review"
         );
     }

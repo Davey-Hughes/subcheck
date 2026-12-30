@@ -11,7 +11,9 @@ mod findings;
 mod foot;
 mod keys;
 mod link;
+mod menu;
 mod open;
+mod row_style;
 mod sidebar;
 mod welcome;
 
@@ -25,7 +27,9 @@ use findings::FindingsPane;
 use foot::Foot;
 use keys::keys;
 use link::Link;
-use open::{Drops, OpenMenu};
+use menu::OpenMenu;
+use open::Drops;
+use row_style::RowsButton;
 use sidebar::{Fold, Sidebar};
 use welcome::Welcome;
 
@@ -65,7 +69,10 @@ fn App() -> impl IntoView {
             <Show when=any fallback=Welcome>
                 <Sidebar/>
                 <section class="list">
-                    <h2>{move || link.summary.with(look::heading)}</h2>
+                    <div class="heading">
+                        <h2>{move || link.summary.with(look::heading)}</h2>
+                        <RowsButton/>
+                    </div>
                     <FindingsPane/>
                 </section>
                 <DetailPane/>

@@ -173,11 +173,11 @@ fn row(e: EntryView) -> Row {
         store::Check::Timing => Sort::Timing,
         store::Check::Asr => Sort::Retime,
     };
+    let original = changed(e.original, e.original_changed);
     let (line, heard) = if e.fixes.len() > 1 {
         let fixes = look::fixes_line(&e.fixes);
         (RowLine::Fixes(fixes.clone()), fixes)
     } else {
-        let original = changed(e.original, e.original_changed);
         let wording = changed(e.wording, e.wording_changed);
         (
             look::row_line(&original, &wording),
@@ -194,7 +194,10 @@ fn row(e: EntryView) -> Row {
         expanded: e.expanded,
         several: look::several(e.is_member, e.shown, e.total),
         place: format!("{} · {at}", e.label),
+        short_place: format!("{} {at}", e.label),
         line,
+        original,
+        reason: e.reason,
         heard,
         mark: look::marks(&e.marks, e.shown),
         note: note.map(Into::into),

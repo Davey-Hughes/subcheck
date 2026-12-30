@@ -4,6 +4,9 @@
 //
 // An element with a `data-palette` of its own is drawn in that one, whatever the page is drawn in:
 // Settings shows a palette so before it is chosen.
+//
+// A Rich row's tile is dark on a light page too, so what is taken out has a colour of its own there:
+// the palette's dark one.
 
 :root,
 [data-palette="default"] {
@@ -15,6 +18,7 @@
   --mixed: #9a6700;
   --typo-badge: #dbe7fb;
   --timing-badge: #f1e5c6;
+  --old-in-tile: #ff7b72;
 
   @media (prefers-color-scheme: dark) {
     --old: #ff7b72;
@@ -37,6 +41,7 @@
   --mixed: #80680a;
   --typo-badge: #dbe7fb;
   --timing-badge: #f1e5c6;
+  --old-in-tile: #ff9166;
 
   @media (prefers-color-scheme: dark) {
     --old: #ff9166;
@@ -59,6 +64,7 @@
   --mixed: #d02536;
   --typo-badge: #dbe7fb;
   --timing-badge: #f1e5c6;
+  --old-in-tile: #ffb000;
 
   @media (prefers-color-scheme: dark) {
     --old: #ffb000;
@@ -81,6 +87,7 @@
   --mixed: #3367cc;
   --typo-badge: #dbe7fb;
   --timing-badge: #f1c6f1;
+  --old-in-tile: #ff6052;
 
   @media (prefers-color-scheme: dark) {
     --old: #ff6052;
@@ -103,6 +110,7 @@
   --mixed: #6a7079;
   --typo-badge: #e3e5e7;
   --timing-badge: #c9cdd1;
+  --old-in-tile: #a9afb7;
 
   @media (prefers-color-scheme: dark) {
     --old: #a9afb7;

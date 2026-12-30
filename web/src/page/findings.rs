@@ -1,7 +1,7 @@
 //! The list of findings.
 
 use super::link::{Link, js};
-use crate::look;
+use crate::look::{self, Change, RowStyle};
 use crate::msg::{Act, FileRow, Key, Row, RowLine, Shown, Sort, State};
 use leptos::prelude::*;
 use web_sys::MouseEvent;
@@ -49,6 +49,8 @@ pub fn FindingsPane() -> impl IntoView {
     let link = expect_context::<Link>();
     let selected = Memo::new(move |_| link.selected());
     Effect::new(move |_| {
+        // Rows of another height have moved the selected one.
+        link.row_style.track();
         if selected.with(Option::is_some) {
             js::show_marked("findings");
         }
@@ -107,14 +109,15 @@ pub fn FindingsPane() -> impl IntoView {
     }
 }
 
-/// A row as the Qt app's Two Lines has it: what it is, where and its state, then its line.
+/// A row, in the style that the list has. It follows that itself, so that another one draws anew what is
+/// in the rows, and not the list.
 #[component]
 fn Line(row: Row, now: Signal<bool>) -> impl IntoView {
     let link = expect_context::<Link>();
-    let name = look::spoken(&row);
+    let heard = row.clone();
     let key = row.key.clone();
     let toggled = row.key.clone();
-    let (mark, state) = look::state_look(row.state, row.mixed);
+    let (id, member) = (id_of(&row.key), row.member);
     let fold = if row.folds {
         view! {
             <button
@@ -139,10 +142,10 @@ fn Line(row: Row, now: Signal<bool>) -> impl IntoView {
     };
     view! {
         <li
-            id=id_of(&row.key)
+            id=id
             role="option"
-            class=if row.member { "finding member" } else { "finding" }
-            aria-label=name
+            class=if member { "finding member" } else { "finding" }
+            aria-label=move || look::spoken(&heard, link.row_style.get())
             aria-selected=move || now.get().to_string()
             // A wording being written keeps the cursor, as the click does nothing.
             on:mousedown=move |press| {
@@ -157,20 +160,85 @@ fn Line(row: Row, now: Signal<bool>) -> impl IntoView {
             }
         >
             {fold}
-            <div class="lines">
-                <div class="first">
-                    {badge(row.sort)}
-                    {row.several.map(|several| view! { <span class="aside">{several}</span> })}
-                    <span class="where">{row.place}</span>
-                    {row.note.or(row.mark).map(|note| view! { <span class="aside">{note}</span> })}
-                    <span class=format!("state tone-{}", class_of(row.state))>
-                        {mark} " " {state}
-                    </span>
-                </div>
-                <div class="line">{line_of(row.line)}</div>
-            </div>
+            {move || match link.row_style.get() {
+                RowStyle::Compact => compact(row.clone()).into_any(),
+                RowStyle::TwoLines => two_lines(row.clone(), None).into_any(),
+                RowStyle::Rich => rich(row.clone()).into_any(),
+            }}
         </li>
     }
+}
+
+/// A row as the Qt app's Rich has it: a tile with its line as the video would show it, then its two lines
+/// and why it was found.
+fn rich(row: Row) -> impl IntoView {
+    let tile = look::tile(&row);
+    let reason = row.reason.clone();
+    view! {
+        <div class="tile">
+            <div class="said">{line_of(tile)}</div>
+        </div>
+        {two_lines(row, Some(reason))}
+    }
+}
+
+/// A row as the Qt app's Two Lines has it: what it is, where and its state, then its line. Under them is
+/// `reason`, for a row that has a third line.
+fn two_lines(row: Row, reason: Option<String>) -> impl IntoView {
+    let (mark, state) = look::state_look(row.state, row.mixed);
+    view! {
+        <div class="lines">
+            <div class="first">
+                {badge(row.sort)}
+                <div class="between">
+                    // For Rich, which drops the note before the count, and the count before the place. Two
+                    // Lines is laid out as if this box were not there.
+                    <div class="counted">
+                        {row.several.map(|several| view! { <span class="aside">{several}</span> })}
+                        <span class="where">{row.place}</span>
+                    </div>
+                    {row.note.or(row.mark).map(|note| view! { <span class="aside">{note}</span> })}
+                </div>
+                <span class=format!("state tone-{}", class_of(row.state))>{mark} " " {state}</span>
+            </div>
+            <div class="line">{line_of(row.line)}</div>
+            {reason.map(|reason| view! { <div class="reason">{reason}</div> })}
+        </div>
+    }
+}
+
+/// A row as the Qt app's Compact has it, on one line: its state's mark, where it is and its change. What
+/// it is of and its state's word have no room there, and are in the title.
+fn compact(row: Row) -> impl IntoView {
+    let (mark, state) = look::state_look(row.state, row.mixed);
+    let title = format!("{}, {state}", look::sort_word(row.sort));
+    let change = change_of(look::change(&row));
+    view! {
+        <div class="compact">
+            <span class=format!("state tone-{}", class_of(row.state)) title=title.clone()>
+                {mark}
+            </span>
+            <span class="where" title=title>
+                {row.short_place}
+            </span>
+            <span class="change">{change}</span>
+            {row.note.or(row.mark).map(|note| view! { <span class="aside">{note}</span> })}
+        </div>
+    }
+}
+
+/// A Compact row's change: the words taken out struck, an arrow, and those put in in bold.
+fn change_of(change: Change) -> impl IntoView {
+    let (out, new) = match change {
+        Change::Fixes(text) | Change::Whole(text) => return text.into_any(),
+        Change::Words { out, new } => (out, new),
+    };
+    view! {
+        {(!out.is_empty()).then(|| view! { <s>{out}</s> " " })}
+        "→"
+        {(!new.is_empty()).then(|| view! { " " <b>{new}</b> })}
+    }
+    .into_any()
 }
 
 /// A row's second line: the words taken out struck, and those put in bold.

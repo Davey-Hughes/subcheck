@@ -247,3 +247,49 @@ export async function contrast(words: Locator, others?: Locator): Promise<number
 export async function bytes(download: Download): Promise<Buffer> {
   return readFileSync(await download.path());
 }
+
+/** The palettes' names in the style sheet, and what Settings calls them. */
+export const palettes = {
+  default: "Default",
+  deuteran: "Deuteranomaly/deuteranopia",
+  protan: "Protanomaly/protanopia",
+  tritan: "Tritanomaly/tritanopia",
+  monochrome: "Little or no color vision",
+};
+
+/**
+ * What the states' colors have at the least on a selected row's tint, by palette. Some of the Qt app's
+ * own fall short of 4.5 there, and the page keeps to them.
+ */
+export const leastOnTint: Record<
+  string,
+  { review?: number; accepted?: number; rejected?: number; mixed?: number }
+> = {
+  "default light": { accepted: 3.8, rejected: 4.2, mixed: 3.7 },
+  "deuteran light": { accepted: 3.9, rejected: 4, mixed: 4.1 },
+  "protan light": { accepted: 4, rejected: 4, mixed: 4 },
+  "tritan light": { accepted: 4.1, rejected: 4, mixed: 4 },
+  "monochrome light": { rejected: 4.1, mixed: 3.8 },
+  "tritan dark": { rejected: 4.4, mixed: 3.9 },
+  "monochrome dark": { mixed: 4.4 },
+};
+
+/** What each of `parts` has at the least in every palette, light and dark: 4.5, or its own floor. */
+export async function readable(page: Page, parts: [Locator, (at: string) => number | undefined][]) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    for (const key of Object.keys(palettes)) {
+      await page.locator("html").evaluate((root, to) => root.setAttribute("data-palette", to), key);
+      const at = `${key} ${colorScheme}`;
+      for (const [part, floor] of parts) {
+        expect(await contrast(part), `${at} ${part}`).toBeGreaterThanOrEqual(floor(at) ?? 4.5);
+      }
+    }
+  }
+}
+
+/** Imports the file `records` into the page. */
+export async function import_(page: Page, records: string) {
+  await page.getByRole("button", { name: "Records", exact: true }).click();
+  await page.locator("#import").setInputFiles(records);
+}

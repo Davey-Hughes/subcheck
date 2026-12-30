@@ -5,7 +5,7 @@ use web_sys::KeyboardEvent;
 
 use super::dialogs::Dialog;
 use super::link::{Link, js};
-use super::open::OpenMenu;
+use super::menu::OpenMenu;
 use super::sidebar::Fold;
 use crate::msg::{Act, Replacing, Shown, State};
 

@@ -8,6 +8,7 @@ use web_sys::{Event, File, MessageEvent, Worker, WorkerOptions, WorkerType};
 
 use super::dialogs::Dialog;
 use super::{SCAN_FIRST, WORDING_FIRST};
+use crate::look::RowStyle;
 use crate::msg::{
     Act, Ask, Detail, FileRow, Folder, Key, Llm, Opened, Replacing, Row, Service, Settings, Stake,
     Summary, Told, View, Waiting,
@@ -15,6 +16,10 @@ use crate::msg::{
 
 /// Where the settings are kept.
 const SETTINGS: &str = "subcheck-settings";
+
+/// Where the style of the list's rows is, by its key. Not in the settings: as those change, a Settings box
+/// open in another tab closes, with what was typed there.
+const ROWS: &str = "subcheck-rows";
 
 /// How many of the files left out the page names.
 const NAMED: usize = 3;
@@ -61,6 +66,7 @@ pub struct Link {
     pub episode: RwSignal<Option<String>>,
     pub summary: RwSignal<Summary>,
     pub settings: RwSignal<Settings>,
+    pub row_style: RwSignal<RowStyle>,
     /// The models a service listed, or why it did not; `None` before it is asked.
     pub models: RwSignal<Option<Listed>>,
     /// The commands that put the fixes just saved in the MKVs.
@@ -92,6 +98,7 @@ impl Link {
             episode: RwSignal::new(None),
             summary: RwSignal::new(Summary::default()),
             settings: RwSignal::new(load().unwrap_or_default()),
+            row_style: RwSignal::new(load_row_style()),
             models: RwSignal::new(None),
             commands: RwSignal::new(Vec::new()),
             saved: RwSignal::new(None),
@@ -477,6 +484,15 @@ impl Link {
         }
     }
 
+    /// Has the list draw its rows in `style`, and keeps that.
+    pub fn draw_rows(self, style: RowStyle) {
+        self.row_style.set(style);
+        let kept = storage().is_some_and(|s| s.set_item(ROWS, style.key()).is_ok());
+        if !kept {
+            self.say("The browser would not keep the row style: it lasts until you leave.".into());
+        }
+    }
+
     /// Has the worker erase the records, and then the page what else the browser keeps for it
     /// ([`Told::Erased`]): the person is told of a refusal while everything is still there.
     pub fn erase(self) {
@@ -488,8 +504,13 @@ impl Link {
     /// With `traces` the worker could not clear the space the records took.
     fn forget(self, traces: bool) {
         // A browser that gives the page no storage has kept nothing there.
-        let kept = storage().is_some_and(|storage| storage.remove_item(SETTINGS).is_err());
+        let kept = storage().is_some_and(|storage| {
+            // Each is tried, whatever becomes of the other.
+            let refused = [SETTINGS, ROWS].map(|key| storage.remove_item(key).is_err());
+            refused.contains(&true)
+        });
         self.settings.set(Settings::default());
+        self.row_style.set(RowStyle::default());
         self.ask_with(&Ask::Settings(Box::default()), None);
         spawn_local(async move {
             let folders = js::forget_folders().await.is_err();
@@ -522,6 +543,11 @@ fn storage() -> Option<web_sys::Storage> {
 fn load() -> Option<Settings> {
     let text = storage()?.get_item(SETTINGS).ok().flatten()?;
     serde_json::from_str(&text).ok()
+}
+
+fn load_row_style() -> RowStyle {
+    let key = storage().and_then(|storage| storage.get_item(ROWS).ok().flatten());
+    key.map_or_else(RowStyle::default, |key| RowStyle::of_key(&key))
 }
 
 /// The message of an error, or of the event of one, if it has any.
