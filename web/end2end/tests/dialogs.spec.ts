@@ -271,6 +271,25 @@ test("the list of palettes leaves the sample in sight", async ({ page }) => {
   }
 });
 
+test("the list of palettes does not scroll the box in a window 700 high", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 700 });
+  await settings(page);
+  await dropdown(page, "LLM").click();
+  const names = await listOf(page, "LLM").getByRole("option").allTextContents();
+  await page.keyboard.press("Escape");
+  for (const name of names) {
+    await pick(page, "LLM", name);
+    await scrollTo(page, 0);
+    // By a key, since a click may scroll by itself.
+    await dropdown(page, "Palette").focus();
+    await page.keyboard.press("Enter");
+    await expect(option(page, "Palette", palettes.default)).toBeFocused();
+    expect((await lies(page)).scrollTop, name).toBe(0);
+    await page.keyboard.press("Escape");
+    await expect(listOf(page, "Palette")).toHaveCount(0);
+  }
+});
+
 test("over Colors is said of Claude only where a key comes from", async ({ page }) => {
   await settings(page);
   // More there pushes the sample out of a low window, and the list of palettes then scrolls the box.

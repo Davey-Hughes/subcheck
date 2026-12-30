@@ -854,7 +854,9 @@ pre {
 
 dialog {
   width: min(34rem, calc(100vw - 2rem));
-  max-height: calc(100vh - 2rem);
+  // Nearly all of a low window, which Settings needs for its list of palettes and the sample. In dvh, as
+  // vh counts what a phone's address bar covers, and the box's ends would be out of reach.
+  max-height: calc(100dvh - 0.5rem);
   margin: auto;
   padding: 1.2rem;
   border: 1px solid var(--line);
@@ -895,7 +897,7 @@ dialog {
 
   form {
     display: grid;
-    gap: 0.8rem;
+    gap: 0.5rem;
 
     p {
       margin: 0;
