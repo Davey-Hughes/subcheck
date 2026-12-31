@@ -17,6 +17,7 @@ import {
   program,
   reply,
   rows,
+  saveSettings,
   scanned,
   test,
   useServer,
@@ -196,7 +197,7 @@ test("Claude is asked by its own API", async ({ page, context }, info) => {
   });
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByLabel("API key").fill("sk-ant-test");
-  await page.getByRole("button", { name: "Save" }).click();
+  await saveSettings(page);
   await open(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1);
   await page.getByRole("button", { name: "Scan" }).click();
   await expect(rows(page)).toHaveCount(2);
@@ -225,7 +226,7 @@ for (const [name, address, key] of [
     await page.getByRole("button", { name: "List Its Models" }).click();
     await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
     await page.getByLabel("Model", { exact: true }).fill("fake");
-    await page.getByRole("button", { name: "Save" }).click();
+    await saveSettings(page);
     await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
     expect([...keys]).toEqual([`Bearer ${key}`]);
   });
@@ -256,7 +257,7 @@ test("Ollama is asked by its own API", async ({ page, context }, info) => {
   await page.getByRole("button", { name: "List Its Models" }).click();
   await expect(page.getByRole("dialog").getByRole("status")).toContainText("1 model");
   await page.getByLabel("Model", { exact: true }).fill(model);
-  await page.getByRole("button", { name: "Save" }).click();
+  await saveSettings(page);
   await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 2);
   expect(asked).toContain("/api/chat");
 });

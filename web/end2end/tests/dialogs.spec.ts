@@ -9,6 +9,7 @@ import {
   open,
   pick,
   rows,
+  saveSettings,
   scanned,
   test,
   useServer,
@@ -37,7 +38,7 @@ type Place = readonly [number, number];
 
 async function settings(page: Page) {
   await button(page, "Settings").click();
-  await expect(box(page, "Settings")).toBeVisible();
+  await expect(dropdown(page, "LLM")).toBeVisible();
 }
 
 test("a click beside a box closes it, but not one that asks", async ({ page }, info) => {
@@ -115,7 +116,7 @@ test("a click beside Settings leaves what was changed there", async ({ page }) =
   // By what is saved, once it is.
   await settings(page);
   await key(page).fill("sk-made-up");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await settings(page);
   await expect(key(page)).toHaveValue("sk-made-up");
   await clickBeside(page);
@@ -222,7 +223,7 @@ test("the sample shows the palette that the mouse or a key is on", async ({ page
   await option(page, "Palette", palettes.monochrome).click();
   await expect(sample(page)).toHaveAttribute("data-palette", "monochrome");
   await expect(root).toHaveAttribute("data-palette", "default");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await expect(root).toHaveAttribute("data-palette", "monochrome");
 });
 
@@ -723,7 +724,7 @@ test("a model that is not offered is typed and saved", async ({ page }) => {
   await settings(page);
   await expect(model(page)).toHaveValue("Model-29");
   await model(page).fill("my own");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await settings(page);
   await expect(model(page)).toHaveValue("my own");
 });
@@ -821,7 +822,7 @@ test("a box that closes with a list open does not break the page", async ({ page
 test("a list with nothing to show takes no press from the box", async ({ page }) => {
   await settings(page);
   await pick(page, "LLM", "OpenAI");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await settings(page);
   await model(page).click();
   await expect(model(page)).toBeFocused();
@@ -834,7 +835,7 @@ test("a list with nothing to show takes no press from the box", async ({ page })
 test("typing from one text that fits no model to another opens nothing", async ({ page }) => {
   await settings(page);
   await model(page).fill("mine");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await settings(page);
   await model(page).focus();
   await page.keyboard.press("End");

@@ -16,12 +16,17 @@ pub enum Ask {
         /// The folders they came in, which have no other files now.
         folders: Vec<String>,
     },
-    /// Scan every opened file.
-    Scan(Replacing),
+    /// Scan every opened file. Echo `revision` in a replacement question so it stays tied to these
+    /// files even if the page sends an Open before it receives the question.
+    Scan {
+        replacing: Replacing,
+        revision: u64,
+    },
     /// Check the file at `path` again, once asked.
     Recheck {
         path: String,
         replacing: Replacing,
+        revision: u64,
     },
     Act(Act),
     /// Make the accepted fixes in copies of the subtitle tracks, to download.
@@ -55,9 +60,13 @@ pub enum Waiting {
     /// A scan, with the number of open files that have no decision at stake.
     Scan {
         others: usize,
+        revision: u64,
     },
     /// A new check of the file at this path.
-    Check(String),
+    Check {
+        path: String,
+        revision: u64,
+    },
     Import,
 }
 
@@ -251,6 +260,8 @@ pub enum Told {
     Erased {
         traces: bool,
     },
+    /// Records could not be erased; the page must leave Settings intact.
+    EraseRefused(String),
     /// An import is done: what came in, and what did not.
     Imported(Imported),
     /// A file to save, its bytes beside it.

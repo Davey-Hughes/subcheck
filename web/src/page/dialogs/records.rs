@@ -119,9 +119,9 @@ pub(super) fn ReplaceBox(asked: Asked) -> impl IntoView {
     let files: usize = stakes.iter().map(|s| s.files).sum();
     let several = files > 1;
     let import = waiting == Waiting::Import;
-    let others = match waiting {
-        Waiting::Scan { others } => others,
-        Waiting::Check(_) | Waiting::Import => 0,
+    let (others, scan_revision) = match waiting {
+        Waiting::Scan { others, revision } => (others, Some(revision)),
+        Waiting::Check { .. } | Waiting::Import => (0, None),
     };
     // The choice that loses nothing has the focus, for an Enter pressed without a look.
     let leave = others > 0;
@@ -195,13 +195,13 @@ pub(super) fn ReplaceBox(asked: Asked) -> impl IntoView {
                 </span>
             </div>
             <div class="acts choice">
-                {leave.then(|| view! {
+                {scan_revision.filter(|_| leave).map(|revision| view! {
                     <button
                         class="main"
                         autofocus
                         on:click=move |_| {
                             link.dialog.set(None);
-                            link.scan(Replacing::LeaveOut);
+                            link.scan_open(Replacing::LeaveOut, revision);
                         }
                     >
                         {if several { "Leave Them Out" } else { "Leave It Out" }}
@@ -212,8 +212,8 @@ pub(super) fn ReplaceBox(asked: Asked) -> impl IntoView {
                     on:click=move |_| {
                         link.dialog.set(None);
                         match waiting.clone() {
-                            Waiting::Scan { .. } => link.scan(Replacing::Replace),
-                            Waiting::Check(path) => link.recheck(path, Replacing::Replace),
+                            Waiting::Scan { revision, .. } => link.scan_open(Replacing::Replace, revision),
+                            Waiting::Check { path, revision } => link.recheck_open(path, Replacing::Replace, revision),
                             Waiting::Import => link.import_and_replace(),
                         }
                     }

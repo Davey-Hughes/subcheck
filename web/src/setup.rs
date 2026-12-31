@@ -1,5 +1,7 @@
 //! The person's settings as the library takes them: what a computer reads from `config.toml`.
 
+pub mod merge;
+
 use std::path::PathBuf;
 
 use serde_json::Map;

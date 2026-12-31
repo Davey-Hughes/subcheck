@@ -112,6 +112,18 @@ impl Worker {
     }
 
     pub(super) fn erase(&self) -> anyhow::Result<()> {
+        let traces = match self.clear_records() {
+            Ok(traces) => traces,
+            Err(why) => {
+                tell(&Told::EraseRefused(format!("{why:#}")), None);
+                return Ok(());
+            }
+        };
+        tell(&Told::Erased { traces }, None);
+        self.reopen()
+    }
+
+    fn clear_records(&self) -> anyhow::Result<bool> {
         self.idle()?;
         let cleared = self.turns.borrow_mut().store().clear();
         if let Err(e) = &cleared {
@@ -129,8 +141,6 @@ impl Worker {
                  settings."
             );
         }
-        let traces = cleared.is_err();
-        tell(&Told::Erased { traces }, None);
-        self.reopen()
+        Ok(cleared.is_err())
     }
 }

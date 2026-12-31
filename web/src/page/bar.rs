@@ -5,7 +5,7 @@ use web_sys::{HtmlInputElement, KeyboardEvent};
 
 use super::WORDING_FIRST;
 use super::dialogs::Dialog;
-use super::link::{Link, js};
+use super::link::Link;
 use super::open::OpenButton;
 use super::sidebar::SidebarButton;
 use crate::look;
@@ -33,7 +33,7 @@ pub(super) fn Bar() -> impl IntoView {
                             class="main"
                             disabled=move || link.opened.get() == 0 || wording()
                             title=move || wording().then_some(WORDING_FIRST)
-                            on:click=move |_| scan(link)
+                            on:click=move |_| link.scan(Replacing::Ask)
                         >
                             {move || match link.opened.get() {
                                 0 | 1 => "Scan".to_string(),
@@ -141,16 +141,5 @@ fn Finder() -> impl IntoView {
                 }
             }
         />
-    }
-}
-
-/// Scans, once the settings say with what.
-fn scan(link: Link) {
-    if link.settings.with(|s| s.missing().is_some()) {
-        link.dialog.set(Some(Dialog::Settings));
-    } else {
-        // Asked for here, once there is something to keep: Firefox asks the person.
-        js::keep_records();
-        link.scan(Replacing::Ask);
     }
 }

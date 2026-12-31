@@ -251,6 +251,14 @@ beside them. Two stay on such a click: Settings while a change in it is not save
 whether to replace your decisions. × and Esc close Settings without the change. A list open in Settings
 closes first, alone.
 
+Saving Settings in one tab updates the page in other tabs and leaves their open drafts in place.
+Save combines independent changes, keeping each LLM's address and key together. If two tabs changed
+the same setting differently, choose **Keep mine** or **Use saved** for each conflict, then Save
+again. Save checks for any further changes before writing. When changes last only for this visit,
+independent changes still apply, but the page and new scans use the verified saved value for any
+conflict, including a cleared key. The temporary edit stays in Settings for review on Save.
+Erase Everything closes open Settings boxes and discards their drafts, even in other tabs.
+
 **Colors.** The page is light or dark as the browser asks for. Palette, under Colors in Settings, has
 the Qt app's five: the default, and one each for deuteranomaly/deuteranopia, protanomaly/protanopia,
 tritanomaly/tritanopia, and little or no color vision. The sample under it shows the one picked, or in
@@ -267,8 +275,8 @@ again without a question. To keep every decision, export the records first; to h
 the folder they are of and import them. That puts them in the place of the other show's, so the page
 asks before an import too, when it would take decisions out of sight: export those as well, then
 import and replace, or cancel. A decision whose fix has been put in the file since is no such loss.
-An answer is for the files the question was about: when others that open meanwhile have decisions to
-lose too, it asks again. Two folders of one name, or two files, are not opened when they are dropped
+If you open files while a check's replacement question is up, start the check again to review any
+new question. Two folders of one name, or two files, are not opened when they are dropped
 together: open and scan one, then the other. Chrome, Edge and others made of Chromium call the second
 `Film (1).mkv`, so in any browser but Firefox a real file of that name is not opened together with
 `Film.mkv` either: Files… takes both.
@@ -276,10 +284,46 @@ together: open and scan one, then the other. Chrome, Edge and others made of Chr
 **What goes where.** The subtitle lines go from the browser straight to the LLM's service, with the
 key. The records are kept in the browser's private storage for the page, and the settings, the key
 among them, and the style of the rows in its `localStorage`. Records ▸ Erase Everything clears all of
-it, and names what the browser would not let go of. Anyone who can use the browser can use the key, so
-give it a spending limit. A browser can clear a site's storage: Safari does after seven days of use
-without a click or a key in the page, others when the disk is full. Export the records to keep them for
-certain. A private window may keep nothing, and the page then says so.
+it, and names what the browser would not let go of. The first time Settings opens with no saved
+entry, it stores only a marker so a draft opened before an erase can never restore an erased key.
+Settings uses a separate IndexedDB entry with only an opaque revision and erase metadata, so a tab
+cannot save against an outdated copy of `localStorage`. Erase Everything uses a temporary marker
+to notify other tabs even when no settings were saved, then removes the entry. Only the erase
+metadata in IndexedDB stays. Until the saved settings are verified, the page uses nothing of them but
+the palette, for its colors. If the browser cannot verify a revision on Save, Settings keeps the
+draft open for retry or review. If Settings reports that changes apply only for this visit, reopen
+it and save again once storage works. The page rechecks the saved settings for conflicts. What
+you save from Settings opened while storage did not work lasts for this visit only, even once it
+works: to keep it, reload the page then and enter it again, as the page says. If a saved
+address or key conflicts with a change for this visit, checks use the saved pair. The temporary edit
+stays in Settings for review and can only be used again after you save it, even if another tab clears
+the saved key. If a retry draft was opened before storage recovered, review its edits, then close and
+reopen Settings before saving. Changes made in that draft must be entered again. Edits stay in memory
+until Save. Anyone who can use the browser can use the key, so give it a spending limit. A browser can
+clear a site's storage: Safari does after seven days of use without a click or a key in the page,
+others when the disk is full. Export the records to keep them for certain. A private window may
+keep nothing, and the page then says so.
+
+Scans and episode rechecks verify the current saved Settings before starting. If storage cannot be
+verified, try the scan or recheck again when it works. Edits for this visit stay in memory during
+the outage. Some browsers never let the page verify them: at an `http` address other than
+`localhost`, or with this site's storage refused. Checks there use the settings of this visit, as long
+as the page can read no saved ones. If it finds some that it was never able to verify, checks stay
+blocked: export your records, use Erase Everything, then enter the settings again. Opening a box while
+a check waits stops it, and the page says that it was not started.
+
+Confirming Erase Everything cancels checks waiting to start and blocks new checks until erasure
+finishes or is refused, or the page breaks off. It removes the saved settings even when they cannot
+be verified. If the browser would not show whether any are left, the page says so. If the browser
+could not erase Settings, try erasing again or save Settings before starting a new check.
+
+Opening files while a check waits cancels it, even when replacing a file of the same name. This also
+applies while the page is asking whether to replace decisions from a previous check. Click Scan or
+Check Episode Again… to check the files now open and review any new question. When a recheck's Yes is
+waiting for verification, No still cancels it.
+If a write was interrupted and Settings keeps closing because the saved values cannot be verified,
+use Records ▸ Erase Everything to start over. This deletes the settings, including the API key, and
+the scan and review records for this site. Export any records you want to keep before erasing.
 
 **LLMs.** Claude is called by its own API, with `claude-opus-5-6` unless you choose another model, at
 the effort the model has by default. An organization with a zero data retention arrangement cannot

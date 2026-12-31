@@ -13,6 +13,7 @@ import {
   opener,
   readable,
   rows,
+  saveSettings,
   scanned,
   test,
   useServer,
@@ -72,7 +73,7 @@ async function pressOn(page: Page, part: Locator) {
 async function holdLine(page: Page) {
   await button(page, "Settings").click();
   await page.getByLabel(/^Subtitle lines per call/).fill("1");
-  await button(page, "Save").click();
+  await saveSettings(page);
   let go!: () => void;
   const held = new Promise<void>((done) => {
     go = done;

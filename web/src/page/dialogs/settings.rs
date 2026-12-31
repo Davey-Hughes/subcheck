@@ -6,17 +6,29 @@ use subcheck_core::llm::JOBS;
 use super::Frame;
 use crate::msg::{Llm, Palette, Service, Settings};
 use crate::page::dropdown::{Dropdown, Suggestions};
-use crate::page::link::Link;
+use crate::page::link::{Draft, Link};
 use crate::setup::CLAUDE_MODEL;
+use crate::setup::merge::Field;
+
+#[component]
+pub(super) fn SettingsBox() -> impl IntoView {
+    let link = expect_context::<Link>();
+    let edit = link.start_draft();
+    // A key just pasted is not to go with a stray click.
+    let unchanged = Signal::derive(move || edit.unchanged());
+    view! {
+        <Frame title="Settings" lets_go=unchanged>
+            <Show when=move || edit.loaded() fallback=|| view! { <p role="status">"Opening settings…"</p> }>
+                <SettingsForm link edit/>
+            </Show>
+        </Frame>
+    }
+}
 
 #[component]
 #[allow(clippy::too_many_lines)] // one field after another
-pub(super) fn SettingsBox() -> impl IntoView {
-    let link = expect_context::<Link>();
-    let start = StoredValue::new(link.settings.get_untracked());
-    let draft: RwSignal<Settings> = RwSignal::new(start.get_value());
-    // A key just pasted is not to go with a stray click.
-    let unchanged = Signal::derive(move || draft.with(|draft| start.with_value(|s| s == draft)));
+fn SettingsForm(link: Link, edit: Draft) -> impl IntoView {
+    let draft = edit.values;
     let chosen = Memo::new(move |_| draft.with(|d| d.chosen));
     let access = move |of: fn(&crate::msg::Access) -> &String| {
         draft.with(|d| of(d.services.get(d.chosen)).clone())
@@ -65,11 +77,11 @@ pub(super) fn SettingsBox() -> impl IntoView {
         }
     };
     view! {
-        <Frame title="Settings" lets_go=unchanged>
             <form on:submit=move |event| {
                 event.prevent_default();
-                link.settle(draft.get_untracked());
-                link.dialog.set(None);
+                if fault().is_none() {
+                    link.save_draft(edit);
+                }
             }>
                 <Dropdown
                     id="llm"
@@ -147,12 +159,14 @@ pub(super) fn SettingsBox() -> impl IntoView {
                         words="Calls at once"
                         none=JOBS.to_string()
                         draft
+                        get=|d| d.jobs
                         of=|d| &mut d.jobs
                     />
                     <Number
                         words="Subtitle lines per call (chunk_lines), for a model that holds few"
                         none="as many as fit".to_string()
                         draft
+                        get=|d| d.lines
                         of=|d| &mut d.lines
                     />
                 </Show>
@@ -170,11 +184,60 @@ pub(super) fn SettingsBox() -> impl IntoView {
                      use this browser can use it: give it a spending limit, and on a shared \
                      computer erase it when you are done."
                 </p>
-                <button class="main" type="submit" disabled=move || fault().is_some()>
+                <Conflicts edit/>
+                <Show when=move || edit.retry.get()>
+                    <p class="warning" role="alert">
+                        {move || if edit.needs_reopen() {
+                            "This draft’s starting settings could not be verified. Review your changes, \
+                             then close and reopen Settings and enter them again."
+                        } else if edit.lifetime_unknown() {
+                            "This draft’s lifetime could not be verified. Review your changes before \
+                             reloading the page to start a new draft."
+                        } else {
+                            "The saved settings could not be verified. Save again to retry."
+                        }}
+                    </p>
+                </Show>
+                <button class="main" type="submit"
+                    disabled=move || fault().is_some() || edit.pending.get() || !edit.conflicts().is_empty()
+                >
                     "Save"
                 </button>
             </form>
-        </Frame>
+    }
+}
+
+#[component]
+fn Conflicts(edit: Draft) -> impl IntoView {
+    view! {
+        {move || {
+            let fields = edit.conflicts();
+            (!fields.is_empty()).then(|| view! {
+                <p role="status">"These settings changed in another tab. Choose each value, then Save again."</p>
+                {fields.into_iter().map(|field| view! {
+                    <fieldset>
+                        <legend>{field_name(field)}</legend>
+                        <div class="acts">
+                            <button type="button" on:click=move |_| edit.resolve(field, false)>"Keep mine"</button>
+                            <button type="button" on:click=move |_| edit.resolve(field, true)>"Use saved"</button>
+                        </div>
+                    </fieldset>
+                }).collect_view()}
+            })
+        }}
+    }
+}
+
+fn field_name(field: Field) -> String {
+    match field {
+        Field::Chosen => "LLM".into(),
+        Field::Langs => "Subtitle languages".into(),
+        Field::Jobs => "Calls at once".into(),
+        Field::Lines => "Subtitle lines per call".into(),
+        Field::Palette => "Palette".into(),
+        Field::Model(llm) => format!("{} model", llm.words()),
+        Field::Access(Llm::Other) => format!("{} address and API key", Llm::Other.words()),
+        Field::Access(llm) => format!("{} API key", llm.words()),
     }
 }
 
@@ -231,9 +294,10 @@ fn Number(
     words: &'static str,
     none: String,
     draft: RwSignal<Settings>,
+    get: fn(&Settings) -> Option<usize>,
     of: fn(&mut Settings) -> &mut Option<usize>,
 ) -> impl IntoView {
-    let start = draft.with_untracked(|d| *of(&mut d.clone()));
+    let value = Memo::new(move |_| draft.with(get));
     view! {
         <label>
             {words}
@@ -241,7 +305,7 @@ fn Number(
                 type="number"
                 min="1"
                 placeholder=none
-                prop:value=start.map(|n| n.to_string()).unwrap_or_default()
+                prop:value=move || value.get().map(|n| n.to_string()).unwrap_or_default()
                 on:input=move |event| {
                     let n = event_target_value(&event).parse().ok().filter(|n| *n > 0);
                     draft.update(|d| *of(d) = n);

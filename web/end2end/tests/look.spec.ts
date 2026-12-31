@@ -20,6 +20,7 @@ import {
   readable,
   review,
   rows,
+  saveSettings,
   scanned,
   side,
   test,
@@ -78,7 +79,7 @@ test("a palette is tried in the sample, saved, and there after a reload", async 
   await expect(tried).toHaveCSS("color", rejected.default);
 
   await pick(page, "Palette", "Protanomaly/protanopia");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await expect(sign).toHaveCSS("color", rejected.protan);
 
   await page.reload();
@@ -92,7 +93,7 @@ test("an erase takes the palette with the other settings", async ({ page }) => {
   const root = page.locator("html");
   await button(page, "Settings").click();
   await pick(page, "Palette", "Tritanomaly/tritanopia");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await expect(root).toHaveAttribute("data-palette", "tritan");
   await button(page, "Records").click();
   await button(page, "Erase Everything").click();
@@ -1574,7 +1575,7 @@ test("the foot has the first of a check's warnings, and how many more there are"
   await pick(page, "LLM", "Another server");
   await page.getByLabel("Address").fill(address);
   await page.getByLabel("API key").fill("invented-key");
-  await button(page, "Save").click();
+  await saveSettings(page);
   await scanned(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1, 0);
   // The key's comes first; the other is of the context size, which the server did not say.
   await expect(said(page)).toHaveText(/sends its key to 192\.168\.1\.5 over plain http:\/\/.* \(and 1 more\)$/);

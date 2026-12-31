@@ -164,7 +164,14 @@ export async function useServer(page: Page, url: string) {
   await page.getByRole("button", { name: "Settings" }).click();
   await pick(page, "LLM", "Another server");
   await page.getByLabel("Address").fill(url);
-  await page.getByRole("button", { name: "Save" }).click();
+  await saveSettings(page);
+}
+
+/** Submits Settings and waits for the save to finish. */
+export async function saveSettings(page: Page) {
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 }
 
 /** Opens the page, and waits for the worker behind it. */

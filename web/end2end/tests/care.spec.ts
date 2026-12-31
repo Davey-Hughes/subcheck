@@ -20,6 +20,7 @@ import {
   program,
   review,
   rows,
+  saveSettings,
   scanned,
   side,
   test,
@@ -83,20 +84,20 @@ async function pickable(page: Page) {
 }
 
 /**
- * Has Folder… be given the folder `name`, with a copy of `from` as E01.mkv, from a disk that
+ * Has Folder… be given the folder `name`, with a copy of `from`, from a disk that
  * takes until `arrive` to list it.
  */
-async function openSlowly(page: Page, name: string, from: string) {
+async function openSlowly(page: Page, name: string, from: string, filename = "E01.mkv") {
   await page.evaluate(
-    ([name, bytes]) => {
+    ([name, bytes, filename]) => {
       let listed = () => {};
       const arrived = new Promise<void>((done) => {
         listed = done;
       });
       const file = {
         kind: "file",
-        name: "E01.mkv",
-        getFile: async () => new File([new Uint8Array(bytes)], "E01.mkv"),
+        name: filename,
+        getFile: async () => new File([new Uint8Array(bytes)], filename),
       };
       const show = {
         kind: "directory",
@@ -108,7 +109,7 @@ async function openSlowly(page: Page, name: string, from: string) {
       };
       Object.assign(window, { showDirectoryPicker: async () => show, listed });
     },
-    [name, [...fixture(from)]] as const,
+    [name, [...fixture(from)], filename] as const,
   );
   await choose(page, "Folder…");
   return {
@@ -176,7 +177,7 @@ test("a scan asks before it replaces the decisions on another file", async ({ pa
   // They are of the file here now, so there is nothing more to ask.
   await expect(button(page, "Scan 2 Files")).toBeVisible();
   await button(page, "Scan 2 Files").click();
-  await expect(button(page, "Scan 2 Files")).toBeVisible();
+  await expect(status(page)).toContainText("already checked");
   await expect(box).toHaveCount(0);
 
   // The way back that the box names. Scan is there until the page hears that one runs, so that can be
@@ -208,6 +209,79 @@ test("a file checked again asks before it replaces the decisions on another", as
   await button(page, "Check Episode Again…").click();
   await button(page, "Scan and Replace").click();
   await expect(button(page, /^All/)).toContainText("0");
+});
+
+for (const answer of ["Scan and Replace", "Leave It Out"]) {
+  test(`a stale scan replacement prompt cannot authorize a newly opened file (${answer})`, async ({ page }, info) => {
+    const { second } = await twoShows(page, info.outputPath());
+    await open(page, second, 2);
+    const asked = llm.chats;
+    const late = await openSlowly(page, "Another Season", "typos.mkv", "E03.mkv");
+    const box = page.getByRole("dialog", { name: "Replace your decisions?" });
+
+    await button(page, "Scan 2 Files").click();
+    await expect(box).toContainText("Season 1: 2 decisions, on 1 file");
+    await expect(box).not.toContainText("Another Season");
+    expect(llm.chats).toBe(asked);
+
+    let sentLateFile = false;
+    page.on("request", (request) => {
+      // Only the newly opened fixture contains this line after the dialog opens.
+      if (request.url() === `${llm.url}/chat/completions` &&
+          request.postData()?.includes("Nothing wrong here.")) sentLateFile = true;
+    });
+    await late.arrive();
+    await expect(status(page)).toContainText("3 files are open.");
+    const confirm = box.getByRole("button", { name: answer, exact: true });
+    if (await confirm.isVisible()) await confirm.click();
+
+    const retry = status(page).filter({ hasText: /click Scan again/i });
+    await expect.poll(async () => sentLateFile || await retry.isVisible()).toBe(true);
+    expect(sentLateFile, `the old ${answer} prompt must not send the newly opened file to the provider`).toBe(false);
+    expect(llm.chats, "a stale answer must not start a scan").toBe(asked);
+    await expect(retry).toBeVisible();
+  });
+}
+
+test("a delayed recheck replacement reply cannot ask about files that have since changed", async ({ page }, info) => {
+  const { second } = await twoShows(page, info.outputPath());
+  rmSync(join(second, "E02.mkv"));
+  await open(page, second, 1);
+  const asked = llm.chats;
+
+  await page.evaluate(() => {
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, message, ...options) {
+      if (JSON.parse(message[0]).Recheck !== undefined) {
+        Worker.prototype.postMessage = post;
+        const heard = this.onmessage!;
+        this.onmessage = (event) => {
+          if (JSON.parse(event.data[0]).AtStake === undefined) {
+            heard.call(this, event);
+          } else {
+            this.onmessage = heard;
+            Object.assign(window, { deliverReplacement: () => heard.call(this, event) });
+          }
+        };
+      }
+      Reflect.apply(post, this, [message, ...options]);
+    };
+  });
+
+  await button(page, "Check Episode Again…").click();
+  await expect.poll(() => page.evaluate(() => typeof Reflect.get(window, "deliverReplacement"))).toBe("function");
+  await page.locator("#files").setInputFiles({
+    name: "E03.mkv", mimeType: "video/x-matroska", buffer: fixture("srt.mkv"),
+  });
+  await expect(status(page)).toContainText("2 files are open.");
+  await page.evaluate(() => Reflect.get(window, "deliverReplacement")());
+
+  const box = page.getByRole("dialog", { name: "Replace your decisions?" });
+  const retry = status(page).filter({ hasText: /check episode again/i });
+  await expect.poll(async () => await retry.isVisible() || await box.isVisible()).toBe(true);
+  await expect(box, "a reply must keep the revision of the dispatched recheck").toHaveCount(0);
+  await expect(retry).toBeVisible();
+  expect(llm.chats).toBe(asked);
 });
 
 test("a newer check of another kind does not hide what a scan replaces", async ({ page }, info) => {
@@ -242,7 +316,7 @@ test("files are not opened while a scan reads those before", async ({ page }, in
   const set = async (field: string, to: string) => {
     await button(page, "Settings").click();
     await page.locator(field).first().fill(to);
-    await button(page, "Save").click();
+    await saveSettings(page);
   };
   await set("input[type=number]", "1");
   await scanned(page, first, 3, 2);
@@ -338,6 +412,11 @@ test("files that arrive under a scan's question are asked about too", async ({ p
   await late.arrive();
   await expect(page.locator("footer")).toContainText("2 files are open.");
   await button(page, "Scan and Replace").click();
+  await expect(box).toHaveCount(0);
+  await expect(status(page)).toContainText(/click Scan again/i);
+  expect(llm.chats).toBe(asked);
+
+  await button(page, "Scan 2 Files").click();
   await expect(box).toContainText("Season 1: 2 decisions, on 1 file");
   await expect(box).toContainText("Season 2: 2 decisions, on 1 file");
   await expect(button(page, "Cancel")).toBeFocused();
@@ -585,7 +664,7 @@ test("a row says its state without its colour", async ({ page }, info) => {
   // in that palette: in the others hue tells them apart, and in all of them the mark and the word do.
   await button(page, "Settings").click();
   await pick(page, "Palette", "Little or no color vision");
-  await button(page, "Save").click();
+  await saveSettings(page);
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
     const apart = await contrast(yes.getByText("✓ Accepted"), no.getByText("✕ Rejected"));
@@ -610,7 +689,8 @@ test("a second tab neither imports nor erases", async ({ page, context }) => {
 });
 
 test("what cannot be erased yet keeps the settings too", async ({ page }, info) => {
-  llm.hold = new Promise(() => {});
+  let release!: () => void;
+  llm.hold = new Promise<void>((done) => { release = done; });
   await open(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1);
   await button(page, "Scan").click();
   await expect.poll(() => llm.chats).toBe(1);
@@ -630,6 +710,12 @@ test("what cannot be erased yet keeps the settings too", async ({ page }, info) 
   await press("Erase It All");
   await expect(status(page)).toContainText("Wait for the scan to end");
   expect(await page.evaluate(() => localStorage.length)).toBe(1);
+  await button(page, "Cancel").click();
+  await expect(button(page, "Scan")).toBeEnabled();
+  release();
+  const calls = llm.chats;
+  await button(page, "Scan").click();
+  await expect.poll(() => llm.chats).toBe(calls + 1);
 });
 
 test("what stays after an erase is named", async ({ page }) => {
@@ -700,7 +786,7 @@ test("an erase that the storage refuses keeps the settings, and says so", async 
 test("a second tab forgets an erased key", async ({ page, context }) => {
   await button(page, "Settings").click();
   await page.locator("input[name=key]").fill("sk-secret");
-  await button(page, "Save").click();
+  await saveSettings(page);
   const second = await context.newPage();
   await second.goto("/");
   await expect(second.getByRole("alert")).toContainText("open in another tab");
@@ -714,7 +800,7 @@ test("a second tab forgets an erased key", async ({ page, context }) => {
   await expect(status(second)).toContainText("in another tab");
   await button(second, "Settings").click();
   await expect(key).toHaveValue("");
-  await button(second, "Save").click();
+  await saveSettings(second);
   expect(await second.evaluate(() => JSON.stringify({ ...localStorage }))).not.toContain("sk-secret");
 });
 
@@ -1276,7 +1362,7 @@ test("a key that no request can carry is not saved, and does not start a scan", 
   // The space around it comes with a paste.
   await key.fill(" sk-made-up ");
   await expect(why).toHaveCount(0);
-  await save.click();
+  await saveSettings(page);
 
   // One that the browser has all the same, as after a change to its storage by hand.
   await page.evaluate(() => {
@@ -1417,7 +1503,7 @@ test("a scan whose files failed does not say that nothing was found", async ({ p
 test("a scan cancelled after a file failed says that it did not get to the end", async ({ page }, info) => {
   await button(page, "Settings").click();
   await page.locator("input[type=number]").first().fill("1");
-  await button(page, "Save").click();
+  await saveSettings(page);
   const show = folder(info.outputPath(), "Show", { "E02.mkv": "typos.mkv", "E03.mkv": "typos.mkv" });
   writeFileSync(join(show, "E01.mkv"), "no video");
   llm.hold = new Promise(() => {});

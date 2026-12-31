@@ -230,8 +230,15 @@ impl Worker {
                 self.act(act);
                 Ok(())
             }
-            Ask::Scan(replacing) => self.scan(replacing),
-            Ask::Recheck { path, replacing } => self.recheck(path, replacing),
+            Ask::Scan {
+                replacing,
+                revision,
+            } => self.scan(replacing, revision),
+            Ask::Recheck {
+                path,
+                replacing,
+                revision,
+            } => self.recheck(path, replacing, revision),
             Ask::Open { files, folders } => {
                 self.open_files(files, &folders, beside.unchecked_ref())
             }
@@ -489,14 +496,14 @@ impl Worker {
         true
     }
 
-    fn scan(&self, replacing: Replacing) -> anyhow::Result<()> {
+    fn scan(&self, replacing: Replacing, revision: u64) -> anyhow::Result<()> {
         let at_stake = self.at_stake()?;
         let mut without = BTreeSet::new();
         if replacing == Replacing::LeaveOut {
             without.extend(at_stake.into_keys());
         } else {
             let others = self.opened.borrow().len() - at_stake.len();
-            let waiting = Waiting::Scan { others };
+            let waiting = Waiting::Scan { others, revision };
             if self.asks(&at_stake, replacing == Replacing::Replace, waiting) {
                 return Ok(());
             }
@@ -513,10 +520,13 @@ impl Worker {
         Ok(())
     }
 
-    fn recheck(&self, path: String, replacing: Replacing) -> anyhow::Result<()> {
+    fn recheck(&self, path: String, replacing: Replacing, revision: u64) -> anyhow::Result<()> {
         let mut at_stake = self.at_stake()?;
         at_stake.retain(|file, _| *file == path);
-        let waiting = Waiting::Check(path.clone());
+        let waiting = Waiting::Check {
+            path: path.clone(),
+            revision,
+        };
         if self.asks(&at_stake, replacing == Replacing::Replace, waiting) {
             return Ok(());
         }

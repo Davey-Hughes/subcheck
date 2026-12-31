@@ -80,6 +80,8 @@ fn Frame(
             node_ref=node
             aria-label=title
             aria-describedby=about
+            // Escape closes the native dialog before it delivers the `close` event.
+            on:cancel=move |_: web_sys::Event| link.cancel_settings_draft()
             on:close=move |_| link.dialog.set(None)
             // One that closes a list closes that alone, wherever it is.
             on:mousedown=move |event| {

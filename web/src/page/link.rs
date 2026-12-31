@@ -1,5 +1,8 @@
 //! The page's side of the worker: what it has said, as signals, and what it is asked.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use js_sys::{Array, Uint8Array};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -10,16 +13,19 @@ use super::dialogs::Dialog;
 use super::{SCAN_FIRST, WORDING_FIRST};
 use crate::look::RowStyle;
 use crate::msg::{
-    Act, Ask, Detail, FileRow, Folder, Key, Llm, Opened, Replacing, Row, Service, Settings, Stake,
-    Summary, Told, View, Waiting,
+    Act, Ask, Detail, FileRow, Folder, Key, Llm, Opened, Palette, Replacing, Row, Service,
+    Settings, Stake, Summary, Told, View, Waiting,
 };
 
-/// Where the settings are kept.
-const SETTINGS: &str = "subcheck-settings";
+mod settings;
+pub use settings::Draft;
+pub(super) use settings::VERIFYING;
 
-/// Where the style of the list's rows is, by its key. Not in the settings: as those change, a Settings box
-/// open in another tab closes, with what was typed there.
+/// Row style has its own storage key and does not participate in Settings transactions.
 const ROWS: &str = "subcheck-rows";
+
+const SCAN_AGAIN: &str = "The open files changed. Click Scan again to check the files now open.";
+const RECHECK_AGAIN: &str = "The open files changed. Choose Check Episode Again… to recheck.";
 
 /// How many of the files left out the page names.
 const NAMED: usize = 3;
@@ -65,7 +71,22 @@ pub struct Link {
     /// The path of the episode whose log stands in place of a finding, as the worker has it.
     pub episode: RwSignal<Option<String>>,
     pub summary: RwSignal<Summary>,
+    declined_checks: StoredValue<u64>,
     pub settings: RwSignal<Settings>,
+    /// The stored palette, for the page to show until there are settings to go by.
+    early_palette: RwSignal<Option<Palette>>,
+    active_draft: StoredValue<Option<Draft>>,
+    settings_for_visit: StoredValue<Option<settings::VisitOnly>>,
+    committed_settings: StoredValue<Option<settings::Baseline>>,
+    observed_settings_epoch: StoredValue<Option<String>>,
+    pending_settings: StoredValue<Option<Rc<settings::StorageChange>>, LocalStorage>,
+    /// The check that waits for Settings, and whether an erase was seen meanwhile.
+    settings_action_waits: StoredValue<Option<Rc<Cell<bool>>>, LocalStorage>,
+    settings_worked: StoredValue<settings::Worked>,
+    settings_erase_incomplete: StoredValue<bool>,
+    /// The revision of an entry this tab removed without the fence being told.
+    unfenced_erase: StoredValue<Option<String>>,
+    pub(super) erasing: RwSignal<bool>,
     pub row_style: RwSignal<RowStyle>,
     /// The models a service listed, or why it did not; `None` before it is asked.
     pub models: RwSignal<Option<Listed>>,
@@ -75,6 +96,8 @@ pub struct Link {
     pub saved: RwSignal<Option<String>>,
     /// What to say of the files just opened, once the worker has them.
     opening: StoredValue<Option<String>>,
+    /// Changes as an Open is sent, even if its reply has the same file count.
+    open_revision: StoredValue<u64>,
     importing: StoredValue<Option<Importing>, LocalStorage>,
     pub dialog: RwSignal<Option<Dialog>>,
 }
@@ -97,12 +120,25 @@ impl Link {
             logs: RwSignal::new(Vec::new()),
             episode: RwSignal::new(None),
             summary: RwSignal::new(Summary::default()),
-            settings: RwSignal::new(load().unwrap_or_default()),
+            declined_checks: StoredValue::new(0),
+            settings: RwSignal::new(Settings::default()),
+            early_palette: RwSignal::new(settings::stored_palette()),
+            active_draft: StoredValue::new(None),
+            settings_for_visit: StoredValue::new(None),
+            committed_settings: StoredValue::new(None),
+            observed_settings_epoch: StoredValue::new(None),
+            pending_settings: StoredValue::new_local(None),
+            settings_action_waits: StoredValue::new_local(None),
+            settings_worked: StoredValue::new(settings::worked_at_start()),
+            settings_erase_incomplete: StoredValue::new(false),
+            unfenced_erase: StoredValue::new(None),
+            erasing: RwSignal::new(false),
             row_style: RwSignal::new(load_row_style()),
             models: RwSignal::new(None),
             commands: RwSignal::new(Vec::new()),
             saved: RwSignal::new(None),
             opening: StoredValue::new(None),
+            open_revision: StoredValue::new(0),
             importing: StoredValue::new_local(None),
             dialog: RwSignal::new(None),
         };
@@ -119,33 +155,13 @@ impl Link {
     /// Draws the page in the settings' palette, whichever way they come to change.
     fn follow_palette(self) {
         Effect::new(move |_| {
-            let palette = self.settings.with(|s| s.palette);
+            let early = self.early_palette.get();
+            let palette = early.unwrap_or_else(|| self.settings.with(|s| s.palette));
             if let Some(root) = document().document_element() {
                 // It fails only for a name that no attribute can have.
                 let _ = root.set_attribute("data-palette", palette.key());
             }
         });
-    }
-
-    /// Takes over the settings another tab changed or erased: this one, saving what it still had,
-    /// would write an erased key back.
-    fn follow_settings(self) {
-        let handle = window_event_listener(leptos::ev::storage, move |event| {
-            // With no key, everything was cleared.
-            if event.key().is_some_and(|key| key != SETTINGS) {
-                return;
-            }
-            let settings = load().unwrap_or_default();
-            self.ask_with(&Ask::Settings(Box::new(settings.clone())), None);
-            self.settings.set(settings);
-            // The box has a copy of its own.
-            if self.dialog.get_untracked() == Some(Dialog::Settings) {
-                self.dialog.set(None);
-                self.say("Your settings were changed in another tab. Open them again here.".into());
-            }
-        });
-        // It listens for as long as the page is there.
-        std::mem::forget(handle);
     }
 
     fn connect(self) -> Result<Worker, JsValue> {
@@ -172,6 +188,10 @@ impl Link {
                      subcheck program on your computer (subcheck import)."
                         .into()
                 }
+                Some(why) if self.erasing.get_untracked() => format!(
+                    "The erase broke off ({why}). Your records, settings and keys may still be \
+                     here. Reload the page, then use Erase Everything again."
+                ),
                 Some(why) => {
                     format!("subcheck broke off ({why}). Reload the page: your records are kept.")
                 }
@@ -189,6 +209,7 @@ impl Link {
         self.ready.set(false);
         // It can be of something under way, which nothing will end now.
         self.notice.set(None);
+        self.erasing.set(false);
         self.stopped.set(Some(why.to_string()));
     }
 
@@ -206,10 +227,26 @@ impl Link {
         match told {
             Told::Ready { kept } => {
                 self.kept.set(kept);
-                self.ready.set(true);
-                self.ask(&Ask::Settings(Box::new(self.settings.get_untracked())));
+                spawn_local(async move {
+                    let loaded = self.refresh_settings().await;
+                    if self.stopped.get_untracked().is_none() {
+                        if loaded.is_err_and(|error| !self.nothing_to_verify(error)) {
+                            self.warn(settings::LOAD_RETRY.into());
+                        }
+                        self.ask_with(
+                            &Ask::Settings(Box::new(self.settings.get_untracked())),
+                            None,
+                        );
+                        self.ready.set(true);
+                    }
+                });
             }
-            Told::Stopped(why) => self.stop(&why),
+            Told::Stopped(why) => {
+                self.stop(&why);
+                spawn_local(async move {
+                    let _ = self.refresh_settings().await;
+                });
+            }
             Told::Reset => {
                 js::cancel_finding_press();
                 self.rows.set(Vec::new());
@@ -227,18 +264,28 @@ impl Link {
                     1 => "1 file is open.".into(),
                     n => format!("{n} files are open."),
                 };
-                self.say(match self.opening.get_value() {
+                let mut words = match self.opening.get_value() {
                     Some(more) if files == 0 => more,
                     Some(more) => format!("{open} {more}"),
                     None => open,
-                });
+                };
+                // Verification can finish before the worker acknowledges the Open.
+                if let Some(retry) = self.notice.with_untracked(|notice| {
+                    [SCAN_AGAIN, RECHECK_AGAIN]
+                        .into_iter()
+                        .find(|retry| notice.as_ref().is_some_and(|words| words.ends_with(retry)))
+                }) {
+                    words.push(' ');
+                    words.push_str(retry);
+                }
+                self.say(words);
             }
-            Told::AtStake { stakes, waiting } => {
-                let asked = Asked { stakes, waiting };
-                self.notice.set(None);
-                self.dialog.set(Some(Dialog::Replace(asked)));
-            }
+            Told::AtStake { stakes, waiting } => self.ask_replace(stakes, waiting),
             Told::Erased { traces } => self.forget(traces),
+            Told::EraseRefused(why) => {
+                self.erasing.set(false);
+                self.warn(why);
+            }
             Told::Imported(imported) => {
                 self.say(imported.words.clone());
                 if !imported.left_out.is_empty() || !imported.warnings.is_empty() {
@@ -255,6 +302,22 @@ impl Link {
             }
             Told::Models { which, names } => self.models.set(Some((which, names))),
             Told::Failed(why) => self.warn(why),
+        }
+    }
+
+    fn ask_replace(self, stakes: Vec<Stake>, waiting: Waiting) {
+        if self.erasing.get_untracked() && waiting != Waiting::Import {
+            return;
+        }
+        let still_open = match &waiting {
+            Waiting::Scan { revision, .. } => self.files_still_open(*revision, SCAN_AGAIN),
+            Waiting::Check { revision, .. } => self.files_still_open(*revision, RECHECK_AGAIN),
+            Waiting::Import => true,
+        };
+        if still_open {
+            self.notice.set(None);
+            self.dialog
+                .set(Some(Dialog::Replace(Asked { stakes, waiting })));
         }
     }
 
@@ -328,7 +391,36 @@ impl Link {
     }
 
     pub fn act(self, act: Act) {
-        self.ask(&Ask::Act(act));
+        if act == Act::Answer(true) {
+            // Only recheck asks for confirmation on the web page.
+            let revision = self.open_revision.get_value();
+            let declined = self.declined_checks.get_value();
+            let question = self
+                .summary
+                .with_untracked(|summary| summary.question.clone());
+            self.with_fresh_settings(move || {
+                if self.declined_checks.get_value() != declined {
+                    return;
+                }
+                let still_open = self.files_still_open(revision, RECHECK_AGAIN);
+                if self
+                    .summary
+                    .with_untracked(|summary| summary.question == question)
+                {
+                    if still_open {
+                        self.ask(&Ask::Act(act));
+                    } else {
+                        self.ask_with(&Ask::Act(Act::Answer(false)), None);
+                    }
+                }
+            });
+        } else {
+            if act.past_a_question() || act == Act::Answer(false) {
+                // Discard a waiting recheck or Yes before the worker's answer reaches the page.
+                self.declined_checks.update_value(|count| *count += 1);
+            }
+            self.ask(&Ask::Act(act));
+        }
     }
 
     /// Whether a wording is being written.
@@ -429,16 +521,74 @@ impl Link {
         self.opening
             .set_value((!more.is_empty()).then(|| more.join(" ")));
         // With no files too: the folder may have had some before.
+        self.open_revision.update_value(|revision| *revision += 1);
         self.ask_with(&Ask::Open { files, folders }, Some(&handles));
+    }
+
+    fn files_still_open(self, revision: u64, retry: &str) -> bool {
+        if self.open_revision.get_value() == revision {
+            return true;
+        }
+        self.say(retry.into());
+        false
+    }
+
+    fn with_verified_files(
+        self,
+        revision: u64,
+        retry: &'static str,
+        action: impl FnOnce() + 'static,
+    ) {
+        if !self.files_still_open(revision, retry) {
+            return;
+        }
+        self.with_fresh_settings(move || {
+            if self.files_still_open(revision, retry) {
+                action();
+            }
+        });
     }
 
     /// Scans every opened file.
     pub fn scan(self, replacing: Replacing) {
-        self.ask(&Ask::Scan(replacing));
+        if !self.erasing.get_untracked()
+            && replacing == Replacing::Ask
+            && self.settings.with_untracked(|s| s.missing().is_none())
+        {
+            // Ask while the browser still has the click: Firefox asks the person.
+            js::keep_records();
+        }
+        self.scan_open(replacing, self.open_revision.get_value());
+    }
+
+    pub(super) fn scan_open(self, replacing: Replacing, revision: u64) {
+        self.with_verified_files(revision, SCAN_AGAIN, move || {
+            if self.settings.with_untracked(|s| s.missing().is_some()) {
+                self.dialog.set(Some(Dialog::Settings));
+            } else {
+                self.ask(&Ask::Scan {
+                    replacing,
+                    revision,
+                });
+            }
+        });
     }
 
     pub fn recheck(self, path: String, replacing: Replacing) {
-        self.ask(&Ask::Recheck { path, replacing });
+        self.recheck_open(path, replacing, self.open_revision.get_value());
+    }
+
+    pub(super) fn recheck_open(self, path: String, replacing: Replacing, revision: u64) {
+        let declined = self.declined_checks.get_value();
+        self.with_verified_files(revision, RECHECK_AGAIN, move || {
+            if self.declined_checks.get_value() == declined {
+                self.ask(&Ask::Recheck {
+                    path,
+                    replacing,
+                    revision,
+                });
+            }
+        });
     }
 
     /// Imports `file`, once the person agrees to what it would replace, if anything.
@@ -470,19 +620,11 @@ impl Link {
     }
 
     pub fn list_models(self, service: Service) {
+        if self.erasing.get_untracked() {
+            return;
+        }
         self.models.set(None);
         self.ask(&Ask::Models(service));
-    }
-
-    /// Keeps `settings`, and scans by them from now on.
-    pub fn settle(self, settings: Settings) {
-        let text = serde_json::to_string(&settings).expect("settings are plain data");
-        self.ask(&Ask::Settings(Box::new(settings.clone())));
-        self.settings.set(settings);
-        let kept = storage().is_some_and(|s| s.set_item(SETTINGS, &text).is_ok());
-        if !kept {
-            self.say("The browser would not keep the settings: they last until you leave.".into());
-        }
     }
 
     /// Has the list draw its rows in `style`, and keeps that.
@@ -497,53 +639,61 @@ impl Link {
     /// Has the worker erase the records, and then the page what else the browser keeps for it
     /// ([`Told::Erased`]): the person is told of a refusal while everything is still there.
     pub fn erase(self) {
+        if self.erasing.get_untracked() {
+            return;
+        }
+        self.erasing.set(true);
+        self.settings_action_waits.set_value(None);
         self.ask(&Ask::Erase);
-        // It stands until the worker answers, and so if it never does.
-        self.say("Erasing…".into());
     }
 
     /// With `traces` the worker could not clear the space the records took.
     fn forget(self, traces: bool) {
-        // A browser that gives the page no storage has kept nothing there.
-        let kept = storage().is_some_and(|storage| {
-            // Each is tried, whatever becomes of the other.
-            let refused = [SETTINGS, ROWS].map(|key| storage.remove_item(key).is_err());
-            refused.contains(&true)
-        });
-        self.settings.set(Settings::default());
-        self.row_style.set(RowStyle::default());
-        self.ask_with(&Ask::Settings(Box::default()), None);
         spawn_local(async move {
+            let settings = self.forget_settings().await;
+            let rows_stay = storage().is_some_and(|s| s.remove_item(ROWS).is_err());
+            self.row_style.set(RowStyle::default());
             let folders = js::forget_folders().await.is_err();
             if !folders {
                 self.remembered.set(Vec::new());
             }
             let stays = [
                 (traces, "traces of your records"),
-                (kept, "your settings and keys"),
+                (
+                    settings == settings::Left::Entry || rows_stay,
+                    "your settings and keys",
+                ),
                 (folders, "the names of the folders you opened"),
             ];
             let stays: Vec<&str> = stays.iter().filter(|s| s.0).map(|s| s.1).collect();
-            if stays.is_empty() {
+            self.erasing.set(false);
+            let unknown = settings == settings::Left::Unknown;
+            if stays.is_empty() && !unknown {
                 self.say("Your records, settings and keys are erased from this browser.".into());
+                return;
+            }
+            let mut words = if stays.is_empty() {
+                "Your records are erased.".into()
             } else {
-                self.warn(format!(
+                format!(
                     "Not everything could be erased. The browser still has {}. Erase everything \
                      once more, or delete this site's data in your browser's settings.",
                     stays.join(" and ")
-                ));
+                )
+            };
+            if unknown {
+                words.push_str(
+                    " The browser would not show whether it has saved settings and keys: if you \
+                     saved any here before, delete this site's data in your browser's settings.",
+                );
             }
+            self.warn(words);
         });
     }
 }
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
-}
-
-fn load() -> Option<Settings> {
-    let text = storage()?.get_item(SETTINGS).ok().flatten()?;
-    serde_json::from_str(&text).ok()
 }
 
 fn load_row_style() -> RowStyle {

@@ -236,6 +236,77 @@ export function keepRecords() {
   navigator.storage?.persist?.().catch(() => {});
 }
 
+// The callback includes the revision transaction as well as the localStorage access.
+export async function withSettingsLock(action) {
+  await navigator.locks.request("subcheck-settings", { mode: "exclusive" }, action);
+}
+
+export function settingsToken() {
+  return crypto.randomUUID();
+}
+
+// The settings coordinator stores only the expected revision, never the settings.
+function settingsRevision(mode, act) {
+  return new Promise((resolve, reject) => {
+    const opening = indexedDB.open("subcheck-settings", 1);
+    let blocked = false;
+    opening.onupgradeneeded = () => opening.result.createObjectStore("revision");
+    opening.onblocked = () => {
+      blocked = true;
+      reject(new Error("Settings coordination is blocked."));
+    };
+    opening.onerror = () => reject(opening.error);
+    opening.onsuccess = () => {
+      const db = opening.result;
+      if (blocked) {
+        db.close();
+        return;
+      }
+      const failed = (error) => {
+        db.close();
+        reject(error);
+      };
+      try {
+        const change = db.transaction("revision", mode, { durability: "strict" });
+        const request = act(change.objectStore("revision"));
+        change.oncomplete = () => {
+          db.close();
+          resolve(request.result);
+        };
+        change.onabort = () => failed(change.error ?? request.error);
+      } catch (error) {
+        failed(error);
+      }
+    };
+  });
+}
+
+export async function readSettingsRevision() {
+  return (await settingsRevision("readonly", (store) => store.get("current"))) ?? null;
+}
+
+export async function writeSettingsRevision(revision) {
+  await settingsRevision("readwrite", (store) =>
+    revision === undefined ? store.delete("current") : store.put(revision, "current"),
+  );
+}
+
+// The deadline bounds the lock hold; waking up is never evidence that storage is fresh.
+export function waitForSettingsStorage() {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(deadline);
+      window.removeEventListener("storage", changed, true);
+      resolve();
+    };
+    const changed = (event) => {
+      if (event.key === null || event.key === "subcheck-settings") done();
+    };
+    const deadline = setTimeout(done, 200);
+    window.addEventListener("storage", changed, true);
+  });
+}
+
 export function save(name, bytes) {
   const url = URL.createObjectURL(new Blob([bytes]));
   const link = document.createElement("a");
