@@ -1,8 +1,11 @@
 // The styles that the list's rows can be drawn in: how one is chosen and kept, and what a row shows in
-// each. What a row says as Two Lines is look.spec.ts's.
+// each, and how a click survives a live redraw. What a row says as Two Lines is look.spec.ts's.
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, type Locator, type Page } from "@playwright/test";
 import {
   FakeServer,
+  fixture,
   folder,
   import_,
   leastOnTint,
@@ -57,6 +60,357 @@ const drawn = (page: Page) =>
   );
 
 const box = async (of: Locator) => (await of.boundingBox())!;
+
+async function pressOn(page: Page, part: Locator) {
+  const { x, y, width, height } = await box(part);
+  const at = { x: x + width / 2, y: y + height / 2 };
+  await page.mouse.move(at.x, at.y);
+  await page.mouse.down();
+  return at;
+}
+
+async function holdLine(page: Page) {
+  await button(page, "Settings").click();
+  await page.getByLabel(/^Subtitle lines per call/).fill("1");
+  await button(page, "Save").click();
+  let go!: () => void;
+  const held = new Promise<void>((done) => {
+    go = done;
+  });
+  await page.route(`${llm.url}/chat/completions`, async (route) => {
+    if (route.request().postData()?.includes("Nothing amiss here.")) await held;
+    await route.continue();
+  });
+  return go;
+}
+
+async function startHeldScan(page: Page, under: string) {
+  await useServer(page, llm.url);
+  const show = folder(under, "Show", { "E01.mkv": "typos.mkv", "E02.mkv": "typos.mkv" });
+  const own = fixture("typos.mkv").toString("latin1").replace("Nothing wrong here.", "Nothing amiss here.");
+  writeFileSync(join(show, "E02.mkv"), own, "latin1");
+  const go = await holdLine(page);
+  await open(page, show, 2);
+  await button(page, "Scan 2 Files").click();
+  await expect(rows(page)).toHaveCount(2);
+  await expect(rows(page).nth(1)).not.toContainText("In 2 places");
+  return go;
+}
+
+test("releasing a finding selects it after another episode joins its row", async ({ page }, info) => {
+  const go = await startHeldScan(page, info.outputPath());
+  const second = rows(page).nth(1);
+  await expect(second).toContainText("E01");
+  const original = await second.elementHandle();
+  const id = await second.getAttribute("id");
+  await pressOn(page, second.locator(".where"));
+  await expect(second).toHaveAttribute("aria-selected", "false");
+  go();
+  await expect(second).toContainText("In 2 places");
+  await expect(second).not.toHaveAttribute("id", id!);
+  expect(await original.evaluate((row) => row.isConnected)).toBe(false);
+  await page.mouse.up();
+  await expect(second).toHaveAttribute("aria-selected", "true");
+  await expect(list(page)).toHaveAttribute("aria-activedescendant", (await second.getAttribute("id"))!);
+  await expect(rows(page)).toHaveCount(2);
+});
+
+async function startRecheck(page: Page, under: string) {
+  await useServer(page, llm.url);
+  const show = folder(under, "Show", { "E01.mkv": "typos.mkv", "E02.mkv": "typos.mkv" });
+  await scanned(page, show, 2, 2);
+  llm.hold = new Promise(() => {});
+  await button(page, "Check Episode Again…").click();
+  await button(page, "Yes").click();
+  await expect(rows(page).first()).toContainText("Checking…");
+}
+
+async function finishRecheck(page: Page) {
+  await button(page, "Cancel").evaluate((it: HTMLElement) => it.click());
+  await expect(rows(page).first()).not.toContainText("Checking…");
+}
+
+const foldOf = (row: Locator) => row.getByRole("button", { name: "Show Each Episode" });
+
+test("releasing a fold button after a recheck redraw unfolds its members once", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const first = rows(page).first();
+  const fold = foldOf(first);
+  const original = await fold.elementHandle();
+  await pressOn(page, fold);
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await finishRecheck(page);
+  expect(await original.evaluate((it) => it.isConnected)).toBe(false);
+  await page.mouse.up();
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(list(page).locator(".member")).toHaveCount(2);
+  await expect(list(page)).toHaveAttribute("aria-activedescendant", (await first.getAttribute("id"))!);
+});
+
+test("moving the mouse after release does not lose the recovered fold click", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const fold = foldOf(rows(page).first());
+  await pressOn(page, fold);
+  await finishRecheck(page);
+  await page.evaluate(() => {
+    window.addEventListener("pointerup", (up) => {
+      queueMicrotask(() => {
+        window.dispatchEvent(new PointerEvent("pointermove", {
+          pointerId: up.pointerId,
+          pointerType: "mouse",
+          buttons: 0,
+          clientX: up.clientX + 40,
+          clientY: up.clientY,
+        }));
+      });
+    }, { once: true });
+  });
+  await page.mouse.up();
+  await drawn(page);
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(list(page).locator(".member")).toHaveCount(2);
+});
+
+test("a second redraw after release does not lose the recovered fold click", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const first = rows(page).first();
+  const fold = foldOf(first);
+  await pressOn(page, fold);
+  await finishRecheck(page);
+  const atRelease = await fold.elementHandle();
+  // Let the worker redraw again before the page runs its deferred click.
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(now + 60_000);
+  await page.mouse.up();
+  await button(page, "Accept").evaluate((it: HTMLElement) => it.click());
+  await expect(first.locator(".tone-accepted")).toBeVisible();
+  expect(await atRelease.evaluate((it) => it.isConnected)).toBe(false);
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await page.clock.resume();
+  await drawn(page);
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(list(page).locator(".member")).toHaveCount(2);
+});
+
+test("a second press lets the accepted fold click finish before its own release", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const fold = foldOf(rows(page).first());
+  await pressOn(page, fold);
+  await finishRecheck(page);
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(now + 60_000);
+  await page.mouse.up();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await pressOn(page, fold);
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(list(page).locator(".member")).toHaveCount(2);
+  await page.mouse.up();
+  await page.clock.resume();
+  await drawn(page);
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(list(page).locator(".member")).toHaveCount(0);
+});
+
+test("a recovered fold click works with text already selected elsewhere", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const fold = foldOf(rows(page).first());
+  const original = await fold.elementHandle();
+  await page.getByRole("banner").getByRole("heading", { name: "Show", exact: true }).evaluate((it) => {
+    window.getSelection()!.selectAllChildren(it);
+  });
+  // Keep the pre-existing selection through the native press.
+  await fold.evaluate((it) => it.addEventListener("mousedown", (event) => event.preventDefault(), { once: true }));
+  await pressOn(page, fold);
+  await finishRecheck(page);
+  expect(await original.evaluate((it) => it.isConnected)).toBe(false);
+  expect(await page.evaluate(() => window.getSelection()!.toString())).toBe("Show");
+  await page.mouse.up();
+  await drawn(page);
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(list(page).locator(".member")).toHaveCount(2);
+});
+
+test("dragging across a finding's text does not select its replacement", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const second = rows(page).nth(1);
+  const original = await second.elementHandle();
+  const { x, y, width, height } = await box(second.locator(".where"));
+  await page.mouse.move(x + 1, y + height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x + width - 1, y + height / 2, { steps: 5 });
+  expect(await page.evaluate(() => window.getSelection()!.toString())).not.toBe("");
+  await finishRecheck(page);
+  expect(await original.evaluate((it) => it.isConnected)).toBe(false);
+  await page.mouse.up();
+  await drawn(page);
+  await expect(second).toHaveAttribute("aria-selected", "false");
+});
+
+test("a review reset cancels a press even when the same finding comes back", async ({ page }, info) => {
+  const records = repeatedTypoRecords(info);
+  await import_(page, records);
+  const first = rows(page).first();
+  const fold = foldOf(first);
+  await expect(fold).toBeVisible();
+  const original = await fold.elementHandle();
+  const id = await first.getAttribute("id");
+  const at = await pressOn(page, fold);
+  await button(page, "Records").evaluate((it: HTMLElement) => it.click());
+  await page.locator("#import").setInputFiles(records);
+  await expect.poll(() => original.evaluate((it) => it.isConnected)).toBe(false);
+  await expect(first).toHaveAttribute("id", id!);
+  expect(await underMouse(fold, at)).toBe(true);
+  await page.mouse.up();
+  await drawn(page);
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(list(page).locator(".member")).toHaveCount(0);
+});
+
+/** The element under the stationary mouse after a redraw. */
+const underMouse = (part: Locator, at: { x: number; y: number }) =>
+  part.evaluate((it, { x, y }) => it.contains(document.elementFromPoint(x, y)), at);
+
+test("a new fold button under a press on the row does not unfold or select it", async ({ page }, info) => {
+  const go = await startHeldScan(page, info.outputPath());
+  const second = rows(page).nth(1);
+  const at = await pressOn(page, second.locator(".fold"));
+  go();
+  const fold = foldOf(second);
+  await expect(fold).toBeVisible();
+  expect(await underMouse(fold, at)).toBe(true);
+  await page.mouse.up();
+  await drawn(page);
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(second).toHaveAttribute("aria-selected", "false");
+});
+
+test("a release on the same finding beside its old fold button does nothing", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const [first, second] = [rows(page).first(), rows(page).nth(1)];
+  await second.click();
+  const at = await pressOn(page, foldOf(first));
+  await finishRecheck(page);
+  // Change the hit area without moving the pointer or changing the finding.
+  await foldOf(first).evaluate((it) => (it.style.transform = "translateX(40px)"));
+  expect(await underMouse(first, at)).toBe(true);
+  expect(await underMouse(foldOf(first), at)).toBe(false);
+  await page.mouse.up();
+  await drawn(page);
+  await expect(foldOf(first)).toHaveAttribute("aria-expanded", "false");
+  await expect(second).toHaveAttribute("aria-selected", "true");
+});
+
+test("a different finding that moves under the mouse is not selected", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const [first, second] = [rows(page).first(), rows(page).nth(1)];
+  await second.click();
+  await expect(second).toHaveAttribute("aria-selected", "true");
+  await drawn(page);
+  const original = await second.elementHandle();
+  const at = await pressOn(page, second.locator(".where"));
+  await finishRecheck(page);
+  expect(await original.evaluate((it) => it.isConnected)).toBe(false);
+  // Swap their visual positions while keeping the mouse still.
+  const { height } = await box(first);
+  await first.evaluate((it, h) => (it.style.transform = `translateY(${h}px)`), height);
+  await second.evaluate((it, h) => (it.style.transform = `translateY(-${h}px)`), height);
+  expect(await underMouse(first, at)).toBe(true);
+  await page.mouse.up();
+  await drawn(page);
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await expect(second).toHaveAttribute("aria-selected", "true");
+});
+
+test("a release on a parent does not select it in place of its vanished member", async ({ page }, info) => {
+  await startRecheck(page, info.outputPath());
+  const parent = rows(page).first();
+  const fold = foldOf(parent);
+  await fold.click();
+  const member = list(page).locator(".member").first();
+  await expect(member).toBeVisible();
+  await drawn(page);
+  const { height } = await box(parent);
+  const at = await pressOn(page, member.locator(".where"));
+  await fold.evaluate((it: HTMLElement) => it.click());
+  await expect(member).toHaveCount(0);
+  const other = rows(page).nth(1);
+  await other.evaluate((it: HTMLElement) => it.click());
+  await expect(other).toHaveAttribute("aria-selected", "true");
+  await parent.evaluate((it, height) => (it.style.transform = `translateY(${height}px)`), height);
+  await other.evaluate((it) => (it.style.pointerEvents = "none"));
+  expect(await underMouse(parent, at)).toBe(true);
+  await page.mouse.up();
+  await drawn(page);
+  await expect(parent).toHaveAttribute("aria-selected", "false");
+  await expect(other).toHaveAttribute("aria-selected", "true");
+});
+
+for (const reason of ["blur", "pointer cancellation", "a drag back to its start"]) {
+  test(`a redraw does not unfold a held button after ${reason}`, async ({ page }, info) => {
+    await startRecheck(page, info.outputPath());
+    const [first, second] = [rows(page).first(), rows(page).nth(1)];
+    await second.click();
+    await expect(second).toHaveAttribute("aria-selected", "true");
+    await drawn(page);
+    if (reason === "a drag back to its start") {
+      await list(page).evaluate((it) => {
+        it.style.maxHeight = "80px";
+        it.scrollTop = 12;
+      });
+    }
+    const offset = await list(page).evaluate((it) => it.scrollTop);
+    if (reason === "a drag back to its start") expect(offset).toBeGreaterThan(0);
+    const fold = foldOf(first);
+    if (reason === "pointer cancellation") {
+      await fold.evaluate((it: HTMLElement) => {
+        it.addEventListener("pointerdown", (press) => (it.dataset.pressedPointer = String(press.pointerId)), {
+          once: true,
+        });
+      });
+    }
+    const at = await pressOn(page, fold);
+    expect(await list(page).evaluate((it) => it.scrollTop)).toBe(offset);
+    if (reason === "blur") {
+      await page.evaluate(() => window.dispatchEvent(new FocusEvent("blur")));
+    } else if (reason === "pointer cancellation") {
+      const pointer = await fold.getAttribute("data-pressed-pointer");
+      expect(pointer).toMatch(/^\d+$/);
+      await fold.evaluate((it, pointerId) => {
+        it.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId }));
+      }, Number(pointer));
+    } else {
+      await page.mouse.move(at.x + 30, at.y);
+      await page.mouse.move(at.x, at.y);
+    }
+    await finishRecheck(page);
+    expect(await underMouse(fold, at)).toBe(true);
+    await page.mouse.up();
+    await drawn(page);
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(second).toHaveAttribute("aria-selected", "true");
+    expect(await list(page).evaluate((it) => it.scrollTop)).toBe(offset);
+  });
+}
+
+test("Enter and a native click each toggle a fold button once", async ({ page }, info) => {
+  await import_(page, repeatedTypoRecords(info));
+  const fold = foldOf(rows(page).first());
+  await list(page).focus();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Enter");
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(list(page).locator(".member")).toHaveCount(2);
+  await fold.click();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(list(page).locator(".member")).toHaveCount(0);
+  // The next Enter goes through the list's existing keyboard path.
+  await list(page).focus();
+  await page.keyboard.press("Enter");
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(list(page).locator(".member")).toHaveCount(2);
+});
 
 /** Whether some of its text is cut off. */
 const cut = (of: Locator) => of.evaluate((e) => e.scrollWidth > e.clientWidth);

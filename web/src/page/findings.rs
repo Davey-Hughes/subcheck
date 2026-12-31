@@ -47,6 +47,8 @@ pub(super) fn keys_to_list(link: Link, click: &MouseEvent) {
 #[component]
 pub fn FindingsPane() -> impl IntoView {
     let link = expect_context::<Link>();
+    let list = NodeRef::<leptos::html::Ul>::new();
+    list.on_load(|list| js::watch_findings(&list));
     let selected = Memo::new(move |_| link.selected());
     Effect::new(move |_| {
         // Rows of another height have moved the selected one.
@@ -81,6 +83,7 @@ pub fn FindingsPane() -> impl IntoView {
     view! {
         <ul
             id="findings"
+            node_ref=list
             class="rows"
             role="listbox"
             aria-label="Findings"

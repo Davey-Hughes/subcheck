@@ -211,6 +211,7 @@ impl Link {
             }
             Told::Stopped(why) => self.stop(&why),
             Told::Reset => {
+                js::cancel_finding_press();
                 self.rows.set(Vec::new());
                 self.files.set(Vec::new());
             }
@@ -564,7 +565,7 @@ fn words(error: &JsValue) -> String {
 pub mod js {
     use js_sys::{Array, Promise, Uint8Array};
     use wasm_bindgen::prelude::*;
-    use web_sys::{DragEvent, HtmlInputElement};
+    use web_sys::{DragEvent, HtmlElement, HtmlInputElement};
 
     #[wasm_bindgen(module = "/js/page.js")]
     extern "C" {
@@ -595,6 +596,10 @@ pub mod js {
         pub fn is_on_button() -> bool;
         #[wasm_bindgen(js_name = showMarked)]
         pub fn show_marked(id: &str);
+        #[wasm_bindgen(js_name = watchFindings)]
+        pub fn watch_findings(list: &HtmlElement);
+        #[wasm_bindgen(js_name = cancelFindingPress)]
+        pub fn cancel_finding_press();
         pub fn focus(id: &str);
         #[wasm_bindgen(js_name = focusInPlace)]
         pub fn focus_in_place(id: &str);

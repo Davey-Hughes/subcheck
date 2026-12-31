@@ -263,6 +263,117 @@ export function isOnButton() {
   return document.activeElement?.matches("button, summary") ?? false;
 }
 
+let findingPress;
+let findingReplay;
+
+export function cancelFindingPress() {
+  findingPress?.();
+  findingReplay?.();
+}
+
+function selectionIn(list) {
+  const selection = getSelection();
+  if (selection?.isCollapsed !== false || !list.contains(selection.anchorNode)) return;
+  return [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset];
+}
+
+function replayFindingClick(current) {
+  const replay = new AbortController();
+  const options = { capture: true, signal: replay.signal };
+  const cancel = () => {
+    replay.abort();
+    clearTimeout(timer);
+    findingReplay = undefined;
+  };
+  const finish = () => {
+    cancel();
+    current()?.click();
+  };
+  const timer = setTimeout(finish, 0);
+  findingReplay = cancel;
+  window.addEventListener("click", (click) => {
+    // A keyboard or scripted click is not the browser's click for this press.
+    if (click.isTrusted && click.detail > 0 && current()?.contains(click.target)) cancel();
+  }, options);
+  // Dispatch the accepted click before a new gesture or key action can change the findings.
+  window.addEventListener("pointerdown", finish, options);
+  window.addEventListener("keydown", finish, options);
+}
+
+function findingAt(list, target) {
+  const row = target?.closest("li.finding");
+  if (row?.parentElement !== list) return;
+  const fold = target.closest("button.fold");
+  // The row key changes as episodes join it. Keep the kind and the finding IDs from id_of.
+  const [kind, ...ids] = row.id.split("-");
+  return { row, fold, kind, ids };
+}
+
+function replacementControl(list, released, ids) {
+  if (!list.isConnected) return;
+  const controls = [];
+  for (const row of list.children) {
+    const [kind, ...now] = row.id.split("-");
+    if (kind !== released.kind || !ids.some((id) => now.includes(id))) continue;
+    const control = released.fold ? row.querySelector("button.fold") : row;
+    if (row.id === released.row.id) return control;
+    if (control) controls.push(control);
+  }
+  // A split may leave more than one group with a surviving ID. The release chose neither.
+  if (controls.length === 1) return controls[0];
+}
+
+// A browser cannot always click a row that was removed between down and up. Keep native clicks
+// first; only fill in for a detached row whose finding and control are still under the pointer.
+export function watchFindings(list) {
+  list.addEventListener("pointerdown", (down) => {
+    const macMenu = (event) => event.ctrlKey && navigator.platform.startsWith("Mac");
+    if (!down.isTrusted || down.pointerType !== "mouse" ||
+        down.button !== 0 || down.buttons !== 1 || macMenu(down)) return;
+    const before = findingAt(list, down.target);
+    if (!before) return;
+    const selected = selectionIn(list);
+
+    const press = new AbortController();
+    const stop = () => {
+      press.abort();
+      findingPress = undefined;
+    };
+    findingPress = stop;
+    const { signal } = press;
+    const options = { capture: true, signal };
+    const samePointer = (event) => event.pointerId === down.pointerId;
+    const dragged = (event) =>
+      Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) > 4;
+
+    // These listeners also see a release or movement outside the list.
+    window.addEventListener("pointerdown", stop, options);
+    window.addEventListener("pointermove", (move) => {
+      if (samePointer(move) && (move.buttons !== 1 || dragged(move))) stop();
+    }, options);
+    window.addEventListener("pointercancel", (event) => {
+      if (samePointer(event)) stop();
+    }, options);
+    window.addEventListener("blur", stop, { signal });
+    window.addEventListener("dragstart", stop, options);
+    window.addEventListener("contextmenu", stop, options);
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") stop();
+    }, options);
+    window.addEventListener("pointerup", (up) => {
+      if (!up.isTrusted || !samePointer(up)) return;
+      stop();
+      if (up.button !== 0 || up.buttons !== 0 || macMenu(up) || dragged(up) ||
+          before.row.isConnected || selectionIn(list)?.some((point, i) => point !== selected?.[i])) return;
+      const after = findingAt(list, document.elementFromPoint(up.clientX, up.clientY));
+      const ids = before.ids.filter((id) => after?.ids.includes(id));
+      if (!after || before.kind !== after.kind || Boolean(before.fold) !== Boolean(after.fold) || !ids.length) return;
+      const control = after.fold ?? after.row;
+      replayFindingClick(() => control.isConnected ? control : replacementControl(list, after, ids));
+    }, options);
+  });
+}
+
 // Scrolls the list `id` to the entry that is selected or current, once the page has marked it.
 export function showMarked(id) {
   requestAnimationFrame(() => {
