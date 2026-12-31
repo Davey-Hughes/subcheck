@@ -686,6 +686,21 @@ async function countWorkerRequests(page: Page, kind: "Scan" | "AnswerYes") {
   return () => page.evaluate<number>(() => Reflect.get(window, "countedWorkerRequests")());
 }
 
+/** The settings sent to the worker from here on. */
+async function recordWorkerSettings(page: Page) {
+  await page.evaluate(() => {
+    const post = Worker.prototype.postMessage;
+    const sent: unknown[] = [];
+    Worker.prototype.postMessage = function (message, ...options) {
+      const ask = JSON.parse(message[0]);
+      if (ask.Settings !== undefined) sent.push(ask.Settings);
+      Reflect.apply(post, this, [message, ...options]);
+    };
+    Object.assign(window, { sentWorkerSettings: () => sent });
+  });
+  return () => page.evaluate<unknown[]>(() => Reflect.get(window, "sentWorkerSettings")());
+}
+
 for (const { name, files, change } of [
   { name: "E02.mkv", files: 2, change: "adding E02" },
   { name: "E01.mkv", files: 1, change: "replacing E01 at the same count" },
@@ -1070,6 +1085,10 @@ withServer("erasure cancels a scan already waiting for verification", async ({ p
 
 withServer("a partial erase does not reload a key that the browser kept", async ({ page, server }, info) => {
   await saveServer(page, server.url);
+  await open(page);
+  await pick(page, "Palette", palettes.tritan);
+  await save(page);
+  await expect(page.locator("html")).toHaveAttribute("data-palette", "tritan");
   await openFiles(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1);
   const scans = await countWorkerRequests(page, "Scan");
   const restore = await denySettingsWrites(page);
@@ -1082,11 +1101,21 @@ withServer("a partial erase does not reload a key that the browser kept", async 
   await expect(status(page)).toContainText("your settings and keys");
   await restore();
   await page.evaluate(() => Reflect.get(window, "restoreSettingsRemoval")());
+  const published = await recordWorkerSettings(page);
 
   await button(page, "Scan").click();
   await expect(status(page)).toContainText("Settings may not have been erased");
   expect(await scans()).toBe(0);
   expect(server.chats).toBe(0);
+  expect(await published(), "the kept entry must stay out of the worker").toEqual([]);
+  await expect(page.locator("html")).toHaveAttribute("data-palette", "default");
+
+  // The box shows what the browser still has, for the person to change, and closing it uses none of it.
+  await open(page);
+  await expect(key(page)).toHaveValue("starting-fake-key");
+  await button(page, "Close").click();
+  expect(await published(), "looking at the kept entry must not publish it").toEqual([]);
+  await expect(page.locator("html")).toHaveAttribute("data-palette", "default");
 
   await open(page);
   await key(page).fill("");
@@ -1657,6 +1686,43 @@ test("a browser removal invalidates the other tab’s draft when IndexedDB is de
   await open(second);
   await expect(key(second)).toHaveValue("");
 });
+
+for (const outage of ["from the start", "later on"] as const) {
+  withServer(`a removal that cannot be verified leaves settings entered after it (revision database lost ${outage})`, async ({ page, context, server }, info) => {
+    await saveServer(page, server.url);
+    const second = await secondTab(context);
+    if (outage === "from the start") {
+      await second.close();
+      await page.addInitScript(denySettingsCoordinator, entry);
+      await visit(page);
+    } else {
+      await page.evaluate(denySettingsCoordinator, entry);
+    }
+    const remover = outage === "from the start" ? await secondTab(context) : second;
+    await openFiles(page, folder(info.outputPath(), "Show", { "E01.mkv": "typos.mkv" }), 1);
+    const refreshed = await nextSettingsRefresh(page);
+    await remover.evaluate((name) => localStorage.removeItem(name), entry);
+    await refreshed();
+    await open(page);
+    await expect(key(page)).toHaveValue("");
+    await button(page, "Close").click();
+    await saveServer(page, server.url, "second-fake-key");
+    await expect(status(page)).toContainText("they last until you leave");
+
+    if (outage === "from the start") {
+      expect(await keySent(page, server, () => button(page, "Scan").click())).toBe("second-fake-key");
+    } else {
+      // The database worked before, so another tab may have changed a key since: no check may start.
+      for (let scan = 0; scan < 2; scan++) {
+        await button(page, "Scan").click();
+        await expect(status(page)).toContainText("Could not verify the saved settings");
+      }
+      expect(server.chats).toBe(0);
+    }
+    await open(page);
+    await expect(key(page)).toHaveValue("second-fake-key");
+  });
+}
 
 test("a delayed keyed removal leaves a verified newer draft intact", async ({ page, context }) => {
   await open(page);

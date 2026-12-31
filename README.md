@@ -315,7 +315,8 @@ a check waits stops it, and the page says that it was not started.
 Confirming Erase Everything cancels checks waiting to start and blocks new checks until erasure
 finishes or is refused, or the page breaks off. It removes the saved settings even when they cannot
 be verified. If the browser would not show whether any are left, the page says so. If the browser
-could not erase Settings, try erasing again or save Settings before starting a new check.
+could not erase Settings, try erasing again or save Settings before starting a new check. Until you
+do so in that tab, its Settings box shows what the browser still has, and nothing there uses it.
 
 Opening files while a check waits cancels it, even when replacing a file of the same name. This also
 applies while the page is asking whether to replace decisions from a previous check. Click Scan or

@@ -294,12 +294,11 @@ impl Link {
                 (visit.edits, visit.saved, visit.origin_known)
             } else {
                 let origin_known = self.observed_settings_epoch.with_value(Option::is_some);
-                let settings = self.settings.get_untracked();
                 let saved = current.unwrap_or_else(|| Baseline {
-                    settings: settings.clone(),
+                    settings: self.settings.get_untracked(),
                     generation: Generation::Unverified,
                 });
-                (settings, saved, origin_known)
+                (saved.settings.clone(), saved, origin_known)
             };
         draft.values.set(settings.clone());
         // An inherited baseline preserves the previous visit edits for review, but it
@@ -523,15 +522,26 @@ impl Link {
     }
 
     fn publish_saved(self, current: Option<Baseline>) {
-        let active = current
-            .as_ref()
-            .map_or_else(Settings::default, |entry| entry.settings.clone());
         self.committed_settings.set_value(current);
+        let active = self
+            .usable_committed()
+            .map_or_else(Settings::default, |current| current.settings);
         self.publish_settings(active, None);
     }
 
+    /// The saved settings that the page and the worker may have. After an erase that the browser
+    /// refused, only the Settings box shows what it kept, until this tab saves or an erase goes
+    /// through: another tab's Save can carry the key that was to go.
+    fn usable_committed(self) -> Option<Baseline> {
+        if self.settings_erase_incomplete.get_value() {
+            None
+        } else {
+            self.committed_settings.get_value()
+        }
+    }
+
     fn publish_visit(self, mut visit: VisitOnly) {
-        let active = if let Some(current) = self.committed_settings.get_value() {
+        let active = if let Some(current) = self.usable_committed() {
             if visit.belongs_to(&current) {
                 let merged = reconcile_visit(
                     &visit.saved.settings,
@@ -712,15 +722,19 @@ impl Link {
                 .get_value()
                 .unwrap_or_else(|| Rc::new(StorageChange::Refresh));
             let verified = self.verify_settings_change(&change).await;
-            if self.is_pending(&change) {
-                if verified.is_ok() {
-                    self.pending_settings.set_value(None);
-                }
-                return verified;
-            }
+            self.discharge(&change);
             if self.pending_settings.with_value(Option::is_none) {
                 return verified;
             }
+        }
+    }
+
+    /// Called once `change` has been applied, verified or not: a removal applied again would clear
+    /// settings entered after it. Every action verifies for itself, so a failure still blocks it.
+    /// A notification received meanwhile stays.
+    fn discharge(self, change: &Rc<StorageChange>) {
+        if self.is_pending(change) {
+            self.pending_settings.set_value(None);
         }
     }
 
@@ -737,15 +751,13 @@ impl Link {
         // Reload under the lock: a queued event may describe an entry that is no longer current.
         let result = locked(move || async move {
             let verified = self.verify_settings_change(&notification).await;
-            // An older refresh cannot discharge a notification received while it was running.
-            if verified.is_ok() && self.is_pending(&notification) {
-                self.pending_settings.set_value(None);
-            }
+            self.discharge(&notification);
             verified
         })
         .await;
         if result.is_err() && *change != StorageChange::Refresh {
             self.take_committed(None, true);
+            self.discharge(&change);
         }
         result.unwrap_or(Err(ReadError::Uncoordinated))
     }
