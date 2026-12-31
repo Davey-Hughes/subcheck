@@ -39,12 +39,13 @@ public struct QuestionPresentation: Equatable, Sendable {
 public enum JobWords {
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
-    /// Formats the toolbar subtitle from the active/last `Job` and review counts string.
-    public static func toolbarSummary(job: Job?, counts: String) -> String {
+    /// Formats the toolbar subtitle from the active/last `Job`, what a running scan waits on, and the
+    /// review counts string.
+    public static func toolbarSummary(job: Job?, waiting: Wait? = nil, counts: String) -> String {
         guard let job else {
             return counts
         }
-        let summary = jobSummary(job)
+        let summary = jobSummary(job, waiting: waiting)
         if isJobRunning(job) || counts.isEmpty {
             return summary
         }
@@ -61,8 +62,10 @@ public enum JobWords {
         }
     }
 
-    /// Formats a `Job` into the window's summary text.
-    public static func jobSummary(_ job: Job) -> String {
+    /// Formats a `Job` into the window's summary text. `waiting`, what a running scan waits on, comes
+    /// after how far it is, which stays: one call can wait for minutes while the others go on. It
+    /// takes the place of a count's files, to keep the line short.
+    public static func jobSummary(_ job: Job, waiting: Wait? = nil) -> String {
         switch job {
         case let .preparingScan(stage, cancelling):
             if cancelling {
@@ -85,7 +88,7 @@ public enum JobWords {
                 return queued > 1 ? "Canceling check… · \(done)/\(queued)" : "Canceling check…"
             }
             let active = underWay.map { "\($0.file) (\(checkingWord($0.stage)))" }
-            if queued == 0 && active.isEmpty && findings == 0 && failed == 0 {
+            if waiting == nil && queued == 0 && active.isEmpty && findings == 0 && failed == 0 {
                 return "Checking…"
             }
             var parts: [String] = []
@@ -93,9 +96,12 @@ public enum JobWords {
                 parts.append("Checking \(active.joined(separator: ", "))")
             } else {
                 parts.append(queued == 0 ? "Checking…" : "Checking \(done)/\(queued)")
-                if !active.isEmpty {
+                if waiting == nil && !active.isEmpty {
                     parts.append(active.joined(separator: ", "))
                 }
+            }
+            if let waiting {
+                parts.append(waitLine(waiting))
             }
             parts.append(findingsCount(findings))
             if failed > 0 {

@@ -106,6 +106,25 @@ final class JobWordsTests: XCTestCase {
         }
     }
 
+    func testAScansWaitComesAfterHowFarItIs() {
+        let wait = Wait.asking(line: "srv: HTTP 429, asking again in 2s")
+        func scanning(_ done: UInt64, _ queued: UInt64, _ failed: UInt64, _ findings: UInt64, on: [UnderWay], cancelling: Bool = false) -> Job {
+            .scanning(run: "r1", adding: false, done: done, queued: queued, failed: failed, findings: findings,
+                      underWay: on, spent: emptySpent, cancelling: cancelling)
+        }
+        let reading = [UnderWay(file: "E03", stage: .reading)]
+        let cases: [(Job, String)] = [
+            (scanning(0, 0, 0, 0, on: []), "Checking… · srv: HTTP 429, asking again in 2s · 0 findings"),
+            (scanning(0, 1, 0, 1, on: reading), "Checking E03 (reading) · srv: HTTP 429, asking again in 2s · 1 finding"),
+            (scanning(2, 4, 1, 3, on: reading), "Checking 2/4 · srv: HTTP 429, asking again in 2s · 3 findings · 1 failed"),
+            (scanning(2, 4, 1, 3, on: reading, cancelling: true), "Canceling check… · 2/4"),
+        ]
+        for (job, expected) in cases {
+            XCTAssertEqual(JobWords.jobSummary(job, waiting: wait), expected)
+            XCTAssertEqual(JobWords.toolbarSummary(job: job, waiting: wait, counts: "2 to review"), expected)
+        }
+    }
+
     func testAllJobSummariesAndToolbarSummary() {
         func scanSummary(_ checked: UInt64, _ failed: UInt64, _ findings: UInt64) -> ScanSummary {
             ScanSummary(run: "r1", files: 3, checked: checked, failed: failed, cached: 0, findings: findings, timing: 0, spent: emptySpent, paths: [])

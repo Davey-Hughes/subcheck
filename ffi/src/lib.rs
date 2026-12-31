@@ -976,6 +976,10 @@ pub struct Summary {
     pub question: Option<Question>,
     /// The job under way, or the last to end, kept until the next starts, or the view changes.
     pub job: Option<Job>,
+    /// What the running scan waits on, a busy server say: a UI shows it beside how far the scan is,
+    /// since the scan's other calls can go on meanwhile. None while a scan is being prepared, whose
+    /// waits are in its `PrepareStage`, and once it is being canceled.
+    pub waiting: Option<Wait>,
     /// An index into the files list the UI holds; none when it holds none.
     pub file_selected: Option<u64>,
     /// What the view's LLM calls used, which the terminal's box of keys shows.
@@ -2499,8 +2503,7 @@ impl From<session::Summary> for Summary {
             line_break_preview,
             question,
             job,
-            // The windows word the job by its counts alone.
-            waiting: _,
+            waiting,
             file_selected,
             spent,
             of_paths,
@@ -2538,6 +2541,7 @@ impl From<session::Summary> for Summary {
             line_break_preview: line_break_preview.map(LineBreakPreview::from),
             question: question.map(Question::from),
             job: job.map(Job::from),
+            waiting: waiting.map(Wait::from),
             file_selected: file_selected.map(wide),
             spent: spent.into(),
             of_paths,
@@ -5415,7 +5419,9 @@ mod tests {
                     label: "E02".into(),
                     backend: "claude".into(),
                 }),
-                waiting: None,
+                waiting: Some(llm::Wait::Asking(
+                    "srv: HTTP 429, asking again in 4s".into(),
+                )),
                 job: Some(progress::Job::Scanning {
                     run: "r".into(),
                     adding: true,
@@ -5536,6 +5542,9 @@ mod tests {
                     }],
                     spent: spent(),
                     cancelling: false,
+                }),
+                waiting: Some(Wait::Asking {
+                    line: "srv: HTTP 429, asking again in 4s".into(),
                 }),
                 file_selected: Some(6),
                 spent: Spent {

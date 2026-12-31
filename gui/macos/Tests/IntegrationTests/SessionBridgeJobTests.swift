@@ -190,6 +190,17 @@ final class SessionBridgeJobTests: IsolatedBridgeTestCase {
         XCTAssertEqual(bridge.jobProgress.value, 0.3, accuracy: 0.001)
         XCTAssertEqual(bridge.jobProgress.fractionCompleted ?? -1, 0.3, accuracy: 0.001)
 
+        // A wait that starts and ends with the job itself unchanged.
+        let checking = "Checking typos (asking 3/10) · 0 findings"
+        XCTAssertEqual(bridge.toolbarSubtitle, checking)
+        synth.waiting = .asking(line: "srv: HTTP 429, asking again in 4s")
+        bridge.apply(.changed(rows: nil, summary: synth, detail: nil, files: nil, logs: nil, folders: nil))
+        XCTAssertEqual(bridge.toolbarSubtitle, "Checking typos (asking 3/10) · srv: HTTP 429, asking again in 4s · 0 findings")
+        XCTAssertEqual(bridge.jobText, bridge.toolbarSubtitle)
+        synth.waiting = nil
+        bridge.apply(.changed(rows: nil, summary: synth, detail: nil, files: nil, logs: nil, folders: nil))
+        XCTAssertEqual(bridge.toolbarSubtitle, checking)
+
         synth.job = .scanning(
             run: "media",
             adding: false,

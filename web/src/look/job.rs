@@ -9,9 +9,9 @@ use subcheck_core::scan;
 use super::counted;
 
 /// `jobSummary`: what runs, or how the last of it ended. What a scan waits for, as a busy server's
-/// next turn, stands in place of how far it is: the Qt app leaves it out, and the page would seem to
-/// hang. `None` for an export of tracks until it has ended, which is within the request for it, and
-/// for fixes put in a file, which the page never asks for.
+/// next turn, stands in place of how far it is, or the page would seem to hang. `None` for an export
+/// of tracks until it has ended, which is within the request for it, and for fixes put in a file,
+/// which the page never asks for.
 pub fn job(job: &Job, waiting: Option<&Wait>) -> Option<String> {
     let parts = match job {
         Job::PreparingScan {

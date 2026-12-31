@@ -550,7 +550,7 @@ double SessionBridge::jobProgressValue() const {
 }
 
 QString SessionBridge::jobText() const {
-    return summary.job ? jobSummary(*summary.job) : QString();
+    return summary.job ? jobSummary(*summary.job, summary.waiting) : QString();
 }
 
 QStringList SessionBridge::spentLines() const { return ::spentLines(summary.spent); }

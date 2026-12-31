@@ -384,7 +384,7 @@ QuestionWords questionWords(const Question &q) {
         q.get_variant());
 }
 
-QString jobSummary(const Job &job) {
+QString jobSummary(const Job &job, const std::optional<Wait> &waiting) {
     return std::visit(
         Overloaded{
             [](const Job::kPreparingScan &p) {
@@ -407,7 +407,7 @@ QString jobSummary(const Job &job) {
                 return p.cancelling ? QStringLiteral("Canceling…")
                                     : QStringLiteral("Loading folder…");
             },
-            [](const Job::kScanning &s) {
+            [&waiting](const Job::kScanning &s) {
                 if (s.cancelling) {
                     return s.queued > 1 ? QStringLiteral("Canceling check… · %1/%2")
                                               .arg(s.done)
@@ -418,7 +418,8 @@ QString jobSummary(const Job &job) {
                 for (const UnderWay &u : s.under_way) {
                     active << QStringLiteral("%1 (%2)").arg(text(u.file), checkingWord(u.stage));
                 }
-                if (s.queued == 0 && active.isEmpty() && s.findings == 0 && s.failed == 0) {
+                if (!waiting && s.queued == 0 && active.isEmpty() && s.findings == 0 &&
+                    s.failed == 0) {
                     return QStringLiteral("Checking…");
                 }
                 QStringList parts;
@@ -428,9 +429,12 @@ QString jobSummary(const Job &job) {
                     parts << (s.queued == 0
                                   ? QStringLiteral("Checking…")
                                   : QStringLiteral("Checking %1/%2").arg(s.done).arg(s.queued));
-                    if (!active.isEmpty()) {
+                    if (!waiting && !active.isEmpty()) {
                         parts << active.join(QStringLiteral(", "));
                     }
+                }
+                if (waiting) {
+                    parts << waitLine(*waiting);
                 }
                 parts << findings(s.findings);
                 if (s.failed > 0) {

@@ -7,6 +7,7 @@
 #include <QStringList>
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 // Words and button labels for a confirmation dialog (`Question`).
@@ -25,7 +26,11 @@ struct QuestionWords {
 QuestionWords questionWords(const subcheck_ffi::Question &q);
 
 // `job` in the window's words, for the toolbar subtitle while a job runs or after it finishes.
-QString jobSummary(const subcheck_ffi::Job &job);
+// `waiting`, what a running scan waits on, comes after how far it is, which stays: one call can
+// wait for minutes while the others go on. It takes the place of a count's files, to keep the line
+// short.
+QString jobSummary(const subcheck_ffi::Job &job,
+                   const std::optional<subcheck_ffi::Wait> &waiting = std::nullopt);
 
 // `spent` formatted as lines (calls, token counts, API price estimate); empty when `calls == 0`.
 QStringList spentLines(const subcheck_ffi::Spent &spent);

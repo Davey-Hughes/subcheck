@@ -1149,7 +1149,8 @@ lasted a second, and the load's as it starts, so a key command and a server that
 nothing. A recheck names each wait on the status line in place of its count. The scan the screen shows
 has its start-up waits as lines on stderr above the screen; only a key command that a 401 runs again
 mid-scan ([Keys](#keys)), which holds every call until it ends, and a wait for a busy server
-(below) are named on its status line.
+(below) are named on its status line. The Qt and macOS apps name every wait at the top of the
+window, after how far the scan is, and the web app in place of it.
 
 A call that fails is made once more, and a chunk whose second call fails too fails its file. A
 server that is busy or away is given longer: after a 429, a 408, any 5xx but a 504 or a 524, a lost

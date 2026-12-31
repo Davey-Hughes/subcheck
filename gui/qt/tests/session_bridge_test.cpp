@@ -3501,6 +3501,16 @@ private slots:
         QCOMPARE(s.bridge.jobText(), "Checking E01 (reading) · 0 findings");
         QCOMPARE(s.bridge.toolbarSubtitle(), "Checking E01 (reading) · 0 findings");
 
+        // A wait that starts and ends with the job itself unchanged.
+        s.last->summary.waiting = Wait(Wait::kAsking{"srv: HTTP 429, asking again in 4s"});
+        s.answer(count, file, 0);
+        QTRY_COMPARE(s.bridge.toolbarSubtitle(),
+                     "Checking E01 (reading) · srv: HTTP 429, asking again in 4s · 0 findings");
+        QCOMPARE(s.bridge.jobText(), s.bridge.toolbarSubtitle());
+        s.last->summary.waiting = std::nullopt;
+        s.answer(count, file, 0);
+        QTRY_COMPARE(s.bridge.toolbarSubtitle(), "Checking E01 (reading) · 0 findings");
+
         s.last->summary.busy = false;
         s.last->summary.job =
             Job(Job::kScanDone{true, ScanSummary{"r1", 1, 1, 0, 0, 2, 0, emptySpent, {}}});

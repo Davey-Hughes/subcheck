@@ -301,6 +301,7 @@ final class SidebarModelsTests: XCTestCase {
             lineBreakPreview: nil,
             question: nil,
             job: nil,
+            waiting: nil,
             fileSelected: nil,
             spent: Spent(calls: 0, unreported: 0, inputTokens: 0, outputTokens: 0, priced: 0, costUsd: 0),
             ofPaths: false,

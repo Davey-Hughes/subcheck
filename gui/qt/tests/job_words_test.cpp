@@ -213,6 +213,26 @@ private slots:
         }
     }
 
+    void aScansWaitComesAfterHowFarItIs() {
+        const Wait wait(Wait::kAsking{"srv%1: HTTP 429, asking again in 2s"});
+        QCOMPARE(
+            jobSummary(Job(Job::kScanning{"r1", false, 0, 0, 0, 0, {}, emptySpent(), false}), wait),
+            "Checking… · srv%1: HTTP 429, asking again in 2s · 0 findings");
+        const std::vector<UnderWay> reading{UnderWay{"E03", Checking(Checking::kReading{})}};
+        QCOMPARE(
+            jobSummary(Job(Job::kScanning{"r1", false, 0, 1, 0, 1, reading, emptySpent(), false}),
+                       wait),
+            "Checking E03 (reading) · srv%1: HTTP 429, asking again in 2s · 1 finding");
+        QCOMPARE(
+            jobSummary(Job(Job::kScanning{"r1", false, 2, 4, 1, 3, reading, emptySpent(), false}),
+                       wait),
+            "Checking 2/4 · srv%1: HTTP 429, asking again in 2s · 3 findings · 1 failed");
+        QCOMPARE(
+            jobSummary(Job(Job::kScanning{"r1", false, 2, 4, 1, 3, reading, emptySpent(), true}),
+                       wait),
+            "Canceling check… · 2/4");
+    }
+
     void preparingScanSummaries() {
         QCOMPARE(
             jobSummary(Job(Job::kPreparingScan{PrepareStage(PrepareStage::kStarting{}), false})),

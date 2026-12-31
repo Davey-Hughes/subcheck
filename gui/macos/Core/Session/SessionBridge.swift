@@ -217,6 +217,7 @@ public final class SessionBridge {
         lineBreakPreview: nil,
         question: nil,
         job: nil,
+        waiting: nil,
         fileSelected: nil,
         spent: Spent(calls: 0, unreported: 0, inputTokens: 0, outputTokens: 0, priced: 0, costUsd: 0.0),
         ofPaths: false,
@@ -405,7 +406,7 @@ public final class SessionBridge {
         if !hasReview {
             return jobRunning ? jobText : ""
         }
-        return JobWords.toolbarSummary(job: summary.job, counts: counts)
+        return JobWords.toolbarSummary(job: summary.job, waiting: summary.waiting, counts: counts)
     }
 
     public var heading: String {
@@ -626,7 +627,7 @@ public final class SessionBridge {
     }
 
     public var jobText: String {
-        summary.job.map(JobWords.jobSummary) ?? ""
+        summary.job.map { JobWords.jobSummary($0, waiting: summary.waiting) } ?? ""
     }
 
     public var applyCommands: [String] {
