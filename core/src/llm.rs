@@ -31,6 +31,7 @@ pub mod wire;
 pub use key::Key;
 pub use server::{Context, Server};
 pub(crate) use server::{Waiting, same_model};
+pub(crate) use wait::CallWaits;
 pub use wait::{HOLD, Wait, WaitLines, Waits};
 
 /// Stored with every scan and every LLM check, so findings can be traced to the prompt that

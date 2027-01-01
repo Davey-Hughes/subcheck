@@ -1143,14 +1143,15 @@ its prompts without the program.
 
 A scan names what it waits on before its LLM can answer: `<entry>: waiting for its key command`
 while `api_key_cmd` runs, `<entry>: asking <url> what it serves` while the server is asked for its
-models, and `loading <model> into Ollama at <address>` while Ollama loads a model
-([Fitting the context](#fitting-the-context)). On the terminal, each is a line on stderr once it has
-lasted a second, and the load's as it starts, so a key command and a server that answer at once add
-nothing. A recheck names each wait on the status line in place of its count. The scan the screen shows
-has its start-up waits as lines on stderr above the screen; only a key command that a 401 runs again
-mid-scan ([Keys](#keys)), which holds every call until it ends, and a wait for a busy server
-(below) are named on its status line. The Qt and macOS apps name every wait at the top of the
-window, after how far the scan is, and the web app in place of it.
+models, and `loading <model> into Ollama at <address>` while Ollama loads a model ([Fitting the
+context](#fitting-the-context)). On the terminal, each is a line on stderr once it has lasted a
+second, and the load's as it starts, so a key command and a server that answer at once add nothing;
+while the waits of several calls overlap, a line already written is not written again, but for a key
+command's. A recheck names each wait on the status line in place of its count. The scan the screen
+shows has its start-up waits as lines on stderr above the screen; only a key command that a 401 runs
+again mid-scan ([Keys](#keys)), which holds every call until it ends, and a wait for a busy server
+(below) are named on its status line. The Qt, macOS and web apps name every wait at the top of the
+window, after how far the scan is.
 
 A call that fails is made once more, and a chunk whose second call fails too fails its file. A
 server that is busy or away is given longer: after a 429, a 408, any 5xx but a 504 or a 524, a lost

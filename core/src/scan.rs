@@ -250,9 +250,9 @@ pub enum Event {
         findings: usize,
         lines: Vec<String>,
     },
-    /// A wait on the LLM began (`Some`) or the one under way ended (`None`). In a scan, the key
-    /// command a 401 runs again, which every call waits on, or a worker's wait before it asks a
-    /// busy server again, each said from a worker's thread; a recheck
+    /// What the LLM's calls wait on now: the newest wait still under way, or `None` once no call
+    /// waits. In a scan, the key command a 401 runs again, which every call waits on, or a worker's
+    /// wait before it asks a busy server again, each said from a worker's thread; a recheck
     /// also sends its start-up waits (the key command, the server check, a model's load) through
     /// this event before the scan's first step.
     Waiting(Option<llm::Wait>),
@@ -1468,7 +1468,7 @@ impl<W: Wire> Asker<'_, W> {
 }
 
 /// A worker: runs chunks through the LLM until the queue closes or the collector hangs up. Each
-/// call may take `budget` of the server's context ([`ask`]); what it waits on goes to `report`.
+/// call may take `budget` of the server's context ([`ask`]); what it waits on goes to `waits`.
 /// Once `outage` takes the LLM to be down, the chunks still queued are answered with that, unsent,
 /// so each file already read ends with its reason.
 fn work(
@@ -1476,11 +1476,10 @@ fn work(
     budget: Option<llm::Budget>,
     queue: &Mutex<mpsc::Receiver<Queued>>,
     out: &mpsc::Sender<Msg>,
-    report: &(dyn Fn(Event) + Sync),
+    waits: Waits<'_>,
     cancel: &AtomicBool,
     outage: &llm::Outage,
 ) {
-    let waits = |wait| report(Event::Waiting(wait));
     loop {
         if cancel.load(Ordering::Acquire) {
             return;
@@ -1492,7 +1491,7 @@ fn work(
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let asked = queued.asked(backend, budget, &Blocking, &waits, cancel, outage);
+        let asked = queued.asked(backend, budget, &Blocking, waits, cancel, outage);
         let Some(msg) = now(asked) else {
             return;
         };
@@ -1917,6 +1916,8 @@ pub fn execute_until(
         unsaved: Vec::new(),
     };
     let outage = llm::Outage::new();
+    let waiting = |wait| report(Event::Waiting(wait));
+    let waits = llm::CallWaits::new(&waiting);
     // How many files the reader sends: every one, until it stops early and says how many it
     // sent.
     let coming = AtomicUsize::new(todo.len());
@@ -1928,6 +1929,7 @@ pub fn execute_until(
         let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
         let budget = opts.backend.budget(opts.jobs);
         let outage = &outage;
+        let waits = &waits;
         let workers: Vec<_> = (0..opts.jobs.max(1))
             .map(|_| {
                 let queue_rx = Arc::clone(&queue_rx);
@@ -1938,7 +1940,7 @@ pub fn execute_until(
                         budget,
                         &queue_rx,
                         &msg_tx,
-                        report,
+                        &waits.call(),
                         cancel,
                         outage,
                     );
@@ -2036,7 +2038,8 @@ pub async fn execute_over(
     let log = &mut io::sink();
     let budget = opts.backend.budget(opts.jobs);
     let jobs = opts.jobs.max(1);
-    let waits = |wait| report(Event::Waiting(wait));
+    let waiting = |wait| report(Event::Waiting(wait));
+    let waits = llm::CallWaits::new(&waiting);
     let outage = llm::Outage::new();
     let mut unread = todo.iter();
     let mut queue: VecDeque<Queued> = VecDeque::new();
@@ -2046,14 +2049,11 @@ pub async fn execute_over(
         while calls.len() < jobs
             && let Some(queued) = queue.pop_front()
         {
-            calls.push(Box::pin(queued.asked(
-                &opts.backend,
-                budget,
-                wire,
-                &waits,
-                cancel,
-                &outage,
-            )));
+            let (waits, outage) = (waits.call(), &outage);
+            calls.push(Box::pin(async move {
+                let asked = queued.asked(&opts.backend, budget, wire, &waits, cancel, outage);
+                asked.await
+            }));
         }
         // Polled even with a file to read, since a call goes out when it is first polled.
         let wait = calls.len() == jobs || unread.len() == 0;

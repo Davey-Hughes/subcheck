@@ -39,12 +39,61 @@ impl Wait {
 }
 
 /// Where a call reports its waits: `Some` as one starts, `None` once the wait under way ends.
-/// There is one wait at a time: a `Some` while another is under way replaces it. `Sync`, since a
-/// scan's workers all report through the one.
+/// There is one wait at a time: a `Some` while another is under way replaces it. Calls made side by
+/// side each need their own ([`CallWaits`]), or the end of one's wait would end another's. `Sync`,
+/// since a scan's workers report from their own threads.
 pub type Waits<'a> = &'a (dyn Fn(Option<Wait>) + Sync);
+
+/// The waits of calls made side by side, reported as one call's are: the newest still under way,
+/// and `None` only once no call waits.
+pub(crate) struct CallWaits<'a> {
+    report: Waits<'a>,
+    calls: Mutex<Calls>,
+}
+
+#[derive(Default)]
+struct Calls {
+    /// How many calls have been given a place to report to: the next one's number.
+    numbered: usize,
+    /// Each waiting call's number and wait, the newest wait last.
+    waiting: Vec<(usize, Wait)>,
+}
+
+impl<'a> CallWaits<'a> {
+    /// The calls' waits, what they come to reported through `report`.
+    pub(crate) fn new(report: Waits<'a>) -> Self {
+        CallWaits {
+            report,
+            calls: Mutex::default(),
+        }
+    }
+
+    /// Where one call, or calls made one after another, reports its waits ([`Waits`]).
+    pub(crate) fn call(&self) -> impl Fn(Option<Wait>) + Sync + use<'_, 'a> {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = calls.numbered;
+        calls.numbered += 1;
+        move |wait| self.say(number, wait)
+    }
+
+    fn say(&self, number: usize, wait: Option<Wait>) {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = calls.waiting.last().map(|(_, wait)| wait.clone());
+        calls.waiting.retain(|(call, _)| *call != number);
+        calls.waiting.extend(wait.map(|wait| (number, wait)));
+        let now = calls.waiting.last().map(|(_, wait)| wait.clone());
+        // Reported under the lock, so that what two threads report comes in the order it happened.
+        if now != before {
+            (self.report)(now);
+        }
+    }
+}
 
 /// Says waits as lines on an output: a wait [`Wait::at_once`] as it starts, any other once it has
 /// been the one under way for the hold, so one that is replaced or ends before then says nothing.
+/// A line is said once until no wait is under way: a wait another took the place of comes back when
+/// that one ends ([`CallWaits`]), and is not news, nor is another call's in the same words. A key
+/// command's is said each time: it may be waiting for the person, who has to know.
 pub struct WaitLines {
     said: Arc<Mutex<Said>>,
     hold: Duration,
@@ -55,13 +104,22 @@ struct Said {
     /// How many waits have started or ended. A held line is written only while this is still what
     /// its wait made it, which is while that wait is the one under way.
     changes: u64,
+    /// The lines written since no wait was last under way.
+    written: Vec<String>,
 }
 
 impl Said {
-    /// Writes `line` and its line end in one write, so that nothing else written to the same
-    /// output lands between them, and flushes it, since the wait it names is under way now. An
-    /// error is ignored: a line that cannot be said must not fail the call that waits.
-    fn write(&mut self, line: &str) {
+    /// Writes `wait`'s line, unless it is one to say once ([`WaitLines`]). It and its line end go
+    /// in one write, so that nothing else written to the same output lands between them, and are
+    /// flushed, since the wait the line names is under way now. An error is ignored: a line that
+    /// cannot be said must not fail the call that waits.
+    fn write(&mut self, wait: &Wait) {
+        let line = wait.line();
+        let each_time = matches!(wait, Wait::KeyCommand(_));
+        if !each_time && self.written.iter().any(|written| written == line) {
+            return;
+        }
+        self.written.push(line.into());
         let _ = self.out.write_all(format!("{line}\n").as_bytes());
         let _ = self.out.flush();
     }
@@ -71,7 +129,11 @@ impl WaitLines {
     /// Lines on `out`. `hold` is [`HOLD`] but in tests, which cannot wait that long for each line.
     pub fn new(out: Box<dyn Write + Send>, hold: Duration) -> WaitLines {
         WaitLines {
-            said: Arc::new(Mutex::new(Said { out, changes: 0 })),
+            said: Arc::new(Mutex::new(Said {
+                out,
+                changes: 0,
+                written: Vec::new(),
+            })),
             hold,
         }
     }
@@ -81,9 +143,12 @@ impl WaitLines {
     pub fn say(&self, wait: Option<Wait>) {
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         said.changes += 1;
-        let Some(wait) = wait else { return };
+        let Some(wait) = wait else {
+            said.written.clear();
+            return;
+        };
         if wait.at_once() {
-            said.write(wait.line());
+            said.write(&wait);
             return;
         }
         let mine = said.changes;
@@ -98,7 +163,7 @@ impl WaitLines {
             // is never written after its wait has ended.
             let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
             if said.changes == mine {
-                said.write(wait.line());
+                said.write(&wait);
             }
         });
     }
@@ -262,6 +327,78 @@ mod tests {
         lines.say(Some(key_command()));
         let twice = line.repeat(2);
         assert_eq!(said_when(&flushed, |text| text == twice), twice);
+    }
+
+    #[test]
+    fn a_wait_that_comes_back_when_another_ends_is_not_said_again() {
+        let (lines, flushed) = lines();
+        let line = "srv: HTTP 429, asking again in 60s\n";
+        lines.say(Some(again_in(60)));
+        assert_eq!(said_when(&flushed, |text| !text.is_empty()), line);
+        lines.say(Some(a_load()));
+        lines.say(Some(again_in(60)));
+        thread::sleep(3 * SHORT);
+        let once = format!("{line}loading m into Ollama at http://h\n");
+        assert_eq!(said(&flushed), once);
+    }
+
+    #[test]
+    fn a_key_command_is_said_each_time_though_other_waits_go_on() {
+        let (lines, flushed) = lines();
+        let line = "srv: waiting for its key command\n";
+        lines.say(Some(key_command()));
+        assert_eq!(said_when(&flushed, |text| !text.is_empty()), line);
+        lines.say(Some(again_in(60)));
+        lines.say(Some(key_command()));
+        let ends = |text: &str| text.matches(line).count() == 2;
+        let text = said_when(&flushed, ends);
+        assert!(ends(&text), "{text}");
+    }
+
+    fn again_in(secs: u32) -> Wait {
+        Wait::Asking(format!("srv: HTTP 429, asking again in {secs}s"))
+    }
+
+    #[test]
+    fn the_end_of_one_calls_wait_leaves_anothers_shown() {
+        let heard = Mutex::new(Vec::new());
+        let report = |wait| heard.lock().unwrap().push(wait);
+        let waits = CallWaits::new(&report);
+        let (a, b) = (waits.call(), waits.call());
+        a(Some(again_in(60)));
+        b(Some(again_in(2)));
+        b(None);
+        b(Some(again_in(4)));
+        // An older wait's end changes nothing shown.
+        a(None);
+        b(None);
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                Some(again_in(60)),
+                Some(again_in(2)),
+                Some(again_in(60)),
+                Some(again_in(4)),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn a_calls_next_wait_replaces_its_last_and_two_alike_are_one() {
+        let heard = Mutex::new(Vec::new());
+        let report = |wait| heard.lock().unwrap().push(wait);
+        let waits = CallWaits::new(&report);
+        let (a, b) = (waits.call(), waits.call());
+        a(Some(again_in(2)));
+        a(Some(key_command()));
+        b(Some(key_command()));
+        a(None);
+        b(None);
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [Some(again_in(2)), Some(key_command()), None]
+        );
     }
 
     #[test]

@@ -6781,8 +6781,8 @@ mod tests {
         chunk_lines: std::cell::Cell<Option<usize>>,
         /// The waits a job asked for.
         waited: std::cell::RefCell<Vec<Duration>>,
-        /// Those waits never end by themselves.
-        stalled: std::cell::Cell<bool>,
+        /// Those waits of at least this long never end by themselves.
+        stalled: std::cell::Cell<Option<Duration>>,
         /// How many times a scan has rested, as it does before it reads a file.
         rests: std::cell::Cell<usize>,
     }
@@ -6889,7 +6889,7 @@ mod tests {
 
         fn pause(&self, wait: Duration) -> jobs::Later<()> {
             self.waited.borrow_mut().push(wait);
-            if self.stalled.get() {
+            if self.stalled.get().is_some_and(|least| wait >= least) {
                 return Box::pin(std::future::pending());
             }
             Box::pin(soon())
@@ -7077,7 +7077,7 @@ mod tests {
     #[test]
     fn a_cancel_ends_a_page_scans_wait_for_a_busy_server() {
         let page = Rc::new(FakePage::default());
-        page.stalled.set(true);
+        page.stalled.set(Some(Duration::ZERO));
         *page.always.borrow_mut() = Some(Ok(status(429, "{}")));
         let (dir, mut turns) = on_page(&page);
         turns.take(Some(scan_of(dir.path())));
@@ -7097,7 +7097,7 @@ mod tests {
     #[test]
     fn a_page_scans_wait_ends_once_the_llm_is_down() {
         let page = Rc::new(FakePage::default());
-        page.stalled.set(true);
+        page.stalled.set(Some(Duration::ZERO));
         page.first.borrow_mut().push_back(Ok(status(429, "{}")));
         *page.always.borrow_mut() = Some(Ok(status(400, "{}")));
         let (dir, mut turns) = on_page(&page);
@@ -7180,6 +7180,31 @@ mod tests {
         assert!(said);
         let summary = last_summary(&events);
         assert!(!summary.busy && summary.pending > 0 && summary.waiting.is_none());
+    }
+
+    #[test]
+    fn a_page_scan_still_names_a_wait_once_another_calls_has_ended() {
+        let page = Rc::new(FakePage::default());
+        let asked = Duration::from_secs(7);
+        page.stalled.set(Some(asked));
+        let limited = Response {
+            status: 429,
+            text: "{}".into(),
+            retry_after: Some(asked),
+        };
+        page.first
+            .borrow_mut()
+            .extend([Ok(limited), Ok(status(503, "{}"))]);
+        let (dir, mut turns) = on_page(&page);
+        turns.take(Some(scan_of(dir.path())));
+        let events = pumped(&mut turns, &page, 200);
+        assert_eq!(page.waited.borrow().len(), 2);
+        assert_eq!(page.chats(), 3, "the shorter wait's call was sent again");
+        let waiting = last_summary(&events).waiting.as_ref();
+        assert!(
+            waiting.is_some_and(|w| w.line().contains("HTTP 429, asking again in 7s")),
+            "{waiting:?}"
+        );
     }
 
     #[test]

@@ -9,9 +9,10 @@ use subcheck_core::scan;
 use super::counted;
 
 /// `jobSummary`: what runs, or how the last of it ended. What a scan waits for, as a busy server's
-/// next turn, stands in place of how far it is, or the page would seem to hang. `None` for an export
-/// of tracks until it has ended, which is within the request for it, and for fixes put in a file,
-/// which the page never asks for.
+/// next turn, comes after how far it is, which stays: one call can wait for minutes while the others
+/// go on. It takes the place of a count's files, to keep the line short. `None` for an export of
+/// tracks until it has ended, which is within the request for it, and for fixes put in a file, which
+/// the page never asks for.
 pub fn job(job: &Job, waiting: Option<&Wait>) -> Option<String> {
     let parts = match job {
         Job::PreparingScan {
@@ -49,18 +50,17 @@ pub fn job(job: &Job, waiting: Option<&Wait>) -> Option<String> {
             if waiting.is_none() && nothing {
                 return Some("Checking…".into());
             }
-            let mut parts = if let Some(wait) = waiting {
-                vec![wait.line().into()]
-            } else if *queued == 1 && !on.is_empty() {
+            let mut parts = if *queued == 1 && !on.is_empty() {
                 vec![format!("Checking {on}")]
             } else {
                 let mut parts = vec![match queued {
                     0 => "Checking…".into(),
                     _ => format!("Checking {done}/{queued}"),
                 }];
-                parts.extend((!on.is_empty()).then_some(on));
+                parts.extend((waiting.is_none() && !on.is_empty()).then_some(on));
                 parts
             };
+            parts.extend(waiting.map(|wait| wait.line().into()));
             parts.push(found(*findings));
             parts.extend(failures(*failed));
             parts
@@ -172,16 +172,20 @@ mod tests {
     }
 
     #[test]
-    fn what_a_scan_waits_for_stands_in_place_of_how_far_it_is() {
+    fn what_a_scan_waits_for_comes_after_how_far_it_is() {
         let wait = Wait::Asking("fake: HTTP 429, asking again in 2s".into());
         let said = |counts, on| job(&scanning(counts, on, false), Some(&wait)).unwrap();
         assert_eq!(
             said([0, 0, 0, 0], &[]),
-            "fake: HTTP 429, asking again in 2s · 0 findings"
+            "Checking… · fake: HTTP 429, asking again in 2s · 0 findings"
+        );
+        assert_eq!(
+            said([0, 1, 0, 1], &[("E03", Checking::Reading)]),
+            "Checking E03 (reading) · fake: HTTP 429, asking again in 2s · 1 finding"
         );
         assert_eq!(
             said([2, 4, 1, 3], &[("E03", Checking::Reading)]),
-            "fake: HTTP 429, asking again in 2s · 3 findings · 1 failed"
+            "Checking 2/4 · fake: HTTP 429, asking again in 2s · 3 findings · 1 failed"
         );
     }
 
