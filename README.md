@@ -905,9 +905,10 @@ the run you are reviewing, or in a view of files and folders, the newest run tha
 that run's LLM and languages. A run that came by import with a command for its LLM is refused
 ([Moving records](#moving-records)). It asks first, since it spends money, and while a scan runs it waits
 for that to end. After `y`, when no scan runs, the status line says `checking E04 again…` until the
-scan's line takes its place. While the scan runs, the list's title and the status line say how far
-it is, and while it waits on something before its LLM can answer, such as a key command, the status
-line says on what ([LLM settings](#llm-settings)); once it ends, the status line gives its summary.
+scan's line takes its place: `starting scan…` until the file is queued. While the scan runs, the
+list's title and the status line say how far it is, and while it waits on something before its LLM
+can answer, such as a key command, the status line says on what ([LLM settings](#llm-settings));
+once it ends, the status line gives its summary.
 What the scan warns of as it starts (a folder it cannot read, a server that did not say its context
 size) stays on the terminal above the screen, and the first of it is on the status line as the
 screen opens. Files the scan skips as unchanged are in the list from the start.
