@@ -250,11 +250,11 @@ pub enum Event {
         findings: usize,
         lines: Vec<String>,
     },
-    /// What the LLM's calls wait on now: the newest wait still under way, or `None` once no call
-    /// waits. In a scan, the key command a 401 runs again, which every call waits on, or a worker's
-    /// wait before it asks a busy server again, each said from a worker's thread; a recheck
-    /// also sends its start-up waits (the key command, the server check, a model's load) through
-    /// this event before the scan's first step.
+    /// What the LLM's calls wait on now: of the waits still under way, a key command's or else the
+    /// newest, or `None` once no call waits. In a scan, the key command a 401 runs again, which
+    /// every call waits on, or a worker's wait before it asks a busy server again, each said from a
+    /// worker's thread; a recheck also sends its start-up waits (the key command, the server check,
+    /// a model's load) through this event before the scan's first step.
     Waiting(Option<llm::Wait>),
 }
 
@@ -1455,7 +1455,7 @@ impl<W: Wire> Asker<'_, W> {
         // Rounded up, so a wait under a second is not said as none.
         let secs = wait.as_millis().div_ceil(1000).max(1);
         let line = format!(
-            "{}: {}, asking again in {secs}s",
+            "{}: {}, waiting {secs}s to ask again",
             self.backend.label,
             fault.said()
         );
@@ -4257,7 +4257,7 @@ mod tests {
             assert_eq!(sent(&calls), [10, 10, 10], "{status}");
             assert!(began.elapsed() >= Duration::from_millis(60), "{status}");
             let wait = Some(llm::Wait::Asking(format!(
-                "srv@m: HTTP {status}, asking again in 1s"
+                "srv@m: HTTP {status}, waiting 1s to ask again"
             )));
             assert_eq!(waits, [wait.clone(), None, wait, None], "{status}");
         }
@@ -4286,7 +4286,7 @@ mod tests {
         assert_eq!(
             waits[0],
             Some(llm::Wait::Asking(
-                "srv@m: HTTP 429, asking again in 1s".into()
+                "srv@m: HTTP 429, waiting 1s to ask again".into()
             ))
         );
     }
@@ -4460,7 +4460,7 @@ mod tests {
         // A refused connection cost nothing, so no call is counted; the waits show the tries.
         assert_eq!(sent(&calls), Vec::<usize>::new());
         let wait = Some(llm::Wait::Asking(
-            "srv@m: nothing answering, asking again in 1s".into(),
+            "srv@m: nothing answering, waiting 1s to ask again".into(),
         ));
         assert_eq!(waits, [wait.clone(), None, wait, None]);
     }

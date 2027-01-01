@@ -173,19 +173,19 @@ mod tests {
 
     #[test]
     fn what_a_scan_waits_for_comes_after_how_far_it_is() {
-        let wait = Wait::Asking("fake: HTTP 429, asking again in 2s".into());
+        let wait = Wait::Asking("fake: HTTP 429, waiting 2s to ask again".into());
         let said = |counts, on| job(&scanning(counts, on, false), Some(&wait)).unwrap();
         assert_eq!(
             said([0, 0, 0, 0], &[]),
-            "Checking… · fake: HTTP 429, asking again in 2s · 0 findings"
+            "Checking… · fake: HTTP 429, waiting 2s to ask again · 0 findings"
         );
         assert_eq!(
             said([0, 1, 0, 1], &[("E03", Checking::Reading)]),
-            "Checking E03 (reading) · fake: HTTP 429, asking again in 2s · 1 finding"
+            "Checking E03 (reading) · fake: HTTP 429, waiting 2s to ask again · 1 finding"
         );
         assert_eq!(
             said([2, 4, 1, 3], &[("E03", Checking::Reading)]),
-            "Checking 2/4 · fake: HTTP 429, asking again in 2s · 3 findings · 1 failed"
+            "Checking 2/4 · fake: HTTP 429, waiting 2s to ask again · 3 findings · 1 failed"
         );
     }
 

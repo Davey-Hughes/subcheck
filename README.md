@@ -1147,18 +1147,19 @@ models, and `loading <model> into Ollama at <address>` while Ollama loads a mode
 context](#fitting-the-context)). On the terminal, each is a line on stderr once it has lasted a
 second, and the load's as it starts, so a key command and a server that answer at once add nothing;
 while the waits of several calls overlap, a line already written is not written again, but for a key
-command's. A recheck names each wait on the status line in place of its count. The scan the screen
-shows has its start-up waits as lines on stderr above the screen; only a key command that a 401 runs
-again mid-scan ([Keys](#keys)), which holds every call until it ends, and a wait for a busy server
-(below) are named on its status line. The Qt, macOS and web apps name every wait at the top of the
-window, after how far the scan is.
+command's. Of several at once, a key command is the one named, since it may be waiting for you, or
+else the newest. A recheck names each wait on the status line, after its count once it has one. The
+scan the screen shows has its start-up waits as lines on stderr above the screen; only a key command
+that a 401 runs again mid-scan ([Keys](#keys)), which holds every call until it ends, and a wait for
+a busy server (below) are named on its status line. The Qt, macOS and web apps name every wait at
+the top of the window, after how far the scan is.
 
 A call that fails is made once more, and a chunk whose second call fails too fails its file. A
 server that is busy or away is given longer: after a 429, a 408, any 5xx but a 504 or a 524, a lost
 connection or nothing answering, the call waits and is made again, up to four times, or six after a
 429, which outlasts a limit counted by the minute. The wait is up to 2 seconds and doubles each
 time, or the server's `Retry-After` when it gives a longer one in seconds; one of more than two
-minutes fails the chunk at once. `<llm>: HTTP 503, asking again in 4s` names the wait, and
+minutes fails the chunk at once. `<llm>: HTTP 503, waiting 4s to ask again` names the wait, and
 canceling the scan ends it. Any other 4xx but a 401 ([Keys](#keys)) fails its chunk at the first
 call, since the same request would be refused the same way. An address that takes no connection
 within 30 seconds counts as nothing answering, whatever `timeout_minutes` is, and so does a host

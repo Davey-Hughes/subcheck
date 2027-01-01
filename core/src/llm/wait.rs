@@ -17,7 +17,7 @@ pub enum Wait {
     KeyCommand(String),
     /// A server asked what it serves: `<entry>: asking <entry url> what it serves`. Or one about
     /// to be asked again, after a wait, for a chunk it was too busy to take or was away for:
-    /// `<llm>: HTTP 503, asking again in 4s`.
+    /// `<llm>: HTTP 503, waiting 4s to ask again`.
     Asking(String),
     /// Ollama loading a model: `loading <model> into Ollama at <root>`.
     Loading(String),
@@ -44,8 +44,10 @@ impl Wait {
 /// since a scan's workers report from their own threads.
 pub type Waits<'a> = &'a (dyn Fn(Option<Wait>) + Sync);
 
-/// The waits of calls made side by side, reported as one call's are: the newest still under way,
-/// and `None` only once no call waits.
+/// The waits of calls made side by side, reported as one call's are: of those still under way, a
+/// key command's, which may be waiting for the person, or else the newest; and `None` only once no
+/// call waits. An older wait is reported again when a newer one ends, so a wait's line has to hold
+/// for as long as the wait lasts: it gives no time left.
 pub(crate) struct CallWaits<'a> {
     report: Waits<'a>,
     calls: Mutex<Calls>,
@@ -57,6 +59,16 @@ struct Calls {
     numbered: usize,
     /// Each waiting call's number and wait, the newest wait last.
     waiting: Vec<(usize, Wait)>,
+}
+
+impl Calls {
+    /// The wait to report ([`CallWaits`]).
+    fn shown(&self) -> Option<&Wait> {
+        let newest_first = || self.waiting.iter().rev().map(|(_, wait)| wait);
+        newest_first()
+            .find(|wait| matches!(wait, Wait::KeyCommand(_)))
+            .or_else(|| newest_first().next())
+    }
 }
 
 impl<'a> CallWaits<'a> {
@@ -78,10 +90,10 @@ impl<'a> CallWaits<'a> {
 
     fn say(&self, number: usize, wait: Option<Wait>) {
         let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = calls.waiting.last().map(|(_, wait)| wait.clone());
+        let before = calls.shown().cloned();
         calls.waiting.retain(|(call, _)| *call != number);
         calls.waiting.extend(wait.map(|wait| (number, wait)));
-        let now = calls.waiting.last().map(|(_, wait)| wait.clone());
+        let now = calls.shown().cloned();
         // Reported under the lock, so that what two threads report comes in the order it happened.
         if now != before {
             (self.report)(now);
@@ -332,7 +344,7 @@ mod tests {
     #[test]
     fn a_wait_that_comes_back_when_another_ends_is_not_said_again() {
         let (lines, flushed) = lines();
-        let line = "srv: HTTP 429, asking again in 60s\n";
+        let line = "srv: HTTP 429, waiting 60s to ask again\n";
         lines.say(Some(again_in(60)));
         assert_eq!(said_when(&flushed, |text| !text.is_empty()), line);
         lines.say(Some(a_load()));
@@ -356,7 +368,7 @@ mod tests {
     }
 
     fn again_in(secs: u32) -> Wait {
-        Wait::Asking(format!("srv: HTTP 429, asking again in {secs}s"))
+        Wait::Asking(format!("srv: HTTP 429, waiting {secs}s to ask again"))
     }
 
     #[test]
@@ -398,6 +410,37 @@ mod tests {
         assert_eq!(
             *heard.lock().unwrap(),
             [Some(again_in(2)), Some(key_command()), None]
+        );
+    }
+
+    #[test]
+    fn a_key_command_is_reported_ahead_of_any_other_wait_until_it_ends() {
+        let heard = Mutex::new(Vec::new());
+        let report = |wait| heard.lock().unwrap().push(wait);
+        let waits = CallWaits::new(&report);
+        let (a, b, c) = (waits.call(), waits.call(), waits.call());
+        a(Some(key_command()));
+        // Others start and end under it: it is still the one shown, so nothing is reported.
+        b(Some(again_in(2)));
+        b(None);
+        b(Some(again_in(60)));
+        c(Some(again_in(4)));
+        a(None);
+        // One that starts while others wait is reported over them.
+        a(Some(key_command()));
+        a(None);
+        c(None);
+        b(None);
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                Some(key_command()),
+                Some(again_in(4)),
+                Some(key_command()),
+                Some(again_in(4)),
+                Some(again_in(60)),
+                None
+            ]
         );
     }
 

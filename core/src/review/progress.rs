@@ -1471,10 +1471,10 @@ impl Progress {
     }
 
     /// The status line's own text: while the scan runs, how far it is (`scan 7/24 · 31 findings ·
-    /// 1 failed · $0.84 at API prices`), a wait under way named in place of `scan 7/24`; once it
-    /// ends, the first line of `scan`'s summary, cancelled counts, or why it failed, whatever wait
-    /// it was left with. `None` with no scan. Once apply has started (and no scan since), apply's
-    /// instead (see `Applying::line`).
+    /// 1 failed · $0.84 at API prices`), a wait under way named after `scan 7/24`, or in its place
+    /// while no file is queued; once it ends, the first line of `scan`'s summary, cancelled counts,
+    /// or why it failed, whatever wait it was left with. `None` with no scan. Once apply has
+    /// started (and no scan since), apply's instead (see `Applying::line`).
     pub fn line(&self) -> Option<String> {
         if let Some(prep) = &self.apply_preparing {
             return Some(if prep.cancelling {
@@ -1498,14 +1498,20 @@ impl Progress {
                 }
             }),
             Scan::Running => {
-                let head = if self.scan_cancelling {
-                    format!("canceling scan {}/{}", self.done, self.queued)
-                } else if let Some(wait) = &self.waiting {
-                    wait.line().to_string()
+                let verb = if self.scan_cancelling {
+                    "canceling scan"
                 } else {
-                    format!("scan {}/{}", self.done, self.queued)
+                    "scan"
                 };
-                let mut parts = vec![head, findings_text(self.findings)];
+                let wait = self.waiting().map(|wait| wait.line().to_string());
+                let mut parts = Vec::new();
+                // A recheck waits on its LLM before it has queued its file: `0/0` would read as
+                // nothing to check.
+                if self.queued > 0 || wait.is_none() {
+                    parts.push(format!("{verb} {}/{}", self.done, self.queued));
+                }
+                parts.extend(wait);
+                parts.push(findings_text(self.findings));
                 if self.failed > 0 {
                     parts.push(format!("{} failed", self.failed));
                 }
@@ -1881,16 +1887,32 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_takes_the_counts_place_on_the_status_line_until_it_ends() {
+    fn a_wait_is_named_after_the_count_on_the_status_line_until_it_ends_or_the_scan_is_canceled() {
         let mut p = queued();
         p.scan_event(&key_command());
-        let waiting = Some("srv: waiting for its key command · 0 findings");
+        let waiting = Some("scan 0/2 · srv: waiting for its key command · 0 findings");
         assert_eq!(p.line().as_deref(), waiting);
         // The reader goes on while the workers wait on the key: its steps leave the wait named.
         p.scan_event(&Event::Reading("/m/E01.mkv".into()));
         assert_eq!(p.line().as_deref(), waiting);
         p.scan_event(&Event::Waiting(None));
         assert_eq!(p.line().as_deref(), Some("scan 0/2 · 0 findings"));
+        p.scan_event(&key_command());
+        assert!(p.request_cancel());
+        assert_eq!(p.line().as_deref(), Some("canceling scan 0/2 · 0 findings"));
+    }
+
+    #[test]
+    fn a_wait_before_any_file_is_queued_is_named_without_a_count() {
+        let mut p = Progress::of_run(&Run::default());
+        p.start("r", String::new(), true);
+        p.scan_event(&key_command());
+        assert_eq!(
+            p.line().as_deref(),
+            Some("srv: waiting for its key command · 0 findings")
+        );
+        p.scan_event(&Event::Waiting(None));
+        assert_eq!(p.line().as_deref(), Some("scan 0/0 · 0 findings"));
     }
 
     #[test]

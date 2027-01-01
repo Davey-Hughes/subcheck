@@ -158,7 +158,7 @@ test("a busy server is waited for and asked again", async ({ page }, info) => {
   await useServer(page, llm.url);
   await open(page, show, 1);
   await page.getByRole("button", { name: "Scan" }).click();
-  await expect(page.getByRole("banner")).toContainText("HTTP 429, asking again in 2s");
+  await expect(page.getByRole("banner")).toContainText("HTTP 429, waiting 2s to ask again");
   await expect(rows(page)).toHaveCount(2);
   expect(llm.chats).toBe(2);
 });

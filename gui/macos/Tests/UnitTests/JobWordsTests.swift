@@ -107,16 +107,16 @@ final class JobWordsTests: XCTestCase {
     }
 
     func testAScansWaitComesAfterHowFarItIs() {
-        let wait = Wait.asking(line: "srv: HTTP 429, asking again in 2s")
+        let wait = Wait.asking(line: "srv: HTTP 429, waiting 2s to ask again")
         func scanning(_ done: UInt64, _ queued: UInt64, _ failed: UInt64, _ findings: UInt64, on: [UnderWay], cancelling: Bool = false) -> Job {
             .scanning(run: "r1", adding: false, done: done, queued: queued, failed: failed, findings: findings,
                       underWay: on, spent: emptySpent, cancelling: cancelling)
         }
         let reading = [UnderWay(file: "E03", stage: .reading)]
         let cases: [(Job, String)] = [
-            (scanning(0, 0, 0, 0, on: []), "Checking… · srv: HTTP 429, asking again in 2s · 0 findings"),
-            (scanning(0, 1, 0, 1, on: reading), "Checking E03 (reading) · srv: HTTP 429, asking again in 2s · 1 finding"),
-            (scanning(2, 4, 1, 3, on: reading), "Checking 2/4 · srv: HTTP 429, asking again in 2s · 3 findings · 1 failed"),
+            (scanning(0, 0, 0, 0, on: []), "Checking… · srv: HTTP 429, waiting 2s to ask again · 0 findings"),
+            (scanning(0, 1, 0, 1, on: reading), "Checking E03 (reading) · srv: HTTP 429, waiting 2s to ask again · 1 finding"),
+            (scanning(2, 4, 1, 3, on: reading), "Checking 2/4 · srv: HTTP 429, waiting 2s to ask again · 3 findings · 1 failed"),
             (scanning(2, 4, 1, 3, on: reading, cancelling: true), "Canceling check… · 2/4"),
         ]
         for (job, expected) in cases {

@@ -3502,10 +3502,11 @@ private slots:
         QCOMPARE(s.bridge.toolbarSubtitle(), "Checking E01 (reading) · 0 findings");
 
         // A wait that starts and ends with the job itself unchanged.
-        s.last->summary.waiting = Wait(Wait::kAsking{"srv: HTTP 429, asking again in 4s"});
+        s.last->summary.waiting = Wait(Wait::kAsking{"srv: HTTP 429, waiting 4s to ask again"});
         s.answer(count, file, 0);
-        QTRY_COMPARE(s.bridge.toolbarSubtitle(),
-                     "Checking E01 (reading) · srv: HTTP 429, asking again in 4s · 0 findings");
+        QTRY_COMPARE(
+            s.bridge.toolbarSubtitle(),
+            "Checking E01 (reading) · srv: HTTP 429, waiting 4s to ask again · 0 findings");
         QCOMPARE(s.bridge.jobText(), s.bridge.toolbarSubtitle());
         s.last->summary.waiting = std::nullopt;
         s.answer(count, file, 0);

@@ -5420,7 +5420,7 @@ mod tests {
                     backend: "claude".into(),
                 }),
                 waiting: Some(llm::Wait::Asking(
-                    "srv: HTTP 429, asking again in 4s".into(),
+                    "srv: HTTP 429, waiting 4s to ask again".into(),
                 )),
                 job: Some(progress::Job::Scanning {
                     run: "r".into(),
@@ -5544,7 +5544,7 @@ mod tests {
                     cancelling: false,
                 }),
                 waiting: Some(Wait::Asking {
-                    line: "srv: HTTP 429, asking again in 4s".into(),
+                    line: "srv: HTTP 429, waiting 4s to ask again".into(),
                 }),
                 file_selected: Some(6),
                 spent: Spent {

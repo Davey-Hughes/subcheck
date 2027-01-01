@@ -7174,7 +7174,7 @@ mod tests {
             Event::Changed { summary, .. } => summary
                 .waiting
                 .as_ref()
-                .is_some_and(|w| w.line().contains("HTTP 429, asking again in 7s")),
+                .is_some_and(|w| w.line().contains("HTTP 429, waiting 7s to ask again")),
             _ => false,
         });
         assert!(said);
@@ -7202,7 +7202,7 @@ mod tests {
         assert_eq!(page.chats(), 3, "the shorter wait's call was sent again");
         let waiting = last_summary(&events).waiting.as_ref();
         assert!(
-            waiting.is_some_and(|w| w.line().contains("HTTP 429, asking again in 7s")),
+            waiting.is_some_and(|w| w.line().contains("HTTP 429, waiting 7s to ask again")),
             "{waiting:?}"
         );
     }
